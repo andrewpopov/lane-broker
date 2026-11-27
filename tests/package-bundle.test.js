@@ -2,9 +2,8 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 
-// bosun's package store installs a module tarball --offline and refuses an unbundled dependency (BRAIN-1311).
-test('every runtime dependency is bundled, so bosun install-package accepts the tarball', () => {
+// The registry publisher refuses bundleDependencies, so a release that bundles is never published (BRAIN-1439).
+test('the package bundles nothing, so the registry publishes its tag', () => {
   const pkg = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
-  const bundled = new Set(pkg.bundleDependencies ?? []);
-  assert.deepEqual(Object.keys(pkg.dependencies ?? {}).filter((d) => !bundled.has(d)), []);
+  assert.equal(pkg.bundleDependencies ?? pkg.bundledDependencies, undefined);
 });
