@@ -88,8 +88,8 @@ const NON_VERDICT_EXITS = new Set([64, 69, 75, 76, 77, 79, 124, 126, 127, 130]);
 const isNewestRowCandidate = (row, contentKey, now) =>
   Boolean(row) && row.contentKey === contentKey && !row.cachedFrom && !row.refusedFrom && Number.isFinite(row.startedAt) && Number.isFinite(row.endedAt) && row.endedAt <= now;
 
-/** A clean exit-0 row: the only kind that may be served. */
-const isServablePass = (row) => row.exit === 0 && !row.signal && !row.cancelled && !row.error && !row.reason;
+/** A clean exit-0 row: the only kind that may be served. A run that outlived its deadline (BRAIN-940 audit) passed past its own limit, so it is never reused. */
+const isServablePass = (row) => row.exit === 0 && !row.signal && !row.cancelled && !row.error && !row.reason && !row.deadlineOverrun;
 
 /**
  * BRAIN-700: a genuine test failure, safe to refuse a byte-identical re-run for: the command itself exited non-zero on content the

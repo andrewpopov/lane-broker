@@ -519,3 +519,11 @@ test('knownRedTtlSec defaults to 6 h and must be a non-negative integer', () => 
     process.env.LANE_BROKER_HOME = prevHome;
   }
 });
+
+test('BRAIN-940: a pass that outlived its deadline (deadlineOverrun) is never served, while the same row without the stamp is', () => {
+  const now = 1_000_000;
+  const pass = { contentKey: 'k', exit: 0, signal: null, startedAt: now - 20_000, endedAt: now - 10_000 };
+  const decide = (row) => decideReuse([row], { contentKey: 'k', now, passTtlMs: 60_000, redTtlMs: 60_000 }).action;
+  assert.equal(decide(pass), 'serve');
+  assert.equal(decide({ ...pass, deadlineOverrun: { deadlineMs: 60_000, at: now - 11_000 } }), 'run');
+});

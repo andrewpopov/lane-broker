@@ -53,6 +53,23 @@ const GUARDS = {
     assert.deepEqual([(await w.ticket(tid(1))).result.exit, (await w.ticket(tid(1))).result.reason], [124, 'run-limit']);
   },
 
+  'a run deadline kill finished after the queue recorded a cancel is cancelled, while the same finish with no cancel stays finished': async (w) => {
+    const [s1, a1] = [await w.as(logins.s1), await w.as(logins.a1)];
+    const deadlineResult = { kind: 'completed', exit: 124, reason: 'deadline_exceeded', deadlineMs: 60_000, deadline: { ms: 60_000, source: 'lane', mode: 'enforce' }, deadlineExpired: true, stopProven: true };
+    await enqueue(s1, tid(1));
+    await enqueue(s1, tid(2));
+    const [plain, cancelled] = [await claim(a1), await claim(a1)];
+    await start(a1, plain);
+    await start(a1, cancelled);
+    await call(s1, 'ld_cancel', tid(2));
+    assert.deepEqual(await finish(a1, cancelled, deadlineResult), { fenced: false, state: 'cancelled' });
+    const row = await w.ticket(tid(2));
+    assert.deepEqual([row.result.kind, row.result.cancelConfirmed, row.result.reason, row.result.deadlineMs, row.result.deadline, row.result.deadlineExpired], ['cancelled', true, undefined, undefined, undefined, true]);
+    assert.deepEqual(await finish(a1, plain, deadlineResult), { fenced: false, state: 'finished' });
+    const kept = (await w.ticket(tid(1))).result;
+    assert.deepEqual([kept.exit, kept.reason, kept.deadlineMs, kept.deadline?.mode], [124, 'deadline_exceeded', 60_000, 'enforce']);
+  },
+
   'the sixth requeue settles lost with release-cap, and each requeue backs off 5, 10, 20, 40 and 60 s': async (w) => {
     const [s1, a1] = [await w.as(logins.s1), await w.as(logins.a1)];
     await enqueue(s1, tid(1));
@@ -357,7 +374,8 @@ const GUARDS = {
 const MIGRATION_NOT_BEFORE = "ADD COLUMN not_before timestamptz NOT NULL DEFAULT '-infinity'";
 const RESTORE_STAMP = "SET state = 'lost', finished_at = lane_dispatch.now(), status_changed_at = lane_dispatch.now(), result = lane_dispatch.lost_result('queue-restored', epoch)";
 const CANARIES = [
-  ['an agent guard kill finished after the queue recorded a cancel is cancelled, while the same finish with no cancel stays finished', 'IF p_result ? \'guard\' AND v_t.cancel_requested THEN', 'IF false THEN'],
+  ['an agent guard kill finished after the queue recorded a cancel is cancelled, while the same finish with no cancel stays finished', 'IF (p_result ? \'guard\' OR p_result->>\'reason\' = \'deadline_exceeded\') AND v_t.cancel_requested THEN', 'IF false THEN'],
+  ['a run deadline kill finished after the queue recorded a cancel is cancelled, while the same finish with no cancel stays finished', " OR p_result->>'reason' = 'deadline_exceeded') AND v_t.cancel_requested", ') AND v_t.cancel_requested'],
   ['a release of a running row is refused and changes nothing, unless a cancel was requested',
     "IF NOT (v_t.cancel_requested AND p_proof = 'cancel-confirmed') THEN RETURN jsonb_build_object('refused', 'started'); END IF;", ''],
   ['a release of a running row is refused and changes nothing, unless a cancel was requested',

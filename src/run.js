@@ -337,6 +337,8 @@ export async function runCommand({
   silenceTimeoutOverride,
   // BRAIN-940: `--deadline` (raw text, validated here); the lane's `deadlineMs` and the global are the other ways in
   deadline: deadlineOverride,
+  // BRAIN-940: a remote submitter's resolved deadline (ms), already validated; an absent one falls through to this host's lane and global values
+  deadlineHeaderMs,
   // BRAIN-403: `--exclusive`; the lane config's `exclusive` is the other way in
   exclusive: exclusiveOverride,
   // BRAIN-695: `--exclusive-purpose` / `--exclusive-deadline` (raw text, validated here); the lane config's keys are the other way in
@@ -926,7 +928,7 @@ export async function runCommand({
     // BRAIN-431: a remote runner's value is the submitter's own resolved one, never this host's config
     noProgressTimeoutMs: noProgressTimeoutOverride ?? resolved.noProgressTimeoutMs ?? globalCfg.noProgressTimeoutMs,
     silenceTimeoutMs: silenceTimeoutOverride ?? resolved.silenceTimeoutMs ?? globalCfg.silenceTimeoutMs,
-    ...resolveDeadline({ cli: cliDeadlineMs, lane: resolved.deadlineMs, global: globalCfg.deadlineMs }),
+    ...resolveDeadline({ cli: cliDeadlineMs, header: deadlineHeaderMs, lane: resolved.deadlineMs, global: globalCfg.deadlineMs }),
     maxConcurrent: resolved.maxConcurrent,
     class: resolved.class,
     aging: resolved.aging,
