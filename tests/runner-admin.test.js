@@ -814,12 +814,17 @@ test('flock(1) refuses a second holder with the conflict exit and frees the lock
   const file = path.join(makeTmpDir('runner-admin-flock-'), 'evo-x2.lock');
   const tryLock = () => spawnSync('flock', ['-n', '-E', String(lib.LOCK_CONFLICT_EXIT), file, 'true']).status;
   const holder = spawn('flock', ['-n', file, 'sh', '-c', 'echo held; exec sleep 30'], { stdio: ['ignore', 'pipe', 'ignore'], detached: true });
-  const holderExit = new Promise((resolve) => holder.once('exit', (code) => resolve(`the holder exited ${code} before it held the lock`)));
-  const held = new Promise((resolve) => holder.stdout.once('data', () => resolve('held')));
-  assert.equal(await Promise.race([held, holderExit]), 'held');
-  assert.equal(tryLock(), lib.LOCK_CONFLICT_EXIT);
-  process.kill(-holder.pid, 'SIGKILL');
-  await waitFor(() => tryLock() === 0, { timeoutMs: 30_000, intervalMs: 100 }).catch(() => assert.fail('a dead holder leaves no stale lock'));
+  try {
+    const holderExit = new Promise((resolve) => holder.once('exit', (code) => resolve(`the holder exited ${code} before it held the lock`)));
+    const held = new Promise((resolve) => holder.stdout.once('data', () => resolve('held')));
+    assert.equal(await Promise.race([held, holderExit]), 'held');
+    assert.equal(tryLock(), lib.LOCK_CONFLICT_EXIT);
+    process.kill(-holder.pid, 'SIGKILL');
+    await waitFor(() => tryLock() === 0, { timeoutMs: 30_000, intervalMs: 100 }).catch(() => assert.fail('a dead holder leaves no stale lock'));
+  } finally {
+    try { process.kill(-holder.pid, 'SIGKILL'); } catch {}
+    holder.stdout.destroy();
+  }
 });
 
 async function roleRemovedScenario(mod = lib) {
