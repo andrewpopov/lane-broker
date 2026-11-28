@@ -11,8 +11,10 @@
     "prepush": {
       "weight": 2,
       "cpuCores": 1,
-      "remote": false,
-      "localReason": "the push gate runs on the machine the push was typed on (BRAIN-625)"
+      "remote": true,
+      "remoteDeps": [
+        "."
+      ]
     },
     "train": {
       "weight": 2,
