@@ -2,6 +2,7 @@
 // zz-tmp-leak-guard checks what the files before it left behind, so every shard runs it last (README "Running the tests").
 import fs from 'node:fs';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 
 const LAST = 'tests/zz-tmp-leak-guard.test.js';
 
@@ -39,7 +40,7 @@ export function parseShard(value) {
   return { shard, total };
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) {
+if (import.meta.url === pathToFileURL(fs.realpathSync(process.argv[1])).href) {
   const { shard, total } = parseShard(process.env.TRAIN_SHARD);
   const dir = process.argv[2] ?? 'tests';
   const files = fs.readdirSync(dir).filter((n) => n.endsWith('.test.js')).map((n) => path.posix.join(dir, n)).sort();

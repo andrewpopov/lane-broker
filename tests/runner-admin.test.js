@@ -1,3 +1,4 @@
+// @requires pg
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
@@ -8,6 +9,7 @@ import { fileURLToPath } from 'node:url';
 import * as lib from '../ops/runner/runner-admin-lib.js';
 import { importMutant } from './helpers/mutant-module.js';
 import { makeTmpDir } from './helpers/tmp.js';
+import { findBin, PG_REQUIRED } from './helpers/pg-bin.js';
 
 const LIB_FILE = fileURLToPath(new URL('../ops/runner/runner-admin-lib.js', import.meta.url));
 const HBA_PATH = '/etc/postgresql/17/main/pg_hba.conf';
@@ -963,20 +965,14 @@ test('canary: with the invariant step removed, the violation scenario fails', as
   await assert.rejects(validationFailureScenario(mutant), (err) => err.code === 'ERR_ASSERTION');
 });
 
-function findPostgres() {
-  for (const dir of [process.env.PG_BIN, '/opt/homebrew/opt/postgresql@17/bin', '/usr/lib/postgresql/17/bin', '/usr/pgsql-17/bin', '']) {
-    if (dir === undefined) continue;
-    const bin = (name) => (dir ? path.join(dir, name) : name);
-    const probe = (name) => spawnSync(bin(name), ['--version']).status === 0;
-    if (['initdb', 'pg_ctl', 'psql'].every(probe) && spawnSync('openssl', ['version']).status === 0) return bin;
-  }
-  return null;
-}
-const PG = findPostgres();
+const PG_DIR = findBin();
+const HAS_OPENSSL = spawnSync('openssl', ['version']).status === 0;
+if (PG_REQUIRED && !(PG_DIR && HAS_OPENSSL)) throw new Error('LANE_TEST_REQUIRE_PG=1 but initdb, pg_ctl, psql or openssl is missing here');
+const PG = (name) => path.join(PG_DIR, name);
 // macOS postgres refuses to start without a valid locale ("postmaster became multithreaded"); lane-db-harness pins the same.
 const PG_ENV = { ...process.env, LC_ALL: 'C' };
 
-const NO_PG = PG ? false : 'no initdb, pg_ctl, psql and openssl on this machine';
+const pgSkip = PG_DIR && HAS_OPENSSL ? false : 'no initdb, pg_ctl, psql and openssl on this machine';
 
 async function pgScenario(t, mod = lib, { only = false } = {}) {
   const root = makeTmpDir('lrapg-');
@@ -1065,7 +1061,7 @@ async function pgScenario(t, mod = lib, { only = false } = {}) {
   assert.match(leftover.stderr, /a rule other than reject still names lane_agent_evo_x2/);
 }
 
-test('real postgres: dropping a role terminates only that role\'s sessions, never another login\'s', { skip: NO_PG }, async (t) => {
+test('real postgres: dropping a role terminates only that role\'s sessions, never another login\'s', { skip: pgSkip }, async (t) => {
   const root = makeTmpDir('lrapgdrop-');
   const data = path.join(root, 'data');
   const sock = path.join(root, 's');
@@ -1090,9 +1086,9 @@ test('real postgres: dropping a role terminates only that role\'s sessions, neve
   assert.equal(psql('me', 'SELECT string_agg(host, \',\') FROM lane_dispatch.runners').stdout.trim(), 'other');
 });
 
-test('real postgres: the invariant query accepts the live-like layout and refuses every way of being admitted earlier', { skip: NO_PG }, (t) => pgScenario(t));
+test('real postgres: the invariant query accepts the live-like layout and refuses every way of being admitted earlier', { skip: pgSkip }, (t) => pgScenario(t));
 
-test('canary: with the definite-barrier user condition weakened, the +unrelated case fails', { skip: NO_PG }, async (t) => {
+test('canary: with the definite-barrier user condition weakened, the +unrelated case fails', { skip: pgSkip }, async (t) => {
   const mutant = await importMutant(LIB_FILE, ["auth_method = 'reject' AND database && ARRAY['all'] AND user_name && ARRAY[:'role', 'all']", "auth_method = 'reject' AND database && ARRAY['all'] AND true"]);
   await assert.rejects(pgScenario(t, mutant, { only: true }), (err) => err.code === 'ERR_ASSERTION');
 });

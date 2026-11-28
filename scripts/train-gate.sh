@@ -31,9 +31,12 @@ case "${1:-}" in
     else step='npm run verify'; fi ;;
   *) echo "train-gate.sh: unknown tier '$1'" >&2; exit 64 ;;
 esac
-# A missing capability is infra: exit 78 and no `gate FAILED` line, so the train retries elsewhere instead of calling the commit red.
+# A missing capability is infra: exit 78 (any other preflight failure is red) and no `gate FAILED` line, so the train retries elsewhere instead of calling the commit red.
+rc=0
 # shellcheck disable=SC2086
-node scripts/check-requirements.js $files || exit $?
+node scripts/check-requirements.js $files || rc=$?
+[ "$rc" = 78 ] && exit 78
+[ "$rc" = 0 ] || { echo "gate FAILED: requirements preflight exited $rc"; exit 1; }
 $step || {
   echo "gate FAILED: \`$step\` exited non-zero."
   exit 1

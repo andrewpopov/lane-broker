@@ -35,8 +35,24 @@ test('files that need nothing pass without postgres', () => {
   assert.equal(preflight([untagged], emptyDir()).status, 0);
 });
 
-test('a pinned directory holding initdb, pg_ctl and postgres satisfies pg', () => {
+test('a pinned directory holding initdb, pg_ctl, postgres and psql satisfies pg', () => {
   const dir = emptyDir();
-  for (const bin of ['initdb', 'pg_ctl', 'postgres']) fs.writeFileSync(path.join(dir, bin), '');
+  for (const bin of ['initdb', 'pg_ctl', 'postgres', 'psql']) fs.writeFileSync(path.join(dir, bin), '');
   assert.equal(preflight([tagged], dir).status, 0);
+});
+
+test('run through a symlinked scripts directory, the preflight still checks (the main-module guard resolves symlinks)', () => {
+  const link = path.join(emptyDir(), 'scripts');
+  fs.symlinkSync(path.join(root, 'scripts'), link);
+  const r = spawnSync(process.execPath, [path.join(link, 'check-requirements.js'), path.join(root, tagged)], { cwd: root, encoding: 'utf8', env: { ...process.env, LANE_TEST_PG_BIN: emptyDir() } });
+  assert.equal(r.status, 78);
+});
+
+test('an unknown requirement name is a hard error, not infra', () => {
+  const dir = emptyDir();
+  const file = path.join(dir, 'typo.test.js');
+  fs.writeFileSync(file, '// @requires pgg\n');
+  const r = preflight([file], emptyDir());
+  assert.equal(r.status, 1);
+  assert.equal(r.stdout.trim(), `gate FAILED: unknown requirement pgg in ${file}`);
 });
