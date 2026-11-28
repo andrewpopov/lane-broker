@@ -352,7 +352,7 @@ gates only; the raw gate state, so a closed `load` gate reads 1 even while an id
 **The `memory` gate (PKG-404) is on by default**; `"memory": false` turns it off (and clears local admission's stored state), and
 `"memory": {}` or any subset of its keys keeps the defaults for the rest. It closes only on signs the host is paging now, never on how
 much sits in swap or the compressor (BRAIN-273: occupancy outlives the pressure, so a recovered host would stay excluded):
-`maxVmPressureLevel` (1-4, default 1; macOS `kern.memorystatus_vm_pressure_level`, 1 normal, 2 warn, 4 critical), `maxPsiSomeAvg10`
+`maxVmPressureLevel` (1-4, default 2, so only level 4 closes it; macOS `kern.memorystatus_vm_pressure_level`, 1 normal, 2 warn, 4 critical), `maxPsiSomeAvg10`
 (0-100, default 10; Linux `/proc/pressure/memory` `some avg10`, the share of the last 10 s some task stalled on memory) and
 `maxSwapMiBPerSec` (0.1-10000, default 10; swap traffic between two samples: macOS `vm_stat` Swapins plus Swapouts at the page size
 its header states, Linux `/proc/vmstat` pswpin plus pswpout at the host's page size from `getconf PAGESIZE`, read once, and read only
@@ -363,7 +363,7 @@ page size means no counter, never a guess. **Why 10 MiB/s** (VictoriaMetrics, th
 `macos_swap_in/out_bytes_total` on workbook-pro): p50 0.01, p95 4.85 and max 299 MiB/s; above 10 MiB/s 2.5% of the week and above
 5 MiB/s 4.5%. That day's thrash (swap 22016/23552 MB, compressor 20757 MB, a train shard about 3x slow until it failed) averaged
 14.5 MiB/s with a 54.5 MiB/s peak. The kernel level never left normal (max 1) on any host all week, even at 98% swap, so on macOS the
-rate is the signal that actually fires; the kernel level stays as a backstop. `openSamples` defaults to 3. **Unknown never holds the gate closed for good:** after 3 consecutive samples with no
+rate is the signal that actually fires; the kernel level stays as a backstop for critical (4) only. **Why the level default is 2, not 1** (BRAIN-1369, workbook-pro 2026-11-26): the kernel level sat at 2 (warn) for about 3 hours and, against the old default of 1, refused every new local lane while paging was nil (swap traffic about 0.05 MiB/s against the 10 MiB/s bound, 40-48% of system memory free, swap 6.8 of 8 GB occupied). On macOS the level behaves like occupancy, which this gate excludes; real paging is caught by the swap rate (and PSI on Linux). Set `maxVmPressureLevel: 1` on a host that wants warn to close it. `openSamples` defaults to 3. **Unknown never holds the gate closed for good:** after 3 consecutive samples with no
 readable signal a closed memory gate reopens and reports `sensor-unavailable` (agent log line, `status.json` `sensor`, and
 `lane_agent_device_gate_sensor_unavailable{gate="memory"}`); the other gates keep holding on unknown as described above. The pull agent
 stops claiming while the gate is closed (`claims: paused:memory-pressure`) and publishes the readings as
@@ -394,7 +394,7 @@ absolute 1-minute load gate, which never reaches the pull agent.
 "deviceGates": {
   "thermal": { "maxPressureLevel": 1, "minCpuSpeedLimit": 100, "maxTempC": 90, "openSamples": 3 },
   "power":   { "requireAc": true, "minBatteryPercent": 20, "openSamples": 1 },
-  "memory":  { "maxVmPressureLevel": 1, "maxPsiSomeAvg10": 10, "maxSwapMiBPerSec": 10, "openSamples": 3 },
+  "memory":  { "maxVmPressureLevel": 2, "maxPsiSomeAvg10": 10, "maxSwapMiBPerSec": 10, "openSamples": 3 },
   "load":    { "maxLoadPerCore": 1.2, "minBusyFraction": 0.85, "openSamples": 3 }
 }
 ```

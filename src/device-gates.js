@@ -42,7 +42,7 @@ const GATES = {
     defaultOpenSamples: 3,
     unknownOpenSamples: 3,
     // PKG-404: workbook-pro's week to 2026-11-23: p95 4.85 MiB/s, over 10 MiB/s 2.5% of it; the thrash that day averaged 14.5 (README).
-    defaults: { maxVmPressureLevel: 1, maxPsiSomeAvg10: 10, maxSwapMiBPerSec: 10 },
+    defaults: { maxVmPressureLevel: 2, maxPsiSomeAvg10: 10, maxSwapMiBPerSec: 10 },
     thresholds: { maxVmPressureLevel: numberIn(1, 4, { integer: true }), maxPsiSomeAvg10: numberIn(0, 100), maxSwapMiBPerSec: numberIn(0.1, 10_000) },
     derive: (prev, reading) => ({ ...reading, swapMiBPerSec: swapRate(prev, reading) }),
     informative: (_cfg, { vmPressureLevel, psiSomeAvg10, swapMiBPerSec }) => known(vmPressureLevel) || known(psiSomeAvg10) || known(swapMiBPerSec),
