@@ -1,12 +1,13 @@
+// @requires pg
 import { describe, test, before, after, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { PgCluster, PG_SKIP_REASON, roleNames, addGroup, jobsJson } from './lane-db-harness.js';
+import { PgCluster, pgSkipOption, roleNames, addGroup, jobsJson } from './lane-db-harness.js';
 
 /** BRAIN-400 round 3: the Codex re-review's N6 (provisioning race) and N7 (CPU inputs). Test first, mutation canary each. */
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-describe('lane review round 3', { skip: PG_SKIP_REASON ?? false, timeout: 120000 }, () => {
+describe('lane review round 3', { skip: pgSkipOption, timeout: 120000 }, () => {
   let cluster;
   before(() => { cluster = PgCluster.start(); });
   after(async () => { await cluster?.closeClients(); cluster?.stop(); });

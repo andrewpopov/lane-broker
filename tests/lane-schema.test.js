@@ -1,10 +1,11 @@
+// @requires pg
 import { describe, test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { applyMigrations, claimNext } from '../src/lane-db.js';
-import { PgCluster, PG_SKIP_REASON, roleNames, addGroup, gid, FREE } from './lane-db-harness.js';
+import { PgCluster, pgSkipOption, roleNames, addGroup, gid, FREE } from './lane-db-harness.js';
 
-describe('lane schema, roles and claim bookkeeping', { skip: PG_SKIP_REASON ?? false, timeout: 60000 }, () => {
+describe('lane schema, roles and claim bookkeeping', { skip: pgSkipOption, timeout: 60000 }, () => {
   let cluster;
   before(() => { cluster = PgCluster.start(); });
   after(async () => { await cluster?.closeClients(); cluster?.stop(); });

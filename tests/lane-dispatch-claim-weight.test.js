@@ -1,3 +1,4 @@
+// @requires pg
 // BRAIN-1106 claims fit the weight the runner's broker can admit, the aged head follows claim order with credited age, and a ticket whose supervisor died unstarted requeues.
 import { describe, test, before, after, afterEach } from 'node:test';
 import assert from 'node:assert/strict';

@@ -1,10 +1,11 @@
+// @requires pg
 import { describe, test, before, after, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { applyMigrations, LANE_SQL_DIR } from '../src/lane-db.js';
-import { PgCluster, PG_SKIP_REASON } from './lane-db-harness.js';
+import { PgCluster, pgSkipOption } from './lane-db-harness.js';
 import { makeTmpDir } from './helpers/tmp.js';
 
 /**
@@ -15,7 +16,7 @@ import { makeTmpDir } from './helpers/tmp.js';
  */
 const REAL_MIGRATIONS = fs.readdirSync(path.join(LANE_SQL_DIR, 'migrations')).filter((f) => /^\d+-.*\.sql$/.test(f)).sort();
 
-describe('lane schema versioning', { skip: PG_SKIP_REASON ?? false, timeout: 120000 }, () => {
+describe('lane schema versioning', { skip: pgSkipOption, timeout: 120000 }, () => {
   let cluster;
   const tmp = [];
   before(() => { cluster = PgCluster.start(); });

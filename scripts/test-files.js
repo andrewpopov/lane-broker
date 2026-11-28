@@ -20,6 +20,17 @@ export function shardFiles(files, durations, shard, total) {
   return files.includes(LAST) ? [...mine, LAST] : mine;
 }
 
+/** The capabilities a test file declares in its leading `// @requires <name>...` comment lines, e.g. ['pg']. The one reader of that header. */
+export function requirementsOf(file) {
+  const names = [];
+  for (const line of fs.readFileSync(file, 'utf8').split('\n')) {
+    if (!line.startsWith('//')) break;
+    const match = /^\/\/ @requires ((?:[a-z][a-z0-9-]*)(?: [a-z][a-z0-9-]*)*)\s*$/.exec(line);
+    if (match) names.push(...match[1].split(' '));
+  }
+  return [...new Set(names)];
+}
+
 export function parseShard(value) {
   if (value === undefined || value === '') return { shard: 1, total: 1 };
   const match = /^(\d+)\/(\d+)$/.exec(value);

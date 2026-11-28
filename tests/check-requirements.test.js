@@ -1,0 +1,42 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { spawnSync } from 'node:child_process';
+
+// The train's redPattern (merge-train DEFAULT_RED_PATTERN): any output line matching it turns an exit into a red verdict.
+const RED = /✗ pre-push: .*\bFAILED\b|\bgate FAILED\b/m;
+const root = path.resolve(import.meta.dirname, '..');
+const tagged = 'tests/lane-schema.test.js';
+const untagged = 'tests/config.test.js';
+
+function preflight(files, pgBin) {
+  return spawnSync(process.execPath, ['scripts/check-requirements.js', ...files], { cwd: root, encoding: 'utf8', env: { ...process.env, LANE_TEST_PG_BIN: pgBin } });
+}
+
+function emptyDir() {
+  return fs.mkdtempSync(path.join(os.tmpdir(), 'req-'));
+}
+
+test('the red pattern matches a real gate failure, so the infra assertions below can fail', () => {
+  assert.match('gate FAILED: `npm run verify` exited non-zero.', RED);
+  assert.match('✗ pre-push: suite FAILED', RED);
+});
+
+test('a file that needs pg on a host with no postgres exits 78 and prints no red line', () => {
+  const r = preflight([tagged], emptyDir());
+  assert.equal(r.status, 78);
+  assert.equal(r.stdout.trim(), `train-gate.sh: INFRA missing requirement pg on ${os.hostname()}`);
+  assert.doesNotMatch(r.stdout + r.stderr, RED);
+});
+
+test('files that need nothing pass without postgres', () => {
+  assert.equal(preflight([untagged], emptyDir()).status, 0);
+});
+
+test('a pinned directory holding initdb, pg_ctl and postgres satisfies pg', () => {
+  const dir = emptyDir();
+  for (const bin of ['initdb', 'pg_ctl', 'postgres']) fs.writeFileSync(path.join(dir, bin), '');
+  assert.equal(preflight([tagged], dir).status, 0);
+});

@@ -13,9 +13,9 @@ import { connect, claimNext, applyMigrations } from '../src/lane-db.js';
 // so a run meant for PG17 can never silently test whatever else is installed.
 const BIN_DIRS = process.env.LANE_TEST_PG_BIN
   ? [process.env.LANE_TEST_PG_BIN]
-  : ['/opt/homebrew/bin', '/opt/homebrew/opt/postgresql@16/bin', '/usr/lib/postgresql/16/bin', '/usr/lib/postgresql/17/bin', '/usr/lib/postgresql/18/bin'];
+  : ['/opt/homebrew/bin', '/opt/homebrew/opt/postgresql@16/bin', '/opt/homebrew/opt/postgresql@17/bin', '/usr/local/bin', '/usr/local/opt/postgresql@17/bin', '/usr/lib/postgresql/16/bin', '/usr/lib/postgresql/17/bin', '/usr/lib/postgresql/18/bin'];
 
-function findBin() {
+export function findBin() {
   for (const dir of BIN_DIRS) {
     if (['initdb', 'pg_ctl', 'postgres'].every((b) => fs.existsSync(path.join(dir, b)))) return dir;
   }

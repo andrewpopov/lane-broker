@@ -1,10 +1,11 @@
+// @requires pg
 import { describe, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { runSoak, soakPassed } from '../lane-soak.js';
-import { PG_SKIP_REASON } from '../lane-db-harness.js';
+import { pgSkipOption } from '../lane-db-harness.js';
 
 /** The 30 minute run is `node tests/lane-soak.js --minutes 30`; this is the same harness for a few seconds. */
-describe('lane lock-order soak harness', { skip: PG_SKIP_REASON ?? false, timeout: 120000 }, () => {
+describe('lane lock-order soak harness', { skip: pgSkipOption, timeout: 120000 }, () => {
   test('eight claimers alongside completions, cancels, policy edits and a fleet tier show no deadlock, double claim or lost job', async () => {
     const r = await runSoak({ minutes: 0.15, claimers: 8, log: () => {} });
     // Coverage, not throughput (that is the scale test's job): every actor must have worked. A loaded host runs

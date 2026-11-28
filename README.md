@@ -3585,6 +3585,8 @@ Files go longest first to the shard with the least time so far, weighted by `tes
 per file, measured on a runner); a file missing from it counts as the median. Each shard runs its files through
 `scripts/test-run.sh` as `npm test` does: several at a time, then `zz-tmp-leak-guard` alone.
 
+A test file that needs a capability declares it in a leading `// @requires pg` comment (`requirementsOf` in `scripts/test-files.js` is the only reader; `tests/test-requirements-guard.test.js` holds the tag to the file's import closure: tagged if and only if it reaches `tests/lane-db-harness.js`, PKG-494). The `train` and `pr` lanes carry `requiresTags: ["pg"]` in `.lane-broker.json`, so only a runner that declares the `pg` tag in its `runnerTags` is sent them. `scripts/train-gate.sh` exports `LANE_TEST_REQUIRE_PG=1` on every tier, so a missing Postgres fails the test instead of skipping it, and first runs `scripts/check-requirements.js` on the shard's files: when one needs `pg` and the harness finds no binaries it prints `train-gate.sh: INFRA missing requirement pg on <host>` and exits 78, with no `gate FAILED` line, which the train reads as infra, not red. The harness looks in Homebrew (`/opt/homebrew`, `/usr/local`) and `/usr/lib/postgresql/{16,17,18}/bin`; `LANE_TEST_PG_BIN` pins one directory.
+
 ### Gate-cost scorecard: `lane report cost` (BRAIN-529)
 
 Per repo and window `[since, until)` (UTC, one frozen cutoff for history rows by `startedAt`, the

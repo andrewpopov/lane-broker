@@ -1,3 +1,4 @@
+// @requires pg
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { SLEEP, scenarioSuite, happens } from './agent-run-harness.js';
