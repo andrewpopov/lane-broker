@@ -8,7 +8,7 @@
         "."
       ]
     },
-    "prepush": {
+    "verify": {
       "weight": 2,
       "cpuCores": 1,
       "remote": true,
