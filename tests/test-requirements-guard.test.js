@@ -1,12 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { requirementsOf } from '../scripts/test-files.js';
 import { probes } from '../scripts/check-requirements.js';
 import { resolveTicketConfig } from '../src/config.js';
 import { freshEnv, writeRepoConfig } from './helpers.js';
+import { makeTmpDir } from './helpers/tmp.js';
 
 const POSTGRES_ENTRY_POINTS = ['tests/lane-db-harness.js', 'tests/helpers/pg-bin.js'];
 const STARTS_POSTGRES = /\(\s*['"](?:initdb|pg_ctl)['"]/;
@@ -42,7 +42,7 @@ test('a test file is tagged `// @requires pg` if and only if it reaches the Post
   assert.deepEqual(testFiles.filter((f) => requirementsOf(f).includes('pg') !== needsPostgres(f, fs.readFileSync(f, 'utf8'))), []);
 });
 
-test('no test file skips on a "no postgres" value, which would let a missing postgres count as green under the train', () => {
+test('no test file skips on a NO_PG / PG_SKIP_REASON-named value (a name-based net; files that check for postgres themselves throw under LANE_TEST_REQUIRE_PG)', () => {
   const offenders = testFiles.filter((file) => SKIPS_ON_NO_POSTGRES.test(fs.readFileSync(file, 'utf8')));
   assert.deepEqual(offenders, []);
 });
@@ -69,20 +69,19 @@ test('canary: stripping the tag from a tagged file makes the guard name that fil
   assert.deepEqual(mismatches(doctored), [target]);
 });
 
-test('canary: stripping the tag from the file that starts its own postgres makes the guard name it', () => {
-  const target = 'tests/runner-admin.test.js';
-  const text = fs.readFileSync(target, 'utf8');
-  const doctored = (file) => (file === target ? text.split('\n').filter((l) => l !== TAG).join('\n') : fs.readFileSync(file, 'utf8'));
-  assert.deepEqual(mismatches(doctored), [target]);
+test('a file that starts initdb itself, importing neither the harness nor pg-bin.js, needs pg', (t) => {
+  const file = path.join(makeTmpDir('req-', t), 'own-pg.test.js');
+  const text = "import { spawnSync } from 'node:child_process';\nspawnSync('initdb', ['-D', 'x']);\n";
+  fs.writeFileSync(file, text);
+  assert.equal(needsPostgres(file, text), true);
+  assert.equal(needsPostgres(file, text.replace("'initdb'", "'ls'")), false);
 });
 
-test('requirementsOf reads only the leading comment block', () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'req-'));
-  try {
+test('requirementsOf reads only the leading comment block', (t) => {
+  const dir = makeTmpDir('req-', t);
+  {
     const file = path.join(dir, 'a.test.js');
     fs.writeFileSync(file, `// @requires pg browser\n// plain\nimport x from 'y';\n// @requires late\n`);
     assert.deepEqual(requirementsOf(file), ['pg', 'browser']);
-  } finally {
-    fs.rmSync(dir, { recursive: true });
   }
 });
