@@ -27,6 +27,12 @@ export class WorkloadTree {
     return this.readLeaseId();
   }
 
+  /** The runner's supervisor has spawned the command: its lease names the command's process group. */
+  commandStarted() {
+    const leaseId = this.readLeaseId();
+    return Boolean(leaseId && readLease(this.root, leaseId)?.childPgid);
+  }
+
   pids(hostTable) {
     const leaseId = this.readLeaseId();
     const lease = leaseId ? readLease(this.root, leaseId) : null;
@@ -49,7 +55,7 @@ export class RunGuard {
     this.logBytes = 0;
     this.cpuRows = [];
     this.watchdog = new NoProgressWatchdog({ timeoutMs: noProgressTimeoutMs, silenceTimeoutMs, readRows: () => this.cpuRows });
-    this.watchdog.start();
+    this.commandStarted = false;
   }
 
   get needsCpu() {
@@ -58,6 +64,11 @@ export class RunGuard {
 
   check(cpuRows, hostTable) {
     if (this.now() - this.startedAt >= this.maxRunMs) return { reason: RUN_LIMIT_REASON, runLimitMs: this.maxRunMs, message: runLimitMessage(this.maxRunMs) };
+    if (!this.commandStarted) {
+      if (!this.tree.commandStarted()) return null;
+      this.commandStarted = true;
+      this.watchdog.start();
+    }
     this.#noteOutput();
     const { watchdog } = this;
     if (watchdog.shouldKillSilent()) return { reason: SILENCE_REASON, silenceTimeoutMs: watchdog.silenceTimeoutMs, message: silenceMessage(watchdog.silenceTimeoutMs) };

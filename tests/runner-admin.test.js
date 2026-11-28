@@ -7,6 +7,7 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import * as lib from '../ops/runner/runner-admin-lib.js';
 import { importMutant } from './helpers/mutant-module.js';
+import { waitFor } from './helpers.js';
 import { makeTmpDir } from './helpers/tmp.js';
 
 const LIB_FILE = fileURLToPath(new URL('../ops/runner/runner-admin-lib.js', import.meta.url));
@@ -809,17 +810,16 @@ test('--apply re-runs under flock -n with a conflict exit, and runCli refuses an
   assert.equal((await cli(world, ADD, lib, { env: {} })).code, 0, 'a dry run needs no lock');
 });
 
-test('flock(1) refuses a second holder with the conflict exit and frees the lock when its holder dies', { skip: spawnSync('flock', ['-h']).error ? 'flock not installed' : false }, () => {
+test('flock(1) refuses a second holder with the conflict exit and frees the lock when its holder dies', { skip: spawnSync('flock', ['-h']).error ? 'flock not installed' : false }, async () => {
   const file = path.join(makeTmpDir('runner-admin-flock-'), 'evo-x2.lock');
-  const holder = spawn('flock', ['-n', file, 'sleep', '30'], { stdio: 'ignore', detached: true });
-  const deadline = Date.now() + 5000;
-  let second;
-  do { second = spawnSync('flock', ['-n', '-E', String(lib.LOCK_CONFLICT_EXIT), file, 'true']); } while (second.status === 0 && Date.now() < deadline);
-  assert.equal(second.status, lib.LOCK_CONFLICT_EXIT);
+  const tryLock = () => spawnSync('flock', ['-n', '-E', String(lib.LOCK_CONFLICT_EXIT), file, 'true']).status;
+  const holder = spawn('flock', ['-n', file, 'sh', '-c', 'echo held; exec sleep 30'], { stdio: ['ignore', 'pipe', 'ignore'], detached: true });
+  const holderExit = new Promise((resolve) => holder.once('exit', (code) => resolve(`the holder exited ${code} before it held the lock`)));
+  const held = new Promise((resolve) => holder.stdout.once('data', () => resolve('held')));
+  assert.equal(await Promise.race([held, holderExit]), 'held');
+  assert.equal(tryLock(), lib.LOCK_CONFLICT_EXIT);
   process.kill(-holder.pid, 'SIGKILL');
-  const freed = Date.now() + 5000;
-  while (spawnSync('flock', ['-n', '-E', String(lib.LOCK_CONFLICT_EXIT), file, 'true']).status !== 0 && Date.now() < freed) spawnSync('sleep', ['0.1']);
-  assert.equal(spawnSync('flock', ['-n', '-E', String(lib.LOCK_CONFLICT_EXIT), file, 'true']).status, 0, 'a dead holder leaves no stale lock');
+  await waitFor(() => tryLock() === 0, { timeoutMs: 30_000, intervalMs: 100 }).catch(() => assert.fail('a dead holder leaves no stale lock'));
 });
 
 async function roleRemovedScenario(mod = lib) {
