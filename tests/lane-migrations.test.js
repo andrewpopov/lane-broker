@@ -125,7 +125,7 @@ describe('lane schema versioning', { skip: PG_SKIP_REASON ?? false, timeout: 120
   test('migration 013 backfills every existing agent to open, a connection held across it keeps claiming under the new functions, and a principal added afterwards enforces', async () => {
     const c = await emptyDb();
     const dir = fixtureDir();
-    fs.rmSync(path.join(dir, 'migrations', '013-repo-authz.sql'));
+    for (const f of ['013-repo-authz.sql', '014-dispatch-key.sql']) fs.rmSync(path.join(dir, 'migrations', f));
     fs.copyFileSync(new URL('./fixtures/lane-v12-functions.sql', import.meta.url), path.join(dir, 'functions.sql'));
     await applyMigrations(c, { dir });
     assert.deepEqual(await versions(c), Array.from({ length: 12 }, (_, i) => i + 1));
@@ -140,7 +140,7 @@ describe('lane schema versioning', { skip: PG_SKIP_REASON ?? false, timeout: 120
     const claimOnce = async (free) => (await held.query('SELECT lane_dispatch.ld_claim(gen_random_uuid(), $1::real, 1e9::bigint, \'{}\'::text[]) AS v', [free])).rows[0].v;
     assert.deepEqual(await claimOnce(0.5), { status: 'none' }, 'the v12 claim sees the ticket does not fit, and its plan is now cached in this session');
 
-    assert.deepEqual((await applyMigrations(c)).applied, ['013-repo-authz.sql']);
+    assert.deepEqual((await applyMigrations(c)).applied, ['013-repo-authz.sql', '014-dispatch-key.sql']);
     const modes = async () => (await c.query('SELECT login_role, repo_mode FROM lane_dispatch.principals ORDER BY login_role')).rows;
     assert.deepEqual(await modes(), [{ login_role: 'lane_mig_agent', repo_mode: 'open' }, { login_role: 'lane_mig_listed', repo_mode: 'open' }, { login_role: 'lane_mig_submit', repo_mode: 'enforce' }]);
     assert.equal((await claimOnce(8)).id, '00000000-0000-0000-0000-000000000001', 'an open agent with * still claims a ticket no one named, on the connection opened before the upgrade');
