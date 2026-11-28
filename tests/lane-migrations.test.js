@@ -207,7 +207,7 @@ describe('lane schema versioning', { skip: PG_SKIP_REASON ?? false, timeout: 120
   test('migration 012 adds host:<host> to the tags of agent principals that already existed, keeping their own tags', async () => {
     const c = await emptyDb();
     const dir = fixtureDir();
-    for (const f of ['012-host-identity-tag.sql', '013-repo-authz.sql']) fs.rmSync(path.join(dir, 'migrations', f));
+    for (const f of ['012-host-identity-tag.sql', '013-repo-authz.sql', '014-dispatch-key.sql']) fs.rmSync(path.join(dir, 'migrations', f));
     await applyMigrations(c, { dir });
     await c.query("INSERT INTO lane_dispatch.principals (login_role, host, kind, tags, allowed_repos) VALUES ('lane_agent_old', 'old', 'agent', '{linux,host:other}', '{*}'), ('lane_submit_old', NULL, 'submit', '{}', '{}')");
     await applyMigrations(c);
