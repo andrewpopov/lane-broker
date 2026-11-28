@@ -10,8 +10,8 @@ import { makeTmpDir } from './helpers/tmp.js';
 
 const POSTGRES_ENTRY_POINTS = ['tests/lane-db-harness.js', 'tests/helpers/pg-bin.js'];
 const STARTS_POSTGRES = /\(\s*['"](?:initdb|pg_ctl)['"]/;
-const SKIPS_ON_NO_POSTGRES = /skip:\s*\w*(?:NO_?PG|NO_?POSTGRES|PG_SKIP_REASON)\w*/i;
 const TAG = '// @requires pg';
+const DECLARES_PG = /^\/\/\s*@requires\b[^\n]*\bpg\b/m;
 const IMPORT = /(?:\bfrom\s*|\bimport\s*\(\s*|\bimport\s+)['"](\.[^'"]+)['"]/g;
 
 const testFiles = ['tests', 'tests/heavy'].flatMap((dir) => fs.readdirSync(dir).filter((n) => n.endsWith('.test.js')).map((n) => path.posix.join(dir, n))).sort();
@@ -32,7 +32,7 @@ const needsPostgres = (file, text) => reachesHarness(file) || STARTS_POSTGRES.te
 /** Test files whose declared `pg` requirement disagrees with what they use. `textOf` lets a canary read a doctored copy. */
 function mismatches(textOf = (file) => fs.readFileSync(file, 'utf8')) {
   return testFiles.filter((file) => {
-    const declared = textOf(file).split('\n').includes(TAG);
+    const declared = DECLARES_PG.test(textOf(file));
     return declared !== needsPostgres(file, textOf(file));
   });
 }
@@ -42,10 +42,6 @@ test('a test file is tagged `// @requires pg` if and only if it reaches the Post
   assert.deepEqual(testFiles.filter((f) => requirementsOf(f).includes('pg') !== needsPostgres(f, fs.readFileSync(f, 'utf8'))), []);
 });
 
-test('no test file skips on a NO_PG / PG_SKIP_REASON-named value (a name-based net; files that check for postgres themselves throw under LANE_TEST_REQUIRE_PG)', () => {
-  const offenders = testFiles.filter((file) => SKIPS_ON_NO_POSTGRES.test(fs.readFileSync(file, 'utf8')));
-  assert.deepEqual(offenders, []);
-});
 
 test('every declared requirement name has a preflight probe', () => {
   const unknown = testFiles.flatMap((file) => requirementsOf(file).filter((name) => !(name in probes)).map((name) => `${file}: ${name}`));

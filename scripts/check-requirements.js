@@ -2,12 +2,16 @@
 // Preflight for scripts/train-gate.sh: exits 78 (EX_CONFIG, infra to the train: no red line) when a file needs a capability this runner lacks.
 import fs from 'node:fs';
 import os from 'node:os';
+import { spawnSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
 import { requirementsOf } from './test-files.js';
 import { findBin } from '../tests/helpers/pg-bin.js';
 
 export const MISSING_EXIT = 78;
-export const probes = { pg: async () => findBin() !== null };
+export const probes = {
+  pg: async () => findBin() !== null,
+  openssl: async () => spawnSync('openssl', ['version']).status === 0,
+};
 
 export async function missingRequirements(files, available = probes) {
   const needed = new Set(files.flatMap(requirementsOf));

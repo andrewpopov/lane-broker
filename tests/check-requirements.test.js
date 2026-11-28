@@ -32,6 +32,15 @@ test('a file that needs pg on a host with no postgres exits 78 and prints no red
   assert.doesNotMatch(r.stdout + r.stderr, RED);
 });
 
+test('a file that needs openssl on a host without it exits 78 and prints no red line', (t) => {
+  const file = path.join(emptyDir(t), 'tls.test.js');
+  fs.writeFileSync(file, '// @requires openssl\n');
+  const r = spawnSync(process.execPath, ['scripts/check-requirements.js', file], { cwd: root, encoding: 'utf8', env: { PATH: emptyDir(t) } });
+  assert.equal(r.status, 78, r.stdout + r.stderr);
+  assert.match(r.stdout, /INFRA missing requirement openssl/);
+  assert.doesNotMatch(r.stdout + r.stderr, RED);
+});
+
 test('files that need nothing pass without postgres', (t) => {
   assert.equal(preflight([untagged], emptyDir(t)).status, 0);
 });

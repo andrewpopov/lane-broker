@@ -1,4 +1,4 @@
-// @requires pg
+// @requires pg openssl
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
