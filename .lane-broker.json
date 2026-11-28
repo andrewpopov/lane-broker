@@ -2,18 +2,25 @@
   "version": 1,
   "lanes": {
     "default": {
-      "weight": 2
+      "weight": 2,
+      "remote": true,
+      "remoteDeps": [
+        "."
+      ]
     },
     "prepush": {
       "weight": 2,
-      "cpuCores": 1
+      "cpuCores": 1,
+      "remote": false,
+      "localReason": "the push gate runs on the machine the push was typed on (BRAIN-625)"
     },
     "train": {
       "weight": 2,
       "cpuCores": 3,
       "minCpuCores": 3,
       "maxConcurrent": 4,
-      "silenceTimeoutMs": 1200000
+      "silenceTimeoutMs": 1200000,
+      "remote": true
     },
     "pr": {
       "weight": 2,
@@ -21,7 +28,8 @@
       "minCpuCores": 2,
       "rightSize": false,
       "maxConcurrent": 8,
-      "silenceTimeoutMs": 1200000
+      "silenceTimeoutMs": 1200000,
+      "remote": true
     }
   },
   "conflicts": []
