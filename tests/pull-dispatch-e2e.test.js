@@ -223,10 +223,12 @@ const SCENARIOS = {
     await fx.runner.start();
     const cancelling = fx.lane(['cancel', id]);
     await until(() => fx.attempt(id)?.pull?.cancel?.requestedAt !== undefined);
-    const before = fx.queueCalls();
+    const since = Date.now();
     await sleep(3000);
-    const steps = fx.queueCalls() - before;
-    assert.ok(steps <= 12, `${steps} queue connections in 3 s after the cancel at a 1 s poll: the supervisor is stepping without a pause`);
+    const ats = fx.queueConnectTimes().filter((at) => at >= since);
+    const pauses = ats.slice(1).map((at, i) => at - ats[i]);
+    const longest = pauses.length === 0 ? Infinity : Math.max(...pauses);
+    assert.ok(longest >= 750, `the longest pause between queue connections in 3 s after the cancel was ${longest} ms at a 1 s poll (${ats.length} connections): the supervisor is stepping without a pause`);
     await fx.runner.finish({ cancelled: true });
     await cancelling;
   },

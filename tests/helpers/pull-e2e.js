@@ -50,6 +50,7 @@ export async function pullE2E(t, w, { load, pullRunner = true, pushRunner = fals
   const pause = path.join(base.state, 'PAUSE');
   if (localPaused) fs.writeFileSync(pause, 'the local queue is closed for the test');
   const calls = path.join(secrets, 'queue-calls');
+  const queueConnectTimes = () => (fs.existsSync(calls) ? fs.readFileSync(calls, 'utf8').split('\n').filter(Boolean).map((line) => Number(line.split(' ')[1])) : []);
   const failed = path.join(secrets, 'queue-failed');
   const exits = path.join(secrets, 'exits');
   const env = {
@@ -75,7 +76,8 @@ export async function pullE2E(t, w, { load, pullRunner = true, pushRunner = fals
     supervisorExits: () => (fs.existsSync(exits) ? fs.readFileSync(exits, 'utf8').split('\n').filter((line) => line.includes('supervisor.js')).map((line) => Number(line.split(' ').at(-1))) : []),
     unpauseLocal: () => fs.rmSync(pause, { force: true }),
     injectedFailures: (name) => (fs.existsSync(failed) ? fs.readFileSync(failed, 'utf8').split('\n').filter((line) => line === name).length : 0),
-    queueCalls: () => (fs.existsSync(calls) ? fs.readFileSync(calls, 'utf8').split('\n').filter(Boolean).length : 0),
+    queueCalls: () => queueConnectTimes().length,
+    queueConnectTimes,
     lane,
     // a foreground `lane run` the test can signal; killed with the test so a failing canary leaves nothing behind
     spawnRun(cmd = ['true']) {
