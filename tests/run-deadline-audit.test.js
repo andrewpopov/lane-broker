@@ -3,8 +3,9 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { freshEnv, writeGlobalConfig, writeRepoConfig, laneRun, gitFixture, waitFor } from './helpers.js';
-import { readLease, isGroupAlive } from '../src/lease.js';
-import { paths } from '../src/state.js';
+import { readLease, writeLease, isGroupAlive } from '../src/lease.js';
+import { paths, bootId } from '../src/state.js';
+import { cancelCommand } from '../src/cancel.js';
 
 /** BRAIN-940 R1 audit: the run deadline is anchored at spawn, an overrun is stamped and logged, and nothing is killed. */
 
@@ -87,4 +88,59 @@ test('an overrun pass is never served from the result cache; the next run execut
   const clean = await t.lane(0.2, 30_000);
   assert.match(clean.stderr, /cached pass from/, 'a clean pass is still served, so the refusal is specific to the overrun');
   assert.equal(t.runs(), 2);
+});
+
+test('a telemetry failure while stamping the overrun never ends the supervisor: the child runs on, the failure is logged, and the result still carries the in-memory stamp', async () => {
+  const t0 = setup();
+  const failing = { ...t0.env, LANE_BROKER_TEST_FAIL_DEADLINE_STAMP: '1', LANE_BROKER_TEST_DEADLINE_MS: String(DEADLINE_MS) };
+  const running = await laneRun(['run', '--repo', 'r', '--lane', 'default', '--detach', '--', 'sh', '-c', `sleep ${OVERRUN_SLEEP_S}`], { env: failing, cwd: t0.repoDir });
+  const id = running.stderr.match(/detached (\S+?);/)?.[1];
+  const lease = await waitFor(() => readLease(t0.state, id)?.childPgid ? readLease(t0.state, id) : null);
+  await waitFor(() => (fs.existsSync(paths(t0.state).admissionLog) && fs.readFileSync(paths(t0.state).admissionLog, 'utf8').includes(`deadline-stamp-failed id=${id}`) ? true : null));
+  assert.equal(readLease(t0.state, id).deadlineOverrun, undefined, 'the lease write failed');
+  assert.doesNotThrow(() => process.kill(lease.supervisorPid, 0), 'the supervisor survived the failed stamp');
+  assert.equal(isGroupAlive(lease.childPgid), true);
+  assert.equal((await laneRun(['wait', id], { env: t0.env, cwd: t0.repoDir })).code, 0);
+  const result = JSON.parse(fs.readFileSync(path.join(paths(t0.state).results, `${id}.json`), 'utf8'));
+  assert.equal(result.exit, 0);
+  assert.equal(result.deadlineOverrun.deadlineMs, DEADLINE_MS);
+});
+
+test('an overrun followed by a cancel keeps the stamp on the cancelled result and history row', async () => {
+  const t = setup();
+  const running = await t.lane(30, DEADLINE_MS, ['--detach']);
+  const id = running.stderr.match(/detached (\S+?);/)?.[1];
+  await waitFor(() => (readLease(t.state, id)?.deadlineOverrun ? true : null));
+  assert.equal((await laneRun(['cancel', id], { env: t.env, cwd: t.repoDir })).code, 0);
+  await laneRun(['wait', id], { env: t.env, cwd: t.repoDir });
+  const result = JSON.parse(fs.readFileSync(path.join(paths(t.state).results, `${id}.json`), 'utf8'));
+  const row = t.rows().find((r) => r.id === id);
+  for (const record of [result, row]) {
+    assert.equal(record.exit, 130);
+    assert.equal(record.deadlineOverrun.deadlineMs, DEADLINE_MS);
+    assert.ok(Number.isFinite(record.spawnedAt) && Number.isFinite(record.runMs));
+  }
+});
+
+test('orphan cancel recovery copies the stamp, spawn anchor and run time from the lease into the result and the history row', async () => {
+  const { state } = freshEnv();
+  const overrun = { deadlineMs: 60_000, at: 1_700_000_061_000 };
+  const lease = { id: 'orphan-9', key: 'k', bootId: bootId(), supervisorPid: 2 ** 22 + 12345, childPgid: 2 ** 22 + 54321, state: 'RUNNING', resultPath: path.join(state, 'orphan-9-result.json'), spawnedAt: 1_700_000_000_000, deadlineOverrun: overrun };
+  writeLease(state, lease);
+  const prev = process.env.LANE_BROKER_STATE;
+  process.env.LANE_BROKER_STATE = state;
+  try {
+    assert.equal((await cancelCommand(lease.id, { exec: () => ({ status: 0, stdout: '', stderr: '' }) })).exitCode, 0);
+  } finally {
+    if (prev === undefined) delete process.env.LANE_BROKER_STATE;
+    else process.env.LANE_BROKER_STATE = prev;
+  }
+  const result = JSON.parse(fs.readFileSync(lease.resultPath, 'utf8'));
+  const [row] = fs.readFileSync(paths(state).history, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l));
+  for (const record of [result, row]) {
+    assert.deepEqual(record.deadlineOverrun, overrun);
+    assert.equal(record.spawnedAt, lease.spawnedAt);
+    assert.equal(record.runMs, record.endedAt - lease.spawnedAt);
+    assert.equal(record.cancelled, true);
+  }
 });

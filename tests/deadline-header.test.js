@@ -60,6 +60,9 @@ test('end to end through `lane run`: --deadline beats the lane value, the lane v
     assert.equal(waited.code, 0, waited.stderr);
     assert.equal(resultOf(s.state, id).executor, 'remote');
     assert.equal(readCapturedHeader(s.teePath).deadlineMs, expected, source);
+    const submitted = resultOf(s.state, id);
+    assert.ok(Number.isFinite(submitted.spawnedAt), 'the runner\'s spawn anchor reaches the submitter\'s result');
+    assert.deepEqual(submitted.deadline, { ms: expected, source: 'header', mode: 'audit' });
     const [row] = fs.readFileSync(paths(s.runnerState).history, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l));
     assert.deepEqual(row.deadline, { ms: expected, source: 'header', mode: 'audit' }, 'the runner applies the submitter value, not its own 6 h default');
   }

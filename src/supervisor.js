@@ -2652,10 +2652,17 @@ async function main() {
   const deadlineTimer = setTimeout(() => {
     if (finished || leaderExited) return;
     deadlineOverrun = { deadlineMs, at: Date.now() };
-    const lease = readLease(root, ticket.id);
-    if (lease) writeLease(root, { ...lease, deadlineOverrun });
+    // telemetry only: a failed stamp or log write must never end the supervisor, the result still carries the in-memory stamp
+    try {
+      if (process.env.LANE_BROKER_TEST_FAIL_DEADLINE_STAMP === '1') throw Object.assign(new Error('injected'), { code: 'ENOSPC' });
+      const lease = readLease(root, ticket.id);
+      if (lease) writeLease(root, { ...lease, deadlineOverrun });
+    } catch (err) {
+      writeBrokerLog(root, `lane-broker deadline-stamp-failed id=${ticket.id} error=${err.code ?? err.message}\n`);
+    }
     writeBrokerLog(root, `lane-broker would-kill id=${ticket.id} reason=${DEADLINE_EXCEEDED_REASON} deadlineMs=${deadlineMs} mode=${deadline.mode}\n`);
   }, Math.max(0, spawnedAt + deadlineMs - Date.now()));
+  deadlineTimer.unref();
   const earlySample = setTimeout(() => {
     if (!finished) observeLease();
   }, Math.min(EARLY_SAMPLE_MS, globalCfg.sampleMs));

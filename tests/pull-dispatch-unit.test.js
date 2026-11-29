@@ -316,7 +316,20 @@ const PUBLICATION = {
 
 const RELAY = 'a run-limit or deadline kill in the runner\'s result is relayed into the finished result with its reason and window; an ordinary result relays none';
 
+const AUDIT = 'a completed or cancelled result relays its spawn anchor, deadline and overrun stamp into the finished pull result, with or without a kill reason';
+const AUDITED = { spawnedAt: 1_500, deadline: { ms: 60_000, source: 'lane', mode: 'audit' }, deadlineOverrun: { deadlineMs: 60_000, at: 4_000 } };
+
 const SETTLEMENT = {
+  [AUDIT]: async (load) => {
+    const { publicationOf, pullFinishedResult } = await load('pull-publication.js');
+    const publication = publicationOf({ id: '00000000-0000-4000-8000-0000000000c3', key: 'r:default', repoId: 'r', lane: 'default', createdAt: 1_000 }, { placement: null, attemptStartedAt: 900, refusalExit: 76 });
+    const settle = (kind, result) => pullFinishedResult(publication, { decision: { kind: 'finished', exit: 0 }, host: 'agentbox', acceptedAt: 5_000, result: { kind, runMs: 2_000, ...result } }, null, {});
+    const pass = settle('completed', AUDITED);
+    assert.deepEqual([pass.spawnedAt, pass.deadline, pass.deadlineOverrun, pass.runMs, pass.reason], [1_500, AUDITED.deadline, AUDITED.deadlineOverrun, 2_000, undefined]);
+    const cancelled = settle('cancelled', { ...AUDITED, reason: 'run-limit', runLimitMs: 5, guard: 'run-limit', stopProven: true });
+    assert.deepEqual([cancelled.deadlineOverrun, cancelled.spawnedAt, cancelled.reason, cancelled.runLimitMs, cancelled.guard, cancelled.stopProven], [AUDITED.deadlineOverrun, 1_500, undefined, undefined, undefined, undefined]);
+    assert.equal('deadline' in settle('completed', {}), false, 'an old runner sends none');
+  },
   [RELAY]: async (load) => {
     const { publicationOf, pullFinishedResult } = await load('pull-publication.js');
     const publication = publicationOf({ id: '00000000-0000-4000-8000-0000000000c2', key: 'r:default', repoId: 'r', lane: 'default', createdAt: 1_000 }, { placement: null, attemptStartedAt: 900, refusalExit: 76 });
@@ -349,6 +362,7 @@ const CANARIES = [
   ['the finished result is a pure function of the publication block and the ledger entry, and the writer records one history row', 'pull-publication.js', ['const endedAt = acceptedAt ?? Date.now();', 'const endedAt = Date.now();']],
   ['the finished result is a pure function of the publication block and the ledger entry, and the writer records one history row', 'pull-publication.js', ['rebuilt, placement: publication.placement', 'placement: publication.placement']],
   [RELAY, 'pull-publication.js', ['    ...relayedSettlement(result),\n', '']],
+  [AUDIT, 'reasons.js', ['!Number.isFinite(record[windowField])) return audit;', '!Number.isFinite(record[windowField])) return {};']],
   ['readiness refuses a missing credential file, an enabled lifecycle rule and a queue login that fails', 'pull-placement.js', ["  if (refusals.length > 0) return { ready: false, reason: refusals[0] };\n", '']],
   ['every settled outcome ends the supervisor with its own exit and an unresolved one with 1; a withdraw is not an exit', 'pull-ticket.js', ['outcome.exitCode : LOST_EXIT;', 'outcome.exitCode : 1;']],
   ['every settled outcome ends the supervisor with its own exit and an unresolved one with 1; a withdraw is not an exit', 'pull-ticket.js', ['return Number.isInteger(outcome.exitCode) ? outcome.exitCode : LOST_EXIT;', 'return LOST_EXIT;']],
