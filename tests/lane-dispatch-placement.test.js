@@ -1,3 +1,4 @@
+// @requires pg
 import { describe, test, before, after, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { parseCli, policyMatchSql, roleSql } from '../ops/runner/runner-admin-lib.js';

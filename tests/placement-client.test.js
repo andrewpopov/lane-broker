@@ -1,3 +1,4 @@
+// @requires pg
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createQueueClient } from '../src/queue-client.js';
