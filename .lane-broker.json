@@ -2,11 +2,19 @@
   "version": 1,
   "lanes": {
     "default": {
-      "weight": 2
-    },
-    "prepush": {
       "weight": 2,
-      "cpuCores": 1
+      "remote": true,
+      "remoteDeps": [
+        "."
+      ]
+    },
+    "verify": {
+      "weight": 2,
+      "cpuCores": 1,
+      "remote": true,
+      "remoteDeps": [
+        "."
+      ]
     },
     "train": {
       "weight": 2,
@@ -14,7 +22,8 @@
       "minCpuCores": 3,
       "maxConcurrent": 4,
       "requiresTags": ["pg"],
-      "silenceTimeoutMs": 1200000
+      "silenceTimeoutMs": 1200000,
+      "remote": true
     },
     "pr": {
       "weight": 2,
@@ -23,7 +32,8 @@
       "rightSize": false,
       "maxConcurrent": 8,
       "requiresTags": ["pg"],
-      "silenceTimeoutMs": 1200000
+      "silenceTimeoutMs": 1200000,
+      "remote": true
     }
   },
   "conflicts": []
