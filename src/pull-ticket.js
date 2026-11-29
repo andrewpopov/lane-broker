@@ -323,7 +323,7 @@ export const pullCancelledResult = (id, startedAt, runnerResult) => ({ ...remote
 function resultFor(run, attempt, entry, extra) {
   const { decision } = entry;
   if (decision.kind === 'cancelled') return { ...pullCancelledResult(run.id, attempt.startedAt, entry.result), remoteCancelConfirmed: true, ...extra };
-  if (decision.kind === 'lost') return { ...lostResult(run.id, attempt, decision.reason, decision.detail ?? decision.reason), exit: decision.exit, transport: 'pull' };
+  if (decision.kind === 'lost') return { ...lostResult(run.id, attempt, decision.reason, decision.detail ?? decision.reason), exit: decision.exit, transport: 'pull', ...extra };
   return (run.buildFinishedResult ?? ((...args) => defaultFinishedResult(run, ...args)))(entry, attempt, extra);
 }
 
