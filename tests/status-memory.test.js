@@ -149,12 +149,11 @@ test('negative control: an exhausted memory reading (swap ~100% used) never deni
   try {
     await enqueue(state, ticket);
     // loadSampler -> 0 (open gate); cpuSampler default reads the pinned
-    // LANE_BROKER_CPU_BUSY_FILE above (clearly admitting), so this can only
-    // be denied by memory; memoryReader default (the pre-existing
-    // macPressure brake) -> null on this host in the common case, which
-    // never denies either; the point of this test is LANE_BROKER_MEMORY_FILE
-    // specifically, which nothing in tryStart reads.
-    const result = await tryStart(state, ticket, cfg, () => 0);
+    // LANE_BROKER_CPU_BUSY_FILE above. The injected memoryReader answers null,
+    // as the pre-existing macPressure brake does on an unpressured host, so the
+    // real host's pressure (PKG-490) cannot deny this start either; the point
+    // here is LANE_BROKER_MEMORY_FILE, which nothing in tryStart reads.
+    const result = await tryStart(state, ticket, cfg, () => 0, undefined, undefined, () => null);
     assert.equal(result.started, true, 'an exhausted BRAIN-211 swap reading must never deny a start -- it is informational only');
   } finally {
     if (prevMemory === undefined) delete process.env.LANE_BROKER_MEMORY_FILE;

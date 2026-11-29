@@ -1,6 +1,6 @@
 {
   "name": "@andrewpopov/lane-broker",
-  "version": "0.122.0",
+  "version": "0.122.2",
   "description": "Machine-wide test-lane coordinator: serializes conflicting test lanes, caps concurrent heavy lanes, and refuses to start new work while the machine is overloaded.",
   "author": "Andrew Popov",
   "license": "MIT",
@@ -47,6 +47,11 @@
     "pg": "^8.23.1",
     "pg-connection-string": "^2.14.1"
   },
+  "bundleDependencies": [
+    "@andrewpopov/bosun",
+    "pg",
+    "pg-connection-string"
+  ],
   "devDependencies": {
     "js-yaml": "^4.3.2"
   }
