@@ -9,13 +9,13 @@ import { queueDownSince as hostQueueDownSince } from './queue-health.js';
 import { blobKey, mapBounded, uploadSnapshot } from './pull-snapshot.js';
 import { artifactLimitsOf, installArtifactsDurable, receiveArtifacts } from './remote-artifacts.js';
 import { isQueueUnreachable, tlsFailure } from './queue-client.js';
-import { CACHE_REJECT_RE, classifyRemoteResult, provesNeverStarted } from './remote-client.js';
+import { CACHE_REJECT_RE, classifyRemoteResult, isSpawnDeadlineRecord, provesNeverStarted } from './remote-client.js';
 import { lostResult } from './remote-reconcile.js';
 import { makeReader } from './remote-stream.js';
 import { sha256AndSize } from './s3-client.js';
 import { sha256Hex } from './s3-presign.js';
 import { relayedRanOn } from './ran-on.js';
-import { relayedSettlement } from './reasons.js';
+import { relayedSettlement, SPAWN_DEADLINE_REASON } from './reasons.js';
 import { atomicWriteJson, ensureDurableDir, fsyncDirectory, fsyncFile, isCancelled, LockTimeoutError, readJsonSafe } from './state.js';
 import { CappedLogWriter, LOG_CAP_BYTES, publishAttemptTerminal } from './supervisor.js';
 
@@ -63,6 +63,7 @@ export function classifyPullTerminal(row, expected) {
   }
   if (result == null) return lost('result-unbound', 'a finished row carries no result');
   if (result.kind === 'rejected' && provesNeverStarted(result, expected)) return lost(CACHE_REJECT_RE.test(result.reason ?? '') ? 'snapshot-blob-missing' : 'runner-rejected', result.reason);
+  if (isSpawnDeadlineRecord(result, expected)) return lost(SPAWN_DEADLINE_REASON, `the command was not spawned within ${result.spawnDeadlineMs}ms of admission`);
   const classified = classifyRemoteResult(result, expected);
   if (classified.outcome !== 'confirmed') return lost('result-unbound', classified.reason);
   if (result.kind === 'cancelled') return result.cancelConfirmed === true ? { kind: 'cancelled', exit: 130, source: 'runner' } : { kind: 'unproven', source: 'runner' };

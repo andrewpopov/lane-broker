@@ -330,9 +330,30 @@ const SETTLEMENT = {
   },
 };
 
-const ALL = { ...PLACEMENT, ...EXIT_MAPPING, ...GUARD, ...HISTORY, ...TIMEOUT, ...PRIORITY, ...PUBLICATION, ...SETTLEMENT };
+const SPAWN_DEADLINE = 'a spawn-deadline kill (an unfinished result with no phase, on protocol 2) reaches the submitter as exit 75 with its own reason, not result-unbound; a bare unfinished one is still result-unbound';
+
+const SPAWN_DEADLINE_SETTLEMENT = {
+  [SPAWN_DEADLINE]: async (load) => {
+    const { classifyPullTerminal } = await load('pull-ticket.js');
+    const { guardKillSettlement } = await load('agent/run-guard.js');
+    const binding = { protocol: 2, ticketId: 't1', generation: 0, manifestHash: 'h' };
+    const guardKill = { reason: 'spawn-deadline', spawnDeadlineMs: 300_000 };
+    const settled = { ...binding, ...guardKillSettlement(guardKill) };
+    assert.deepEqual([settled.kind, settled.exit], ['unfinished', null], 'a spawn-deadline kill is not a completed command exit');
+    const decision = classifyPullTerminal({ state: 'finished', result: settled }, binding);
+    assert.deepEqual([decision.kind, decision.exit, decision.reason], ['lost', 75, 'spawn-deadline']);
+    assert.equal(classifyPullTerminal({ state: 'finished', result: { ...settled, reason: 'other' } }, binding).reason, 'result-unbound');
+    assert.equal(classifyPullTerminal({ state: 'finished', result: { ...settled, ticketId: 'other' } }, binding).reason, 'result-unbound', 'an unbound record is not trusted');
+    const silence = guardKillSettlement({ reason: 'silence', silenceTimeoutMs: 1 });
+    assert.deepEqual([silence.kind, silence.exit], ['completed', 124]);
+  },
+};
+
+const ALL = { ...SPAWN_DEADLINE_SETTLEMENT, ...PLACEMENT, ...EXIT_MAPPING, ...GUARD, ...HISTORY, ...TIMEOUT, ...PRIORITY, ...PUBLICATION, ...SETTLEMENT };
 
 const CANARIES = [
+  [SPAWN_DEADLINE, 'pull-ticket.js', ['if (isSpawnDeadlineRecord(result, expected)) return', 'if (false) return']],
+  [SPAWN_DEADLINE, 'agent/run-guard.js', ["guardKill.reason === SPAWN_DEADLINE_REASON ? { kind: 'unfinished', exit: null }", "false ? { kind: 'unfinished', exit: null }"]],
   ['D6: a chosen push runner returns before any pull config, file, store or queue is touched', 'pull-placement.js', ["  if (pushChosen) return { route: 'push' };\n", '']],
   ['T14: pull off, no pull runner, or an incomplete pull config leaves today\'s flow untouched with no call', 'pull-placement.js', ["  if (!pullConfigured(cfg)) return { route: 'legacy' };\n", '']],
   ['an unready or unreachable pull side is today\'s flow with the reason, never an enqueue', 'pull-placement.js', ["  if (!verdict.ready) return { route: 'legacy', reason: `pull dispatch unavailable: ${verdict.reason}` };\n", '']],

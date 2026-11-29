@@ -3,7 +3,6 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { probeLifetimeScope, supervisorLaunch } from '../cpu-limit.js';
 import { ensureStateDirs, kernelBootId, processStartTime, readJsonSafe } from '../state.js';
-import { NO_PROGRESS_EXIT } from '../no-progress.js';
 import { readProcCpuRows } from '../preemptible.js';
 import { isProcessAlive } from '../process-liveness.js';
 import { childExitSafeFlags } from '../node-exit-safe.js';
@@ -16,7 +15,7 @@ import { artifactsDirOf, uploadOutputs } from './upload.js';
 import { stopEvidence } from './stop-proof.js';
 import { isDraining, readLaneId, toolsOnPath } from './claims.js';
 import { Waker } from './waker.js';
-import { RunGuard, WorkloadTree, windowOf } from './run-guard.js';
+import { RunGuard, WorkloadTree, guardKillSettlement, windowOf } from './run-guard.js';
 import { forceStopRun } from './guard-stop.js';
 import { readProcessTable } from '../descendants.js';
 
@@ -527,7 +526,7 @@ export class ExecutionDriver {
       const { guardKill, guardStop, cancel } = this.table.get(execId) ?? {};
       const guardKilled = guardKill !== undefined && result.kind === 'cancelled' && (result.stopProven === true || guardStop?.proven === true);
       const cancelled = !guardKilled && (cancel?.requested === true || result.kind === 'cancelled');
-      const payload = { ...result, ...(guardKilled ? { kind: 'completed', exit: NO_PROGRESS_EXIT, signal: null, stopProven: true, guard: guardKill.reason, ...guardKill } : {}), ...outputs, ...(uploadError === undefined ? {} : { uploadError }), ...(cancelled ? { cancelConfirmed: result.stopProven === true } : {}) };
+      const payload = { ...result, ...(guardKilled ? guardKillSettlement(guardKill) : {}), ...outputs, ...(uploadError === undefined ? {} : { uploadError }), ...(cancelled ? { cancelConfirmed: result.stopProven === true } : {}) };
       this.#finishing(record, ['SETTLING'], payload);
     } finally {
       await stopBeating();

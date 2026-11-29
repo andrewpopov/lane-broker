@@ -7,7 +7,7 @@ const SILENCE_MS = 50;
 
 async function silenceCountsFromTheCommand(load) {
   const { RunGuard } = await load('agent/run-guard.js');
-  const tree = { started: false, commandStarted() { return this.started; }, pids: () => null };
+  const tree = { started: false, admission() { return { spawned: this.started, admittedAt: null }; }, pids: () => null };
   const guard = new RunGuard({ startedAt: Date.now(), now: Date.now, logFile: '/nonexistent/log', maxRunMs: 3_600_000, noProgressTimeoutMs: 0, silenceTimeoutMs: SILENCE_MS, tree });
   assert.equal(guard.check(null, null), null, 'first guard tick, before the command is spawned');
   await sleep(2 * SILENCE_MS);
@@ -21,7 +21,7 @@ async function silenceCountsFromTheCommand(load) {
 test('the silence window counts from the command being spawned, not from the guard first looking at the lane', () => silenceCountsFromTheCommand(realSrc));
 
 test('canary: with the command-started gate removed, the silence window scenario fails', async () => {
-  await assertCanaryFails('agent/run-guard.js', ['if (!this.tree.commandStarted()) return this.#spawnDeadlineKill();', ''], silenceCountsFromTheCommand, null, /not silent/);
+  await assertCanaryFails('agent/run-guard.js', ['if (!admission?.spawned) return this.#spawnDeadlineKill(admission);', ''], silenceCountsFromTheCommand, null, /not silent/);
 });
 
 const SPAWN_DEADLINE_MS = 300_000;
@@ -30,7 +30,7 @@ const ADMITTED_AT = 1_000_000;
 async function spawnDeadlineScenario(load) {
   const { RunGuard } = await load('agent/run-guard.js');
   const guardAt = (clock, tree) => new RunGuard({ startedAt: ADMITTED_AT, now: () => clock.at, logFile: '/nonexistent/log', maxRunMs: 3_600_000, noProgressTimeoutMs: 0, silenceTimeoutMs: 0, spawnDeadlineMs: SPAWN_DEADLINE_MS, tree });
-  const unspawned = { commandStarted: () => false, admittedAt: () => ADMITTED_AT, pids: () => null };
+  const unspawned = { admission: () => ({ spawned: false, admittedAt: ADMITTED_AT }), pids: () => null };
 
   const clock = { at: ADMITTED_AT + SPAWN_DEADLINE_MS - 1 };
   const guard = guardAt(clock, unspawned);
@@ -39,7 +39,7 @@ async function spawnDeadlineScenario(load) {
   const kill = guard.check(null, null);
   assert.deepEqual([kill?.reason, kill?.spawnDeadlineMs], ['spawn-deadline', SPAWN_DEADLINE_MS], 'admitted but never spawned past the deadline is killed as spawn-deadline');
 
-  const spawned = { commandStarted: () => true, admittedAt: () => ADMITTED_AT, pids: () => null };
+  const spawned = { admission: () => ({ spawned: true, admittedAt: ADMITTED_AT }), pids: () => null };
   const late = { at: ADMITTED_AT + 10 * SPAWN_DEADLINE_MS };
   assert.equal(guardAt(late, spawned).check(null, null), null, 'a spawned command is never killed by the spawn deadline');
 }
@@ -47,9 +47,24 @@ async function spawnDeadlineScenario(load) {
 test('a lease admitted but never spawned is killed at the spawn deadline, and a spawned one never is', () => spawnDeadlineScenario(realSrc));
 
 test('canary: with the childPgid gate removed, a spawned command is spawn-deadline killed', async () => {
-  await assertCanaryFails('agent/run-guard.js', ['if (!this.tree.commandStarted()) return this.#spawnDeadlineKill();', 'if (this.#spawnDeadlineKill()) return this.#spawnDeadlineKill();\n      if (!this.tree.commandStarted()) return null;'], spawnDeadlineScenario, null, /never killed by the spawn deadline/);
+  await assertCanaryFails('agent/run-guard.js', ['if (!admission?.spawned) return this.#spawnDeadlineKill(admission);', 'if (this.#spawnDeadlineKill(admission)) return this.#spawnDeadlineKill(admission);\n      if (!admission?.spawned) return null;'], spawnDeadlineScenario, null, /never killed by the spawn deadline/);
 });
 
 test('canary: with the deadline compare removed, a lease inside the deadline is killed', async () => {
   await assertCanaryFails('agent/run-guard.js', ['this.now() - admittedAt < this.spawnDeadlineMs', 'false'], spawnDeadlineScenario, null, /inside the spawn deadline/);
+});
+
+async function oneLeaseReadPerTick(load) {
+  const { RunGuard } = await load('agent/run-guard.js');
+  let reads = 0;
+  const tree = { admission: () => { reads += 1; return { spawned: false, admittedAt: ADMITTED_AT }; }, pids: () => null };
+  const guard = new RunGuard({ startedAt: ADMITTED_AT, now: () => ADMITTED_AT + 2 * SPAWN_DEADLINE_MS, logFile: '/nonexistent/log', maxRunMs: 3_600_000, noProgressTimeoutMs: 0, silenceTimeoutMs: 0, spawnDeadlineMs: SPAWN_DEADLINE_MS, tree });
+  assert.equal(guard.check(null, null)?.reason, 'spawn-deadline');
+  assert.equal(reads, 1, 'one lease read per guard tick, so the spawned and admitted facts come from the same snapshot');
+}
+
+test('the guard decides from one lease read per tick', () => oneLeaseReadPerTick(realSrc));
+
+test('canary: with a second lease read for the deadline, the one-read-per-tick scenario fails', async () => {
+  await assertCanaryFails('agent/run-guard.js', ['return this.#spawnDeadlineKill(admission);', 'return this.#spawnDeadlineKill(this.tree.admission());'], oneLeaseReadPerTick, null, /one lease read per guard tick/);
 });
