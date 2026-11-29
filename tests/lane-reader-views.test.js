@@ -7,8 +7,8 @@ import { pgSkipOption } from './lane-db-harness.js';
 import { startDispatchCluster, World, logins, enqueue, claim, tid } from './lane-dispatch-fixture.js';
 
 const VIEWS = {
-  pull_tickets: ['id', 'repo_key', 'lane', 'state', 'host', 'cpu_cores', 'requeues', 'result', 'created_at', 'started_at', 'finished_at', 'requires_tags', 'argv_md5'],
-  pull_principals: ['host', 'tags', 'allowed_repos', 'max_claims', 'repo_mode'],
+  pull_tickets: ['id', 'repo_key', 'lane', 'state', 'host', 'cpu_cores', 'requeues', 'result', 'created_at', 'started_at', 'finished_at', 'requires_tags', 'argv_md5', 'capability_class', 'avoid_hosts'],
+  pull_principals: ['host', 'tags', 'allowed_repos', 'max_claims', 'repo_mode', 'platform'],
   pull_runners: ['host', 'last_seen'],
   pull_repo_audit: ['repo', 'named', 'submitter', 'submitter_version', 'state', 'host', 'covered_configured', 'covered_live', 'holder_would_deny', 'n'],
 };

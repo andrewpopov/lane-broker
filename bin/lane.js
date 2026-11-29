@@ -49,7 +49,7 @@ import { ticketByKeyCommand } from '../src/ticket-by-key.js';
 
 function usage() {
   return `Usage:
-  lane run [--repo <name>] [--lane <name>] [--weight <n>] [--cpu <cores>] [--memory <size>] [--priority high|medium|low] [--group <id>] [--exclusive [--exclusive-purpose upgrade|calibration] [--exclusive-deadline <dur>]] [--tag <tag>]... [--runner <name>] [--deadline <dur>] [--no-cache] [--no-reuse] [--retry "<why>"] [--detach [--id <ticket-id>]] [--dispatch-key <key> [--json]]
+  lane run [--repo <name>] [--lane <name>] [--weight <n>] [--cpu <cores>] [--memory <size>] [--priority high|medium|low] [--group <id>] [--exclusive [--exclusive-purpose upgrade|calibration] [--exclusive-deadline <dur>]] [--tag <tag>]... [--runner <name> | --target-host <name>] [--class <platform[+tag...]>] [--avoid-host <host>]... [--deadline <dur>] [--no-cache] [--no-reuse] [--retry "<why>"] [--detach [--id <ticket-id>]] [--dispatch-key <key> [--json]]
            [--timeout <duration>] [--allow-local-sim] [--local] [--log <path>] -- <command...>
   lane status [--json]
   lane status --dispatch-key <key> [--json]
@@ -142,9 +142,10 @@ function parseRunArgs(args) {
       case '--exclusive-deadline':
         opts.exclusiveDeadline = flagArgs[++i] ?? '';
         break;
-      // PKG-468: extra required tags for this one run; `--runner x` is `--tag host:x`
+      // PKG-468: extra required tags for this one run; `--runner x` is `--tag host:x`, and `--target-host x` (PKG-439) is `--runner x` by another name
       case '--tag':
       case '--runner':
+      case '--target-host':
         opts.runTags = [...(opts.runTags ?? []), runTagFromFlag(a, flagArgs[++i])];
         break;
       // Validated (exit 64) by runCommand.
@@ -194,6 +195,13 @@ function parseRunArgs(args) {
       case '--dispatch-key':
         opts.dispatchKey = flagArgs[++i] ?? '';
         break;
+      // Validated (exit 64) by runCommand, which also maps the hosts through the config's hostAliases; a missing value is invalid, not absent.
+      case '--class':
+        opts.capabilityClass = flagArgs[++i] ?? '';
+        break;
+      case '--avoid-host':
+        opts.avoidHosts = [...(opts.avoidHosts ?? []), flagArgs[++i] ?? ''];
+        break;
       case '--id': {
         const raw = flagArgs[++i];
         if (!isTicketId(raw)) throw new Error(`--id must be 1-128 characters of [A-Za-z0-9._-] (got "${raw}")`);
@@ -204,7 +212,8 @@ function parseRunArgs(args) {
         throw new Error(`lane run: unknown flag "${a}"`);
     }
   }
-  if (opts.ticketId !== undefined && !opts.detach) throw new Error('--id requires --detach');
+  const placed = opts.capabilityClass !== undefined || opts.avoidHosts !== undefined;
+  if (opts.ticketId !== undefined && !opts.detach && !placed) throw new Error('--id requires --detach');
   return { opts, cmd };
 }
 
@@ -323,6 +332,8 @@ async function main() {
         log: opts.log,
         ticketId: opts.ticketId,
         dispatchKey: opts.dispatchKey,
+        capabilityClass: opts.capabilityClass,
+        avoidHosts: opts.avoidHosts,
         json: opts.json === true,
         cmd,
       });

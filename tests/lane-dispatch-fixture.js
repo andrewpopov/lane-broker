@@ -72,9 +72,10 @@ export async function call(client, name, ...args) {
 
 export const tid = gid;
 
-export const enqueue = (client, id, { repo = 'repoA', repoName = repo, laneKey = `lk-${id}`, tags = [], cpu = 1, mem = 1000, priority = 0, minProtocol = 1, ages = true, source = null, estRunS = null, avoidTags = [], requires = [], minCpu, weight, dispatchKey } = {}) =>
+export const enqueue = (client, id, { repo = 'repoA', repoName = repo, laneKey = `lk-${id}`, tags = [], cpu = 1, mem = 1000, priority = 0, minProtocol = 1, ages = true, source = null, estRunS = null, avoidTags = [], requires = [], minCpu, weight, dispatchKey, capabilityClass, avoidHosts } = {}) =>
   call(client, 'ld_enqueue', id, repo, 'test', laneKey, { protocol: 1 }, { cmd: ['true'], ...(repoName === null ? {} : { repoName }), ...(weight === undefined ? {} : { weight }) }, { key: 'snap', sha256: 'x' }, tags, cpu, mem, priority, minProtocol, ages, source, estRunS, avoidTags, requires,
-    ...(dispatchKey !== undefined ? [minCpu ?? null, dispatchKey] : minCpu === undefined ? [] : [minCpu]));
+    ...(capabilityClass !== undefined || avoidHosts !== undefined ? [minCpu ?? null, dispatchKey ?? null, capabilityClass ?? null, avoidHosts ?? []]
+      : dispatchKey !== undefined ? [minCpu ?? null, dispatchKey] : minCpu === undefined ? [] : [minCpu]));
 
 /** `capacity` (the runner's whole CPU budget, BRAIN-1099) and `freeWeight` with `weightLimit` (BRAIN-1106) are sent only when given, so the default call carries neither, as an older agent's does. */
 export const claim = (client, { req = randomUUID(), cpu = 8, mem = 1e9, held = [], has, capacity, capacityMem = 1e10, freeWeight, weightLimit = null } = {}) =>
@@ -134,8 +135,25 @@ export async function downgradeToV8(world) {
   await su.query('DROP FUNCTION lane_dispatch.claim_need(real, real, interval, interval)');
 }
 
+/** Puts the world's queue back to schema version 14 (origin/main's functions.sql before PKG-439): no placement functions, arities or view columns; the placement columns stay, which a v14 function never reads. */
+export async function downgradeToV14(world) {
+  const su = await world.su();
+  await su.query('DROP VIEW lane.pull_tickets, lane.pull_principals');
+  await su.query(`DROP FUNCTION lane_dispatch.ld_placeable(text, text[], text, text, text[]), lane_dispatch.ld_placeable_detail(text, text[], text, text, text[]), lane_dispatch.ld_ticket_by_key(text, jsonb),
+    lane_dispatch.ld_known_hosts(), lane_dispatch.ld_set_platform(text, text), lane_dispatch.scarcity(text[], text, text, text[]), lane_dispatch.placeable_hosts(text[], text, text, text[]),
+    lane_dispatch.placeable_on(text, text[], text, text), lane_dispatch.unplaceable_reason(text, text[], text, text, text[]), lane_dispatch.me_platform(),
+    lane_dispatch.canonical_class(text), lane_dispatch.canonical_host(text), lane_dispatch.canonical_hosts(text[]), lane_dispatch.host_pins(text[]),
+    lane_dispatch.same_placement(text, text[], text[], text, text[], text[]), lane_dispatch.known_host(text), lane_dispatch.check_placement_hosts(text[]),
+    lane_dispatch.replay_view(uuid, text, text, text[], text[]), lane_dispatch.held_view(uuid, text, text, text[], text[])`);
+  await su.query('DROP FUNCTION lane_dispatch.ld_enqueue(uuid, text, text, text, jsonb, jsonb, jsonb, text[], real, bigint, int, int, boolean, text, real, text[], text[], real, text, text, text[])');
+  await su.query('DROP FUNCTION lane_dispatch.ld_enqueue_fenced(text, uuid, text, text, text, jsonb, jsonb, jsonb, text[], real, bigint, int, int, boolean, text, real, text[], text[], real, text, text, text[])');
+  await su.query('DELETE FROM lane.schema_version WHERE version = 15');
+  await su.query(fs.readFileSync(new URL('./fixtures/lane-v14-functions.sql', import.meta.url), 'utf8'));
+}
+
 /** Puts the world's queue back to schema version 12 (origin/main's functions.sql before 013): no repo_mode, no guard trigger, no audit view, no 013 function signatures. */
 export async function downgradeToV12(world) {
+  await downgradeToV14(world);
   const su = await world.su();
   await su.query('DROP VIEW lane.pull_repo_audit, lane.pull_principals');
   await su.query('DROP TRIGGER principals_repo_guard ON lane_dispatch.principals');
