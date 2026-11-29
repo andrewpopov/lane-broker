@@ -3121,7 +3121,7 @@ longest legitimate quiet stretch. A lane may set both.
 
 #### Run deadline (BRAIN-940)
 
-Every run has a wall-clock deadline. In this release (R1) it is carried and validated but **nothing enforces it**: no timer starts and no run is killed by it; the kill arrives in a later release.
+Every run has a wall-clock deadline. In this release (R1) it is carried and validated but **nothing enforces it**: no run is killed by it (a timer only records an overrun, below); the kill arrives in a later release.
 
 | Setting | Where | Default | Meaning |
 |---|---|---|---|
@@ -3130,7 +3130,13 @@ Every run has a wall-clock deadline. In this release (R1) it is carried and vali
 | `deadlineEnforcement` | global `config.json` | `audit` | `audit` or `enforce`. Read only on the host that executes the run and never sent to a runner. In this release it changes nothing; the kill arrives in R2. |
 | `--deadline <dur>` | `lane run` | none | See the flags table; refused (exit `64`) inside an inherited lease. |
 
-The effective deadline is the first of `--deadline`, the lane's `deadlineMs`, the global `deadlineMs`. The ticket records it as `deadlineMs` with `deadlineSource` (`cli`, `lane` or `global`). It is not yet sent in the dispatch header.
+The effective deadline is the first of `--deadline`, the lane's `deadlineMs`, the global `deadlineMs`. The ticket records it as `deadlineMs` with `deadlineSource` (`cli`, `lane` or `global`).
+
+**The header.** Every new submitter sends that value as `header.deadlineMs` on the push dispatch (`buildExecHeader`) and in the pull envelope. A runner validates it, an integer from `60000` to `86400000` when present (anything else is refused as `invalid deadlineMs`), and uses it as its ticket's deadline with source `header`. A header without it (an older submitter) leaves the runner on its own lane or global value, never `NaN`. `min_protocol` is unchanged and no `run-deadline/1` capability is advertised yet.
+
+**The audit.** The deadline runs from `spawnedAt`, stamped when the command's process (or its scope) has been spawned, not from the ticket's `startedAt`. The lease records `spawnedAt`, `deadlineAt` and `deadlineMode`; the mode is always `audit` in this release, whatever `deadlineEnforcement` says. When the deadline passes with the command still running, the supervisor stamps the lease `deadlineOverrun: { deadlineMs, at }`, writes a `would-kill id=<id> reason=deadline_exceeded` line to the admission log, and kills nothing: the run exits as it would have. The stamp is copied to the result, the history row and, through `relayedSettlement`, to a remote submitter's result. A row with `deadlineOverrun` is never served by the result cache, whatever its exit. Every result, local ones included, now carries `spawnedAt`, `runMs = endedAt - spawnedAt` and `deadline: { ms, source, mode }`; a runner's `runMs` starts at `spawnedAt` when present. For the tests, `LANE_BROKER_TEST_DEADLINE_MS` replaces the deadline at the supervisor, as `LANE_BROKER_TEST_EXCLUSIVE_DEADLINE_MS` does for an exclusive.
+
+**Reports.** `lane report losses` adds three counts per executing host (`local` for a local run): `deadline` (rows settled as `deadline_exceeded`, any transport), `stopUnproven` (those with `stopProven: false`) and `unenforced` (rows without `deadline.mode: "enforce"`, settled-lost rows excluded), and the same three in `total`. `lane estimates` treats a `deadline_exceeded` row as censored, a lower bound like a signal kill. In the queue, `ld_finish` settles a `deadline_exceeded` result as `cancelled` when the queue had already recorded a cancel, as it does for an agent guard kill, and drops `reason`, `deadlineMs` and `deadline` from it (`deadlineExpired` stays).
 
 The agent's wall-clock kill (`maxRunMs`, below) settles as `exit: 124`, `reason: "run-limit"` with `runLimitMs`, and that reason now survives every hop, push and pull: the runner's result, the submitter's result, adoption by `lane reconcile` and the history row all carry it, so `lane result --json` shows `reason: "run-limit"` instead of a bare exit 124. The shared relay is `relayedSettlement` in `src/reasons.js`, which forwards `reason` with its window (`noProgressTimeoutMs`, `silenceTimeoutMs`, `runLimitMs` or `deadlineMs`) plus `deadline`, `guard` and `stopProven`; the reserved reason `deadline_exceeded` travels the same way.
 
@@ -3444,6 +3450,8 @@ What a run leaves behind is collected; what a live one owns never is. Everything
   deadline, so a supervisor never dies of contention. Only acquisition is retried, never the callback; an explicit `timeoutMs`
   still throws; an owner.json that stays unreadable for three consecutive deadlines still throws; a holder in the same process is never waited
   out (it may be an awaited nested acquisition), so that still throws at the deadline.
+- `LANE_BROKER_TEST_DEADLINE_MS` — replaces a run's deadline at the supervisor, as `LANE_BROKER_TEST_EXCLUSIVE_DEADLINE_MS` does for an exclusive (BRAIN-940).
+- `LANE_BROKER_TEST_FAIL_DEADLINE_STAMP` — `1` makes the audit timer's lease write throw `ENOSPC`, to prove a failed overrun stamp never kills the supervisor (BRAIN-940). Like every hook here it is read in any run, so never set it outside a test.
 - `LANE_BROKER_TEST_SUPERVISOR_ERROR_AT` — a supervisor phase name (`remote`, `queued`, `running`, `finalize`);
   entering that phase throws a `TypeError`, to exercise the crash recorder (BRAIN-730).
 - `LANE_BROKER_TEST_TRANSFER_MAX_BYTES` — lowers `lane remote-exec`'s decompressed and compressed transfer caps (BRAIN-642), so a gzip-bomb

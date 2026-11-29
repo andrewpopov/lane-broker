@@ -9,6 +9,7 @@ import { remoteCancel } from './remote-client.js';
 import { loadGlobalConfigOrError } from './config.js';
 import { loadPullRecovery, reconcileRemoteAttempt } from './remote-reconcile.js';
 import { writeBrokerLog } from './admission.js';
+import { leaseAudit } from './reasons.js';
 import { stopLeaseCpuScope, CPU_SCOPE_STOP_WAIT_MS } from './cpu-limit.js';
 import { trackerForLease, groupHasLeaseMember, reapLogLine, cancelGraceMs, KILL_WAIT_MS } from './descendants.js';
 
@@ -288,8 +289,9 @@ export async function cancelCommand(id, { exec, quiet = false, deadline } = {}) 
   const attempt = readAttempt(root, id);
   if (attempt) {
     const published = await publishTerminal(root, id, attempt.generation, () => {
-      atomicWriteJson(lease.resultPath, withSupersession(root, id, { ...remoteCancelledResult(id, attempt.startedAt), executor: attempt.executor }));
-      appendHistory(root, withSupersession(root, id, { ...terminalRowDefaults(lease), id, key: lease.key, exit: 130, cancelled: true, endedAt: Date.now(), executor: attempt.executor }));
+      const endedAt = Date.now();
+      atomicWriteJson(lease.resultPath, withSupersession(root, id, { ...remoteCancelledResult(id, attempt.startedAt), ...leaseAudit(lease, endedAt), executor: attempt.executor }));
+      appendHistory(root, withSupersession(root, id, { ...terminalRowDefaults(lease), id, key: lease.key, exit: 130, cancelled: true, endedAt, ...leaseAudit(lease, endedAt), executor: attempt.executor }));
     });
     // `alreadyPublished`: the attempt was settled between the read above and this publish, so its result and history row
     // stand. Fall through to release the lease; the plain-lease branch below must not write a second result.
@@ -300,8 +302,8 @@ export async function cancelCommand(id, { exec, quiet = false, deadline } = {}) 
   } else {
     // Plain lease-only ticket (no attempt record) -- unchanged behaviour.
     const endedAt = Date.now();
-    atomicWriteJson(lease.resultPath, withSupersession(root, id, { id, exit: null, signal: 'SIGKILL', startedAt: null, endedAt, waitedMs: null, cancelled: true }));
-    appendHistory(root, withSupersession(root, id, { ...terminalRowDefaults(lease), id, key: lease.key, signal: 'SIGKILL', cancelled: true, endedAt, executor: 'local' }));
+    atomicWriteJson(lease.resultPath, withSupersession(root, id, { id, exit: null, signal: 'SIGKILL', startedAt: null, endedAt, waitedMs: null, cancelled: true, ...leaseAudit(lease, endedAt) }));
+    appendHistory(root, withSupersession(root, id, { ...terminalRowDefaults(lease), id, key: lease.key, signal: 'SIGKILL', cancelled: true, endedAt, ...leaseAudit(lease, endedAt), executor: 'local' }));
   }
   removeLease(root, id);
   removeSupersededMarker(root, id);

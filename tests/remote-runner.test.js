@@ -1655,6 +1655,6 @@ test('a cancel recorded after a watchdog or deadline kill wins: the published re
   for (const [name, record] of Object.entries(KILLS)) {
     const result = await publishedKill(record, { cancel: true });
     assert.equal(result.kind, 'cancelled', name);
-    for (const field of ['reason', 'runLimitMs', 'deadlineMs', 'deadline', 'guard']) assert.equal(result[field] ?? null, null, `${name}: ${field}`);
+    for (const field of ['reason', 'runLimitMs', 'deadlineMs', 'guard']) assert.equal(result[field] ?? null, null, `${name}: ${field}`);
   }
 });

@@ -6,7 +6,7 @@ import { pipeline } from 'node:stream';
 import { encodeSnapshot, serializeHeader, makeReader, MAX_HEADER_BYTES } from './remote-stream.js';
 import { countBytes, TRANSFER_GZIP, REMOTE_EXEC_NO_TICKET_EXIT } from './remote-gzip.js';
 import { receiveArtifacts, artifactLimitsOf } from './remote-artifacts.js';
-import { DEFAULT_GLOBAL_CONFIG, repoIdentity } from './config.js';
+import { DEFAULT_GLOBAL_CONFIG, deadlineProblem, repoIdentity } from './config.js';
 import { isCacheable, isBlobHash } from './remote-blobs.js';
 import { ELASTIC_CLAIMS_CAPABILITY, TRANSPORT_FAILURE } from './resources.js';
 import { isPriorityTier, isValidGroupId } from './priority.js';
@@ -1226,7 +1226,7 @@ export async function dispatchRemote(opts) {
 export function buildExecHeader({
   runner, ticketId, generation, repoKey, lane, weight, cpuCores, memoryBytes, argv, relCwd, remoteDeps, remoteSetup, remoteDepsCache,
   remoteDepsCacheRootScriptsSafe, remoteDepsCacheKeyFiles, remoteDepsCacheKeyFilesCoverInstallScripts, remoteArtifacts, remoteArtifactsOn, minCpuCores,
-  maxExecutionCpuCores, queueTimeoutMs, noProgressTimeoutMs, silenceTimeoutMs, laneClass, classEnforcement, priorityRequested, priorityAccruedMs, group,
+  maxExecutionCpuCores, queueTimeoutMs, noProgressTimeoutMs, silenceTimeoutMs, deadlineMs, laneClass, classEnforcement, priorityRequested, priorityAccruedMs, group,
 }) {
   // BRAIN-320 S1c (1d): the protocol this dispatch speaks is derived here,
   // from `needsProtocol2`, and nowhere else -- `header.protocol` is the
@@ -1262,6 +1262,8 @@ export function buildExecHeader({
   if (Number.isInteger(queueTimeoutMs) && queueTimeoutMs > 0) header.queueTimeoutMs = queueTimeoutMs;
   if (Number.isInteger(noProgressTimeoutMs) && noProgressTimeoutMs >= 0) header.noProgressTimeoutMs = noProgressTimeoutMs;
   if (Number.isInteger(silenceTimeoutMs) && silenceTimeoutMs >= 0) header.silenceTimeoutMs = silenceTimeoutMs;
+  // BRAIN-940: the submitter's resolved run deadline (CLI > lane > global); additive, an older runner ignores it
+  if (deadlineProblem(deadlineMs) === null) header.deadlineMs = deadlineMs;
   if (laneClass === 'sim' || laneClass === 'test') header.laneClass = laneClass;
   if (classEnforcement === 'required') header.classEnforcement = 'required';
   if (isPriorityTier(priorityRequested)) header.priorityRequested = priorityRequested;
@@ -1332,6 +1334,8 @@ async function dispatchOnce(opts) {
     noProgressTimeoutMs = null,
     // BRAIN-576: likewise the submitter's resolved silence timeout
     silenceTimeoutMs = null,
+    // BRAIN-940: likewise the submitter's resolved run deadline
+    deadlineMs = null,
     // BRAIN-380 §6: the tier the submitter resolved BEFORE any cap, and the wait it has accrued on its own priority
     // clock. Additive header fields: an older runner ignores them, so its ticket is simply medium.
     priorityRequested,
@@ -1405,7 +1409,7 @@ async function dispatchOnce(opts) {
   const header = buildExecHeader({
     runner, ticketId, generation, repoKey, lane, weight, cpuCores, memoryBytes, argv, relCwd, remoteDeps, remoteSetup, remoteDepsCache,
     remoteDepsCacheRootScriptsSafe, remoteDepsCacheKeyFiles, remoteDepsCacheKeyFilesCoverInstallScripts, remoteArtifacts, remoteArtifactsOn, minCpuCores,
-    maxExecutionCpuCores, queueTimeoutMs, noProgressTimeoutMs, silenceTimeoutMs, laneClass, classEnforcement, priorityRequested, priorityAccruedMs, group,
+    maxExecutionCpuCores, queueTimeoutMs, noProgressTimeoutMs, silenceTimeoutMs, deadlineMs, laneClass, classEnforcement, priorityRequested, priorityAccruedMs, group,
   });
   const { protocol } = header;
 

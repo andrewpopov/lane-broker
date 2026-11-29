@@ -69,7 +69,7 @@ import { createAttempt, readAttempt, updateAttempt, runnerPhaseRecorder, fallbac
 import { writeBrokerLog, OBSERVED_HISTORY_MAX, hostCpuLoad, ticketCpuEstimate } from './admission.js';
 import { relayedUsage, relayedDeps, relayedTransfer, snapshotLine } from './remote-relay.js';
 import { ranOnLine, ranOnRecord, relayedRanOn } from './ran-on.js';
-import { relayedSettlement } from './reasons.js';
+import { relayedSettlement, DEADLINE_EXCEEDED_REASON } from './reasons.js';
 import { maybeDailyGc, createLeaseTmpDir, retireLeaseTmpDir, tmpEnv } from './gc.js';
 import { EXCLUSIVE_DEADLINE_EXIT, EXCLUSIVE_DEADLINE_REASON, exclusiveDeadlineExpiredMessage } from './exclusive.js';
 import { NoProgressWatchdog, NO_PROGRESS_EXIT, NO_PROGRESS_REASON, SILENCE_REASON, noProgressMessage, silenceMessage } from './no-progress.js';
@@ -1322,6 +1322,7 @@ async function dispatchRemoteAttempt(root, enriched, globalCfg, abortSignal, reb
       generation: gen,
       noProgressTimeoutMs: enriched.noProgressTimeoutMs ?? globalCfg.noProgressTimeoutMs,
       silenceTimeoutMs: enriched.silenceTimeoutMs ?? globalCfg.silenceTimeoutMs,
+      deadlineMs: enriched.deadlineMs ?? globalCfg.deadlineMs,
       priorityRequested: enriched.priorityRequested,
       group: enriched.group,
       ...classTransport(enriched, resolveClasses(globalCfg, root)),
@@ -1653,6 +1654,7 @@ async function dispatchRemoteAttempt(root, enriched, globalCfg, abortSignal, reb
       queueTimeoutMs: queueTimeoutFor(enriched, globalCfg, cpuLimit),
       noProgressTimeoutMs: enriched.noProgressTimeoutMs ?? globalCfg.noProgressTimeoutMs,
       silenceTimeoutMs: enriched.silenceTimeoutMs ?? globalCfg.silenceTimeoutMs,
+      deadlineMs: enriched.deadlineMs ?? globalCfg.deadlineMs,
       // BRAIN-380 §6: the tier BEFORE any cap, and the wait this ticket has accrued on THIS host's priority clock. The
       // runner re-anchors from the wait, never from our timestamps, so clock skew between hosts cannot matter.
       priorityRequested: enriched.priorityRequested,
@@ -2475,6 +2477,7 @@ async function main() {
   // BRAIN-651 L2: the admitted grant (elastic included) caps the whole tree; a remote protocol-2 pipeline is this same child, so deps, setup and command share it
   let executionCpuCores;
   let scopedChild;
+  let spawnedAt;
   // a runner's `remote-exec` already made this ticket's one tmp dir and put it in our env
   const leaseTmpDir =
     process.env.LANE_BROKER_LOCAL_REASON === 'remote-exec runner'
@@ -2496,6 +2499,7 @@ async function main() {
         env: childEnv({ ...ticket, priorityAdmitted: started.lease.priorityAdmitted }, process.env, executionCpuCores, started.lease.classEnforcement, leaseTmpDir),
       },
     });
+    spawnedAt = Date.now();
   } catch (err) {
     if (leaseTmpDir) retireLeaseTmpDir(leaseTmpDir, { root, id: ticket.id });
     await releaseLocalPreparation();
@@ -2544,8 +2548,14 @@ async function main() {
 
   // BRAIN-695: an exclusive's deadline runs from this spawn; the test seam lets a test use a deadline under the public minimum
   const exclusiveDeadlineMs = ticket.exclusive === true ? Number(process.env.LANE_BROKER_TEST_EXCLUSIVE_DEADLINE_MS) || ticket.exclusiveDeadlineMs : undefined;
+  // BRAIN-940: the run's wall-clock limit runs from the spawn; R1 only audits it (R2 reads `deadlineEnforcement`), so the mode in effect is always 'audit'.
+  const deadlineMs = Number(process.env.LANE_BROKER_TEST_DEADLINE_MS) || ticket.deadlineMs || globalCfg.deadlineMs;
+  const deadline = { ms: deadlineMs, source: ticket.deadlineSource ?? 'global', mode: 'audit' };
   writeLease(root, {
     ...runningLease(started.lease, { childPgid: child.pid, cpuScopeUnit: cpuScope, startedAt }),
+    spawnedAt,
+    deadlineAt: spawnedAt + deadlineMs,
+    deadlineMode: deadline.mode,
     leader: leaderIdentityOf(child.pid), // in the same write that names the command's group: a supervisor killed right after still leaves an orphan whose leader is provably the lease's
     ...(leaseTmpDir ? { tmpDir: leaseTmpDir } : {}),
     ...(ticket.exclusivePurpose ? { exclusivePurpose: ticket.exclusivePurpose } : {}),
@@ -2639,6 +2649,22 @@ async function main() {
         reap(EXCLUSIVE_DEADLINE_REASON);
       }, Math.max(0, startedAt + exclusiveDeadlineMs - Date.now())) // from the recorded start, not from after the initial scan
     : null;
+  /** BRAIN-940 audit: an overrun is stamped on the lease and logged, and nothing is killed. */
+  let deadlineOverrun = null;
+  const deadlineTimer = setTimeout(() => {
+    if (finished || leaderExited) return;
+    deadlineOverrun = { deadlineMs, at: Date.now() };
+    // telemetry only: a failed stamp or log write must never end the supervisor, the result still carries the in-memory stamp
+    try {
+      if (process.env.LANE_BROKER_TEST_FAIL_DEADLINE_STAMP === '1') throw Object.assign(new Error('injected'), { code: 'ENOSPC' });
+      const lease = readLease(root, ticket.id);
+      if (lease) writeLease(root, { ...lease, deadlineOverrun });
+    } catch (err) {
+      writeBrokerLog(root, `lane-broker deadline-stamp-failed id=${ticket.id} error=${err.code ?? err.message}\n`);
+    }
+    writeBrokerLog(root, `lane-broker would-kill id=${ticket.id} reason=${DEADLINE_EXCEEDED_REASON} deadlineMs=${deadlineMs} mode=${deadline.mode}\n`);
+  }, Math.max(0, spawnedAt + deadlineMs - Date.now()));
+  deadlineTimer.unref();
   const earlySample = setTimeout(() => {
     if (!finished) observeLease();
   }, Math.min(EARLY_SAMPLE_MS, globalCfg.sampleMs));
@@ -2679,6 +2705,7 @@ async function main() {
     clearInterval(heartbeat);
     clearTimeout(earlySample);
     clearTimeout(exclusiveDeadlineTimer);
+    clearTimeout(deadlineTimer);
     // killGroup must be awaited on every path: if the group leader exited
     // but a TERM-resistant descendant is still alive, we must not write the
     // result / release the lease until the whole group is confirmed gone.
@@ -2747,6 +2774,15 @@ async function main() {
       // BRAIN-361: what the lease actually used, from the last heartbeat's lease file (absent when no
       // heartbeat ever observed it); additive, and relayed by a runner to its submitter like the grant.
       const finalLease = readLease(root, ticket.id);
+      // BRAIN-940: every result carries the spawn anchor and the run measured from it; a stamped overrun is copied from the lease
+      const overrun = finalLease?.deadlineOverrun ?? deadlineOverrun;
+      finalResult = {
+        ...finalResult,
+        spawnedAt,
+        ...(Number.isFinite(finalResult.endedAt) ? { runMs: Math.max(0, finalResult.endedAt - spawnedAt) } : {}),
+        deadline,
+        ...(overrun ? { deadlineOverrun: overrun } : {}),
+      };
       const observedCpu = summarizeObservedCpu(finalLease?.observedCpuStats);
       if (observedCpu) finalResult = { ...finalResult, observedCpu };
       const rssPeak = sanitizeRssPeak(finalLease?.observedRssPeakBytes);

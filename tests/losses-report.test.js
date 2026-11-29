@@ -33,23 +33,46 @@ const rows = [
 
 test('per runner counts by reason, lane-hours, redispatches and fallbacks; window and repo filter', () => {
   const r = buildLossesReport({ ...win, repos: ['foo'], rows });
-  assert.deepEqual(Object.keys(r.runners).sort(), ['skybox', 'wintop']);
+  assert.deepEqual(Object.keys(r.runners).sort(), ['local', 'skybox', 'wintop']);
   assert.deepEqual(r.runners.wintop, {
     lost: { 'runner-lost': 2, 'runner-shutdown': 1 },
     laneHours: 4,
     redispatched: { 'runner-lost': 1, 'runner-shutdown': 1 },
     fallbacks: { 'runner-shutdown': 1 },
+    deadline: 0,
+    stopUnproven: 0,
+    unenforced: 1,
   });
   assert.deepEqual(r.runners.skybox, {
     lost: { 'runner-offline': 1, 'never-dispatched': 1, 'runner-never-started': 1 },
     laneHours: 1,
     redispatched: { 'runner-lost': 1 },
     fallbacks: {},
+    deadline: 0,
+    stopUnproven: 0,
+    unenforced: 2,
   });
-  assert.deepEqual(r.total, { lost: 6, laneHours: 5, redispatched: 3, fallbacks: 1 });
+  assert.deepEqual(r.total, { lost: 6, laneHours: 5, redispatched: 3, fallbacks: 1, deadline: 0, stopUnproven: 0, unenforced: 6 });
   const text = renderLossesText(r);
   assert.match(text, /wintop:\n {4}settled lost: runner-lost 2, runner-shutdown 1 \(4\.0 lane-hours\)/);
-  assert.match(text, /total: 6 lost \(5\.0 lane-hours\), 3 re-dispatched, 1 local fallbacks/);
+  assert.match(text, /total: 6 lost \(5\.0 lane-hours\), 3 re-dispatched, 1 local fallbacks, 0 deadline kills \(0 stop unproven\), 6 not enforcing/);
+});
+
+test('deadline kills count on every transport, stop-unproven ones separately, and only a row with deadline.mode enforce is enforced', () => {
+  const kill = { reason: 'deadline_exceeded', exit: 124, deadline: { ms: 60_000, source: 'lane', mode: 'enforce' }, endedAt: start + H };
+  const r = buildLossesReport({ ...win, repos: ['foo'], rows: [
+    { ...base, runner: 'skybox', ...kill, stopProven: true },
+    { ...base, runner: 'skybox', ...kill, stopProven: false },
+    { ...base, runner: 'skybox', ...kill, deadline: { ms: 60_000, source: 'lane', mode: 'audit' } },
+    { ...base, executor: 'local', ...kill, stopProven: false },
+    { ...base, runner: 'skybox', exit: 0, deadline: { ms: 60_000, source: 'global', mode: 'enforce' } },
+    { ...base, runner: 'skybox', exit: 0 },
+    { ...base, runner: 'skybox', reason: 'runner-lost', exitCode: 75, endedAt: start + H },
+  ] });
+  assert.deepEqual([r.runners.skybox.deadline, r.runners.skybox.stopUnproven, r.runners.skybox.unenforced], [3, 1, 2]);
+  assert.deepEqual([r.runners.local.deadline, r.runners.local.stopUnproven, r.runners.local.unenforced], [1, 1, 0]);
+  assert.deepEqual([r.total.deadline, r.total.stopUnproven, r.total.unenforced], [4, 2, 2]);
+  assert.match(renderLossesText(r), /skybox:[\s\S]*deadline kills: 3 \(1 stop unproven\); not enforcing: 2/);
 });
 
 test('command: --json and text from a history file, repo optional', async (testCtx) => {

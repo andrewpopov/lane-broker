@@ -61,6 +61,23 @@ test('push adoption: an ordinary exit 124 carries no reason', async () => {
   assert.equal(result.reason ?? null, null);
 });
 
+const AUDITED = { spawnedAt: 1_700_000_000_000, deadline: { ms: 60_000, source: 'lane', mode: 'audit' }, deadlineOverrun: { deadlineMs: 60_000, at: 1_700_000_061_000 } };
+
+async function auditedAdoption(load) {
+  const completed = await adoptedResult(load, { exit: 0, ...AUDITED }, null);
+  const cancelled = await adoptedResult(load, { kind: 'cancelled', exit: 130, reason: 'no-progress', noProgressTimeoutMs: 2000, ...AUDITED }, null);
+  assert.deepEqual([completed.spawnedAt, completed.deadline, completed.deadlineOverrun], [AUDITED.spawnedAt, AUDITED.deadline, AUDITED.deadlineOverrun], 'a completed adoption keeps the audit evidence');
+  assert.deepEqual([cancelled.deadlineOverrun, cancelled.reason ?? null, cancelled.noProgressTimeoutMs ?? null], [AUDITED.deadlineOverrun, null, null], 'a cancel drops the kill reason, never the overrun stamp');
+}
+
+test('push adoption: a completed record and a cancel after an overrun both keep spawnedAt, deadline and deadlineOverrun', async () => {
+  await auditedAdoption(realLoad);
+});
+
+test('canary: with the audit evidence removed from relayedSettlement, push adoption loses the overrun stamp', async () => {
+  await assertCanaryFails('reasons.js', ['!Number.isFinite(record[windowField])) return audit;', '!Number.isFinite(record[windowField])) return {};'], auditedAdoption);
+});
+
 const CANCELLED_AFTER_KILL = { kind: 'cancelled', exit: 130, reason: 'no-progress', noProgressTimeoutMs: 2000, stopProven: true };
 
 test('push adoption: a cancelled record that kept a watchdog reason adopts as a cancel without the kill metadata', async () => {

@@ -9,7 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { pipeline } from 'node:stream/promises';
 import { atomicWriteFile, atomicWriteJson, ensureStateDirs, paths, processStartTime, readJsonSafe, readRemoteDrain, stateHome, writeCancelMarkerFile, writeWithdrawMarkerFile, syncWithdrawMarkers, isWithdrawn, isCancelled, assertNotMigrating, drainBlocksIntake, testDrainAt, testHoldAt, withLock, MigrationInProgressError, LockTimeoutError, isUuid, isExecutionId, readIfExists, executionIdOf, parseExecutionId, tombstonePath, RUNNER_SHUTDOWN_REASON, RUNNER_SHUTDOWN_UNPROVEN_REASON, DEAD_QUEUED_SUPERVISOR_REASON, kernelBootId } from './state.js';
 import { checkRemoteDepsDirsOnDisk, manifestHashOf, scrubbedGitEnv, validateRemoteDeps, verifyManifestNoGit } from './remote-manifest.js';
-import { isValidDepsKeyFilesShape, isValidRemoteDepsShape, isValidRemoteSetupShape, isValidRemoteArtifactsShape, REMOTE_ARTIFACTS_ON, RUNNER_NAME_RE, loadGlobalConfig, loadGlobalConfigOrError } from './config.js';
+import { isValidDepsKeyFilesShape, isValidRemoteDepsShape, isValidRemoteSetupShape, isValidRemoteArtifactsShape, REMOTE_ARTIFACTS_ON, RUNNER_NAME_RE, deadlineProblem, loadGlobalConfig, loadGlobalConfigOrError } from './config.js';
 import { advertisedCapabilities } from './capabilities.js';
 import { enforcementOf } from './cpu-limit.js';
 import { createStrictGunzip, TRANSFER_GZIP, REMOTE_EXEC_NO_TICKET_EXIT } from './remote-gzip.js';
@@ -216,6 +216,8 @@ function validateHeaderFields(header) {
     return { ok: false, reason: 'invalid noProgressTimeoutMs' };
   }
   if (header.group !== undefined && !isValidGroupId(header.group)) return { ok: false, reason: 'invalid group' };
+  // BRAIN-940: the submitter's resolved run deadline; additive, absent from an older submitter (the runner then uses its own lane or global value)
+  if (header.deadlineMs !== undefined && deadlineProblem(header.deadlineMs) !== null) return { ok: false, reason: 'invalid deadlineMs' };
   // BRAIN-576: the submitter's resolved silence timeout, same additive shape
   if (header.silenceTimeoutMs !== undefined && !(Number.isInteger(header.silenceTimeoutMs) && header.silenceTimeoutMs >= 0)) {
     return { ok: false, reason: 'invalid silenceTimeoutMs' };
@@ -690,6 +692,7 @@ export async function remoteExecCommand({ root = defaultRemoteRoot(), stdin = pr
     // An older submitter sends no timeout: the kill is opt-in, so absent means disabled, never this runner's own default.
     noProgressTimeoutOverride: Number.isFinite(header.noProgressTimeoutMs) ? header.noProgressTimeoutMs : 0,
     silenceTimeoutOverride: Number.isFinite(header.silenceTimeoutMs) ? header.silenceTimeoutMs : 0,
+    deadlineHeaderMs: header.deadlineMs,
     // Unchanged by protocol: `.lane-broker.json` resolution (via
     // `configRoot` below) walks from this same cwd, and a protocol-2
     // pipeline resolves its own phase cwds from `pipeline.json`'s absolute
@@ -807,7 +810,7 @@ export async function remoteExecCommand({ root = defaultRemoteRoot(), stdin = pr
     cpuSeconds = sanitizeCpuSeconds(structured.cpuSeconds);
     ranOn = relayedRanOn(structured).ranOn;
     if (Number.isFinite(structured.startedAt) && Number.isFinite(structured.endedAt)) {
-      runMs = Math.max(0, structured.endedAt - structured.startedAt);
+      runMs = Math.max(0, structured.endedAt - (Number.isFinite(structured.spawnedAt) ? structured.spawnedAt : structured.startedAt));
     }
     if (Number.isFinite(structured.startedAt)) queuedMs = Math.max(0, structured.startedAt - execStartedAt);
     kind = cancelled ? 'cancelled' : 'completed';

@@ -26,9 +26,10 @@ export function deadlineProblem(ms) {
   return Number.isInteger(ms) && ms >= DEADLINE_MIN_MS && ms <= DEADLINE_MAX_MS ? null : `must be an integer number of milliseconds from ${DEADLINE_MIN_MS} to ${DEADLINE_MAX_MS}`;
 }
 
-/** CLI beats lane beats global; each is ms or null/undefined when absent. */
-export function resolveDeadline({ cli, lane, global }) {
+/** CLI beats the submitter's header beats lane beats global; each is ms or null/undefined when absent. */
+export function resolveDeadline({ cli, header, lane, global }) {
   if (cli != null) return { deadlineMs: cli, deadlineSource: 'cli' };
+  if (header != null) return { deadlineMs: header, deadlineSource: 'header' };
   if (lane != null) return { deadlineMs: lane, deadlineSource: 'lane' };
   return { deadlineMs: global, deadlineSource: 'global' };
 }

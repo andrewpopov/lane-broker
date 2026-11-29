@@ -40,6 +40,16 @@ test('classifyRow: completed, censored (unrequested signal), and the ignored kin
   assert.equal(classifyRow(row({ runMs: 7000 })).wallS, 7);
 });
 
+test('classifyRow: a run deadline kill is censored, a lower bound, even without a timeout wrapper; a deadline cancel is still ignored', () => {
+  const killed = { exit: 124, reason: 'deadline_exceeded', command: 'npm test' };
+  assert.deepEqual(classifyRow(row(killed)), { kind: 'censored', wallS: 100 });
+  assert.deepEqual(classifyRow(row({ ...killed, runMs: 9000 })), { kind: 'censored', wallS: 9 });
+  assert.equal(classifyRow(row({ exit: 130, cancelled: true, deadlineExpired: true })).why, 'cancelled');
+  const { keys } = backfillEstimates([row({ id: 'a' }), row({ id: 'b', endedAt: T0 + 400_000, ...killed })]);
+  assert.equal(keys[0].censored, 1);
+  assert.ok(keys[0].p50 >= 400, `the 400 s deadline row pulls p50 up, got ${keys[0].p50}`);
+});
+
 test('workClassOf: a lane named like a sim is a sim; an explicit class wins; everything else is a test', () => {
   assert.equal(workClassOf(row({ lane: 'sim-batch' })), 'sim');
   assert.equal(workClassOf(row({ lane: 'unit', class: 'sim' })), 'sim');
