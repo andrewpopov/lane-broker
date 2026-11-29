@@ -254,8 +254,8 @@ const SCENARIOS = {
 };
 
 const CANARIES = [
-  ['a queue from before the 3-argument ld_placeable_detail answers the 2-argument call, which still sends the repo key', ["withTwoArgFallback('ld_placeable_detail', repoKey, requiresTags, repoName, options)", "invoke('ld_placeable_detail', [repoKey, requiresTags, repoName ?? null], options)"]],
-  ['placeableDetail sends the repo name to the 3-argument function, and an unnamed caller is scored as adhoc', ["withTwoArgFallback('ld_placeable_detail', repoKey, requiresTags, repoName, options)", "withTwoArgFallback('ld_placeable_detail', repoKey, requiresTags, undefined, options)"]],
+  ['a queue from before the 3-argument ld_placeable_detail answers the 2-argument call, which still sends the repo key', [": withTwoArgFallback(name, repoKey, requiresTags, repoName, options));", ": invoke(name, [repoKey, requiresTags, repoName ?? null], options));"]],
+  ['placeableDetail sends the repo name to the 3-argument function, and an unnamed caller is scored as adhoc', [": withTwoArgFallback(name, repoKey, requiresTags, repoName, options));", ": withTwoArgFallback(name, repoKey, requiresTags, undefined, options));"]],
   ['a queue from before the 3-argument ld_placeable answers the 2-argument call, which still sends the repo key', ['if (err.code !== UNDEFINED_FUNCTION) throw err;', 'throw err;']],
   ['a queue from before the 3-argument ld_placeable answers the 2-argument call, which still sends the repo key', ["return invoke(name, [repoKey, requiresTags], options);", "return invoke(name, [repoName, requiresTags], options);"]],
   ['placeable sends the repo name to the 3-argument function: an enforce host counts only for a repo it lists, and a caller with no name is scored as adhoc', ["await invoke(name, [repoKey, requiresTags, repoName ?? null], options)", "await invoke(name, [repoKey, requiresTags, null], options)"]],
