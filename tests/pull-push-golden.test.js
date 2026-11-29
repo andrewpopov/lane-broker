@@ -38,6 +38,9 @@ const normalize = (text) => text
   .replace(/\/(?:private\/)?(?:var|tmp)\/[^\s"',;)]+/g, '<path>');
 
 const isRanOnLine = (line) => line.startsWith('lane: executing on ');
+// Header fields a later, deliberate change added to every push header; each is asserted by its own test (BRAIN-940: deadline-header.test.js).
+const HEADER_FIELDS_SINCE_RECORDING = ['deadlineMs'];
+const withoutLaterFields = (header) => Object.fromEntries(Object.entries(header).filter(([key]) => !HEADER_FIELDS_SINCE_RECORDING.includes(key)));
 
 const jsonLines = (file) => (fs.existsSync(file) ? fs.readFileSync(file, 'utf8').split('\n').filter(Boolean).map((line) => JSON.parse(line)) : []);
 
@@ -54,7 +57,7 @@ export async function observeFixture(spec, laneBin) {
     laneLines: res.stderr.split('\n').filter((line) => line.startsWith('lane') && !isRanOnLine(line)),
     patches: recorded.filter((r) => 'patch' in r).map((r) => r.patch),
     fallbackOrRefuse: recorded.filter((r) => 'fallbackOrRefuse' in r).map((r) => r.fallbackOrRefuse),
-    header: header === null ? null : JSON.parse(header),
+    header: header === null ? null : withoutLaterFields(JSON.parse(header)),
   })));
 }
 
