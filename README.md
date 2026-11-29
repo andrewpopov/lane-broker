@@ -3143,6 +3143,8 @@ supervisor never runs it. So `lane agent` carries its own guard (`src/agent/run-
 the command leader plus every descendant or `LANE_BROKER_LEASE`-marked process recorded by identity (a worker that daemonised
 and reparented to PID 1 stays in; the supervisor and broker housekeeping are not). CPU comes from one `readProcCpuRows` scan
 per tick (`ps` on macOS) shared by all running lanes, and is not taken at all when no lane has a no-progress window.
+The silence window counts from the first tick that sees the command spawned (the runner's lease names its process group), not
+from the agent recording the run: a runner slow to start the supervisor, or holding the lane in its own queue, never spends the window.
 
 | Setting | Where | Default | Meaning |
 |---|---|---|---|

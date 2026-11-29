@@ -48,10 +48,8 @@ const scenarios = {
   },
 
   'a pull lane that stops writing is killed by silence at its window, long before the run limit': async (w, rw, load) => {
-    // The silence window runs on the watchdog's own monotonic clock (not the injected `now`), from the first guard tick on a RUNNING record
-    // and restarting whenever the log grows. A window shorter than a starved runner's spawn would kill the lane before it exists (never-admitted),
-    // so the window is generous and stretches on a slow runner. It never shrinks below 4 s: LANE_BROKER_TEST_TIME_SCALE < 1 models a slow
-    // runner, whose spawn takes longer, not shorter (at 0.25 a 1 s window killed the lane mid-spawn: 'cancelled' instead of 'silence').
+    // The silence window runs on the watchdog's own monotonic clock (not the injected `now`), from the first guard tick that sees the command
+    // spawned (its lease names a process group), however long a starved runner took to get there, and restarts whenever the log grows.
     const silenceTimeoutMs = Math.max(4_000, scaledMs(4_000));
     const stats = [];
     const realStatSync = fs.statSync;

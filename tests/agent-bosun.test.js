@@ -149,9 +149,8 @@ const scenarios = {
       const agent = await rw.agent({ load, textfileDir: undefined, config: { metricsTextfileDir: configured, pollMs: 30_000 } });
       await happens('the first tick wrote the configured directory', () => series(readProm(configured), 'lane_agent_claims_total') === '0');
       assert.deepEqual(fs.readdirSync(bosun), [], 'the bosun directory is not written when the config names one');
-      await rw.claimed(await rw.submit({ code: SLEEP }));
-      await happens('the claim round finished', () => agent.names().filter((n) => n === 'ld_claim').length >= 3);
-      await sleep(300);
+      const execId = rw.execId(await rw.claimed(await rw.submit({ code: SLEEP })));
+      await happens('the tick that claimed it wrote its status, the synchronous step before its metrics write', () => readAgentStatus(rw.root).executions?.some((e) => e.execId === execId));
       assert.equal(series(readProm(configured), 'lane_agent_claims_total'), '0', 'the tick the claim poked came inside pollMs, so the file was not rewritten');
     } finally {
       if (saved === undefined) delete process.env.BOSUN_TEXTFILE_DIR;
