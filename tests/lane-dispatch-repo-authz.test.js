@@ -243,14 +243,15 @@ const RACE = 'a concurrent first insert of a host is not flipped to enforce by a
 const AUDIT = 'pull_repo_audit groups the active and recent tickets by repo, name, submitter and state, with coverage and the holder check';
 const ACCESS = 'pull_repo_audit is readable by lane_reader (it calls ticket_repo as the reader), and lane_admin holds SELECT on it and nothing else';
 const HEAD_AVOID = "AND (NOT t.avoid_tags && v_me.tags OR v_now - t.created_at >= v_avoid_grace)\n     AND lane_dispatch.claim_need(t.cpu_cores, t.min_cpu_cores, v_now - t.created_at, v_floor_after) <= p_capacity_cpu";
-const HEAD_ELIGIBLE = `AND lane_dispatch.eligible(t.requires_tags, lane_dispatch.ticket_repo(t.header), v_me.tags, v_me.allowed_repos, v_me.repo_mode)\n     ${HEAD_AVOID}`;
+const HEAD_PLACE = 'AND lane_dispatch.placeable_on(t.class_platform, t.avoid_hosts, v_me.host, v_me.platform)\n     ';
+const HEAD_ELIGIBLE = `AND lane_dispatch.eligible(t.requires_tags, lane_dispatch.ticket_repo(t.header), v_me.tags, v_me.allowed_repos, v_me.repo_mode)\n     ${HEAD_PLACE}${HEAD_AVOID}`;
 
 const CANARIES = [
   [GUARD_MODE, "p_repo_mode <> 'enforce' OR ", ''],
-  [GUARD_MODE, 'v_me.tags, v_me.allowed_repos, v_me.repo_mode)\n     AND (NOT', 'v_me.tags, v_me.allowed_repos, NULL)\n     AND (NOT'],
+  [GUARD_MODE, 'v_me.tags, v_me.allowed_repos, v_me.repo_mode)\n     AND lane_dispatch.placeable_on(', 'v_me.tags, v_me.allowed_repos, NULL)\n     AND lane_dispatch.placeable_on('],
   ['scarcity counts the runners eligible for the ticket by its repo name, never its lease key',
-    'lane_dispatch.scarcity(t.requires_tags, lane_dispatch.ticket_repo(t.header)), t.created_at, t.id LIMIT 1 FOR UPDATE SKIP LOCKED', 'lane_dispatch.scarcity(t.requires_tags, t.repo_key), t.created_at, t.id LIMIT 1 FOR UPDATE SKIP LOCKED'],
-  ['a head the runner may not claim is not reserved for it (enforce)', HEAD_ELIGIBLE, HEAD_AVOID],
+    'lane_dispatch.scarcity(t.requires_tags, lane_dispatch.ticket_repo(t.header), t.class_platform, t.avoid_hosts), t.created_at, t.id LIMIT 1 FOR UPDATE SKIP LOCKED', 'lane_dispatch.scarcity(t.requires_tags, t.repo_key, t.class_platform, t.avoid_hosts), t.created_at, t.id LIMIT 1 FOR UPDATE SKIP LOCKED'],
+  ['a head the runner may not claim is not reserved for it (enforce)', HEAD_ELIGIBLE, `${HEAD_PLACE}${HEAD_AVOID}`],
   ['eligible: * names nothing under enforce, a missing list denies, open and audit ignore the list, tags still gate every mode', '(p_repo_name = ANY (p_allowed_repos)) IS TRUE', "(p_repo_name = ANY (p_allowed_repos) OR '*' = ANY (p_allowed_repos))"],
   [TRIGGER, 'CREATE OR REPLACE TRIGGER principals_repo_guard BEFORE INSERT OR UPDATE ON lane_dispatch.principals\n      FOR EACH ROW EXECUTE FUNCTION lane_dispatch.principals_repo_guard();', ''],
   [KEEP_MODE, "coalesce(p_repo_mode, v_mode, 'enforce')", "coalesce(p_repo_mode, 'enforce')"],

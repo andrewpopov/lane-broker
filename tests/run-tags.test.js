@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { assertCanaryFails, realSrc } from './helpers/mutant-module.js';
 import { runTagFromFlag, noOnlineRunnerMessage, checkRunnable, RUNNER_ONLINE_WITHIN_S } from '../src/run-tags.js';
+import { canonicalRunTags } from '../src/placement.js';
 import { effectiveRequiresTags, hostTag, isValidRunTag } from '../src/runner-readiness.js';
 import { computeContentKey, settledContentKey } from '../src/result-cache.js';
 import { localIneligibilityOf } from '../src/supervisor.js';
@@ -18,14 +19,15 @@ const PULL_CFG = {
   laneQueueUrl: 'postgres://u@h/db',
   runners: [{ name: 'pullbox', ssh: 'x', transport: 'pull' }],
 };
+const probeOptions = [];
 const servicesAnswering = (answer, { count, probed } = {}) => () => ({
   available: true,
   queue: {
-    placeableDetail: async (repoKey, tags, repoName) => { probed?.push(['detail', repoKey, repoName]); return answer instanceof Error ? Promise.reject(answer) : answer; },
-    placeable: async (repoKey, tags, repoName) => { probed?.push(['placeable', repoKey, repoName]); return count instanceof Error ? Promise.reject(count) : count; },
+    placeableDetail: async (repoKey, _tags, repoName, options) => { probed?.push(['detail', repoKey, repoName]); probeOptions.push(options); return answer instanceof Error ? Promise.reject(answer) : answer; },
+    placeable: async (repoKey, _tags, repoName, options) => { probed?.push(['placeable', repoKey, repoName]); probeOptions.push(options); return count instanceof Error ? Promise.reject(count) : count; },
   },
 });
-const checkWith = (answer, tags = [hostTag('evo-x2')], cfg = PULL_CFG, opts) => checkRunnable({ cfg, root: '/r', repoKey: 'rouge', repoName: 'popovlabs/rouge', tags, servicesFor: servicesAnswering(answer, opts) });
+const checkWith = (answer, tags = [hostTag('evo-x2')], cfg = PULL_CFG, opts, options) => checkRunnable({ cfg, root: '/r', repoKey: 'rouge', repoName: 'popovlabs/rouge', tags, ...(options === undefined ? {} : { options }), servicesFor: servicesAnswering(answer, opts) });
 
 test('--runner is shorthand for --tag host:<name>; --tag takes plain and host: tags and refuses a malformed one', () => {
   assert.equal(runTagFromFlag('--runner', 'evo-x2'), 'host:evo-x2');
@@ -34,6 +36,34 @@ test('--runner is shorthand for --tag host:<name>; --tag takes plain and host: t
   for (const bad of ['', undefined, 'a b', 'host:', 'a/b', '--lane']) assert.throws(() => runTagFromFlag('--tag', bad), /--tag needs a tag name/);
   for (const bad of ['', undefined, 'Evo X2', 'host:evo']) assert.throws(() => runTagFromFlag('--runner', bad), /--runner needs a runner name/);
   assert.equal(isValidRunTag('host:evo-x2'), true);
+});
+
+test('--target-host is --runner by another name: both compile to the same host: requires tag, with or without a host alias, and a flag that names no runner is refused', () => {
+  const requiresTags = (flag, name, aliases = {}) => effectiveRequiresTags(['browser'], canonicalRunTags([runTagFromFlag(flag, name)], [], aliases).tags);
+  assert.deepEqual(requiresTags('--target-host', 'evo-x2'), ['browser', 'host:evo-x2']);
+  assert.deepEqual(requiresTags('--target-host', 'evo-x2'), requiresTags('--runner', 'evo-x2'));
+  const aliases = { winbox: 'wintop' };
+  assert.deepEqual(requiresTags('--target-host', 'winbox', aliases), ['browser', 'host:wintop']);
+  assert.deepEqual(requiresTags('--target-host', 'winbox', aliases), requiresTags('--runner', 'winbox', aliases));
+  for (const flag of ['--runner', '--target-host']) {
+    for (const bad of [undefined, '', 'Evo X2', 'host:evo']) assert.throws(() => runTagFromFlag(flag, bad), new RegExp(`${flag} needs a runner name`), `${flag} ${bad}`);
+  }
+});
+
+test('the runnable probe uses the options it is given for the detail query and the fallback count, so --timeout bounds both', async () => {
+  const deadline = { attempts: 1, connectTimeoutMs: 10, queryTimeoutMs: 10, deadlineAt: 123 };
+  probeOptions.length = 0;
+  await checkWith(new Error('function ld_placeable_detail does not exist'), undefined, undefined, { count: 1 }, deadline);
+  assert.deepEqual(probeOptions, [deadline, deadline]);
+});
+
+test('every spelling of the runner flags resolves a configured hostAliases key before the runner id is validated; an unconfigured one is a usage error', () => {
+  const aliases = { 'build.local': 'build-1' };
+  for (const flag of ['--runner', '--target-host']) {
+    assert.deepEqual(canonicalRunTags([runTagFromFlag(flag, 'build.local')], [], aliases).tags, ['host:build-1'], flag);
+    assert.throws(() => canonicalRunTags([runTagFromFlag(flag, 'build.local')], [], {}), /not a runner id/, `${flag} unconfigured`);
+  }
+  assert.deepEqual(canonicalRunTags(['host:build.local'], [], aliases).tags, ['host:build-1'], '--tag host:<alias>');
 });
 
 test('per-run tags add to the lane tags, deduplicated and sorted', () => {
@@ -76,8 +106,8 @@ const NAME_SCENARIO = async (load) => {
 
 test('the ticket\'s repo name reaches the detail probe and the placeable fallback, so an enforce runner is judged on the repo', async () => {
   await NAME_SCENARIO(realSrc);
-  await assertCanaryFails('run-tags.js', ['placeableDetail(repoKey, tags, repoName, QUEUE_PROBE)', 'placeableDetail(repoKey, tags, undefined, QUEUE_PROBE)'], NAME_SCENARIO);
-  await assertCanaryFails('run-tags.js', ['placeable(repoKey, tags, repoName, QUEUE_PROBE)', 'placeable(repoKey, tags, undefined, QUEUE_PROBE)'], NAME_SCENARIO);
+  await assertCanaryFails('run-tags.js', ['placeableDetail(repoKey, queryTags, repoName, options, placement)', 'placeableDetail(repoKey, queryTags, undefined, options, placement)'], NAME_SCENARIO);
+  await assertCanaryFails('run-tags.js', ['placeable(repoKey, queryTags, repoName, options, placement)', 'placeable(repoKey, queryTags, undefined, options, placement)'], NAME_SCENARIO);
 });
 
 test('the same content aimed at another machine is not the same run: required tags are part of the content key, none leaves it unchanged', () => {
@@ -117,6 +147,12 @@ test('lane run --runner on a lane that runs here is refused (exit 64), and a bad
   const pinned = await laneRun(['run', '--repo', 'r', '--lane', 'default', '--runner', 'evo-x2', '--', 'true'], { env, cwd: repoDir });
   assert.equal(pinned.code, 64, pinned.stderr);
   assert.match(pinned.stderr, /pins a run to a runner, but this run is not remote-eligible/);
+  const aliased = await laneRun(['run', '--repo', 'r', '--lane', 'default', '--target-host', 'evo-x2', '--', 'true'], { env, cwd: repoDir });
+  assert.equal(aliased.code, 64, aliased.stderr);
+  assert.match(aliased.stderr, /pins a run to a runner, but this run is not remote-eligible/);
+  const unnamed = await laneRun(['run', '--repo', 'r', '--lane', 'default', '--target-host', '', '--', 'true'], { env, cwd: repoDir });
+  assert.equal(unnamed.code, 2, unnamed.stderr);
+  assert.match(unnamed.stderr, /--target-host needs a runner name/);
   const bad = await laneRun(['run', '--repo', 'r', '--lane', 'default', '--runner', 'Evo', '--', 'true'], { env, cwd: repoDir });
   assert.equal(bad.code, 2, bad.stderr);
   assert.match(bad.stderr, /--runner needs a runner name/);

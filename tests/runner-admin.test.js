@@ -238,9 +238,9 @@ test('shellQuote survives the remote shell: a psql field separator stays one wor
 const HBA_STAT = 'postgres:postgres 640';
 const TRAIN_STAT = 'train:train 644';
 
-function fakeWorld({ hba = HBA, train = TRAIN, held = [], hbaErrors = 0, item = null, roleExists = false, mcInfo = null } = {}) {
+function fakeWorld({ hba = HBA, train = TRAIN, held = [], hbaErrors = 0, item = null, roleExists = false, mcInfo = null, principalRow = null } = {}) {
   const world = {
-    calls: [], hba, train, held, heldInTx: [], hbaErrors, item, roleExists, templates: [], mcEnvs: [], policyFile: null, mcInfo,
+    principalRow, calls: [], hba, train, held, heldInTx: [], hbaErrors, item, roleExists, templates: [], mcEnvs: [], policyFile: null, mcInfo,
     fail: {}, scripts: [], reloads: 0, principalExists: false, roleLogin: true, afterRole: null, extraItems: [], backup: null, principalDeleted: false, beforeScript: null,
   };
   const ok = (stdout = '') => ({ code: 0, stdout, stderr: '' });
@@ -313,6 +313,20 @@ function fakeWorld({ hba = HBA, train = TRAIN, held = [], hbaErrors = 0, item = 
         world.principalExists = true;
         world.roleLogin = /\bLOGIN\b/.test(input);
         world.afterRole?.();
+        return ok();
+      }
+      if (input.includes('AS policy_matches')) {
+        const [tags, repos, max, platform] = world.principalRow ?? [];
+        const asked = (list) => `{${[...input.matchAll(new RegExp(`${list} = ARRAY\\[([^\\]]*)\\]`, 'g'))].flatMap((m) => m[1].split(',').filter(Boolean).map((x) => x.replaceAll("'", ''))).join(',')}}`;
+        if (!world.principalRow) return ok('');
+        return ok(`${tags === asked('tags') && repos === asked('allowed_repos') && max === /max_claims = (\d+)/.exec(input)[1] && platform === /platform IS NOT DISTINCT FROM '(\w+)'/.exec(input)[1] ? 't' : 'f'}\n`);
+      }
+      if (input.includes('FROM lane_dispatch.principals WHERE host =')) return ok(world.principalRow ? `${world.principalRow.join('|')}\n` : '');
+      if (input.includes('ld_set_platform')) {
+        const platform = /ld_set_platform\('[^']+', (?:'(\w+)'|NULL)\)/.exec(input)[1] ?? '-';
+        world.platformSets = [...(world.platformSets ?? []), platform];
+        if (world.principalRow) world.principalRow = [...world.principalRow.slice(0, 3), platform];
+        world.afterPlatform?.();
         return ok();
       }
       if (input.includes('login_role') && input.includes('count(*) FROM pg_roles')) return ok(`${world.roleExists ? 1 : 0}|${world.principalExists ? 1 : 0}\n`);
@@ -712,6 +726,15 @@ test('status reports each piece and is read-only', async () => {
   assert.ok(!world.calls.some((c) => isEditCall(c) || c.input?.includes('DELETE')));
 });
 
+test('status reads the principal with one query that also serves a queue below migration 015, which has no platform column', async () => {
+  const world = fakeWorld({ hba: lib.editHba(HBA, ENTRY, 'add'), train: lib.editTrainRunners(TRAIN, 'evo-x2', 'add'), held: [], item: heldItem });
+  const { code } = await cli(world, ['status', 'evo-x2']);
+  assert.equal(code, 0);
+  const asked = world.calls.map((c) => c.input ?? '').find((input) => input.includes('SELECT login_role, host, kind'));
+  assert.equal(asked, lib.statusPrincipalSql('lane_agent_evo_x2'));
+  assert.doesNotMatch(asked, /coalesce\(platform/, 'no bare platform column: it does not exist before 015');
+});
+
 test('status says absent only on an explicit not-found answer; any other mc failure is unknown and exits 1', async () => {
   const notFound = fakeWorld({ item: heldItem, mcInfo: { user: 'mc: <ERROR> Unable to get user info. The specified user does not exist. (NoSuchUser)', policy: 'mc: <ERROR> Unable to get policy info. The canned policy does not exist. (XMinioAdminNoSuchPolicy)' } });
   const absent = await cli(notFound, ['status', 'evo-x2']);
@@ -754,6 +777,126 @@ test('remove tolerates only the not-found of the resource it removes, never a DN
   assert.match(dns.text, /mc admin user remove failed/);
   const gone = await cli(failing('mc: <ERROR> Unable to remove user. The specified user does not exist.'), ['remove', 'evo-x2', '--apply']);
   assert.equal(gone.code, 0, gone.text);
+});
+
+const RESTRICTED = ['{browser}', '{rouge,jun}', '3', '-'];
+const SET = ['set-platform', 'evo-x2', 'linux'];
+
+test('set-platform dry run reads the principal, shows the one call that changes it, and writes nothing', async () => {
+  const world = fakeWorld({ principalRow: [...RESTRICTED] });
+  const { code, text } = await cli(world, SET);
+  assert.equal(code, 0);
+  assert.match(text, /current: tags=\{browser\} repos=\{rouge,jun\} max_claims=3 platform=-/);
+  assert.match(text, /SELECT lane_dispatch\.ld_set_platform\('evo-x2', 'linux'\);/);
+  assert.ok(!/ld_set_principal/.test(text), 'the principal is never rewritten');
+  assert.equal(world.platformSets, undefined, 'nothing was changed');
+  assert.ok(world.calls.every((c) => !c.input?.includes('ld_set_platform')), 'no write was sent');
+  assert.match(text, /dry run: 1 steps shown, nothing changed/);
+});
+
+test('set-platform --apply changes the platform alone and says that tags, repos and max_claims are unchanged', async () => {
+  const world = fakeWorld({ principalRow: [...RESTRICTED] });
+  const { code, text } = await cli(world, [...SET, '--apply']);
+  assert.equal(code, 0, text);
+  assert.deepEqual(world.platformSets, ['linux']);
+  assert.deepEqual(world.principalRow, ['{browser}', '{rouge,jun}', '3', 'linux']);
+  assert.match(text, /platform=- -> platform=linux; tags, repos and max_claims unchanged/);
+  assert.ok(!world.calls.some((c) => c.input?.includes('ld_set_principal')));
+});
+
+test('set-platform none clears the platform, and an unknown host is refused with nothing sent', async () => {
+  const world = fakeWorld({ principalRow: ['{}', '{*}', '1', 'darwin'] });
+  assert.equal((await cli(world, ['set-platform', 'evo-x2', 'none', '--apply'])).code, 0);
+  assert.deepEqual(world.platformSets, ['-']);
+  const missing = fakeWorld({ principalRow: null });
+  const { code, text } = await cli(missing, [...SET, '--apply']);
+  assert.equal(code, 1);
+  assert.match(text, /no agent principal for evo-x2; nothing changed/);
+  assert.equal(missing.platformSets, undefined);
+});
+
+test('set-platform --apply fails loudly if tags, repos or max_claims differ after the update', async () => {
+  const world = fakeWorld({ principalRow: [...RESTRICTED] });
+  world.afterPlatform = () => { world.principalRow[2] = '0'; };
+  const { code, text } = await cli(world, [...SET, '--apply']);
+  assert.equal(code, 1);
+  assert.match(text, /differ after the update/);
+});
+
+test('add --platform sets the platform in the same transaction as the principal; without it the SQL is as before', async () => {
+  const withPlatform = fakeWorld();
+  assert.equal((await cli(withPlatform, [...ADD, '--platform', 'linux', '--apply'])).code, 0);
+  const roleCall = withPlatform.calls.find((c) => c.input?.includes('ld_set_principal'));
+  assert.match(roleCall.input, /ld_set_principal[^\n]*\n(?:[^\n]*\n)?SELECT lane_dispatch\.ld_set_platform\('evo-x2', 'linux'\);\nCOMMIT;/);
+  const without = fakeWorld();
+  assert.equal((await cli(without, [...ADD, '--apply'])).code, 0);
+  assert.ok(!without.calls.some((c) => c.input?.includes('ld_set_platform')));
+});
+
+test('add --platform on a runner whose principal exists is refused before anything changes, and points at set-platform', async () => {
+  for (const argv of [[...ADD, '--platform', 'linux'], [...ADD, '--platform', 'linux', '--apply']]) {
+    const world = fakeWorld({ principalRow: [...RESTRICTED] });
+    const { code, text, errs } = await cli(world, argv);
+    assert.equal(code, 1, argv.join(' '));
+    assert.match(`${text}${errs}`, /already exists.*set-platform evo-x2 linux/);
+    assert.ok(!world.calls.some((c) => c.input?.includes('ld_set_principal') || c.cmd === 'mc' || (c.cmd === 'op-bot' && c.args[1] === 'create')), 'nothing was written');
+    assert.deepEqual(world.principalRow, RESTRICTED, 'the principal is as it was');
+  }
+  const plain = fakeWorld({ principalRow: [...RESTRICTED] });
+  assert.equal((await cli(plain, [...ADD, '--apply'])).code, 0, 'add without --platform is the existing re-run, unchanged');
+});
+
+test('the add transaction itself refuses an existing principal when --platform is given, so a race cannot reset it', () => {
+  const sql = lib.roleSql({ role: 'lane_agent_evo_x2', host: 'evo-x2', password: 'x', roleExists: false, tags: [], repos: ['*'], maxClaims: 1, platform: 'linux' });
+  assert.ok(sql.indexOf('principal lane_agent_evo_x2 exists') !== -1 && sql.indexOf('principal lane_agent_evo_x2 exists') < sql.indexOf('ld_set_principal'));
+  assert.doesNotMatch(lib.roleSql({ role: 'lane_agent_evo_x2', host: 'evo-x2', password: 'x', roleExists: false, tags: [], repos: ['*'], maxClaims: 1 }), /exists/);
+});
+
+test('add --platform none is refused: none is for set-platform, and an unrestricted add never reaches the database', async () => {
+  const world = fakeWorld({ principalRow: [...RESTRICTED] });
+  const { code } = await cli(world, [...ADD, '--platform', 'none', '--apply']);
+  assert.equal(code, 2);
+  assert.equal(world.calls.length, 0);
+});
+
+test('an add re-run after a partial failure succeeds when the principal already has exactly the requested policy, and refuses one whose policy differs', async () => {
+  const same = fakeWorld({ principalRow: ['{}', '{*}', '14', 'linux'] });
+  const resumed = await cli(same, [...ADD, '--platform', 'linux', '--apply']);
+  assert.equal(resumed.code, 0, resumed.text);
+  const widened = fakeWorld({ principalRow: ['{}', '{*}', '14', 'darwin'] });
+  assert.equal((await cli(widened, [...ADD, '--platform', 'linux', '--apply'])).code, 1, 'another platform is another policy');
+  const restricted = fakeWorld({ principalRow: ['{}', '{rouge}', '14', 'linux'] });
+  assert.equal((await cli(restricted, [...ADD, '--platform', 'linux', '--apply'])).code, 1, 'other repos are another policy');
+});
+
+test('the add transaction locks the principals table before it compares policy, so no writer can slip between the check and the upsert', () => {
+  const sql = lib.roleSql({ role: 'lane_agent_evo_x2', host: 'evo-x2', password: 'x', roleExists: false, tags: [], repos: ['*'], maxClaims: 1, platform: 'linux' });
+  assert.ok(sql.indexOf('LOCK TABLE lane_dispatch.principals') !== -1 && sql.indexOf('LOCK TABLE') < sql.indexOf('exists with another policy') && sql.indexOf('exists with another policy') < sql.indexOf('ld_set_principal'));
+  assert.match(sql, /max_claims = 1 AND platform IS NOT DISTINCT FROM 'linux'/);
+});
+
+test('canary: with the existing-principal refusal removed, add --platform writes through ld_set_principal', async () => {
+  const mutant = await importMutant(LIB_FILE, ["existing !== undefined && existing[0] !== 't'", 'false']);
+  const world = fakeWorld({ principalRow: [...RESTRICTED] });
+  const { code } = await cli(world, [...ADD, '--platform', 'linux', '--apply'], mutant);
+  assert.equal(code, 0, 'the mutant resets the existing runner, which the real code refuses');
+});
+
+test('platform arguments are validated: a platform outside the three, a missing one, --platform on remove or set-platform exit 2', async () => {
+  const world = fakeWorld();
+  for (const argv of [['set-platform', 'evo-x2', 'plan9'], ['set-platform', 'evo-x2'], ['set-platform', 'evo-x2', 'linux', 'extra'], ['add', 'evo-x2', '--ip', '100.82.26.77', '--platform', 'beos'], ['remove', 'evo-x2', '--platform', 'linux'], ['set-platform', 'evo-x2', 'linux', '--platform', 'linux'], ['set-platform', 'evo-x2', 'linux', '--ip', '100.82.26.77']]) {
+    const { code } = await cli(world, argv);
+    assert.equal(code, 2, argv.join(' '));
+  }
+  assert.equal(world.calls.length, 0);
+});
+
+test('canary: with the after-update check of tags, repos and max_claims removed, the changed-row scenario fails', async () => {
+  const mutant = await importMutant(LIB_FILE, ["if (!after || before.slice(0, 3).join('|') !== after.slice(0, 3).join('|')) throw", 'if (false) throw']);
+  const world = fakeWorld({ principalRow: [...RESTRICTED] });
+  world.afterPlatform = () => { world.principalRow[2] = '0'; };
+  const { code } = await cli(world, [...SET, '--apply'], mutant);
+  assert.equal(code, 0, 'the mutant lets a changed row through, which the real code refuses');
 });
 
 test('bad arguments exit 2 with a message and touch nothing', async () => {
@@ -1089,6 +1232,25 @@ test('real postgres: dropping a role terminates only that role\'s sessions, neve
   assert.equal(sessions('bystander'), 1, 'the other login keeps its session');
   assert.equal(psql('me', "SELECT count(*) FROM pg_roles WHERE rolname = 'lane_agent_evo_x2'").stdout.trim(), '0');
   assert.equal(psql('me', 'SELECT string_agg(host, \',\') FROM lane_dispatch.runners').stdout.trim(), 'other');
+});
+
+test('real postgres: the status principal query answers n/a below 015 and the platform from 015 on', { skip: pgSkip }, async (t) => {
+  const root = makeTmpDir('lrapgstatus-');
+  const data = path.join(root, 'data');
+  const sock = path.join(root, 's');
+  fs.mkdirSync(sock);
+  const must = (cmd, args) => { const r = spawnSync(PG(cmd), args, { env: PG_ENV, encoding: 'utf8' }); assert.equal(r.status, 0, `${cmd}: ${r.stderr}`); return r; };
+  must('initdb', ['-D', data, '-U', 'me', '--auth=trust']);
+  must('pg_ctl', ['-D', data, '-w', '-l', path.join(root, 'log'), '-o', `-c listen_addresses='' -c unix_socket_directories=${sock} -c port=55435`, 'start']);
+  t.after(() => { spawnSync(PG('pg_ctl'), ['-D', data, '-m', 'immediate', 'stop'], { env: PG_ENV }); fs.rmSync(root, { recursive: true, force: true }); });
+  const psql = (sql) => spawnSync(PG('psql'), ['-X', '-At', '-h', sock, '-p', '55435', '-U', 'me', '-d', 'postgres', '-v', 'ON_ERROR_STOP=1', '-c', sql], { env: PG_ENV, encoding: 'utf8' });
+  assert.equal(psql("CREATE SCHEMA lane_dispatch; CREATE TABLE lane_dispatch.principals (login_role text, host text, kind text, tags text[], allowed_repos text[], max_claims int); INSERT INTO lane_dispatch.principals VALUES ('lane_agent_evo_x2', 'evo-x2', 'agent', '{}', '{}', 1);").status, 0);
+  const read = () => { const r = psql(lib.statusPrincipalSql('lane_agent_evo_x2')); assert.equal(r.status, 0, r.stderr); return r.stdout.trim(); };
+  assert.match(read(), /\|n\/a \(queue pre-015\)$/);
+  assert.equal(psql('ALTER TABLE lane_dispatch.principals ADD COLUMN platform text').status, 0);
+  assert.match(read(), /\|-$/);
+  assert.equal(psql("UPDATE lane_dispatch.principals SET platform = 'linux'").status, 0);
+  assert.match(read(), /\|linux$/);
 });
 
 test('real postgres: the invariant query accepts the live-like layout and refuses every way of being admitted earlier', { skip: pgSkip }, (t) => pgScenario(t));

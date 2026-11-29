@@ -2,6 +2,7 @@
 import { describe, test, before, after, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
+import { FUNCTIONS as QUEUE_FUNCTIONS } from '../src/queue-client.js';
 import { pgSkipOption } from './lane-db-harness.js';
 import {
   startDispatchCluster, World, logins, call, enqueue, claim, start, heartbeat, finish, liftBackoff, tid, simulateRestore, waitBlocked, holdLock,
@@ -57,14 +58,22 @@ function entryCalls(t1) {
     ld_attach_urls: [logins.s1, [id, t1.epoch, { get: 'u' }]],
     ld_log_read: [logins.s1, [id, t1.epoch, 0]],
     ld_log_ack: [logins.s1, [id, t1.epoch, 0]],
-    ld_set_principal: [logins.admin, [logins.a2, 'agent', 'a2', ['linux'], ['*'], 1]],
+    'ld_set_principal/6': [logins.admin, [logins.a2, 'agent', 'a2', ['linux'], ['*'], 1]],
+    'ld_set_principal/7': [logins.admin, [logins.a2, 'agent', 'a2', ['linux'], ['*'], 1, 'open']],
     ld_set_repo_mode: [logins.admin, ['a2', 'open']],
     ld_reap: [logins.admin, []],
     ld_queue_ref: [logins.s1, []],
     ld_enqueue_fenced: [logins.s1, ['0.0', tid(8), 'repoA', 'test', 'lk8', { protocol: 1 }, { cmd: ['true'] }, snapshot, [], 1, 1000, 0]],
-    ld_placeable: [logins.s1, ['repoA', []]],
-    ld_placeable_detail: [logins.s1, ['repoA', []]],
-    ld_ticket_by_key: [logins.s1, ['k']],
+    'ld_placeable/2': [logins.s1, ['repoA', []]],
+    'ld_placeable/3': [logins.s1, ['repoA', [], 'repoA']],
+    'ld_placeable/5': [logins.s1, ['repoA', [], 'repoA', 'linux', []]],
+    'ld_placeable_detail/2': [logins.s1, ['repoA', []]],
+    'ld_placeable_detail/3': [logins.s1, ['repoA', [], 'repoA']],
+    'ld_placeable_detail/5': [logins.s1, ['repoA', [], 'repoA', 'linux', []]],
+    'ld_ticket_by_key/1': [logins.s1, ['k']],
+    'ld_ticket_by_key/2': [logins.s1, ['k', { capability_class: 'linux' }]],
+    ld_known_hosts: [logins.s1, []],
+    ld_set_platform: [logins.admin, ['a2', 'linux']],
     ld_prune_candidates: [logins.admin, ['1 day', '7 days', null, null, 10]],
     ld_prune: [logins.admin, [[id], '7 days']],
     ld_prune_chunks: [logins.admin, ['1 hour', 10]],
@@ -75,19 +84,33 @@ function entryCalls(t1) {
 const GUARDS = {
   'the timeline restore settles the queue from each ld_* function': async (w, makeWorld) => {
     const su = await w.su();
-    const { rows } = await su.query("SELECT DISTINCT proname FROM pg_proc WHERE pronamespace = 'lane_dispatch'::regnamespace AND proname LIKE 'ld\\_%' ORDER BY proname");
+    // every function is probed by its full signature (a regprocedure), called with the types it declares; an overloaded name is keyed `name/arity` in entryCalls
+    const { rows } = await su.query(`SELECT p.oid::regprocedure::text AS signature, p.proname, p.pronargs::int AS arity, count(*) OVER (PARTITION BY p.proname)::int AS same_name,
+        (SELECT coalesce(array_agg(format_type(u.t, NULL) ORDER BY u.ord), '{}') FROM unnest(p.proargtypes) WITH ORDINALITY AS u(t, ord)) AS types,
+        (SELECT coalesce(array_agg(u.t::int ORDER BY u.ord), '{}') FROM unnest(p.proargtypes) WITH ORDINALITY AS u(t, ord)) AS oids
+      FROM pg_proc p WHERE p.pronamespace = 'lane_dispatch'::regnamespace AND p.proname LIKE 'ld\\_%' ORDER BY p.oid::regprocedure::text`);
+    const probeName = (r) => (r.same_name > 1 ? `${r.proname}/${r.arity}` : r.proname);
+    const probed = rows.filter((r) => !NOT_ENTRY_CHECKED.includes(r.proname));
     const probe = entryCalls({ id: tid(1), epoch: 1, token: randomUUID() });
-    assert.deepEqual(Object.keys(probe).sort(), rows.map((r) => r.proname).filter((n) => !NOT_ENTRY_CHECKED.includes(n)), 'every ld_* function is in the loop');
-    for (const name of Object.keys(probe)) {
+    assert.deepEqual(Object.keys(probe).sort(), probed.map(probeName).sort(), 'every ld_* function and overload is in the loop');
+    // the queue client casts each argument to a type of its table: every function it calls has a signature of exactly those types
+    for (const [name, { types }] of Object.entries(QUEUE_FUNCTIONS)) {
+      const oids = (await Promise.all(types.map((type) => su.query('SELECT to_regtype($1)::oid::int AS o', [type])))).map(({ rows: [{ o }] }) => o);
+      assert.ok(rows.some((r) => r.proname === name && r.oids.length === oids.length && r.oids.every((o, i) => o === oids[i])), `${name}(${types.join(', ')}) is a signature the queue has`);
+    }
+    for (const r of probed) {
       const world = await makeWorld();
       const t1 = await heldAndQueued(world);
       await simulateRestore(world);
-      const [login, args] = entryCalls(t1)[name];
-      await call(await world.as(login), name, ...args).catch(() => {});
+      const [login, args] = entryCalls(t1)[probeName(r)];
+      const fromClient = QUEUE_FUNCTIONS[r.proname] !== undefined;
+      const casts = (fromClient ? QUEUE_FUNCTIONS[r.proname].types : r.types).slice(0, args.length);
+      await (await world.as(login)).query(`SELECT lane_dispatch.${r.proname}(${casts.map((type, i) => `$${i + 1}::${type}`).join(', ')})`, args)
+        .catch((err) => { if (fromClient && err.code === '42883') throw new Error(`${r.signature}: the queue client's own casts (${casts.join(', ')}) find no such function`); });
       const { rows: [c] } = await (await world.su()).query(
         'SELECT c.incarnation, c.timeline = (SELECT timeline_id FROM pg_control_checkpoint()) AS synced FROM lane_dispatch.cluster c');
-      assert.deepEqual(c, { incarnation: 1, synced: true }, `${name}: cluster resynced and incarnation bumped once`);
-      assert.equal((await world.ticket(tid(2))).state, 'lost', `${name}: the untouched queued row is settled lost`);
+      assert.deepEqual(c, { incarnation: 1, synced: true }, `${r.signature}: cluster resynced and incarnation bumped once`);
+      assert.equal((await world.ticket(tid(2))).state, 'lost', `${r.signature}: the untouched queued row is settled lost`);
       await w.cluster.closeClients();
     }
   },

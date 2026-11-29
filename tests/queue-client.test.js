@@ -64,7 +64,7 @@ const SCENARIOS = {
     assert.deepEqual(await queue.enqueueFenced(enqueueArgs(tid(9), 'stale')), { state: 'stale-queue-ref', queue_ref: ref });
     const queued = await queue.enqueueFenced(enqueueArgs(tid(1), ref));
     assert.deepEqual(Object.keys(queued).sort(), [
-      'attempt_ref', 'cancel_requested', 'created_at', 'epoch', 'execution_id', 'finished_at', 'host', 'id', 'incarnation', 'lease_until', 'result', 'started_at', 'state', 'urls',
+      'attempt_ref', 'avoid_hosts', 'cancel_requested', 'capability_class', 'created_at', 'epoch', 'execution_id', 'finished_at', 'host', 'id', 'incarnation', 'lease_until', 'result', 'started_at', 'state', 'unplaceable', 'urls',
     ]);
     assert.equal(queued.state, 'queued');
     assert.deepEqual(await queue.get(tid(1)), queued);
@@ -254,8 +254,8 @@ const SCENARIOS = {
 };
 
 const CANARIES = [
-  ['a queue from before the 3-argument ld_placeable_detail answers the 2-argument call, which still sends the repo key', ["withTwoArgFallback('ld_placeable_detail', repoKey, requiresTags, repoName, options)", "invoke('ld_placeable_detail', [repoKey, requiresTags, repoName ?? null], options)"]],
-  ['placeableDetail sends the repo name to the 3-argument function, and an unnamed caller is scored as adhoc', ["withTwoArgFallback('ld_placeable_detail', repoKey, requiresTags, repoName, options)", "withTwoArgFallback('ld_placeable_detail', repoKey, requiresTags, undefined, options)"]],
+  ['a queue from before the 3-argument ld_placeable_detail answers the 2-argument call, which still sends the repo key', [": withTwoArgFallback(name, repoKey, requiresTags, repoName, options));", ": invoke(name, [repoKey, requiresTags, repoName ?? null], options));"]],
+  ['placeableDetail sends the repo name to the 3-argument function, and an unnamed caller is scored as adhoc', [": withTwoArgFallback(name, repoKey, requiresTags, repoName, options));", ": withTwoArgFallback(name, repoKey, requiresTags, undefined, options));"]],
   ['a queue from before the 3-argument ld_placeable answers the 2-argument call, which still sends the repo key', ['if (err.code !== UNDEFINED_FUNCTION) throw err;', 'throw err;']],
   ['a queue from before the 3-argument ld_placeable answers the 2-argument call, which still sends the repo key', ["return invoke(name, [repoKey, requiresTags], options);", "return invoke(name, [repoName, requiresTags], options);"]],
   ['placeable sends the repo name to the 3-argument function: an enforce host counts only for a repo it lists, and a caller with no name is scored as adhoc', ["await invoke(name, [repoKey, requiresTags, repoName ?? null], options)", "await invoke(name, [repoKey, requiresTags, null], options)"]],

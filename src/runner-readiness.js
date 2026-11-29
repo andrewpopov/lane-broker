@@ -24,6 +24,9 @@ export function isValidRequiresShape(requires) {
 /** PKG-468: every pull runner implicitly carries `host:<runner name>` (the queue adds it to its principal's tags), so a ticket can be pinned to one runner. */
 export const HOST_TAG_PREFIX = 'host:';
 export const hostTag = (runnerName) => `${HOST_TAG_PREFIX}${runnerName}`;
+
+/** A ticket whose tags name a runner (`host:<name>`) runs there or nowhere: never here, never on another runner. */
+export const isPinnedToHost = (requiresTags) => requiresTags.some((tag) => tag.startsWith(HOST_TAG_PREFIX));
 const TAG_NAME_RE = new RegExp(`^(${HOST_TAG_PREFIX})?${EXECUTABLE_NAME_RE.source.slice(1)}`);
 
 /** A per-run tag as `lane run --tag` may spell it: a plain tag name or a `host:<runner>` identity tag. */
