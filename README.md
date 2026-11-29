@@ -3119,6 +3119,16 @@ the watchdog cannot tell. Pick `noProgressTimeoutMs` for a hang that goes idle (
 `silenceTimeoutMs` for a streaming lane (e2e, verify) that can hang while still burning CPU, with a window well above its
 longest legitimate quiet stretch. A lane may set both.
 
+#### Spawn deadline (PKG-495)
+
+A pull-lane lease is admitted before its command is spawned. A supervisor that hangs in between (CPU scope creation, tmpdir setup) holds its lease with no `childPgid` and a live PID, so neither the silence window (which starts at spawn) nor the supervisor's own watchdog reaps it. The agent's guard kills such a run once its lease's `admittedAt` is older than `spawnDeadlineMs` and `childPgid` is still unset; once the command is spawned the deadline never fires.
+
+| Setting | Where | Default | Meaning |
+|---|---|---|---|
+| `spawnDeadlineMs` | global `config.json` (the runner's broker config) | `300000` (5 min) | Time from admission to spawn that triggers the kill; `0` disables. A non-negative integer. |
+
+The result carries `exit: 124`, `reason: "spawn-deadline"` and `spawnDeadlineMs`, relayed like the other kill reasons; the lane log gets `lane run: command not spawned 5m after admission — killed (spawn deadline)`. The kill is the guard's usual stop, so the lease and its capacity are released by the same cancel/force-stop path as a silence kill.
+
 #### Run deadline (BRAIN-940)
 
 Every run has a wall-clock deadline. In this release (R1) it is carried and validated but **nothing enforces it**: no timer starts and no run is killed by it; the kill arrives in a later release.

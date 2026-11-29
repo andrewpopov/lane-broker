@@ -223,6 +223,8 @@ export const DEFAULT_GLOBAL_CONFIG = {
   // 0 (the default) never kills; opt a lane in per lane (`silenceTimeoutMs`). Catches a spinning-but-wedged process the
   // no-progress watchdog (which needs CPU idle too) never fires on.
   silenceTimeoutMs: 0,
+  // PKG-495: a pull-lane lease admitted but with no command spawned after this long is killed (reason 'spawn-deadline'); 0 disables.
+  spawnDeadlineMs: 300_000,
   // BRAIN-532: a run silent AND under `hungCpuCores` for `hungAfterMs` is flagged `HUNG?` in `lane status` (warning only, never a kill);
   // silence alone is flagged `SILENT`. `idleCreditBelowFraction` x grant is the CPU-idle line the idle detector uses.
   // `idleCreditAfterMs` is how long a lease must stay CPU-idle before `lane status` notes `idle` and the credit counts it.
@@ -518,6 +520,7 @@ function validateGlobalConfig(cfg, sourcePath) {
   }
   assert(Number.isInteger(cfg.noProgressTimeoutMs) && cfg.noProgressTimeoutMs >= 0, `${sourcePath}: "noProgressTimeoutMs" must be a non-negative integer`);
   assert(Number.isInteger(cfg.silenceTimeoutMs) && cfg.silenceTimeoutMs >= 0, `${sourcePath}: "silenceTimeoutMs" must be a non-negative integer`);
+  assert(Number.isInteger(cfg.spawnDeadlineMs) && cfg.spawnDeadlineMs >= 0, `${sourcePath}: "spawnDeadlineMs" must be a non-negative integer`);
   assert(deadlineProblem(cfg.deadlineMs) === null, `${sourcePath}: "deadlineMs" ${deadlineProblem(cfg.deadlineMs)}`);
   assert(DEADLINE_ENFORCEMENT_MODES.includes(cfg.deadlineEnforcement), `${sourcePath}: "deadlineEnforcement" must be ${DEADLINE_ENFORCEMENT_MODES.map((m) => `"${m}"`).join(' or ')}`);
   assert(Number.isInteger(cfg.hungAfterMs) && cfg.hungAfterMs > 0, `${sourcePath}: "hungAfterMs" must be a positive integer`);

@@ -21,5 +21,35 @@ async function silenceCountsFromTheCommand(load) {
 test('the silence window counts from the command being spawned, not from the guard first looking at the lane', () => silenceCountsFromTheCommand(realSrc));
 
 test('canary: with the command-started gate removed, the silence window scenario fails', async () => {
-  await assertCanaryFails('agent/run-guard.js', ['if (!this.tree.commandStarted()) return null;', ''], silenceCountsFromTheCommand, null, /not silent/);
+  await assertCanaryFails('agent/run-guard.js', ['if (!this.tree.commandStarted()) return this.#spawnDeadlineKill();', ''], silenceCountsFromTheCommand, null, /not silent/);
+});
+
+const SPAWN_DEADLINE_MS = 300_000;
+const ADMITTED_AT = 1_000_000;
+
+async function spawnDeadlineScenario(load) {
+  const { RunGuard } = await load('agent/run-guard.js');
+  const guardAt = (clock, tree) => new RunGuard({ startedAt: ADMITTED_AT, now: () => clock.at, logFile: '/nonexistent/log', maxRunMs: 3_600_000, noProgressTimeoutMs: 0, silenceTimeoutMs: 0, spawnDeadlineMs: SPAWN_DEADLINE_MS, tree });
+  const unspawned = { commandStarted: () => false, admittedAt: () => ADMITTED_AT, pids: () => null };
+
+  const clock = { at: ADMITTED_AT + SPAWN_DEADLINE_MS - 1 };
+  const guard = guardAt(clock, unspawned);
+  assert.equal(guard.check(null, null), null, 'inside the spawn deadline is not killed');
+  clock.at = ADMITTED_AT + SPAWN_DEADLINE_MS;
+  const kill = guard.check(null, null);
+  assert.deepEqual([kill?.reason, kill?.spawnDeadlineMs], ['spawn-deadline', SPAWN_DEADLINE_MS], 'admitted but never spawned past the deadline is killed as spawn-deadline');
+
+  const spawned = { commandStarted: () => true, admittedAt: () => ADMITTED_AT, pids: () => null };
+  const late = { at: ADMITTED_AT + 10 * SPAWN_DEADLINE_MS };
+  assert.equal(guardAt(late, spawned).check(null, null), null, 'a spawned command is never killed by the spawn deadline');
+}
+
+test('a lease admitted but never spawned is killed at the spawn deadline, and a spawned one never is', () => spawnDeadlineScenario(realSrc));
+
+test('canary: with the childPgid gate removed, a spawned command is spawn-deadline killed', async () => {
+  await assertCanaryFails('agent/run-guard.js', ['if (!this.tree.commandStarted()) return this.#spawnDeadlineKill();', 'if (this.#spawnDeadlineKill()) return this.#spawnDeadlineKill();\n      if (!this.tree.commandStarted()) return null;'], spawnDeadlineScenario, null, /never killed by the spawn deadline/);
+});
+
+test('canary: with the deadline compare removed, a lease inside the deadline is killed', async () => {
+  await assertCanaryFails('agent/run-guard.js', ['this.now() - admittedAt < this.spawnDeadlineMs', 'false'], spawnDeadlineScenario, null, /inside the spawn deadline/);
 });

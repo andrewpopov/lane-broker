@@ -429,6 +429,7 @@ export class ExecutionDriver {
     context.guard = new RunGuard({
       startedAt, now: this.now, logFile: logPath(this.remoteRoot, record.execId), maxRunMs: this.config.maxRunMs,
       noProgressTimeoutMs: windowOf(header.noProgressTimeoutMs, this.config.noProgressTimeoutMs), silenceTimeoutMs: windowOf(header.silenceTimeoutMs, this.config.silenceTimeoutMs),
+      spawnDeadlineMs: this.config.spawnDeadlineMs,
       tree: new WorkloadTree({ root: ensureStateDirs().root, readLeaseId: () => readLaneId(this.remoteRoot, record.execId) }),
     });
     return context.guard;

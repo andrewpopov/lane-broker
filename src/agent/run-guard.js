@@ -2,10 +2,11 @@ import fs from 'node:fs';
 import { NoProgressWatchdog, NO_PROGRESS_REASON, SILENCE_REASON, formatWindow, noProgressMessage, silenceMessage } from '../no-progress.js';
 import { DescendantTracker } from '../descendants.js';
 import { readLease } from '../lease.js';
-import { RUN_LIMIT_REASON } from '../reasons.js';
+import { RUN_LIMIT_REASON, SPAWN_DEADLINE_REASON } from '../reasons.js';
 
-export { RUN_LIMIT_REASON };
+export { RUN_LIMIT_REASON, SPAWN_DEADLINE_REASON };
 export const runLimitMessage = (limitMs) => `lane run: still running after ${formatWindow(limitMs)} — killed (run limit)\n`;
+export const spawnDeadlineMessage = (deadlineMs) => `lane run: command not spawned ${formatWindow(deadlineMs)} after admission — killed (spawn deadline)\n`;
 
 /** A header value (absent = undefined) overrides the runner's global, and an explicit 0 is the lane's own "off". */
 export const windowOf = (fromHeader, fromConfig) => fromHeader ?? fromConfig ?? 0;
@@ -34,6 +35,12 @@ export class WorkloadTree {
     return Boolean(leaseId && readLease(this.root, leaseId)?.childPgid);
   }
 
+  /** When the lease was admitted (epoch ms), or null while it is not readable. */
+  admittedAt() {
+    const leaseId = this.readLeaseId();
+    return (leaseId && readLease(this.root, leaseId)?.admittedAt) ?? null;
+  }
+
   pids(hostTable) {
     const leaseId = this.readLeaseId();
     const lease = leaseId ? readLease(this.root, leaseId) : null;
@@ -51,8 +58,8 @@ export class WorkloadTree {
  * `check()` returns the kill to apply, or null. The CPU scan is shared by the caller and taken only when `needsCpu`.
  */
 export class RunGuard {
-  constructor({ startedAt, now, logFile, maxRunMs, noProgressTimeoutMs, silenceTimeoutMs, tree }) {
-    Object.assign(this, { startedAt, now, logFile, maxRunMs, tree });
+  constructor({ startedAt, now, logFile, maxRunMs, noProgressTimeoutMs, silenceTimeoutMs, spawnDeadlineMs = 0, tree }) {
+    Object.assign(this, { startedAt, now, logFile, maxRunMs, spawnDeadlineMs, tree });
     this.logBytes = 0;
     this.cpuRows = [];
     this.watchdog = new NoProgressWatchdog({ timeoutMs: noProgressTimeoutMs, silenceTimeoutMs, readRows: () => this.cpuRows });
@@ -66,7 +73,7 @@ export class RunGuard {
   check(cpuRows, hostTable) {
     if (this.now() - this.startedAt >= this.maxRunMs) return { reason: RUN_LIMIT_REASON, runLimitMs: this.maxRunMs, message: runLimitMessage(this.maxRunMs) };
     if (!this.commandStarted) {
-      if (!this.tree.commandStarted()) return null;
+      if (!this.tree.commandStarted()) return this.#spawnDeadlineKill();
       this.commandStarted = true;
       this.watchdog.start();
     }
@@ -77,6 +84,14 @@ export class RunGuard {
     this.cpuRows = cpuRows ?? [];
     const idleMs = watchdog.observe(cpuRows ? this.tree.pids(hostTable) : null);
     return watchdog.shouldKill(idleMs) ? { reason: NO_PROGRESS_REASON, noProgressTimeoutMs: watchdog.timeoutMs, message: noProgressMessage(watchdog.timeoutMs) } : null;
+  }
+
+  /** A supervisor that hung between admission and spawn holds its lease with no `childPgid` while its PID stays alive, so nothing else reaps it. */
+  #spawnDeadlineKill() {
+    if (!(this.spawnDeadlineMs > 0)) return null;
+    const admittedAt = this.tree.admittedAt();
+    if (admittedAt === null || this.now() - admittedAt < this.spawnDeadlineMs) return null;
+    return { reason: SPAWN_DEADLINE_REASON, spawnDeadlineMs: this.spawnDeadlineMs, message: spawnDeadlineMessage(this.spawnDeadlineMs) };
   }
 
   #noteOutput() {

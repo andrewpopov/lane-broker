@@ -1,6 +1,7 @@
 import { NO_PROGRESS_REASON, SILENCE_REASON } from './no-progress.js';
 
 export const RUN_LIMIT_REASON = 'run-limit';
+export const SPAWN_DEADLINE_REASON = 'spawn-deadline';
 export const DEADLINE_EXCEEDED_REASON = 'deadline_exceeded';
 
 /** Each reason a settled command can carry, mapped to the field holding the window that elapsed. */
@@ -8,6 +9,7 @@ const WINDOW_FIELD = Object.freeze({
   [NO_PROGRESS_REASON]: 'noProgressTimeoutMs',
   [SILENCE_REASON]: 'silenceTimeoutMs',
   [RUN_LIMIT_REASON]: 'runLimitMs',
+  [SPAWN_DEADLINE_REASON]: 'spawnDeadlineMs',
   [DEADLINE_EXCEEDED_REASON]: 'deadlineMs',
 });
 
