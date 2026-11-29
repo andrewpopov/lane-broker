@@ -2557,6 +2557,7 @@ async function main() {
   let leaderExitedBeforeCancel = false; // BRAIN-350: a cancel that lands while a finished command drains its output stopped nothing
   let reapComplete = null; // BRAIN-350: the reap's own verdict (every tracked descendant confirmed gone), null until one ran
   let watchdogKill = null; // BRAIN-431/576: the watchdog reason (no-progress | silence) that began the reap; the first one wins
+  let watchdogLeaderAlive = false; // BRAIN-1421: the leader was still running when the watchdog fired, so the watchdog's own reap is what stopped it (`leaderExited` alone is also set by the watchdog's signal)
   let killPromise = null;
 
   // BRAIN-419: processes that left the leader's group (setsid/setpgid) are invisible to killGroup, so track the tree.
@@ -2625,6 +2626,7 @@ async function main() {
     const reason = watchdog.shouldKill(idleMs) ? NO_PROGRESS_REASON : watchdog.shouldKillSilent() ? SILENCE_REASON : null;
     if (!reason) return;
     watchdogKill = reason;
+    watchdogLeaderAlive = !leaderExited;
     reap(reason);
   }
   /** BRAIN-695: the exclusive's deadline ends the run through the same reap as a cancel; an explicit cancel that landed first keeps its 130. */
@@ -2699,11 +2701,14 @@ async function main() {
     } else if (watchdogKill) {
       // BRAIN-431: the kill's own signal is not the story; it is `timeout`'s 124, with the window that elapsed
       const silent = watchdogKill === SILENCE_REASON;
+      // BRAIN-1421: same proof as a cancel, so a runner does not park its record waiting on a run the watchdog already stopped
+      const stopProven = watchdogLeaderAlive && reapComplete === true;
       result = {
         ...result,
         exit: NO_PROGRESS_EXIT,
         signal: null,
         reason: watchdogKill,
+        ...(stopProven ? { stopProven: true } : {}),
         ...(silent ? { silenceTimeoutMs: watchdog.silenceTimeoutMs } : { noProgressTimeoutMs: watchdog.timeoutMs }),
       };
       const message = silent ? silenceMessage(watchdog.silenceTimeoutMs) : noProgressMessage(watchdog.timeoutMs);
