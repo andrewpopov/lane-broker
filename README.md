@@ -40,6 +40,7 @@ lane run --repo rouge --lane default -- npm test
 lane run --repo rouge --lane lint    -- npm run lint
 lane run --exclusive --exclusive-purpose upgrade --exclusive-deadline 20m --lane upgrade -- ./upgrade.sh   # whole-host maintenance (BRAIN-695)
 lane status [--json]
+lane status --dispatch-key <key> [--json]   # the ticket a dispatch key names: id, state, host (PKG-438)
 lane capabilities --json
 lane suggest [--repo <name>] [--days 7] [--json]
 lane report cost --repo zirkbot,jun --since 2026-10-01 --until 2026-10-08 --prs zirkbot=z.json,jun=j.json [--json]   # gate-cost scorecard (BRAIN-529)
@@ -107,6 +108,7 @@ features like pipes or globbing.
 | `--cpu <cores>` | Override the lane's CPU reservation; fractional cores are supported. |
 | `--memory <size>` | Override the lane's memory reservation, e.g. `768MiB` or `4GiB`. |
 | `--id <ticket-id>` | With `--detach` only: a client-supplied ticket id (`[A-Za-z0-9._-]`, up to 128 chars) that makes the submission idempotent. An id the broker already knows (queued, leased, finished or mid remote attempt) is returned as the same ticket: no new queue sequence and, for a remote-eligible lane, no second dispatch (the check runs before any probe). A remote-eligible lane needs a UUID id. |
+| `--dispatch-key <key>` | PKG-438: a caller-supplied idempotency key (1-200 chars of `[A-Za-z0-9:._/-]`, global: namespace it, e.g. `train:<repo>:<attempt>:<shard>`; invalid exits `64`). The pull queue keeps one live ticket per key: a resubmit returns it instead of queueing another, also after the first `lane run` was killed, and a finished ticket keeps the key, so its result is reported and it never runs again. Needs the pull queue: a run that would go local, to a push runner or the legacy flow, or a queue below migration 012, is refused (exit `76`), never run unkeyed. Idempotency lasts as long as the queue keeps the ticket row (`lanePull.rowRetentionMs`, 7 days by default): use attempt-scoped keys and never resubmit one after that. Exclusive with `--id`. Look the ticket up with `lane status --dispatch-key <key>`; see docs/lane-dispatch-db-runbook.md. |
 | `--priority high\|medium\|low` | BRAIN-380 priority tier (default `medium`). Beats env `LANE_BROKER_PRIORITY`, which beats the lane's `priority` in `.lane-broker.json` (an `undeclaredLanes.as` template passes its tier on), which beats `medium`. Any invalid value from any of the three exits `64`. See "Priority (foundations)" below. |
 | `--group <id>` | BRAIN-894: shards of one job share one slot of the per-repo high cap (see "The high cap"). Invalid id exits `64`. |
 | `--exclusive` | BRAIN-403 v1: claim the whole host for this run. A maintenance class (host upgrade, calibration), not a way to run tests: it requires both `--exclusive-purpose` and `--exclusive-deadline` (exit `64` without). See "Exclusive lanes (BRAIN-403 v1)" below. The lane config key `lanes.<name>.exclusive: true` does the same. |
@@ -3590,7 +3592,7 @@ The 8×200 mutex hammer is in `tests/heavy/`.
 The scale, perf and soak tests live in `tests/heavy/` and run with `npm run test:heavy`, not
 `npm test`: claim latency at 60,000 queued jobs, the Postgres lock-order soak and the 8×200 mutex
 hammer. They measure the host as much as the code, so PR CI leaves them out, and the merge train's
-master verify runs them on every master tip (`.train.json` `masterCommand`, `scripts/train-gate.sh
+master verify runs them on every master tip (`.train.json` top-level `command`, `scripts/train-gate.sh
 heavy`). A red there opens the train's master-red incident, as any master verify does.
 
 PR CI splits `npm test` across 4 lanes (`.train.json` `prCi.shards: 4`, one PR at a time), and so do the train's batches and master verify (`shards: 4`; the `train` lane allows 4 at once). Run whole, the suite is about 100 minutes of serial test time, too long to ride on one lane (PKG-405). The master verify's `heavy` tier gives each shard its share of `tests/heavy` (`node scripts/test-files.js tests/heavy`), and a shard with none passes at once. The suite waits far more than it computes (one full run used 1,793 CPU-seconds in 2,428 s of wall time), so each `pr` lane claims a fixed 2 cores (`minCpuCores` 2 and `rightSize: false`, PKG-472: an equal floor is dropped from the request, so history right-sizing would otherwise still shrink it to 1; a 1-core grant ran each shard's files serially, which stretched the wall-clock-sensitive tests past their windows). When the merge train sets `TRAIN_SHARD=i/N`, `scripts/train-gate.sh`
