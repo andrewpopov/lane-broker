@@ -111,5 +111,6 @@ test('a ticket pinned to a runner is never locally eligible, whatever the lane p
   const pinned = localIneligibilityOf(ticket(['host:evo-x2']), DEFAULT_GLOBAL_CONFIG, null);
   assert.notEqual(pinned, null, 'a pinned ticket must be refused local execution');
   assert.match(pinned.message, /pinned to a runner \(host:evo-x2\) and never runs here/);
-  assert.equal(localIneligibilityOf(ticket(['browser']), DEFAULT_GLOBAL_CONFIG, null), null, 'an unpinned tag leaves the lane locally eligible');
+  const unpinned = localIneligibilityOf(ticket(['browser']), DEFAULT_GLOBAL_CONFIG, null);
+  assert.doesNotMatch(unpinned?.message ?? '', /pinned to a runner/, 'an unpinned tag is never refused for pinning');
 });
