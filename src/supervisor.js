@@ -50,7 +50,9 @@ import { downRunnerReasons, heartbeatUpRunners, recordReadiness, recordEnforceme
 import { readinessNeeds, hasNeed } from './runner-readiness.js';
 import { reconcileRemoteAttempt } from './remote-reconcile.js';
 import { placeForPull, isPinnedToHost } from './pull-placement.js';
-import { publicationBindings, publicationOf } from './pull-publication.js';
+import { dispatchKeyPullRefusal } from './dispatch-key.js';
+import { DISPATCH_KEY_REFUSED_REASON } from './pull-enqueue.js';
+import { publicationBindings, publicationOf, refusalExitOf } from './pull-publication.js';
 import { pullContextFor } from './pull-services.js';
 import { withRepoIdentity } from './pull-snapshot.js';
 import { assertWithdrawCommitted, PrepareAbandoned, PULL_UNREACHABLE_REASON, preparePullTicketWithRetry, proveNeverEnqueued, pullExitCode, runPullTicket, sleepUnlessAborted, withdrawQueued as withdrawPullQueued } from './pull-ticket.js';
@@ -66,6 +68,7 @@ import { createAttempt, readAttempt, updateAttempt, runnerPhaseRecorder, fallbac
 import { writeBrokerLog, OBSERVED_HISTORY_MAX, hostCpuLoad, ticketCpuEstimate } from './admission.js';
 import { relayedUsage, relayedDeps, relayedTransfer, snapshotLine } from './remote-relay.js';
 import { ranOnLine, ranOnRecord, relayedRanOn } from './ran-on.js';
+import { relayedSettlement } from './reasons.js';
 import { maybeDailyGc, createLeaseTmpDir, retireLeaseTmpDir, tmpEnv } from './gc.js';
 import { EXCLUSIVE_DEADLINE_EXIT, EXCLUSIVE_DEADLINE_REASON, exclusiveDeadlineExpiredMessage } from './exclusive.js';
 import { NoProgressWatchdog, NO_PROGRESS_EXIT, NO_PROGRESS_REASON, SILENCE_REASON, noProgressMessage, silenceMessage } from './no-progress.js';
@@ -1115,6 +1118,15 @@ async function dispatchRemoteAttempt(root, enriched, globalCfg, abortSignal, reb
   async function fallbackOrRefuse(runner, reason, { rebindable = false, retryWhenBlocked = false, neverStarted = false, noRunner = false, retryable = noRunner, failureKind } = {}) {
     assertPullFallbackAllowed();
     if (rebind) return abandonRebind(runner, reason, { neverStarted: neverStarted || withdrawn === null });
+    // PKG-438: a keyed submission is found again by its key in the pull queue, so it never runs anywhere else. Its refusal is published from the attempt as it
+    // is, never after the move to local: a supervisor that died in between would leave an abandoned local attempt, which recovery publishes as 75.
+    if (enriched.dispatchKey) {
+      const refusal = dispatchKeyPullRefusal(enriched.lane, reason);
+      process.stderr.write(refusal.message);
+      await testHoldAt('keyed-refusal');
+      await publishAndExit(gen, () => localRefusalResult(enriched, refusal));
+      return { fallback: false };
+    }
     const fb = movedByPullFallback ? { ok: true, attempt: readAttempt(root, enriched.id) } : await fallbackToLocal(root, enriched.id, reason);
     if (!fb.ok) {
       if (fb.cancelled) {
@@ -1314,11 +1326,11 @@ async function dispatchRemoteAttempt(root, enriched, globalCfg, abortSignal, reb
       ...classTransport(enriched, resolveClasses(globalCfg, root)),
       priorityAccruedMs: waitedMs(enriched, effectiveNow(root)),
     }), worktreeRoot);
-    const publication = publicationOf(enriched, { placement, attemptStartedAt, refusalExit: isDispatchOnly(globalCfg) ? NO_RUNNER_EXIT_CODE : undefined });
+    const publication = publicationOf(enriched, { placement, attemptStartedAt, refusalExit: refusalExitOf({ dispatchOnly: isDispatchOnly(globalCfg), dispatchKey: enriched.dispatchKey }, NO_RUNNER_EXIT_CODE) });
     const ctx = {
       ...pullContextFor(root, globalCfg, services, { id: enriched.id, generation: gen }),
       ...publicationBindings(root, publication),
-      localFallback: { enabled: pullLocalFallbackEnabled(globalCfg, enriched) && requiredToolsPresent(), couldAdmitNow: async () => (await couldAdmitNow(root, globalCfg, enriched)).admit },
+      localFallback: { enabled: !enriched.dispatchKey && pullLocalFallbackEnabled(globalCfg, enriched) && requiredToolsPresent(), couldAdmitNow: async () => (await couldAdmitNow(root, globalCfg, enriched)).admit },
       prepare: {
         worktreeRoot,
         manifest,
@@ -1328,6 +1340,7 @@ async function dispatchRemoteAttempt(root, enriched, globalCfg, abortSignal, reb
           repoKey: enriched.remote.repoKey,
           lane: enriched.lane,
           laneKey: enriched.key,
+          ...(enriched.dispatchKey ? { dispatchKey: enriched.dispatchKey } : {}),
           cpuCores: enriched.remote.cpuCores,
           ...(enriched.remote.minCpuCores !== undefined ? { minCpuCores: enriched.remote.minCpuCores } : {}),
           memoryBytes: enriched.remote.memoryBytes ?? 0,
@@ -1353,6 +1366,8 @@ async function dispatchRemoteAttempt(root, enriched, globalCfg, abortSignal, reb
     }
     const outcome = await runPullTicket({ ...ctx, prepare: undefined });
     const exitCode = pullExitCode(outcome);
+    // a keyed enqueue the queue refused inserted nothing: it settled as a published decision, whose reason is the caller's explanation
+    if (outcome.decision?.reason === DISPATCH_KEY_REFUSED_REASON) process.stderr.write(`lane run: ${outcome.decision.detail}\n`);
     if (outcome.outcome === 'unresolved') return exitUnresolved(`pull dispatch unresolved: ${outcome.reason}${outcome.error ? ` (${outcome.error})` : ''}`, exitCode);
     if (exitCode !== undefined) return exitSettled(exitCode);
     if (outcome.outcome === 'local-fallback') {
@@ -1404,6 +1419,8 @@ async function dispatchRemoteAttempt(root, enriched, globalCfg, abortSignal, reb
       process.stderr.write(line);
       writeBrokerLog(root, line);
     }
+    // a keyed ticket that is not queued for pull (a push runner, local, legacy) would run where its key cannot find it
+    if (enriched.dispatchKey && route.route !== 'pull') return fallbackOrRefuse(null, route.reason ?? `route ${route.route}`, { noRunner: true });
     if (route.route === 'refuse') return fallbackOrRefuse(null, `${skippedSummary()}; ${route.reason}`, { rebindable: true, noRunner: true, retryable: true });
     if (route.route === 'local') return fallbackOrRefuse(null, `${skippedSummary()}; local can run it now, not queuing for pull`, { rebindable: true });
     if (route.route === 'pull') return dispatchViaPull(route.services, skippedSummary());
@@ -1912,8 +1929,7 @@ async function dispatchRemoteAttempt(root, enriched, globalCfg, abortSignal, reb
       ...redispatchFields(),
       ...artifactFields,
       ...(omittedSymlinks.length > 0 ? { remoteOmittedSymlinks: omittedSymlinks.length, remoteOmittedSymlinkNames: omittedSymlinks.slice(0, MAX_OMITTED_SYMLINKS_LISTED) } : {}),
-      ...(noProgress ? { reason: NO_PROGRESS_REASON, noProgressTimeoutMs: dispatch.result.noProgressTimeoutMs } : {}),
-      ...(silence ? { reason: SILENCE_REASON, silenceTimeoutMs: dispatch.result.silenceTimeoutMs } : {}),
+      ...relayedSettlement(dispatch.result),
       remoteKind: dispatch.result.kind,
       remotePhase: dispatch.phase ?? null,
       // BRAIN-700: the client reports a signalled remote child as exit 1, so the runner's own signal is kept to tell it from a test failure
@@ -2541,6 +2557,7 @@ async function main() {
   let leaderExitedBeforeCancel = false; // BRAIN-350: a cancel that lands while a finished command drains its output stopped nothing
   let reapComplete = null; // BRAIN-350: the reap's own verdict (every tracked descendant confirmed gone), null until one ran
   let watchdogKill = null; // BRAIN-431/576: the watchdog reason (no-progress | silence) that began the reap; the first one wins
+  let watchdogLeaderAlive = false; // BRAIN-1421: the leader was still running when the watchdog fired, so the watchdog's own reap is what stopped it (`leaderExited` alone is also set by the watchdog's signal)
   let killPromise = null;
 
   // BRAIN-419: processes that left the leader's group (setsid/setpgid) are invisible to killGroup, so track the tree.
@@ -2609,6 +2626,7 @@ async function main() {
     const reason = watchdog.shouldKill(idleMs) ? NO_PROGRESS_REASON : watchdog.shouldKillSilent() ? SILENCE_REASON : null;
     if (!reason) return;
     watchdogKill = reason;
+    watchdogLeaderAlive = !leaderExited;
     reap(reason);
   }
   /** BRAIN-695: the exclusive's deadline ends the run through the same reap as a cancel; an explicit cancel that landed first keeps its 130. */
@@ -2683,11 +2701,14 @@ async function main() {
     } else if (watchdogKill) {
       // BRAIN-431: the kill's own signal is not the story; it is `timeout`'s 124, with the window that elapsed
       const silent = watchdogKill === SILENCE_REASON;
+      // BRAIN-1421: same proof as a cancel, so a runner does not park its record waiting on a run the watchdog already stopped
+      const stopProven = watchdogLeaderAlive && reapComplete === true;
       result = {
         ...result,
         exit: NO_PROGRESS_EXIT,
         signal: null,
         reason: watchdogKill,
+        ...(stopProven ? { stopProven: true } : {}),
         ...(silent ? { silenceTimeoutMs: watchdog.silenceTimeoutMs } : { noProgressTimeoutMs: watchdog.timeoutMs }),
       };
       const message = silent ? silenceMessage(watchdog.silenceTimeoutMs) : noProgressMessage(watchdog.timeoutMs);

@@ -40,6 +40,7 @@ lane run --repo rouge --lane default -- npm test
 lane run --repo rouge --lane lint    -- npm run lint
 lane run --exclusive --exclusive-purpose upgrade --exclusive-deadline 20m --lane upgrade -- ./upgrade.sh   # whole-host maintenance (BRAIN-695)
 lane status [--json]
+lane status --dispatch-key <key> [--json]   # the ticket a dispatch key names: id, state, host (PKG-438)
 lane capabilities --json
 lane suggest [--repo <name>] [--days 7] [--json]
 lane report cost --repo zirkbot,jun --since 2026-10-01 --until 2026-10-08 --prs zirkbot=z.json,jun=j.json [--json]   # gate-cost scorecard (BRAIN-529)
@@ -107,12 +108,14 @@ features like pipes or globbing.
 | `--cpu <cores>` | Override the lane's CPU reservation; fractional cores are supported. |
 | `--memory <size>` | Override the lane's memory reservation, e.g. `768MiB` or `4GiB`. |
 | `--id <ticket-id>` | With `--detach` only: a client-supplied ticket id (`[A-Za-z0-9._-]`, up to 128 chars) that makes the submission idempotent. An id the broker already knows (queued, leased, finished or mid remote attempt) is returned as the same ticket: no new queue sequence and, for a remote-eligible lane, no second dispatch (the check runs before any probe). A remote-eligible lane needs a UUID id. |
+| `--dispatch-key <key>` | PKG-438: a caller-supplied idempotency key (1-200 chars of `[A-Za-z0-9:._/-]`, global: namespace it, e.g. `train:<repo>:<attempt>:<shard>`; invalid exits `64`). The pull queue keeps one live ticket per key: a resubmit returns it instead of queueing another, also after the first `lane run` was killed, and a finished ticket keeps the key, so its result is reported and it never runs again. Needs the pull queue: a run that would go local, to a push runner or the legacy flow, or a queue below migration 012, is refused (exit `76`), never run unkeyed. Idempotency lasts as long as the queue keeps the ticket row (`lanePull.rowRetentionMs`, 7 days by default): use attempt-scoped keys and never resubmit one after that. Exclusive with `--id`. Look the ticket up with `lane status --dispatch-key <key>`; see docs/lane-dispatch-db-runbook.md. |
 | `--priority high\|medium\|low` | BRAIN-380 priority tier (default `medium`). Beats env `LANE_BROKER_PRIORITY`, which beats the lane's `priority` in `.lane-broker.json` (an `undeclaredLanes.as` template passes its tier on), which beats `medium`. Any invalid value from any of the three exits `64`. See "Priority (foundations)" below. |
 | `--group <id>` | BRAIN-894: shards of one job share one slot of the per-repo high cap (see "The high cap"). Invalid id exits `64`. |
 | `--exclusive` | BRAIN-403 v1: claim the whole host for this run. A maintenance class (host upgrade, calibration), not a way to run tests: it requires both `--exclusive-purpose` and `--exclusive-deadline` (exit `64` without). See "Exclusive lanes (BRAIN-403 v1)" below. The lane config key `lanes.<name>.exclusive: true` does the same. |
 | `--exclusive-purpose upgrade\|calibration` | BRAIN-695: why the run needs the whole host. Config key `exclusivePurpose`. Without `--exclusive` it exits `64`. |
 | `--exclusive-deadline <dur>` | BRAIN-695: the hard limit on an exclusive run, from 60000 ms to 2 h: an integer in ms, or `30s`, `20m`, `2h`. Config key `exclusiveDeadlineMs` (integer ms). Without `--exclusive` it exits `64`. Not `--timeout`, which only stops *waiting* (exit `75`). |
 | `--tag <tag>` (repeatable), `--runner <name>` | PKG-468: tags this one ticket requires of a runner, added to the lane's `requiresTags`; `--runner x` is `--tag host:x`. See "Pinning a run to a runner" below. Needs a remote-eligible lane (exit `64` otherwise); no online runner can claim it: exit `76` with `waiting: no online runner has [host:x]`. |
+| `--deadline <dur>` | BRAIN-940: this run's wall-clock deadline, from 60000 ms to 24 h: `90s`, `20m`, `6h`; a bare number means seconds, as for `--timeout`. Beats the lane's `deadlineMs` and the global one (see "Run deadline" below). Out of range or not a duration exits `64`; so does a run inside an inherited lease (a reentrant or nested run), where the enclosing run owns the deadline. |
 | `--no-cache` | BRAIN-549: run even if the same command already passed on identical content (env `LANE_BROKER_NO_CACHE=1` does the same). See "Result cache" below. |
 | `--no-reuse` | BRAIN-700: answer nothing from history: neither a cached pass nor a known-red refusal. Advertised as capability `reuse-green/1`. See "Known-red refusal" below. |
 | `--retry "<why>"` | BRAIN-700: re-run content that already failed (env `LANE_BROKER_RETRY_REASON`; the flag wins; blank is usage exit `2`). Also bypasses serving a pass. The reason is recorded on the history row as `retryReason`. |
@@ -1478,7 +1481,8 @@ tmp owner are then named `<uuid>.e<N>` and the result carries `epoch`; without t
 `remote-artifacts` encodes with the logical uuid so the receiver's binding check passes. `--runner-name` and `--runner-speed-factor`
 override the header's `runnerName` / `runnerSpeedFactor` under the same validation. A result also carries `neverStarted: true` when
 the command provably never ran (a pre-spawn exit, a refusal at start, a preflight refusal with no `remote-id`, or a queued ticket the
-local supervisor finalized with no lease) and `stopProven: true` when the supervisor confirmed the stop; both only when true.
+local supervisor finalized with no lease) and `stopProven: true` when the supervisor confirmed the stop (a cancel, or a no-progress/silence
+watchdog kill that found the leader still running, with the reap confirming every tracked process gone); both only when true.
 
 **A remote supervisor stops within `lane cancel`'s wait (BRAIN-850).** The deadlines nest, all derived in `src/attempts.js`:
 remote cancel 15 s (cancel grace + 5 s), then the post-abort joins (1.5 s) and the terminal lock write (3 s), so a supervisor
@@ -1847,7 +1851,7 @@ Each stopped ticket ends with `kind: "unfinished"` and a reason. `runner-shutdow
 it elsewhere; only a stop the runner can prove gets it, and the record's `shutdownProof` names the evidence: `refused-at-start`,
 `dequeued` (the sweep itself dequeued it), `never-started` (the local result carries an explicit `neverStarted` flag, set only by
 the writers that finalize a ticket that was queued and never leased), or `stop-proven` (a cancel that ended the command with every
-process confirmed gone: the local result's `stopProven`). A ticket with no lease proves nothing by itself. Anything weaker (a supervisor that died
+process confirmed gone: the local result's `stopProven`, which a no-progress or silence watchdog kill also sets while the leader was still running). A ticket with no lease proves nothing by itself. Anything weaker (a supervisor that died
 with no result, an incomplete reap, a command that had already exited and was draining output) is `runner-shutdown-unproven`:
 possibly still running, never re-run. Such a record carries `shutdownBootId`; once the runner has rebooted, `remote-result`
 serves it as `runner-shutdown` with `provenBy: "reboot"` and `shutdownProof: "reboot"` (both boot ids must be non-empty and differ), since nothing from that boot survived. A job that completed on its
@@ -3115,6 +3119,21 @@ the watchdog cannot tell. Pick `noProgressTimeoutMs` for a hang that goes idle (
 `silenceTimeoutMs` for a streaming lane (e2e, verify) that can hang while still burning CPU, with a window well above its
 longest legitimate quiet stretch. A lane may set both.
 
+#### Run deadline (BRAIN-940)
+
+Every run has a wall-clock deadline. In this release (R1) it is carried and validated but **nothing enforces it**: no timer starts and no run is killed by it; the kill arrives in a later release.
+
+| Setting | Where | Default | Meaning |
+|---|---|---|---|
+| `deadlineMs` | global `config.json` | `21600000` (6 h) | The deadline of a run whose lane and command line name none. An integer from `60000` to `86400000` (24 h); anything else, `0` and `null` included, fails the config load. |
+| `deadlineMs` | a lane in `.lane-broker.json` | absent: the global value | Per-lane value in the same range (an undeclared lane inherits its `as` template's). An explicit `null` or `0` is refused: a lane cannot turn the deadline off, it can only omit the key. |
+| `deadlineEnforcement` | global `config.json` | `audit` | `audit` or `enforce`. Read only on the host that executes the run and never sent to a runner. In this release it changes nothing; the kill arrives in R2. |
+| `--deadline <dur>` | `lane run` | none | See the flags table; refused (exit `64`) inside an inherited lease. |
+
+The effective deadline is the first of `--deadline`, the lane's `deadlineMs`, the global `deadlineMs`. The ticket records it as `deadlineMs` with `deadlineSource` (`cli`, `lane` or `global`). It is not yet sent in the dispatch header.
+
+The agent's wall-clock kill (`maxRunMs`, below) settles as `exit: 124`, `reason: "run-limit"` with `runLimitMs`, and that reason now survives every hop, push and pull: the runner's result, the submitter's result, adoption by `lane reconcile` and the history row all carry it, so `lane result --json` shows `reason: "run-limit"` instead of a bare exit 124. The shared relay is `relayedSettlement` in `src/reasons.js`, which forwards `reason` with its window (`noProgressTimeoutMs`, `silenceTimeoutMs`, `runLimitMs` or `deadlineMs`) plus `deadline`, `guard` and `stopProven`; the reserved reason `deadline_exceeded` travels the same way.
+
 #### Pull-lane guard in the agent (PKG-397)
 
 A pull lane runs under a runner-side supervisor whose watchdog uses the submitter's header values, `0` by default, and a hung
@@ -3124,6 +3143,8 @@ supervisor never runs it. So `lane agent` carries its own guard (`src/agent/run-
 the command leader plus every descendant or `LANE_BROKER_LEASE`-marked process recorded by identity (a worker that daemonised
 and reparented to PID 1 stays in; the supervisor and broker housekeeping are not). CPU comes from one `readProcCpuRows` scan
 per tick (`ps` on macOS) shared by all running lanes, and is not taken at all when no lane has a no-progress window.
+The silence window counts from the first tick that sees the command spawned (the runner's lease names its process group), not
+from the agent recording the run: a runner slow to start the supervisor, or holding the lane in its own queue, never spends the window.
 
 | Setting | Where | Default | Meaning |
 |---|---|---|---|
@@ -3157,6 +3178,8 @@ stop proof without positive evidence; unknown means unproven.**
 - The stop is proven only when the supervisor, the command group and every recorded or marked member are positively gone. A proven
   stop finishes the ticket `completed` with `exit: 124`, `stopProven`, `guard: "<reason>"` and `reason` `no-progress`, `silence` or
   `run-limit` (with the window), so the merge train sees a red verdict.
+  A run the supervisor's own silence or no-progress watchdog killed carries the same `stopProven` when the leader was alive at the kill
+  and the reap confirmed everything gone, so the pull agent's record settles `DONE` instead of waiting in `KILLING` (a drain waits on it).
 
 `ld_finish` settles the race with a user cancel: a guard result finished for a ticket whose `cancel_requested` is set is recorded
 `cancelled`. `run-limit` is not yet relayed into the history row's `reason`.
