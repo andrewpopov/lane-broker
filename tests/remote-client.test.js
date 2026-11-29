@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { execFileSync } from 'node:child_process';
-import { freshEnv, writeGlobalConfig, writeRepoConfig, laneRun, waitFor, sleep, GENEROUS_PROBE_DEADLINE_MS } from './helpers.js';
+import { freshEnv, writeGlobalConfig, writeRepoConfig, laneRun, waitFor, sleep, scaledMs, GENEROUS_PROBE_DEADLINE_MS } from './helpers.js';
 import { tmpDir, makeFakeSshBin, makeRunner, clientEnv, makeGitWorktree, makeDispatchArgs, readCapturedHeader } from './remote-harness.js';
 import { remoteCpuAllocation, shellQuote, buildRemoteCommand, selectRunner, dispatchRemote, remoteWithdraw, isGreen, needsProtocol2, classifyRemoteResult, provesNeverStarted } from '../src/remote-client.js';
 import { MAX_HEADER_BYTES } from '../src/remote-stream.js';
@@ -283,30 +283,29 @@ test('dispatchRemote: a ticket that starts just before its queueTimeoutMs deadli
   const { env } = clientEnv(binDir);
   const src = makeGitWorktree({ 'a.txt': 'hello' });
   const runner = makeRunner({ ssh: 'normal', root: tmpDir('remote-exec-root') });
+  const [startedFile, gate] = [path.join(runnerState, 'command-started'), path.join(runnerState, 'command-gate')];
+  const queueTimeoutMs = scaledMs(4000);
 
-  // Unpause WELL before the queueTimeoutMs deadline -- the ticket must be
-  // admitted and run to completion, never expired, once it started (BRAIN-320
-  // 1f: "cancellation stays consistent -- a ticket that started just before
-  // the deadline runs to completion").
-  setTimeout(() => {
-    try {
-      fs.unlinkSync(pauseFile);
-    } catch {
-      // already gone
-    }
-  }, 100);
-
-  const result = await dispatchRemote({
-    ...makeDispatchArgs({ argv: [process.execPath, '-e', 'process.exit(0)'] }),
+  // BRAIN-320 1f: a ticket admitted before its queueTimeoutMs deadline runs to completion even when the deadline passes while it runs.
+  // The command holds on a gate the test opens only after the deadline, so the edge is reached on any runner, however slow.
+  const dispatchedAt = Date.now();
+  setTimeout(() => fs.rmSync(pauseFile, { force: true }), 100);
+  const holdingCommand = `require('fs').writeFileSync(${JSON.stringify(startedFile)}, 'x'); const t = setInterval(() => { if (require('fs').existsSync(${JSON.stringify(gate)})) { clearInterval(t); process.exit(0); } }, 20);`;
+  const dispatched = dispatchRemote({
+    ...makeDispatchArgs({ argv: [process.execPath, '-e', holdingCommand] }),
     runner,
     worktreeRoot: src,
     sshBin,
     env,
-    queueTimeoutMs: 2000,
+    queueTimeoutMs,
     deadlines: { resultMs: 5000, resultAttempts: 5 },
   });
+  await waitFor(() => fs.existsSync(startedFile), { timeoutMs: queueTimeoutMs, intervalMs: 20 });
+  await sleep(Math.max(0, dispatchedAt + queueTimeoutMs + 500 - Date.now()));
+  fs.writeFileSync(gate, 'go');
+  const result = await dispatched;
 
-  assert.equal(result.outcome, 'confirmed');
+  assert.equal(result.outcome, 'confirmed', JSON.stringify(result));
   assert.equal(result.exitCode, 0);
   assert.equal(result.result.kind, 'completed');
 });
