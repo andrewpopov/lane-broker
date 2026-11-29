@@ -3127,7 +3127,7 @@ A pull-lane lease is admitted before its command is spawned. A supervisor that h
 |---|---|---|---|
 | `spawnDeadlineMs` | global `config.json` (the runner's broker config) | `300000` (5 min) | Time from admission to spawn that triggers the kill; `0` disables. A non-negative integer. |
 
-The command never ran, so this is an infra outcome, not a command failure: the agent finishes the ticket as `unfinished` with `reason: "spawn-deadline"` and `spawnDeadlineMs`, and the submitter's `lane run` settles it as lost, exit `75` with `reason: "spawn-deadline"` (never exit `124`, which train would read as a red test). The lane log gets `lane run: command not spawned 5m after admission — killed (spawn deadline)`. The stop is the guard's usual one: graceful cancel, then SIGKILL of the supervisor and a reap of the lease, which releases the lease and its capacity. A cancel the queue recorded first still wins.
+No command process group was recorded within the window, so this is an infra outcome, not a command failure: the agent finishes the ticket as `unfinished` with `reason: "spawn-deadline"` and `spawnDeadlineMs`, and the submitter's `lane run` settles it as lost, exit `75` with `reason: "spawn-deadline"` (never exit `124`, which train would read as a red test). The runner's lane log, which the submitter receives with the lost result, ends with `lane run: command not spawned 5m after admission — killed (spawn deadline)`. The stop is the guard's usual one: graceful cancel, then SIGKILL of the supervisor and a reap of the lease, which releases the lease and its capacity. A cancel the queue recorded first still wins.
 
 #### Run deadline (BRAIN-940)
 

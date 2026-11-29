@@ -42,6 +42,9 @@ const dropStaged = (run) => fs.rmSync(path.join(pullTicketDir(run.root, run.id),
 const installedMarkerOf = (root, id) => path.join(pullTicketDir(root, id), 'installed.json');
 const hook = (run, name) => run.hooks?.[name]?.();
 
+/** A settled decision whose runner log the submitter still gets: the log is the only diagnostic of a guard kill that ran no command. */
+const keepsLog = (decision) => decision.kind === 'finished' || decision.kind === 'cancelled' || (decision.kind === 'lost' && decision.reason === SPAWN_DEADLINE_REASON);
+
 const lost = (reason, detail) => ({ kind: 'lost', exit: 75, reason, ...(detail ? { detail } : {}) });
 const provenNeverStarted = (pull) => pull?.withdrawProof === true || pull?.neverEnqueued === true;
 // a supervisor that died after the proof and before the fallback leaves a ticket nothing ran: the retryable refusal its host would have answered (76 where dispatch-only)
@@ -63,7 +66,7 @@ export function classifyPullTerminal(row, expected) {
   }
   if (result == null) return lost('result-unbound', 'a finished row carries no result');
   if (result.kind === 'rejected' && provesNeverStarted(result, expected)) return lost(CACHE_REJECT_RE.test(result.reason ?? '') ? 'snapshot-blob-missing' : 'runner-rejected', result.reason);
-  if (isSpawnDeadlineRecord(result, expected)) return lost(SPAWN_DEADLINE_REASON, `the command was not spawned within ${result.spawnDeadlineMs}ms of admission`);
+  if (isSpawnDeadlineRecord(result, expected)) return lost(SPAWN_DEADLINE_REASON, `no command process group was recorded within ${result.spawnDeadlineMs}ms of admission`);
   const classified = classifyRemoteResult(result, expected);
   if (classified.outcome !== 'confirmed') return lost('result-unbound', classified.reason);
   if (result.kind === 'cancelled') return result.cancelConfirmed === true ? { kind: 'cancelled', exit: 130, source: 'runner' } : { kind: 'unproven', source: 'runner' };
@@ -354,7 +357,7 @@ async function applyEntry(run, entry) {
   if (attempt && (attempt.generation !== run.generation || entry.generation !== attempt.generation)) return { state: 'stale', decision: entry.decision };
   const warnings = { ...entry.warnings };
   const extra = {};
-  if (entry.decision.kind === 'finished' || entry.decision.kind === 'cancelled') await writeFullLog(run, entry, warnings);
+  if (keepsLog(entry.decision)) await writeFullLog(run, entry, warnings);
   if (entry.decision.kind === 'finished') {
     Object.assign(extra, await installStaged(run, entry, warnings));
     if (isCancelled(run.root, run.id)) extra.cancelRaced = true;
@@ -397,7 +400,7 @@ async function unprovenPass(run, row) {
 async function terminalPass(run, row) {
   const decision = classifyPullTerminal(row, run.envelope.binding);
   if (decision.kind === 'unproven') return unprovenPass(run, row);
-  if (decision.kind !== 'finished' && decision.kind !== 'cancelled') return settle(run, entryFor(run, row, decision));
+  if (!keepsLog(decision)) return settle(run, entryFor(run, row, decision));
   const entry = entryFor(run, row, decision);
   const names = decision.kind === 'finished' ? OUTPUTS.map(([name]) => name) : ['log'];
   const { parts, warnings, transient, deferred } = await stageObjects(run, row, entry.resultSha256?.slice(0, 16) ?? 'queue', names);

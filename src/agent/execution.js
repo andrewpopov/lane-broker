@@ -37,8 +37,8 @@ export const claimCpuArgs = (claim) => (Number.isFinite(claim.cpuCores) ? ['--cl
 const headerOf = ({ id, claim: { binding, header } }) => ({ ...header, ticketId: id, generation: binding.generation, protocol: binding.protocol, manifest: { manifestHash: binding.manifestHash } });
 
 /** After the queue accepts this finish, may the local execution still be running? Then the record waits in KILLING for proof. */
-const mayStillRun = (result) => result.reason === 'publisher-gone' || (result.kind === 'cancelled' && result.stopProven !== true && result.neverStarted !== true)
-  || (result.kind === 'unfinished' && result.neverStarted !== true && !result.shutdownProof);
+export const mayStillRun = (result) => result.reason === 'publisher-gone' || (result.kind === 'cancelled' && result.stopProven !== true && result.neverStarted !== true)
+  || (result.kind === 'unfinished' && result.neverStarted !== true && result.stopProven !== true && !result.shutdownProof);
 
 /**
  * The per-execution state machines of a `lane agent`: one loop per record, advancing it through FETCHING, STARTING, SPAWNING, RUNNING,

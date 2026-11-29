@@ -68,3 +68,18 @@ test('the guard decides from one lease read per tick', () => oneLeaseReadPerTick
 test('canary: with a second lease read for the deadline, the one-read-per-tick scenario fails', async () => {
   await assertCanaryFails('agent/run-guard.js', ['return this.#spawnDeadlineKill(admission);', 'return this.#spawnDeadlineKill(this.tree.admission());'], oneLeaseReadPerTick, null, /one lease read per guard tick/);
 });
+
+async function provenSpawnDeadlineReleases(load) {
+  const { mayStillRun } = await load('agent/execution.js');
+  const { guardKillSettlement } = await load('agent/run-guard.js');
+  const proven = guardKillSettlement({ reason: 'spawn-deadline', spawnDeadlineMs: SPAWN_DEADLINE_MS });
+  assert.equal(mayStillRun(proven), false, 'a proven spawn-deadline stop is DONE, not KILLING: its key and capacity are released');
+  assert.equal(mayStillRun({ kind: 'unfinished', reason: 'publisher-gone' }), true, 'an unproven unfinished result still waits in KILLING');
+  assert.equal(mayStillRun({ kind: 'unfinished', reason: 'spawn-deadline' }), true, 'a spawn-deadline result without its stop proof still waits in KILLING');
+}
+
+test('a proven spawn-deadline result is acknowledged DONE, an unproven unfinished one still KILLING', () => provenSpawnDeadlineReleases(realSrc));
+
+test('canary: with the stopProven check dropped from the unfinished clause, the proven spawn-deadline result waits in KILLING', async () => {
+  await assertCanaryFails('agent/execution.js', ['result.stopProven !== true && !result.shutdownProof', '!result.shutdownProof'], provenSpawnDeadlineReleases, null, /DONE, not KILLING/);
+});
