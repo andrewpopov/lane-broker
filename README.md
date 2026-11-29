@@ -1481,7 +1481,8 @@ tmp owner are then named `<uuid>.e<N>` and the result carries `epoch`; without t
 `remote-artifacts` encodes with the logical uuid so the receiver's binding check passes. `--runner-name` and `--runner-speed-factor`
 override the header's `runnerName` / `runnerSpeedFactor` under the same validation. A result also carries `neverStarted: true` when
 the command provably never ran (a pre-spawn exit, a refusal at start, a preflight refusal with no `remote-id`, or a queued ticket the
-local supervisor finalized with no lease) and `stopProven: true` when the supervisor confirmed the stop; both only when true.
+local supervisor finalized with no lease) and `stopProven: true` when the supervisor confirmed the stop (a cancel, or a no-progress/silence
+watchdog kill that found the leader still running, with the reap confirming every tracked process gone); both only when true.
 
 **A remote supervisor stops within `lane cancel`'s wait (BRAIN-850).** The deadlines nest, all derived in `src/attempts.js`:
 remote cancel 15 s (cancel grace + 5 s), then the post-abort joins (1.5 s) and the terminal lock write (3 s), so a supervisor
@@ -1850,7 +1851,7 @@ Each stopped ticket ends with `kind: "unfinished"` and a reason. `runner-shutdow
 it elsewhere; only a stop the runner can prove gets it, and the record's `shutdownProof` names the evidence: `refused-at-start`,
 `dequeued` (the sweep itself dequeued it), `never-started` (the local result carries an explicit `neverStarted` flag, set only by
 the writers that finalize a ticket that was queued and never leased), or `stop-proven` (a cancel that ended the command with every
-process confirmed gone: the local result's `stopProven`). A ticket with no lease proves nothing by itself. Anything weaker (a supervisor that died
+process confirmed gone: the local result's `stopProven`, which a no-progress or silence watchdog kill also sets while the leader was still running). A ticket with no lease proves nothing by itself. Anything weaker (a supervisor that died
 with no result, an incomplete reap, a command that had already exited and was draining output) is `runner-shutdown-unproven`:
 possibly still running, never re-run. Such a record carries `shutdownBootId`; once the runner has rebooted, `remote-result`
 serves it as `runner-shutdown` with `provenBy: "reboot"` and `shutdownProof: "reboot"` (both boot ids must be non-empty and differ), since nothing from that boot survived. A job that completed on its
@@ -3175,6 +3176,8 @@ stop proof without positive evidence; unknown means unproven.**
 - The stop is proven only when the supervisor, the command group and every recorded or marked member are positively gone. A proven
   stop finishes the ticket `completed` with `exit: 124`, `stopProven`, `guard: "<reason>"` and `reason` `no-progress`, `silence` or
   `run-limit` (with the window), so the merge train sees a red verdict.
+  A run the supervisor's own silence or no-progress watchdog killed carries the same `stopProven` when the leader was alive at the kill
+  and the reap confirmed everything gone, so the pull agent's record settles `DONE` instead of waiting in `KILLING` (a drain waits on it).
 
 `ld_finish` settles the race with a user cancel: a guard result finished for a ticket whose `cancel_requested` is set is recorded
 `cancelled`. `run-limit` is not yet relayed into the history row's `reason`.
