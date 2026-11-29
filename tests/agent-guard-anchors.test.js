@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 import { logins, call } from './lane-dispatch-fixture.js';
 import { SLEEP, happens, scenarioSuite, sleep } from './agent-run-harness.js';
 import { wait, leaseOf, runningLane } from './helpers/agent-guard-fixture.js';
@@ -44,15 +46,13 @@ const scenarios = {
   },
 
   'the very first lease that names the command group already names its leader, so a supervisor killed right away leaves a provable orphan': async (w, rw, load) => {
+    const [ready, go] = ['hold-ready', 'hold-go'].map((name) => path.join(rw.ctx.home, name));
     const ticket = await rw.submit({ code: SLEEP });
-    await rw.agent({ load, laneBin: load.laneBin });
-    let first = null;
-    for (const deadline = Date.now() + 60_000; first === null && Date.now() < deadline;) {
-      const lease = leaseOf(rw);
-      if (lease?.childPgid) first = lease;
-      else await sleep(1);
-    }
-    assert.ok(first, 'a lease with a command group appeared');
+    await rw.agent({ load, laneBin: load.laneBin, spawnEnv: { ...rw.ctx.env, LANE_BROKER_TEST_HOLD_AT: 'spawned', LANE_BROKER_TEST_HOLD_READY: ready, LANE_BROKER_TEST_HOLD_GO: go } });
+    await happens('the supervisor holds right after the write that names the command group', () => fs.existsSync(ready), 60_000);
+    const first = leaseOf(rw);
+    fs.writeFileSync(go, 'go');
+    assert.ok(first?.childPgid, 'the held lease names the command group');
     assert.equal(first.leader?.pid, first.childPgid, 'the leader pid is in that same lease');
     assert.equal(typeof first.leader?.token, 'string', 'with its start token');
     void ticket;

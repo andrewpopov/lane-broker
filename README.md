@@ -3493,7 +3493,8 @@ What a run leaves behind is collected; what a live one owns never is. Everything
   `LANE_BROKER_TEST_HOLD_GO`) — a local supervisor pauses after its child has ended and its
   output is drained, before writing the result, so a test can land a `lane cancel` in that
   window (BRAIN-364: it must not change the child's own outcome). `local-admitted` pauses after admission,
-  before the spawn, to land a cancel there instead.
+  before the spawn, to land a cancel there instead. `spawned` pauses right after the lease write that names the
+  command's group, before the tree scan writes the lease again, so a test reads exactly that write (PKG-500).
 
 ## `lane-store` (BRAIN-407, unified queue P0b)
 

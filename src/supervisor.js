@@ -2551,6 +2551,7 @@ async function main() {
     ...(ticket.exclusivePurpose ? { exclusivePurpose: ticket.exclusivePurpose } : {}),
     ...(exclusiveDeadlineMs ? { exclusiveDeadlineAt: startedAt + exclusiveDeadlineMs } : {}),
   });
+  await testHoldAt('spawned');
 
   let finished = false;
   let cancelling = false;
