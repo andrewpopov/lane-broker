@@ -1,3 +1,4 @@
+// @requires pg
 import assert from 'node:assert/strict';
 import { refusalExitOf } from '../src/pull-publication.js';
 import { definePullSuite, pullFixture } from './helpers/pull-fixture.js';

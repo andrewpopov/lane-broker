@@ -1,3 +1,4 @@
+// @requires pg
 // BRAIN-1301 runners.last_seen is liveness: a claim or heartbeat refreshes it, not only ld_register, at most once per 30 s.
 import { describe, test, before, after, afterEach } from 'node:test';
 import assert from 'node:assert/strict';

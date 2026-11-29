@@ -1,7 +1,8 @@
+// @requires pg
 import { describe, test, before, after, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { PgCluster, PG_SKIP_REASON, roleNames, ago, gid, addGroup, setParent, jobsJson, claimAs } from './lane-db-harness.js';
+import { PgCluster, pgSkipOption, roleNames, ago, gid, addGroup, setParent, jobsJson, claimAs } from './lane-db-harness.js';
 
 /**
  * BRAIN-400: one test per counterexample from the Codex vets of spec rev6-rev11 section 5, ordering half. Each runs against its
@@ -21,7 +22,7 @@ async function waitForLockWait(admin, pid) {
   throw new Error(`backend ${pid} never waited on a lock`);
 }
 
-describe('lane.claim_next ordering', { skip: PG_SKIP_REASON ?? false, timeout: 240000 }, () => {
+describe('lane.claim_next ordering', { skip: pgSkipOption, timeout: 240000 }, () => {
   let cluster;
   before(() => { cluster = PgCluster.start(); });
   after(async () => { await cluster?.closeClients(); cluster?.stop(); });

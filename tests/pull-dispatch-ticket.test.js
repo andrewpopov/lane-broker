@@ -1,3 +1,4 @@
+// @requires pg
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { readAttempt } from '../src/attempts.js';

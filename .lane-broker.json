@@ -21,6 +21,7 @@
       "cpuCores": 3,
       "minCpuCores": 3,
       "maxConcurrent": 4,
+      "requiresTags": ["pg"],
       "silenceTimeoutMs": 1200000,
       "remote": true,
       "avoidTags": [
@@ -33,6 +34,7 @@
       "minCpuCores": 2,
       "rightSize": false,
       "maxConcurrent": 8,
+      "requiresTags": ["pg"],
       "silenceTimeoutMs": 1200000,
       "remote": true,
       "avoidTags": [

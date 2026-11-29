@@ -1,3 +1,4 @@
+// @requires pg
 import assert from 'node:assert/strict';
 import path from 'node:path';
 import { logins, call } from './lane-dispatch-fixture.js';

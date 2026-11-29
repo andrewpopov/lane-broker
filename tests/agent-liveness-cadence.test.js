@@ -1,3 +1,4 @@
+// @requires pg
 import assert from 'node:assert/strict';
 import { logins } from './lane-dispatch-fixture.js';
 import { SLEEP, happens, sleep, scenarioSuite } from './agent-run-harness.js';

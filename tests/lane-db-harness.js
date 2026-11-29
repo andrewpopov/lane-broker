@@ -3,30 +3,16 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { connect, claimNext, applyMigrations } from '../src/lane-db.js';
+import { findBin, PG_REQUIRED } from './helpers/pg-bin.js';
 
 /**
  * Disposable Postgres for the lane-db tests. initdb into a temp dir, listen on a Unix socket only, in a SHORT
  * /tmp path (sun_path is ~104 bytes on macOS; os.tmpdir() overflows it, see BRAIN-376), tear down on exit.
  * autovacuum is OFF so no table ever gets background statistics: the claim must hold its plan without them (BRAIN-400).
  */
-// LANE_TEST_PG_BIN pins the Postgres under test (e.g. /usr/lib/postgresql/17/bin); when set, nothing else is tried,
-// so a run meant for PG17 can never silently test whatever else is installed.
-const BIN_DIRS = process.env.LANE_TEST_PG_BIN
-  ? [process.env.LANE_TEST_PG_BIN]
-  : ['/opt/homebrew/bin', '/opt/homebrew/opt/postgresql@16/bin', '/usr/lib/postgresql/16/bin', '/usr/lib/postgresql/17/bin', '/usr/lib/postgresql/18/bin'];
-
-function findBin() {
-  for (const dir of BIN_DIRS) {
-    if (['initdb', 'pg_ctl', 'postgres'].every((b) => fs.existsSync(path.join(dir, b)))) return dir;
-  }
-  return null;
-}
-
 /** Why the Postgres tests cannot run here, or null when they can. Tests skip with this message. */
-export const PG_SKIP_REASON = findBin() ? null : 'postgres binaries (initdb, pg_ctl, postgres) not found; set LANE_TEST_PG_BIN or install PostgreSQL';
+export const PG_SKIP_REASON = findBin() ? null : 'postgres binaries (initdb, pg_ctl, postgres, psql) not found; set LANE_TEST_PG_BIN or install PostgreSQL';
 
-/** LANE_TEST_REQUIRE_PG=1 turns "no postgres found" from a skip into a failure, for a lane that must really exercise it. */
-export const PG_REQUIRED = process.env.LANE_TEST_REQUIRE_PG === '1';
 export const pgSkipOption = PG_REQUIRED ? false : PG_SKIP_REASON ?? false;
 
 /** The environment for every child: git's exported repo-local vars must never reach a test process. */
