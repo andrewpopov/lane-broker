@@ -47,11 +47,6 @@
     "pg": "^8.23.1",
     "pg-connection-string": "^2.14.1"
   },
-  "bundleDependencies": [
-    "@andrewpopov/bosun",
-    "pg",
-    "pg-connection-string"
-  ],
   "devDependencies": {
     "js-yaml": "^4.3.2"
   }

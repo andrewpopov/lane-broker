@@ -1225,7 +1225,7 @@ thing reused between runs), user and global npmrc (`<root>/npmrc`,
 applies. Lifecycle scripts run, as they would locally.
 
 Eligibility is checked on both ends: every deps dir must have a
-`package-lock.json`, no `npm-shrinkwrap.json` (npm would prefer it), no
+lockfile, `package-lock.json` or `npm-shrinkwrap.json` but not both (npm would prefer the shrinkwrap), no
 tracked files under its `node_modules`, and no two dirs may overlap. On
 the client a violation keeps the run local; on the runner (which also
 rejects a deps dir that is missing or reached through a symlink) it is a
