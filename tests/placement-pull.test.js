@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import { freshEnv } from './helpers.js';
 import { definePullSuite, pullFixture } from './helpers/pull-fixture.js';
-import { logins, openRepoMode, tid } from './lane-dispatch-fixture.js';
+import { downgradeToV14, logins, openRepoMode, tid } from './lane-dispatch-fixture.js';
 
 /** PKG-439: a placed envelope through the pull poller against a disposable queue: what is stored, and how an unplaceable ticket is reported. */
 
@@ -98,6 +99,23 @@ const SCENARIOS = {
     assert.equal((await (await w.su()).query('SELECT count(*)::int AS n FROM lane_dispatch.tickets')).rows[0].n, 0);
   },
 
+  'a v2 keyed and pinned envelope is recovered with its original arity against a queue below 015: the committed ticket is adopted, not refused 76': async (load, w, t) => {
+    await downgradeToV14(w);
+    const fx = await pullFixture(t, w, { load, id: tid(6) });
+    Object.assign(fx.envelopeFields, { requiresTags: ['host:a1'], dispatchKey: 'train:r:6:1' });
+    const sends = [];
+    const dropping = { ...fx.queue, enqueueFenced: async (args) => { sends.push('dropping'); await fx.queue.enqueueFenced(args); throw Object.assign(new Error('connection reset'), { name: 'QueueError' }); } };
+    const counting = { ...fx.queue, enqueueFenced: async (args) => { sends.push('real'); return fx.queue.enqueueFenced(args); } };
+    await fx.prepare();
+    assert.equal(JSON.parse(fs.readFileSync((await load('pull-envelope.js')).envelopeFile(fx.state, tid(6)), 'utf8')).v, 2, 'the envelope is the PKG-438 v2 one');
+    await fx.step({ queue: dropping }).catch(() => {});
+    for (let i = 0; i < 3; i++) await fx.step({ queue: counting });
+    assert.deepEqual(sends, ['dropping', 'real'], 'the recovery replayed the send once, with an arity the 014 queue has');
+    assert.equal((await (await w.su()).query('SELECT count(*)::int AS n FROM lane_dispatch.tickets')).rows[0].n, 1);
+    assert.ok(!fx.published(), 'nothing was refused or published while the ticket is live');
+    assert.ok(fx.pull().enqueue.seenRowAt);
+  },
+
   'an unconstrained ticket keeps no placement and reports no reason while a runner can take it': async (load, w, t) => {
     const fx = await pullFixture(t, w, { load, id: tid(2) });
     await fx.enqueue();
@@ -112,8 +130,10 @@ const CANCELLED = 'a preparation failure caused by a cancel recovers as cancelle
 const LATECANCEL = 'a cancel that landed after an ordinary preparation failure wrote its proof is honoured by recovery as the live publisher does: 130, not 75';
 const NEVER = 'recovery after a proven never-enqueued placed ticket publishes 75, as the live path does';
 const REPLY = 'a committed enqueue whose reply was dropped is recovered as the one row it made, with its placement';
+const V2PIN = 'a v2 keyed and pinned envelope is recovered with its original arity against a queue below 015: the committed ticket is adopted, not refused 76';
 const FIRST = 'a placed envelope is enqueued with its placement, and the poller copies why no runner can take it into the attempt until one can';
 const CANARIES = [
+  [V2PIN, 'pull-enqueue.js', ['envelope.pinCompare === true ? { placed: true } : {}', "envelope.dispatchKey !== undefined && envelope.requiresTags.some((tag) => tag.startsWith('host:')) ? { placed: true } : {}"], null, null],
   [FIRST, 'status.js', ["${r.pullUnplaceable ? ` queued (unplaceable: ${r.pullUnplaceable})` : ''}", ''], null, null],
   [REPLY, 'pull-enqueue.js', ['view = await queue.enqueueFenced({ expectRef: ref, ...args });', 'view = await queue.enqueueFenced({ expectRef: ref, ...args, ...(intent.attempts.length > 0 ? { id: \'00000000-0000-4000-8000-0000000000ff\' } : {}) });'], null, null],
   [CANCELLED, 'pull-ticket.js', ["pull.neverEnqueuedCause === 'cancelled' || isCancelled(run.root, run.id) ?", 'isCancelled(run.root, run.id) ?'], null, null],

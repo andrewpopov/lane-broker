@@ -2,7 +2,8 @@ import { describe, test, before, after, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { parseCli, policyMatchSql, roleSql } from '../ops/runner/runner-admin-lib.js';
 import { pgSkipOption } from './lane-db-harness.js';
-import { startDispatchCluster, World, logins, call, enqueue, claim, finish, setNow, tid, waitBlocked } from './lane-dispatch-fixture.js';
+import { applyMigrations } from '../src/lane-db.js';
+import { startDispatchCluster, World, logins, call, enqueue, claim, finish, setNow, tid, waitBlocked, downgradeToV14 } from './lane-dispatch-fixture.js';
 
 /** PKG-439: placement constraints (capability class, avoid_hosts) on the queue, enforced by ld_claim through one predicate. */
 
@@ -153,6 +154,19 @@ const GUARDS = {
     assert.deepEqual((await call(s1, 'ld_placeable_detail', 'repoA', ['host:x'], 'repoA', null, ['x'])).runners, [], 'a pinned runner that is also avoided is no one');
     assert.deepEqual(await call(s1, 'ld_placeable_detail', 'repoA', ['linux']), await call(s1, 'ld_placeable_detail', 'repoA', ['linux'], null, null, []), 'the two-argument form is the unconstrained one, scored as adhoc');
     await assert.rejects(call(s1, 'ld_placeable_detail', 'repoA', [], 'repoA', null, ['nobody']), code('LK422'));
+  },
+
+  'a queue downgraded to v14 has none of the 015 columns, and the migrations apply to it again': async (w) => {
+    const su = await w.su();
+    const placementColumns = async () => (await su.query("SELECT column_name FROM information_schema.columns WHERE table_schema = 'lane_dispatch' AND column_name IN ('platform', 'capability_class', 'class_platform', 'avoid_hosts') ORDER BY 1")).rows.map((r) => r.column_name);
+    assert.deepEqual(await placementColumns(), ['avoid_hosts', 'capability_class', 'class_platform', 'platform']);
+    await downgradeToV14(w);
+    assert.deepEqual(await placementColumns(), [], 'a v14 schema has no placement column');
+    assert.deepEqual((await applyMigrations(su)).applied, ['015-placement-constraints.sql']);
+    assert.deepEqual(await placementColumns(), ['avoid_hosts', 'capability_class', 'class_platform', 'platform']);
+    await call(await w.as(logins.admin), 'ld_set_platform', 'a1', 'linux');
+    await enqueue(await submit(w), tid(1), { capabilityClass: 'linux' });
+    assert.equal((await claimAs(w, logins.a1)).id, tid(1), 'the re-applied functions place again');
   },
 
   'a class or avoid placement never counts or lists a runner that repo authorization refuses, and a claim honours both': async (w) => {
@@ -363,7 +377,7 @@ const SQL_CANARIES = [
     'AND lane_dispatch.placeable_on(t.class_platform, t.avoid_hosts, v_me.host, v_me.platform)\n     AND (NOT t.avoid_tags && v_me.tags OR v_now - t.created_at >= v_avoid_grace)\n     AND lane_dispatch.claim_need(t.cpu_cores, t.min_cpu_cores, v_now - t.created_at, v_floor_after) <= p_capacity_cpu',
     'AND (NOT t.avoid_tags && v_me.tags OR v_now - t.created_at >= v_avoid_grace)\n     AND lane_dispatch.claim_need(t.cpu_cores, t.min_cpu_cores, v_now - t.created_at, v_floor_after) <= p_capacity_cpu'],
   ['ld_needed_tools ignores placement', 'ld_needed_tools lists only the tools of tickets this agent may claim',
-    'AND lane_dispatch.placeable_on(t.class_platform, t.avoid_hosts, v_me.host, v_platform));', ');'],
+    'AND lane_dispatch.placeable_on(t.class_platform, t.avoid_hosts, v_me.host, v_me.platform));', ');'],
   ['scarcity ignores placement', 'scarcity counts the principals a placement leaves, and an unconstrained ticket orders exactly as it did',
     '                  AND lane_dispatch.placeable_on(p_class_platform, p_avoid_hosts, p.host, p.platform);', ';'],
   ['the detail list ignores the placement the count honours', 'ld_placeable_detail lists exactly the principals ld_placeable counts, for every placement, and refuses an unknown avoided host',

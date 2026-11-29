@@ -382,7 +382,7 @@ const CANARIES = [
   ['ld_claim reads the principal under its lock: a max_claims change committed while a claim waits is seen by that claim', "p.kind = 'agent' FOR UPDATE;", "p.kind = 'agent';"],
   ['ld_claim reads the principal under its lock: a max_claims change committed while a claim waits is seen by that claim',
     "SELECT p.host, p.tags, p.allowed_repos, p.max_claims, p.repo_mode, p.platform INTO v_me FROM lane_dispatch.principals p WHERE p.login_role = session_user AND p.kind = 'agent' FOR UPDATE;\n  IF NOT FOUND THEN\n    RAISE EXCEPTION 'no agent principal for %', session_user USING ERRCODE = '42501';\n  END IF;",
-    "SELECT m.host, m.tags, m.allowed_repos, m.max_claims, lane_dispatch.me_platform() AS platform INTO v_me FROM lane_dispatch.me('agent') m;\n  PERFORM 1 FROM lane_dispatch.principals p WHERE p.login_role = session_user FOR UPDATE;"],
+    "SELECT m.host, m.tags, m.allowed_repos, m.max_claims, (SELECT p.platform FROM lane_dispatch.principals p WHERE p.login_role = session_user) AS platform INTO v_me FROM lane_dispatch.me('agent') m;\n  PERFORM 1 FROM lane_dispatch.principals p WHERE p.login_role = session_user FOR UPDATE;"],
   ['fresh highs of one score go by scarcity: the scarce host takes the scarce ticket',
     "            CASE WHEN lane_dispatch.eff_score(t.priority, t.ages, extract(epoch FROM v_now - t.created_at)) >= 2.0\n                  AND extract(epoch FROM v_now - t.created_at) >= lane_dispatch.age_horizon_s() THEN t.created_at END NULLS LAST,\n",
     "            CASE WHEN lane_dispatch.eff_score(t.priority, t.ages, extract(epoch FROM v_now - t.created_at)) >= 2.0 THEN t.created_at END NULLS LAST,\n"],

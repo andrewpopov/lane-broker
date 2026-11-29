@@ -714,13 +714,6 @@ BEGIN
   END IF;
 END $$;
 
--- PKG-439: the calling agent's platform, read without a lock (ld_claim reads it from its own locked principal row instead). me() is deliberately unchanged.
-CREATE OR REPLACE FUNCTION lane_dispatch.me_platform() RETURNS text
-LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, lane_dispatch, pg_temp AS $$
-BEGIN
-  RETURN (SELECT p.platform FROM lane_dispatch.principals p WHERE p.login_role = session_user AND p.kind = 'agent');
-END $$;
-
 CREATE OR REPLACE FUNCTION lane_dispatch.fence_ok(p_epoch int, p_token uuid, p_host text, p_row_epoch int, p_row_token uuid, p_row_host text, p_row_state text)
 RETURNS boolean LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, lane_dispatch, pg_temp AS $$
 BEGIN
@@ -1298,14 +1291,16 @@ END $$;
 
 CREATE OR REPLACE FUNCTION lane_dispatch.ld_needed_tools() RETURNS text[]
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, lane_dispatch, pg_temp AS $$
-DECLARE v_me record; v_mode text; v_platform text;
+DECLARE v_me record;
 BEGIN
   PERFORM lane_dispatch.ld_entry();
-  SELECT * INTO v_me FROM lane_dispatch.me('agent');
-  SELECT p.repo_mode, p.platform INTO v_mode, v_platform FROM lane_dispatch.principals p WHERE p.login_role = session_user;
+  SELECT p.host, p.tags, p.allowed_repos, p.repo_mode, p.platform INTO v_me FROM lane_dispatch.principals p WHERE p.login_role = session_user AND p.kind = 'agent';
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'no agent principal for %', session_user USING ERRCODE = '42501';
+  END IF;
   RETURN (SELECT coalesce(array_agg(DISTINCT r.name ORDER BY r.name), '{}') FROM lane_dispatch.tickets t, unnest(t.requires) AS r(name)
-           WHERE t.state = 'queued' AND lane_dispatch.eligible(t.requires_tags, lane_dispatch.ticket_repo(t.header), v_me.tags, v_me.allowed_repos, v_mode)
-             AND lane_dispatch.placeable_on(t.class_platform, t.avoid_hosts, v_me.host, v_platform));
+           WHERE t.state = 'queued' AND lane_dispatch.eligible(t.requires_tags, lane_dispatch.ticket_repo(t.header), v_me.tags, v_me.allowed_repos, v_me.repo_mode)
+             AND lane_dispatch.placeable_on(t.class_platform, t.avoid_hosts, v_me.host, v_me.platform));
 END $$;
 
 CREATE OR REPLACE FUNCTION lane_dispatch.ld_start(p_id uuid, p_epoch int, p_token uuid) RETURNS boolean

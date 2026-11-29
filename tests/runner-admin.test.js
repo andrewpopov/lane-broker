@@ -726,6 +726,15 @@ test('status reports each piece and is read-only', async () => {
   assert.ok(!world.calls.some((c) => isEditCall(c) || c.input?.includes('DELETE')));
 });
 
+test('status reads the principal with one query that also serves a queue below migration 015, which has no platform column', async () => {
+  const world = fakeWorld({ hba: lib.editHba(HBA, ENTRY, 'add'), train: lib.editTrainRunners(TRAIN, 'evo-x2', 'add'), held: [], item: heldItem });
+  const { code } = await cli(world, ['status', 'evo-x2']);
+  assert.equal(code, 0);
+  const asked = world.calls.map((c) => c.input ?? '').find((input) => input.includes('SELECT login_role, host, kind'));
+  assert.equal(asked, lib.statusPrincipalSql('lane_agent_evo_x2'));
+  assert.doesNotMatch(asked, /coalesce\(platform/, 'no bare platform column: it does not exist before 015');
+});
+
 test('status says absent only on an explicit not-found answer; any other mc failure is unknown and exits 1', async () => {
   const notFound = fakeWorld({ item: heldItem, mcInfo: { user: 'mc: <ERROR> Unable to get user info. The specified user does not exist. (NoSuchUser)', policy: 'mc: <ERROR> Unable to get policy info. The canned policy does not exist. (XMinioAdminNoSuchPolicy)' } });
   const absent = await cli(notFound, ['status', 'evo-x2']);
@@ -1223,6 +1232,25 @@ test('real postgres: dropping a role terminates only that role\'s sessions, neve
   assert.equal(sessions('bystander'), 1, 'the other login keeps its session');
   assert.equal(psql('me', "SELECT count(*) FROM pg_roles WHERE rolname = 'lane_agent_evo_x2'").stdout.trim(), '0');
   assert.equal(psql('me', 'SELECT string_agg(host, \',\') FROM lane_dispatch.runners').stdout.trim(), 'other');
+});
+
+test('real postgres: the status principal query answers n/a below 015 and the platform from 015 on', { skip: pgSkip }, async (t) => {
+  const root = makeTmpDir('lrapgstatus-');
+  const data = path.join(root, 'data');
+  const sock = path.join(root, 's');
+  fs.mkdirSync(sock);
+  const must = (cmd, args) => { const r = spawnSync(PG(cmd), args, { env: PG_ENV, encoding: 'utf8' }); assert.equal(r.status, 0, `${cmd}: ${r.stderr}`); return r; };
+  must('initdb', ['-D', data, '-U', 'me', '--auth=trust']);
+  must('pg_ctl', ['-D', data, '-w', '-l', path.join(root, 'log'), '-o', `-c listen_addresses='' -c unix_socket_directories=${sock} -c port=55435`, 'start']);
+  t.after(() => { spawnSync(PG('pg_ctl'), ['-D', data, '-m', 'immediate', 'stop'], { env: PG_ENV }); fs.rmSync(root, { recursive: true, force: true }); });
+  const psql = (sql) => spawnSync(PG('psql'), ['-X', '-At', '-h', sock, '-p', '55435', '-U', 'me', '-d', 'postgres', '-v', 'ON_ERROR_STOP=1', '-c', sql], { env: PG_ENV, encoding: 'utf8' });
+  assert.equal(psql("CREATE SCHEMA lane_dispatch; CREATE TABLE lane_dispatch.principals (login_role text, host text, kind text, tags text[], allowed_repos text[], max_claims int); INSERT INTO lane_dispatch.principals VALUES ('lane_agent_evo_x2', 'evo-x2', 'agent', '{}', '{}', 1);").status, 0);
+  const read = () => { const r = psql(lib.statusPrincipalSql('lane_agent_evo_x2')); assert.equal(r.status, 0, r.stderr); return r.stdout.trim(); };
+  assert.match(read(), /\|n\/a \(queue pre-015\)$/);
+  assert.equal(psql('ALTER TABLE lane_dispatch.principals ADD COLUMN platform text').status, 0);
+  assert.match(read(), /\|-$/);
+  assert.equal(psql("UPDATE lane_dispatch.principals SET platform = 'linux'").status, 0);
+  assert.match(read(), /\|linux$/);
 });
 
 test('real postgres: the invariant query accepts the live-like layout and refuses every way of being admitted earlier', { skip: pgSkip }, (t) => pgScenario(t));

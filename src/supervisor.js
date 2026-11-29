@@ -1356,7 +1356,7 @@ async function dispatchRemoteAttempt(root, enriched, globalCfg, abortSignal, reb
           ...(enriched.remote.minCpuCores !== undefined ? { minCpuCores: enriched.remote.minCpuCores } : {}),
           memoryBytes: enriched.remote.memoryBytes ?? 0,
           requiresTags: resolvedPlacement(enriched.remote.requiresTags ?? [], enriched.placementRequest).requiresTags,
-          ...(isConstrained(enriched.placementRequest) ? { placementRequest: envelopePlacement(enriched.placementRequest) } : {}),
+          ...(isConstrained(enriched.placementRequest) ? { placementRequest: envelopePlacement(enriched.placementRequest) } : enriched.dispatchKey && isPinnedToHost(enriched.remote.requiresTags ?? []) ? { pinCompare: true } : {}),
           requires: enriched.remote.requires ?? [],
           avoidTags: enriched.remote.avoidTags ?? [],
           priority: pullQueuePriority(enriched.priorityRequested),

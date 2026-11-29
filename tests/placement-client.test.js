@@ -147,10 +147,11 @@ const SCENARIOS = {
 
   'a keyed submission pinned to a runner sends the long form, so a queue that cannot compare the pin refuses it 76 instead of adopting a holder unverified; an unkeyed pin is unchanged': async (load) => {
     const { enqueueArgs, enqueueOnce, DISPATCH_KEY_REFUSED } = await load('pull-enqueue.js');
-    assert.equal(enqueueArgs({ ...FIELDS, snapshot: SNAPSHOT, requiresTags: ['host:a'], dispatchKey: 'train:r:1:1' }).placed, true);
+    assert.equal(enqueueArgs({ ...FIELDS, snapshot: SNAPSHOT, requiresTags: ['host:a'], dispatchKey: 'train:r:1:1', pinCompare: true }).placed, true);
+    assert.equal('placed' in enqueueArgs({ ...FIELDS, snapshot: SNAPSHOT, requiresTags: ['host:a'], dispatchKey: 'train:r:1:1' }), false, 'a v2 keyed and pinned envelope (written before pinCompare) is sent with the PKG-438 arity, never the long form');
     assert.equal('placed' in enqueueArgs({ ...FIELDS, snapshot: SNAPSHOT, requiresTags: ['host:a'] }), false);
     assert.equal('placed' in enqueueArgs({ ...FIELDS, snapshot: SNAPSHOT, requiresTags: ['browser'], dispatchKey: 'train:r:1:1' }), false);
-    const { state, generation } = await prepared(load, { requiresTags: ['host:a'], dispatchKey: 'train:r:1:1' });
+    const { state, generation } = await prepared(load, { requiresTags: ['host:a'], dispatchKey: 'train:r:1:1', pinCompare: true });
     const refused = await enqueueOnce({ root: state, id: ID, generation, queue: scripted(sqlstate('42883')) });
     assert.deepEqual([refused.outcome, refused.exitCode], [DISPATCH_KEY_REFUSED, 76]);
   },
@@ -404,13 +405,13 @@ const SCENARIOS = {
 };
 
 const CANARIES = [
-  ['pull-enqueue.js', ['envelope.dispatchKey !== undefined && isPinnedToHost(envelope.requiresTags) ? { placed: true } : {}),', '{}),'], 'a keyed submission pinned to a runner sends the long form, so a queue that cannot compare the pin refuses it 76 instead of adopting a holder unverified; an unkeyed pin is unchanged', null],
+  ['pull-enqueue.js', ['envelope.pinCompare === true ? { placed: true } : {}),', '{}),'], 'a keyed submission pinned to a runner sends the long form, so a queue that cannot compare the pin refuses it 76 instead of adopting a holder unverified; an unkeyed pin is unchanged', null],
   ['placement.js', ['avoid_hosts: placement?.avoidHosts ?? [], pin_tags: pinTags });', 'avoid_hosts: placement?.avoidHosts ?? [], pin_tags: [] });'], 'ld_placeable, ld_placeable_detail and ld_ticket_by_key keep their short calls for an unconstrained ticket and take the long ones for a placed one; knownHosts asks for no arguments', null],
   ['placement.js', ['export const isPullOnly = (ticket) => Boolean(ticket?.dispatchKey) || isPlaced(ticket);', 'export const isPullOnly = (ticket) => Boolean(ticket?.dispatchKey);'], 'samePlacement compares the two canonical values, a pin to a runner is pull-only too, and an owner view reads as the placement it carries', null],
   ['placement.js', ['isConstrained(ticket?.placementRequest) || isPinnedToHost(ticket?.remote?.requiresTags ?? []);', 'isConstrained(ticket?.placementRequest);'], 'samePlacement compares the two canonical values, a pin to a runner is pull-only too, and an owner view reads as the placement it carries', null],
   ['placement.js', ['if (contradiction !== undefined) throw new PlacementUsageError(', 'if (false) throw new PlacementUsageError('], 'a malformed host, a runner both pinned and avoided and an alias to a malformed id are usage errors', null],
   ['pull-placement.js', ['const constrained = placed || isPinnedToHost(requiresTags);', 'const constrained = placed;'], 'a placed ticket is never routed local or push: the queue decides, an alias that shadows a runner is refused 64, and an unreachable queue is not a refusal', null],
-  ['pull-envelope.js', ['const versionOf = (envelope) => (envelope.placementRequest !== undefined ? PLACED_ENVELOPE_VERSION : envelope.dispatchKey === undefined ? ENVELOPE_VERSION : KEYED_ENVELOPE_VERSION);', 'const versionOf = (envelope) => (envelope.dispatchKey === undefined ? ENVELOPE_VERSION : KEYED_ENVELOPE_VERSION);'], 'an envelope that carries a placement is version 3, keyed or not, and a reader that accepts only 1 and 2 refuses it instead of enqueueing without it', null],
+  ['pull-envelope.js', ['const versionOf = (envelope) => (envelope.placementRequest !== undefined || envelope.pinCompare === true ? PLACED_ENVELOPE_VERSION : envelope.dispatchKey === undefined ? ENVELOPE_VERSION : KEYED_ENVELOPE_VERSION);', 'const versionOf = (envelope) => (envelope.dispatchKey === undefined ? ENVELOPE_VERSION : KEYED_ENVELOPE_VERSION);'], 'an envelope that carries a placement is version 3, keyed or not, and a reader that accepts only 1 and 2 refuses it instead of enqueueing without it', null],
   ['queue-client.js', ['const trailing = placed ? [true,', 'const trailing = false ? [true,'], 'the queue client never trims a placement off the enqueue: either one sends the long form, an unconstrained one the short form', null],
   ['pull-enqueue.js', ['(args.placed === true ? placementRefusal(err) : null) ?? ', ''], 'a queue that does not know placement, an unknown host and a placement mismatch each end a placed submission 76 before anything is queued, unkeyed too, and a replay decides again without sending', null],
   ['pull-placement.js', ['if (constrained) return { route: \'pull\', services };', ''], 'a placed ticket is never routed local or push: the queue decides, an alias that shadows a runner is refused 64, and an unreachable queue is not a refusal', null],

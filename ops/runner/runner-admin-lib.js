@@ -78,6 +78,8 @@ export function roleSql({ role, host, password, roleExists, tags, repos, maxClai
 }
 
 export const PLATFORMS = ['darwin', 'linux', 'win32'];
+// a queue below migration 015 has no platform column; to_jsonb reads it when it is there, so one query serves both
+export const statusPrincipalSql = (role) => `SELECT login_role, host, kind, tags, allowed_repos, max_claims, CASE WHEN to_jsonb(p) ? 'platform' THEN coalesce(to_jsonb(p) ->> 'platform', '-') ELSE 'n/a (queue pre-015)' END FROM lane_dispatch.principals p WHERE login_role = ${sqlLit(role)};\n`;
 export const principalSql = (host) => `SELECT tags, allowed_repos, max_claims, coalesce(platform, '-') FROM lane_dispatch.principals WHERE host = ${sqlLit(host)} AND kind = 'agent';\n`;
 export const policyMatchSql = (host, { tags, repos, maxClaims, platform }) => `SELECT array_remove(tags, 'host:' || host) = ${sqlTextArray(tags)} AND allowed_repos = ${sqlTextArray(repos)} AND max_claims = ${Number(maxClaims)} AND platform IS NOT DISTINCT FROM ${sqlLit(platform)} AS policy_matches FROM lane_dispatch.principals WHERE host = ${sqlLit(host)} AND kind = 'agent';\n`;
 export const setPlatformSql = (host, platform) => ['BEGIN;', `SELECT lane_dispatch.ld_set_platform(${sqlLit(host)}, ${platform === null ? 'NULL' : sqlLit(platform)});`, 'COMMIT;', ''].join('\n');
@@ -898,7 +900,7 @@ async function statusReport(ctx, out) {
   const line = (name, value) => out(`${name.padEnd(22)} ${value}`);
   const failures = [];
   line('postgres role', Number((await ctx.psql(roleExistsSql(role), { query: true, label: 'check role' })).stdout.trim()) > 0 ? `present (${role})` : `absent (${role})`);
-  const principal = (await ctx.psqlRows(`SELECT login_role, host, kind, tags, allowed_repos, max_claims, coalesce(platform, '-') FROM lane_dispatch.principals WHERE login_role = ${sqlLit(role)};\n`, 'read principal'))[0];
+  const principal = (await ctx.psqlRows(statusPrincipalSql(role), 'read principal'))[0];
   line('principal row', principal ? `host=${principal[1]} kind=${principal[2]} tags=${principal[3]} repos=${principal[4]} max_claims=${principal[5]} platform=${principal[6]}` : 'absent');
   const runner = (await ctx.psqlRows(`SELECT host, version, last_seen FROM lane_dispatch.runners WHERE host = ${sqlLit(host)};\n`, 'read runner'))[0];
   line('runners row', runner ? `version=${runner[1]} last_seen=${runner[2]}` : 'absent');

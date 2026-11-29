@@ -3,7 +3,6 @@ import { readAttempt, updateAttempt } from './attempts.js';
 import { DEFAULT_GLOBAL_CONFIG } from './config.js';
 import { DISPATCH_KEY_REFUSED_EXIT, dispatchKeyRefusal } from './dispatch-key.js';
 import { placementRefusal } from './placement.js';
-import { isPinnedToHost } from './runner-readiness.js';
 import { pullTicketDir, readEnvelope, withTicketLock } from './pull-envelope.js';
 import { atomicWriteJson, readJsonSafe } from './state.js';
 
@@ -48,7 +47,7 @@ export function enqueueArgs(envelope) {
     priority: envelope.priority,
     ...(envelope.minProtocol === undefined ? {} : { minProtocol: envelope.minProtocol }),
     ...(envelope.dispatchKey === undefined ? {} : { dispatchKey: envelope.dispatchKey }),
-    ...(envelope.placementRequest !== undefined ? placementArgs(envelope.placementRequest) : envelope.dispatchKey !== undefined && isPinnedToHost(envelope.requiresTags) ? { placed: true } : {}),
+    ...(envelope.placementRequest !== undefined ? placementArgs(envelope.placementRequest) : envelope.pinCompare === true ? { placed: true } : {}),
   };
 }
 

@@ -8,9 +8,9 @@ import { atomicWriteJson, ensureDurableDir, fsyncDirectory, paths, readJsonSafe,
 export const ENVELOPE_VERSION = 1;
 /** An envelope that carries a dispatch key is version 2: a reader older than the key checks `v === 1` and refuses it, so it can never enqueue the run without its key. */
 export const KEYED_ENVELOPE_VERSION = 2;
-/** PKG-439: an envelope that carries a placement (keyed or not) is version 3, which a PKG-438 reader (it accepts 1 and 2 only) refuses instead of enqueueing the run without its placement. */
+/** PKG-439: an envelope that carries a placement, or `pinCompare` (a keyed run pinned to a runner, whose enqueue must carry the long form so the queue compares the pin), is version 3, which a PKG-438 reader (it accepts 1 and 2 only) refuses instead of enqueueing the run without its placement. */
 export const PLACED_ENVELOPE_VERSION = 3;
-const versionOf = (envelope) => (envelope.placementRequest !== undefined ? PLACED_ENVELOPE_VERSION : envelope.dispatchKey === undefined ? ENVELOPE_VERSION : KEYED_ENVELOPE_VERSION);
+const versionOf = (envelope) => (envelope.placementRequest !== undefined || envelope.pinCompare === true ? PLACED_ENVELOPE_VERSION : envelope.dispatchKey === undefined ? ENVELOPE_VERSION : KEYED_ENVELOPE_VERSION);
 const TICKET_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const REQUIRED_FIELDS = ['logicalId', 'binding', 'header', 'repoKey', 'lane', 'laneKey', 'cpuCores', 'memoryBytes', 'requiresTags', 'priority'];
 // optional, so an envelope written before PKG-438 or PKG-439 still reads: dispatchKey (the caller's idempotency key), placement
@@ -38,6 +38,7 @@ function validate(envelope) {
   const missing = REQUIRED_FIELDS.filter((field) => envelope[field] === undefined);
   const missingBinding = REQUIRED_BINDING_FIELDS.filter((field) => envelope.binding?.[field] === undefined);
   if (envelope.dispatchKey !== undefined && !isDispatchKey(envelope.dispatchKey)) throw new Error('pull envelope dispatchKey is not a valid dispatch key');
+  if (envelope.pinCompare !== undefined && envelope.pinCompare !== true) throw new Error('pull envelope pinCompare must be true when present');
   if (envelope.placementRequest !== undefined && !isPlacementRecord(envelope.placementRequest)) throw new Error('pull envelope placement is not a placement');
   if (missing.length + missingBinding.length > 0) throw new Error(`pull envelope lacks ${[...missing, ...missingBinding.map((f) => `binding.${f}`)].join(', ')}`);
   return envelope;
