@@ -24,7 +24,7 @@ function reachesHarness(file, seen = new Set()) {
   if (POSTGRES_ENTRY_POINTS.includes(file)) return true;
   if (seen.has(file)) return false;
   seen.add(file);
-  return importsOf(file).some((dep) => reachesHarness(dep, seen));
+  return importsOf(file).filter((dep) => dep.startsWith('tests/')).some((dep) => reachesHarness(dep, seen));
 }
 
 const needsPostgres = (file, text) => reachesHarness(file) || STARTS_POSTGRES.test(text);
@@ -67,10 +67,11 @@ test('canary: stripping the tag from a tagged file makes the guard name that fil
 
 test('a file that starts initdb itself, importing neither the harness nor pg-bin.js, needs pg', (t) => {
   const file = path.join(makeTmpDir('req-', t), 'own-pg.test.js');
-  const text = "import { spawnSync } from 'node:child_process';\nspawnSync('initdb', ['-D', 'x']);\n";
+  const bin = 'initdb';
+  const text = `import { spawnSync } from 'node:child_process';\nspawnSync('${bin}', ['-D', 'x']);\n`;
   fs.writeFileSync(file, text);
   assert.equal(needsPostgres(file, text), true);
-  assert.equal(needsPostgres(file, text.replace("'initdb'", "'ls'")), false);
+  assert.equal(needsPostgres(file, text.replace(`'${bin}'`, "'ls'")), false);
 });
 
 test('requirementsOf reads only the leading comment block', (t) => {
