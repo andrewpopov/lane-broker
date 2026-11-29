@@ -22,7 +22,10 @@
       "minCpuCores": 3,
       "maxConcurrent": 4,
       "silenceTimeoutMs": 1200000,
-      "remote": true
+      "remote": true,
+      "avoidTags": [
+        "loaded"
+      ]
     },
     "pr": {
       "weight": 2,
@@ -31,7 +34,10 @@
       "rightSize": false,
       "maxConcurrent": 8,
       "silenceTimeoutMs": 1200000,
-      "remote": true
+      "remote": true,
+      "avoidTags": [
+        "loaded"
+      ]
     }
   },
   "conflicts": []
