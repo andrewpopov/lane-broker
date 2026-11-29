@@ -3450,6 +3450,8 @@ What a run leaves behind is collected; what a live one owns never is. Everything
   deadline, so a supervisor never dies of contention. Only acquisition is retried, never the callback; an explicit `timeoutMs`
   still throws; an owner.json that stays unreadable for three consecutive deadlines still throws; a holder in the same process is never waited
   out (it may be an awaited nested acquisition), so that still throws at the deadline.
+- `LANE_BROKER_TEST_DEADLINE_MS` — replaces a run's deadline at the supervisor, as `LANE_BROKER_TEST_EXCLUSIVE_DEADLINE_MS` does for an exclusive (BRAIN-940).
+- `LANE_BROKER_TEST_FAIL_DEADLINE_STAMP` — `1` makes the audit timer's lease write throw `ENOSPC`, to prove a failed overrun stamp never kills the supervisor (BRAIN-940). Like every hook here it is read in any run, so never set it outside a test.
 - `LANE_BROKER_TEST_SUPERVISOR_ERROR_AT` — a supervisor phase name (`remote`, `queued`, `running`, `finalize`);
   entering that phase throws a `TypeError`, to exercise the crash recorder (BRAIN-730).
 - `LANE_BROKER_TEST_TRANSFER_MAX_BYTES` — lowers `lane remote-exec`'s decompressed and compressed transfer caps (BRAIN-642), so a gzip-bomb
