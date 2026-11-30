@@ -6,7 +6,7 @@ import path from 'node:path';
 import { laneRun, waitFor, sleep } from './helpers.js';
 import { tmpDir, setup, resultOf, linesOf, makeFakeSshBin, makeRunner, clientEnv, makeGitWorktree, makeDispatchArgs } from './remote-harness.js';
 import { readAttempt } from '../src/attempts.js';
-import { processStartTime } from '../src/process-liveness.js';
+import { processStartTime, isPidAlive } from '../src/process-liveness.js';
 import { cancelAttempt } from '../src/cancel.js';
 import { paths, atomicWriteJson, writeCancelMarkerFile, ensureStateDirs, withLock, tombstonePath, bootId, kernelBootId, RUNNER_SHUTDOWN_REASON } from '../src/state.js';
 import { readUnreachable, recordContact } from '../src/runner-unreachable.js';
@@ -105,8 +105,9 @@ async function assertRanOnce(ctx, held, when) {
 }
 
 const killSupervisor = async (ctx, id) => {
-  process.kill(readAttempt(ctx.state, id).supervisor.pid, 'SIGKILL');
-  await sleep(300);
+  const { pid } = readAttempt(ctx.state, id).supervisor;
+  process.kill(pid, 'SIGKILL');
+  await waitFor(() => !isPidAlive(pid), { timeoutMs: 30_000 });
 };
 
 const runnerResultPath = (ctx, id) => path.join(ctx.runnerRoot, 'tickets', id, 'result.json');

@@ -15,6 +15,8 @@ import { reapSpawned, setupRunner, makeHeader, execRemote, ticketPath, leaseOf, 
 
 const W = 3000;
 const SLACK = 1500;
+// Written the moment the child's node is up, so `elapsedMs` excludes process boot, which a loaded runner can stretch past the slack.
+const WRITE_UP_TIME = "--import=data:text/javascript,import fs from 'node:fs'; fs.writeFileSync(process.env.LANE_TEST_UP_AT_FILE, String(Date.now()));";
 const stateModule = fileURLToPath(new URL('../src/state.js', import.meta.url));
 const stopped = [];
 const helpers = [];
@@ -34,7 +36,9 @@ afterEach(() => {
 /** `lane drain --shutdown` whose stdout nobody reads. Resolves `{code, elapsedMs}`, or `{timedOut: true}` after `limitMs`. */
 function drainSubprocess(ctx, { env = {}, limitMs }) {
   const startedAt = Date.now();
-  const child = spawn(process.execPath, [BIN, 'drain', '--shutdown', 'test shutdown', '--root', ctx.root, '--wait-ms', String(W)], { env: { ...ctx.env, ...env }, stdio: ['ignore', 'pipe', 'pipe'] });
+  const upAtFile = path.join(makeTmpDir('drain-up-'), 'up-at');
+  const sinceUp = () => Date.now() - Number(fs.readFileSync(upAtFile, 'utf8'));
+  const child = spawn(process.execPath, [WRITE_UP_TIME, BIN, 'drain', '--shutdown', 'test shutdown', '--root', ctx.root, '--wait-ms', String(W)], { env: { ...ctx.env, ...env, LANE_TEST_UP_AT_FILE: upAtFile }, stdio: ['ignore', 'pipe', 'pipe'] });
   child.stderr.on('data', () => {});
   return new Promise((resolve) => {
     const timer = setTimeout(() => {
@@ -43,7 +47,7 @@ function drainSubprocess(ctx, { env = {}, limitMs }) {
     }, limitMs);
     child.on('exit', (code) => {
       clearTimeout(timer);
-      resolve({ code, elapsedMs: Date.now() - startedAt });
+      resolve({ code, elapsedMs: sinceUp() });
     });
   });
 }

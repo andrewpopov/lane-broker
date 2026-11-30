@@ -489,6 +489,7 @@ test('a runner with no CPU headroom does not take the ticket; it waits locally u
   await waitFor(() => queuedIds(ctx.state).includes(id), { timeoutMs: 30_000 });
   const probesBefore = probeCount(ctx.probeLogPath);
   await waitFor(() => probeCount(ctx.probeLogPath) >= probesBefore + 3, { timeoutMs: 30_000 });
+  await waitFor(() => queuedIds(ctx.state).length === 1, { timeoutMs: 30_000 }); // a rebind pass has it withdrawn while its probe is in flight
   assert.deepEqual(queuedIds(ctx.state), [id], 'still queued locally despite repeated re-probes');
   assert.deepEqual(linesOf(ran), []);
   ctx.setMode('ok');
@@ -709,9 +710,9 @@ async function reboundThenSupervisorKilled(ctx) {
   await waitFor(() => queuedIds(ctx.state).includes(id), { timeoutMs: 30_000 });
   ctx.setMode('ok');
   await waitFor(() => linesOf(ran).length === 1, { timeoutMs: 60_000 });
+  await waitFor(() => readAttempt(ctx.state, id)?.phase === 'running', { timeoutMs: 30_000 });
   const attempt = readAttempt(ctx.state, id);
   assert.equal(attempt.executor, 'remote');
-  assert.equal(attempt.phase, 'running');
   assert.equal(parkedFiles(ctx.state).length, 1, 'the withdrawal record is still parked while the job runs on the runner');
   assert.equal(readJsonSafe(path.join(paths(ctx.state).queue, parkedFiles(ctx.state)[0])).supervisorPid, attempt.supervisor.pid);
   process.kill(attempt.supervisor.pid, 'SIGKILL');
@@ -767,7 +768,7 @@ test('a rebind dispatch persists the binding of the attempt generation it runs a
   await waitFor(() => queuedIds(ctx.state).includes(id), { timeoutMs: 30_000 });
   ctx.setMode('ok');
   try {
-    await waitFor(() => linesOf(ran).length === 1, { timeoutMs: 60_000 });
+    await waitFor(() => linesOf(ran).length === 1 && readAttempt(ctx.state, id)?.binding, { timeoutMs: 60_000 });
     const attempt = readAttempt(ctx.state, id);
     assert.ok(attempt.generation >= 1, `a rebind runs at the fallback's generation, got ${attempt.generation}`);
     assert.equal(attempt.binding.generation, attempt.generation);
@@ -868,7 +869,7 @@ test('blocked rebind: client-wide ineligibility never rebinds, even when blocked
   ctx.writeHostCpu();
   const id = await detach(ctx, ctx.cmdArgv);
   await waitFor(() => listQueue(ctx.state).some((t) => t.id === id), { timeoutMs: 30_000 });
-  assert.match(ctx.admissionLog(), /remote-skip: none: .*remoteDeps|remote-skip: none/);
+  await waitFor(() => /remote-skip: none/.test(ctx.admissionLog()), { timeoutMs: 30_000 });
   await sleep(1500);
   assert.equal(ctx.fake.count('exec a') + ctx.fake.count('exec b'), 0, 'no runner was dispatched to');
   assert.deepEqual(listQueue(ctx.state).map((t) => t.id), [id]);

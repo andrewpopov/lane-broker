@@ -45,15 +45,18 @@ await withLock(${JSON.stringify(state)}, async () => {
   };
 }
 
+// Written the moment the probe's node is up, so `ms` excludes process boot, which a loaded runner can stretch past the bound.
+const WRITE_UP_TIME = "--import=data:text/javascript,import fs from 'node:fs'; fs.writeFileSync(process.env.LANE_TEST_UP_AT_FILE, String(Date.now()));";
+
 function runProbe(env) {
   return new Promise((resolve) => {
-    const started = Date.now();
-    const child = spawn(process.execPath, [BIN, 'remote-probe'], { env, stdio: ['ignore', 'pipe', 'pipe'] });
+    const upAtFile = path.join(tmpDir('probe-up'), 'up-at');
+    const child = spawn(process.execPath, [WRITE_UP_TIME, BIN, 'remote-probe'], { env: { ...env, LANE_TEST_UP_AT_FILE: upAtFile }, stdio: ['ignore', 'pipe', 'pipe'] });
     let stdout = '';
     let stderr = '';
     child.stdout.on('data', (d) => (stdout += d));
     child.stderr.on('data', (d) => (stderr += d));
-    child.on('exit', (code) => resolve({ code, stdout, stderr, ms: Date.now() - started }));
+    child.on('exit', (code) => resolve({ code, stdout, stderr, ms: Date.now() - Number(fs.readFileSync(upAtFile, 'utf8')) }));
   });
 }
 
@@ -83,7 +86,7 @@ test('remote-probe while another process holds the broker lock answers within ~1
 
 // ---- submitter side -----------------------------------------------------------------------------------------------
 
-/** A fake ssh: probe call N sleeps `hangMs` when N <= `hangFirst`, otherwise answers like an idle runner. */
+/** A fake ssh (a shell script, so interpreter start-up cannot eat the probe deadline): probe call N sleeps `hangMs` when N <= `hangFirst`, otherwise answers like an idle runner. */
 function slowSsh({ hangFirst, hangMs }) {
   const dir = tmpDir('slow-ssh');
   const counter = path.join(dir, 'count');
@@ -91,12 +94,11 @@ function slowSsh({ hangFirst, hangMs }) {
   fs.writeFileSync(counter, '');
   fs.writeFileSync(
     bin,
-    `#!/usr/bin/env node
-const fs = require('fs');
-fs.appendFileSync(${JSON.stringify(counter)}, 'x');
-const n = fs.readFileSync(${JSON.stringify(counter)}, 'utf8').length;
-const answer = () => { process.stdout.write(JSON.stringify({ protocol: 1, protocols: [1, 2], paused: false, queued: 0, running: 0, capacity: {}, stale: true, snapshot: 'lockless' }) + '\\n'); process.exit(0); };
-if (n <= ${hangFirst}) setTimeout(answer, ${hangMs}); else answer();
+    `#!/bin/sh
+printf x >> ${JSON.stringify(counter)}
+n=$(wc -c < ${JSON.stringify(counter)})
+[ "$n" -le ${hangFirst} ] && sleep ${hangMs / 1000} >/dev/null 2>&1 </dev/null
+printf '%s\\n' '{"protocol":1,"protocols":[1,2],"paused":false,"queued":0,"running":0,"capacity":{},"stale":true,"snapshot":"lockless"}'
 `,
   );
   fs.chmodSync(bin, 0o755);
