@@ -3454,6 +3454,9 @@ What a run leaves behind is collected; what a live one owns never is. Everything
 - `LANE_BROKER_LOADAVG_FILE` — if set, `lane` reads the 1-minute load from the
   first line of this file instead of `os.loadavg()`, for deterministic gate
   tests.
+- `LANE_BROKER_CPU_BUSY_FILE` — `hostBusy,cores[,preemptibleBusy]` replaces every host CPU reading (PKG-498): admission's
+  sample, the `cpuSample` sidecar it persists (which the supervisor's `localBlocked` and the runner probe's stored headroom
+  read), and the probe's read-only measure. The read-only measure ignores `preemptibleBusy`. Unset, nothing changes.
 - `LANE_BROKER_TEST_HOST_CORES` — the CPU core count `detectResourceCapacity()` reports instead of
   `os.availableParallelism()` and the cgroup's `cpu.max`/`cpuset` (BRAIN-860); a caller's explicit
   `parallelism` (a sampler's fixture CPU list) still wins. `npm test` sets it to
