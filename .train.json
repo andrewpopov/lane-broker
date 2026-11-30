@@ -1,5 +1,9 @@
 {
   "version": 1,
+  "gatePaths": [
+    "scripts/train-gate.sh",
+    ".lane-broker.json"
+  ],
   "mode": "master-only",
   "lane": "train",
   "shards": 4,
@@ -22,6 +26,9 @@
     ],
     "maxConcurrent": 1,
     "shards": 4,
-    "failFirst": true
+    "failFirst": true,
+    "batch": true,
+    "checkUnenrolled": false,
+    "batchMaxSize": 4
   }
 }
