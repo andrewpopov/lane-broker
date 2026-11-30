@@ -425,7 +425,10 @@ child.on('close', (code) => process.exit(code == null ? 1 : code));
   const globalPath = path.join(ctx.home, 'config.json');
   const base = JSON.parse(fs.readFileSync(globalPath, 'utf8'));
   fs.writeFileSync(globalPath, JSON.stringify({ ...base, remoteRebindIntervalMs: 300 }));
-  return { ...ctx, setMode: (mode) => fs.writeFileSync(control, mode), admissionLog: () => fs.readFileSync(paths(ctx.state).admissionLog, 'utf8').toString() };
+  // the real host CPU would decide `localBlocked` (the rebind's busy-queue path), so a loaded runner would dispatch the ticket this runner is meant to refuse
+  const cpuBusyFile = path.join(tmpDir('rebind-cpu'), 'busy');
+  fs.writeFileSync(cpuBusyFile, `0,${detectResourceCapacity().cpuCores}\n`);
+  return { ...ctx, env: { ...ctx.env, LANE_BROKER_CPU_BUSY_FILE: cpuBusyFile }, setMode: (mode) => fs.writeFileSync(control, mode), admissionLog: () => fs.readFileSync(paths(ctx.state).admissionLog, 'utf8').toString() };
 }
 
 /** The runner's own broker (a separate home) refuses every job at preflight: its memory reserve leaves no budget. */
@@ -489,7 +492,6 @@ test('a runner with no CPU headroom does not take the ticket; it waits locally u
   await waitFor(() => queuedIds(ctx.state).includes(id), { timeoutMs: 30_000 });
   const probesBefore = probeCount(ctx.probeLogPath);
   await waitFor(() => probeCount(ctx.probeLogPath) >= probesBefore + 3, { timeoutMs: 30_000 });
-  await waitFor(() => queuedIds(ctx.state).length === 1, { timeoutMs: 30_000 }); // a rebind pass has it withdrawn while its probe is in flight
   assert.deepEqual(queuedIds(ctx.state), [id], 'still queued locally despite repeated re-probes');
   assert.deepEqual(linesOf(ran), []);
   ctx.setMode('ok');
@@ -823,11 +825,13 @@ function rejectingRunnerSetup({ blocked, rebindIntervalMs = 300, repoLane = {} }
   writeGlobalConfig(ctx.runners.a.home, { schedulerMode: 'active', sampleMs: 50, capacity: 4, memoryReserveBytes: 1e15 });
   writeRepoConfig(ctx.repoDir, { version: 1, lanes: { default: { weight: 1, remote: true, remotePolicy: 'remote-first', ...repoLane } } });
   const { cpuCores } = detectResourceCapacity();
+  const cpuBusyFile = path.join(tmpDir('rebind-cpu'), 'busy');
+  fs.writeFileSync(cpuBusyFile, `${blocked ? cpuCores : 0},${cpuCores}\n`);
   const writeHostCpu = () => {
     fs.writeFileSync(paths(ctx.state).cpuSample, JSON.stringify({ lastValid: { at: Date.now(), hostBusyCores: blocked ? cpuCores : 0, cores: cpuCores } }));
     fs.writeFileSync(paths(ctx.state).cpuGate, JSON.stringify({ closed: blocked, consecutiveUnder: 0 }));
   };
-  return { ...ctx, writeHostCpu, admissionLog: () => fs.readFileSync(paths(ctx.state).admissionLog, 'utf8') };
+  return { ...ctx, env: { ...ctx.env, LANE_BROKER_CPU_BUSY_FILE: cpuBusyFile }, writeHostCpu, admissionLog: () => fs.readFileSync(paths(ctx.state).admissionLog, 'utf8') };
 }
 
 test('blocked rebind: a ticket a runner rejected (never started) moves to another runner when no local CPU slot is left', async () => {
