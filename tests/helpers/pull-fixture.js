@@ -102,14 +102,16 @@ export async function pullFixture(t, w, { load = realSrc, id = ID, stub = null, 
 
 /** A describe block over one disposable cluster: every scenario once against the real tree, and each canary against a tree with one guard removed. */
 export function definePullSuite(title, scenarios, canaries) {
-  describe(title, { skip: pgSkipOption, timeout: scaledMs(300_000) }, () => {
+  // Each test is bounded on its own: one budget over 60 Postgres-backed tests timed out whole files on slow runners.
+  const each = { timeout: scaledMs(120_000) };
+  describe(title, { skip: pgSkipOption }, () => {
     let cluster;
     before(async () => { cluster = await startDispatchCluster(); });
     afterAll(async () => { await cluster?.closeClients(); cluster?.stop(); });
     afterEach(() => cluster.closeClients());
-    for (const [name, scenario] of Object.entries(scenarios)) test(name, async (t) => scenario(realSrc, await World.create(cluster), t));
+    for (const [name, scenario] of Object.entries(scenarios)) test(name, each, async (t) => scenario(realSrc, await World.create(cluster), t));
     for (const [name, file, mutation, expected, assertionPattern] of canaries) {
-      test(`canary: with "${(Array.isArray(mutation[0]) ? mutation[0][0] : mutation[0]).trim().slice(0, 70)}" removed, "${name}" fails`, async (t) => {
+      test(`canary: with "${(Array.isArray(mutation[0]) ? mutation[0][0] : mutation[0]).trim().slice(0, 70)}" removed, "${name}" fails`, each, async (t) => {
         const world = await World.create(cluster);
         const failure = await assertCanaryFails(file, mutation, (load) => scenarios[name](load, world, t), expected, assertionPattern);
         t.diagnostic(`failed as expected: ${String(failure.message).split('\n')[0].slice(0, 160)}`);

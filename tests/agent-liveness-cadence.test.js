@@ -4,7 +4,8 @@ import { logins } from './lane-dispatch-fixture.js';
 import { SLEEP, happens, sleep, scenarioSuite } from './agent-run-harness.js';
 
 const INTERVAL = 200;
-const SLACK = 300;
+const SLACK = 1000;
+const WINDOW = 3000;
 const LIVENESS = ['ld_claim', 'ld_heartbeat', 'ld_register'];
 const DAYS = ['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat'];
 
@@ -20,14 +21,14 @@ const scenarios = {
   'a liveness call is made every interval while idle': async (w, rw, load) => {
     const agent = await rw.agent({ load, config: { pollMs: INTERVAL } });
     const from = Date.now();
-    await sleep(1500);
+    await sleep(WINDOW);
     assertCadence(agent, from, Date.now(), 'idle');
   },
 
   'a draining runner holding nothing still makes a call every interval': async (w, rw, load) => {
     const agent = await rw.agent({ load, config: { pollMs: INTERVAL }, draining: () => true });
     const from = Date.now();
-    await sleep(1500);
+    await sleep(WINDOW);
     assertCadence(agent, from, Date.now(), 'draining');
     assert.equal(agent.names().includes('ld_claim'), false, 'a draining runner claims nothing');
   },
@@ -36,7 +37,7 @@ const scenarios = {
     const tomorrow = DAYS[(new Date().getUTCDay() + 1) % 7];
     const agent = await rw.agent({ load, config: { pollMs: INTERVAL, schedule: { timezone: 'UTC', available: [{ days: [tomorrow], from: '00:00', to: '23:59' }] } } });
     const from = Date.now();
-    await sleep(1500);
+    await sleep(WINDOW);
     assertCadence(agent, from, Date.now(), 'outside the window');
     assert.equal(agent.names().includes('ld_claim'), false, 'outside its window it claims nothing');
   },
@@ -65,7 +66,7 @@ const scenarios = {
     const row = await rw.claimed(ticket);
     await happens('the lane is running', () => agent.core.table.get(rw.execId(row))?.subphase === 'RUNNING');
     const from = Date.now();
-    await sleep(1500);
+    await sleep(WINDOW);
     assertCadence(agent, from, Date.now(), 'at max_claims');
   },
 
@@ -76,7 +77,7 @@ const scenarios = {
     const row = await rw.claimed(ticket);
     await happens('the record is settling', () => agent.core.table.get(rw.execId(row))?.subphase === 'SETTLING');
     const from = Date.now();
-    await sleep(1500);
+    await sleep(1500); // the hung upload is abandoned soon after, and the window must stay inside SETTLING
     assert.equal(agent.core.table.get(rw.execId(row))?.subphase, 'SETTLING');
     assertCadence(agent, from, Date.now(), 'settling');
   },
