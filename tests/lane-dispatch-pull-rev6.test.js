@@ -3,6 +3,7 @@ import { describe, test, before, after, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { pgSkipOption } from './lane-db-harness.js';
+import { WINDOW_FIELD } from '../src/reasons.js';
 import {
   startDispatchCluster, World, logins, call, enqueue, claim, start, release, liftBackoff, setNow, tid, finish,
 } from './lane-dispatch-fixture.js';
@@ -52,6 +53,20 @@ const GUARDS = {
     assert.deepEqual([row.result.kind, row.result.cancelConfirmed, row.result.guard, row.result.reason], ['cancelled', true, undefined, undefined]);
     assert.deepEqual(await finish(a1, plain, guardResult), { fenced: false, state: 'finished' });
     assert.deepEqual([(await w.ticket(tid(1))).result.exit, (await w.ticket(tid(1))).result.reason], [124, 'run-limit']);
+  },
+
+  'a cancel recorded first strips every guard window field, whichever reason killed the run': async (w) => {
+    const s1 = await w.as(logins.s1);
+    const a1 = await w.as(logins.a1);
+    const windows = Object.values(WINDOW_FIELD);
+    for (const [i, field] of windows.entries()) {
+      await enqueue(s1, tid(i + 1));
+      const id = await claim(a1);
+      await start(a1, id);
+      await call(s1, 'ld_cancel', tid(i + 1));
+      await finish(a1, id, { kind: 'completed', exit: 124, reason: 'x', [field]: 1000, guard: 'x', stopProven: true });
+      assert.equal((await w.ticket(tid(i + 1))).result[field], undefined, `${field} survives a cancel that won`);
+    }
   },
 
   'the sixth requeue settles lost with release-cap, and each requeue backs off 5, 10, 20, 40 and 60 s': async (w) => {

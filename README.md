@@ -3141,6 +3141,16 @@ the watchdog cannot tell. Pick `noProgressTimeoutMs` for a hang that goes idle (
 `silenceTimeoutMs` for a streaming lane (e2e, verify) that can hang while still burning CPU, with a window well above its
 longest legitimate quiet stretch. A lane may set both.
 
+#### Spawn deadline (PKG-495)
+
+A pull-lane lease is admitted before its command is spawned. A supervisor that hangs or is stopped in between (the CPU-scope spawn, a dispatch-only config reload, a blocked or `SIGSTOP`ped supervisor process) holds its lease with no `childPgid` and a live PID, so neither the silence window (which starts at spawn) nor the supervisor's own watchdog reaps it, and its capacity stays held until the 6 h run limit. The agent's guard kills such a run once its lease's `admittedAt` is older than `spawnDeadlineMs` and `childPgid` is still unset; once the command is spawned the deadline never fires. Dependency install and `remoteSetup` run inside the spawned pipeline, after `childPgid`, so a slow setup is never cut by it.
+
+| Setting | Where | Default | Meaning |
+|---|---|---|---|
+| `spawnDeadlineMs` | global `config.json` (the runner's broker config) | `300000` (5 min) | Time from admission to spawn that triggers the kill; `0` disables. A non-negative integer. |
+
+No command process group was recorded within the window, so this is an infra outcome, not a command failure: the agent finishes the ticket as `unfinished` with `reason: "spawn-deadline"` and `spawnDeadlineMs`, and the submitter's `lane run` settles it as lost, exit `75` with `reason: "spawn-deadline"` (never exit `124`, which train would read as a red test). The runner's lane log, which the submitter receives with the lost result, ends with `lane run: command not spawned 5m after admission — killed (spawn deadline)`. The stop is the guard's usual one: graceful cancel, then SIGKILL of the supervisor and a reap of the lease, which releases the lease and its capacity. A cancel the queue recorded first still wins.
+
 #### Run deadline (BRAIN-940)
 
 Every run has a wall-clock deadline. In this release (R1) it is carried and validated but **nothing enforces it**: no timer starts and no run is killed by it; the kill arrives in a later release.

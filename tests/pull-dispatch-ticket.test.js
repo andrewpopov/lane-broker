@@ -37,7 +37,18 @@ const historyRows = (fx) => fs.readFileSync(paths(fx.state).history, 'utf8').spl
 const withHistory = (fx) => ({ writeResult: (result, opts) => recordSettledResult(fx.state, ticketOf(fx), result, opts) });
 
 const RUN_LIMIT_RELAY = 'a run-limit kill the runner finished with settles the ticket with its reason and window, not a bare exit 124';
+const SPAWN_DEADLINE_LOG = 'a spawn-deadline kill settles the ticket lost (75) and hands the submitter the runner log that names the kill';
 const SCENARIOS = {
+  [SPAWN_DEADLINE_LOG]: async (load, w, t) => {
+    const fx = await pullFixture(t, w, { load });
+    await fx.hold();
+    const message = 'lane run: command not spawned 5m after admission — killed (spawn deadline)\n';
+    await fx.runner.finish({ kind: 'unfinished', exit: null, reason: 'spawn-deadline', spawnDeadlineMs: 300_000, guard: 'spawn-deadline', stopProven: true, ...(await fx.runner.putOutputs({ log: message })) });
+    const step = await fx.step();
+    assert.deepEqual([step.state, step.decision.kind, step.decision.exit, step.decision.reason], ['settled', 'lost', 75, 'spawn-deadline']);
+    assert.equal(fs.existsSync(fx.logPath) && fs.readFileSync(fx.logPath, 'utf8').includes(message), true, 'the submitter log carries the kill line');
+  },
+
   'a queued pull ticket nobody claims is withdrawn once its timeout passes: the queue holds withdrawn and the attempt holds the proof': async (load, w, t) => {
     const fx = await pullFixture(t, w, { load });
     const { assertWithdrawCommitted } = await load('pull-ticket.js');
@@ -212,6 +223,7 @@ const COMMITTED_WITHDRAW = 'a withdraw the queue committed whose supervisor died
 const NOT_PREPARED = 'a snapshot that cannot be prepared before anything was enqueued is proven never started, allows the fallback, and a dead supervisor settles it ledgered';
 
 const CANARIES = [
+  [SPAWN_DEADLINE_LOG, 'pull-ticket.js', ["|| (decision.kind === 'lost' && decision.reason === SPAWN_DEADLINE_REASON);", ';']],
   [TIMEOUT_LIVES_IN_ENVELOPE, 'pull-ticket.js', ['const limit = run.envelope.queuedTimeoutMs;', 'const limit = run.queuedTimeoutMs;']],
   [COMMITTED_WITHDRAW, 'pull-ticket.js', ['provenNeverStarted(attempt.pull) && !supervisorAlive(attempt)) return settle', 'provenNeverStarted(attempt.pull)) return settle']],
   ['a withdrawn row whose supervisor is alive is left to it; with the supervisor dead the row itself is the proof, persisted and settled never started', 'pull-ticket.js', ['supervisorAlive(attempt) ? { state: \'withdrawn\' } : settleCommittedWithdraw(run)', '{ state: \'withdrawn\' }']],

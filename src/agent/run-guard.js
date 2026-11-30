@@ -1,11 +1,21 @@
 import fs from 'node:fs';
-import { NoProgressWatchdog, NO_PROGRESS_REASON, SILENCE_REASON, formatWindow, noProgressMessage, silenceMessage } from '../no-progress.js';
+import { NoProgressWatchdog, NO_PROGRESS_EXIT, NO_PROGRESS_REASON, SILENCE_REASON, formatWindow, noProgressMessage, silenceMessage } from '../no-progress.js';
 import { DescendantTracker } from '../descendants.js';
 import { readLease } from '../lease.js';
-import { RUN_LIMIT_REASON } from '../reasons.js';
+import { RUN_LIMIT_REASON, SPAWN_DEADLINE_REASON } from '../reasons.js';
 
-export { RUN_LIMIT_REASON };
+export { RUN_LIMIT_REASON, SPAWN_DEADLINE_REASON };
 export const runLimitMessage = (limitMs) => `lane run: still running after ${formatWindow(limitMs)} — killed (run limit)\n`;
+export const spawnDeadlineMessage = (deadlineMs) => `lane run: command not spawned ${formatWindow(deadlineMs)} after admission — killed (spawn deadline)\n`;
+
+/** The terminal record fields of a proven guard kill. A spawn-deadline kill ran nothing, so it settles as `unfinished` (infra, never a command exit); every other guard kill is a completed 124. */
+export const guardKillSettlement = (guardKill) => ({
+  ...(guardKill.reason === SPAWN_DEADLINE_REASON ? { kind: 'unfinished', exit: null } : { kind: 'completed', exit: NO_PROGRESS_EXIT }),
+  signal: null,
+  stopProven: true,
+  guard: guardKill.reason,
+  ...guardKill,
+});
 
 /** A header value (absent = undefined) overrides the runner's global, and an explicit 0 is the lane's own "off". */
 export const windowOf = (fromHeader, fromConfig) => fromHeader ?? fromConfig ?? 0;
@@ -28,10 +38,11 @@ export class WorkloadTree {
     return this.readLeaseId();
   }
 
-  /** The runner's supervisor has spawned the command: its lease names the command's process group. */
-  commandStarted() {
+  /** One read of the lease: whether the supervisor has spawned the command (the lease names its process group) and when it was admitted (epoch ms). Null while unreadable. */
+  admission() {
     const leaseId = this.readLeaseId();
-    return Boolean(leaseId && readLease(this.root, leaseId)?.childPgid);
+    const lease = leaseId ? readLease(this.root, leaseId) : null;
+    return lease ? { spawned: Boolean(lease.childPgid), admittedAt: lease.admittedAt ?? null } : null;
   }
 
   pids(hostTable) {
@@ -51,8 +62,8 @@ export class WorkloadTree {
  * `check()` returns the kill to apply, or null. The CPU scan is shared by the caller and taken only when `needsCpu`.
  */
 export class RunGuard {
-  constructor({ startedAt, now, logFile, maxRunMs, noProgressTimeoutMs, silenceTimeoutMs, tree }) {
-    Object.assign(this, { startedAt, now, logFile, maxRunMs, tree });
+  constructor({ startedAt, now, logFile, maxRunMs, noProgressTimeoutMs, silenceTimeoutMs, spawnDeadlineMs = 0, tree }) {
+    Object.assign(this, { startedAt, now, logFile, maxRunMs, spawnDeadlineMs, tree });
     this.logBytes = 0;
     this.cpuRows = [];
     this.watchdog = new NoProgressWatchdog({ timeoutMs: noProgressTimeoutMs, silenceTimeoutMs, readRows: () => this.cpuRows });
@@ -66,7 +77,8 @@ export class RunGuard {
   check(cpuRows, hostTable) {
     if (this.now() - this.startedAt >= this.maxRunMs) return { reason: RUN_LIMIT_REASON, runLimitMs: this.maxRunMs, message: runLimitMessage(this.maxRunMs) };
     if (!this.commandStarted) {
-      if (!this.tree.commandStarted()) return null;
+      const admission = this.tree.admission();
+      if (!admission?.spawned) return this.#spawnDeadlineKill(admission);
       this.commandStarted = true;
       this.watchdog.start();
     }
@@ -77,6 +89,13 @@ export class RunGuard {
     this.cpuRows = cpuRows ?? [];
     const idleMs = watchdog.observe(cpuRows ? this.tree.pids(hostTable) : null);
     return watchdog.shouldKill(idleMs) ? { reason: NO_PROGRESS_REASON, noProgressTimeoutMs: watchdog.timeoutMs, message: noProgressMessage(watchdog.timeoutMs) } : null;
+  }
+
+  /** A supervisor that hung between admission and spawn holds its lease with no `childPgid` while its PID stays alive, so nothing else reaps it. */
+  #spawnDeadlineKill(admission) {
+    const admittedAt = admission?.admittedAt ?? null;
+    if (!(this.spawnDeadlineMs > 0) || admittedAt === null || this.now() - admittedAt < this.spawnDeadlineMs) return null;
+    return { reason: SPAWN_DEADLINE_REASON, spawnDeadlineMs: this.spawnDeadlineMs, message: spawnDeadlineMessage(this.spawnDeadlineMs) };
   }
 
   #noteOutput() {
