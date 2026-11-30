@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { selectRunner } from '../src/remote-client.js';
+import { PROBE_LOCK_WAIT_MS } from '../src/remote-runner.js';
 import { remoteSelectOptions } from '../src/supervisor.js';
 import { loadGlobalConfig, ConfigError, DEFAULT_GLOBAL_CONFIG } from '../src/config.js';
 import { paths, atomicWriteJson, ensureStateDirs } from '../src/state.js';
@@ -11,7 +12,7 @@ import { writeLease } from '../src/lease.js';
 import { LEASE_STATE } from '../src/lease.js';
 import { bootId } from '../src/state.js';
 import { tmpDir } from './remote-harness.js';
-import { freshEnv, writeGlobalConfig, BIN, waitFor, GENEROUS_PROBE_DEADLINE_MS } from './helpers.js';
+import { freshEnv, writeGlobalConfig, BIN, waitFor, scaledMs, GENEROUS_PROBE_DEADLINE_MS } from './helpers.js';
 
 /** BRAIN-602: a busy but healthy runner must not read as unavailable. */
 
@@ -45,7 +46,8 @@ await withLock(${JSON.stringify(state)}, async () => {
   };
 }
 
-function runProbe(env) {
+/** The probe subprocess; `{timedOut: true}` after `limitMs` (SIGKILLed), so a probe that waits on the lock fails instead of hanging. */
+function runProbe(env, limitMs = scaledMs(30_000)) {
   return new Promise((resolve) => {
     const started = Date.now();
     const child = spawn(process.execPath, [BIN, 'remote-probe'], { env, stdio: ['ignore', 'pipe', 'pipe'] });
@@ -53,7 +55,14 @@ function runProbe(env) {
     let stderr = '';
     child.stdout.on('data', (d) => (stdout += d));
     child.stderr.on('data', (d) => (stderr += d));
-    child.on('exit', (code) => resolve({ code, stdout, stderr, ms: Date.now() - started }));
+    const timer = setTimeout(() => {
+      child.kill('SIGKILL');
+      resolve({ timedOut: true, ms: Date.now() - started });
+    }, limitMs);
+    child.on('exit', (code) => {
+      clearTimeout(timer);
+      resolve({ code, stdout, stderr, ms: Date.now() - started });
+    });
   });
 }
 
@@ -63,11 +72,19 @@ test('remote-probe while another process holds the broker lock answers within ~1
   ensureStateDirs(state);
   writeLease(state, { id: 'held', key: 'r:default', bootId: bootId(), supervisorPid: process.pid, supervisorStart: null, childPgid: null, heartbeatAt: Date.now(), weight: 1, state: LEASE_STATE.RUNNING });
   atomicWriteJson(path.join(paths(state).queue, '000000000001-waiting.json'), { id: 'waiting', key: 'r:default', repoId: 'r', lane: 'default', weight: 1, seq: 1, enqueuedAt: Date.now() });
+  const uncontended = await runProbe(env);
+  assert.equal(uncontended.timedOut, undefined, 'an uncontended probe did not finish');
+  const after = JSON.parse(uncontended.stdout);
+  assert.equal('stale' in after, false, 'an uncontended probe is not marked stale');
+  assert.equal('snapshot' in after, false);
   const holder = await holdBrokerLock(state, tmpDir('probe-lock-holder'));
   try {
     const res = await runProbe(env);
+    assert.equal(res.timedOut, undefined, `the probe waited on the held lock (${res.ms} ms)`);
     assert.equal(res.code, 0, res.stderr);
-    assert.ok(res.ms < 2000, `probe took ${res.ms} ms behind a held lock`);
+    assert.ok(PROBE_LOCK_WAIT_MS <= 1000, `the probe's lock wait (${PROBE_LOCK_WAIT_MS} ms) must stay far inside the client's probe deadline`);
+    // relative to the same probe without contention, so process start-up and load cancel out; the default lock wait is 10x PROBE_LOCK_WAIT_MS
+    assert.ok(res.ms - uncontended.ms < PROBE_LOCK_WAIT_MS + 1500, `probe took ${res.ms} ms behind a held lock, ${uncontended.ms} ms without`);
     const probe = JSON.parse(res.stdout);
     assert.equal(probe.stale, true);
     assert.equal(probe.snapshot, 'lockless');
@@ -76,14 +93,11 @@ test('remote-probe while another process holds the broker lock answers within ~1
   } finally {
     await holder.release();
   }
-  const after = JSON.parse((await runProbe(env)).stdout);
-  assert.equal('stale' in after, false, 'an uncontended probe is not marked stale');
-  assert.equal('snapshot' in after, false);
 });
 
 // ---- submitter side -----------------------------------------------------------------------------------------------
 
-/** A fake ssh: probe call N sleeps `hangMs` when N <= `hangFirst`, otherwise answers like an idle runner. */
+/** A fake ssh (a shell script, so interpreter start-up cannot eat the probe deadline): probe call N sleeps `hangMs` when N <= `hangFirst`, otherwise answers like an idle runner. */
 function slowSsh({ hangFirst, hangMs }) {
   const dir = tmpDir('slow-ssh');
   const counter = path.join(dir, 'count');
@@ -91,12 +105,11 @@ function slowSsh({ hangFirst, hangMs }) {
   fs.writeFileSync(counter, '');
   fs.writeFileSync(
     bin,
-    `#!/usr/bin/env node
-const fs = require('fs');
-fs.appendFileSync(${JSON.stringify(counter)}, 'x');
-const n = fs.readFileSync(${JSON.stringify(counter)}, 'utf8').length;
-const answer = () => { process.stdout.write(JSON.stringify({ protocol: 1, protocols: [1, 2], paused: false, queued: 0, running: 0, capacity: {}, stale: true, snapshot: 'lockless' }) + '\\n'); process.exit(0); };
-if (n <= ${hangFirst}) setTimeout(answer, ${hangMs}); else answer();
+    `#!/bin/sh
+printf x >> ${JSON.stringify(counter)}
+n=$(wc -c < ${JSON.stringify(counter)})
+[ "$n" -le ${hangFirst} ] && sleep ${hangMs / 1000} >/dev/null 2>&1 </dev/null
+printf '%s\\n' '{"protocol":1,"protocols":[1,2],"paused":false,"queued":0,"running":0,"capacity":{},"stale":true,"snapshot":"lockless"}'
 `,
   );
   fs.chmodSync(bin, 0o755);
