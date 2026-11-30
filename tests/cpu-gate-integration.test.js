@@ -88,7 +88,10 @@ test('cpu gate: a config edit raising cpuOpenPercent mid-flight lets a stuck gat
   // was accumulated under the old ones.
   writeGlobalConfig(home, baseCfg({ cpuClosePercent: 95, cpuOpenPercent: 70, cpuOpenSamples: 2 }));
 
-  const lease = await waitFor(() => fs.existsSync(path.join(paths(state).leases, `${id}.json`)), { timeoutMs: 10000 });
+  const lease = await waitFor(() => fs.existsSync(path.join(paths(state).leases, `${id}.json`)), { timeoutMs: 10000 }).catch(() => {
+    const decisions = fs.existsSync(paths(state).admissionLog) ? fs.readFileSync(paths(state).admissionLog, 'utf8').trim().split('\n').slice(-8).join('\n') : '(no admission log)';
+    assert.fail(`never started after the config edit; gate ${JSON.stringify(readJsonSafe(paths(state).cpuGate))}; last admission decisions:\n${decisions}`);
+  });
   assert.ok(lease, 'should start once the reloaded config raises cpuOpenPercent above the current busy%');
   await laneRun(['cancel', id], { env, cwd: repoDir });
 });
