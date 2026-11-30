@@ -66,7 +66,7 @@ function runProbe(env, limitMs = scaledMs(30_000)) {
   });
 }
 
-test('remote-probe while another process holds the broker lock answers once the lock wait is over, marked lockless, with the counts from the files', async () => {
+test('remote-probe while another process holds the broker lock answers within ~1 s, marked lockless, with the counts from the files', async () => {
   const { home, state, env } = freshEnv();
   writeGlobalConfig(home, { version: 1 });
   ensureStateDirs(state);
@@ -82,6 +82,7 @@ test('remote-probe while another process holds the broker lock answers once the 
     const res = await runProbe(env);
     assert.equal(res.timedOut, undefined, `the probe waited on the held lock (${res.ms} ms)`);
     assert.equal(res.code, 0, res.stderr);
+    assert.ok(PROBE_LOCK_WAIT_MS <= 1000, `the probe's lock wait (${PROBE_LOCK_WAIT_MS} ms) must stay far inside the client's probe deadline`);
     // relative to the same probe without contention, so process start-up and load cancel out; the default lock wait is 10x PROBE_LOCK_WAIT_MS
     assert.ok(res.ms - uncontended.ms < PROBE_LOCK_WAIT_MS + 1500, `probe took ${res.ms} ms behind a held lock, ${uncontended.ms} ms without`);
     const probe = JSON.parse(res.stdout);

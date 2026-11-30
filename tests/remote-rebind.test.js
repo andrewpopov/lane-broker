@@ -425,7 +425,7 @@ child.on('close', (code) => process.exit(code == null ? 1 : code));
   const globalPath = path.join(ctx.home, 'config.json');
   const base = JSON.parse(fs.readFileSync(globalPath, 'utf8'));
   fs.writeFileSync(globalPath, JSON.stringify({ ...base, remoteRebindIntervalMs: 300 }));
-  // the real host CPU would decide `localBlocked` (the rebind's busy-queue path), so a loaded runner would dispatch the ticket this runner is meant to refuse
+  // one host CPU reading for admission, the supervisor's `localBlocked` and the runner's probe, so a loaded machine cannot move a rebind decision
   const cpuBusyFile = path.join(tmpDir('rebind-cpu'), 'busy');
   fs.writeFileSync(cpuBusyFile, `0,${detectResourceCapacity().cpuCores}\n`);
   return { ...ctx, env: { ...ctx.env, LANE_BROKER_CPU_BUSY_FILE: cpuBusyFile }, setMode: (mode) => fs.writeFileSync(control, mode), admissionLog: () => fs.readFileSync(paths(ctx.state).admissionLog, 'utf8').toString() };
@@ -816,8 +816,8 @@ const REJECTED_TRANSFER = { kind: 'rejected', reason: 'file body: truncated gzip
 
 /**
  * Runner `a` (first in config order) answers every job with the rejection record of BRAIN-727's incident; runner `b` is idle.
- * The local lane is held, and the host CPU state is WRITTEN as the supervisor reads it: `blocked` = every core busy with the
- * gate closed (no slot beside external load), otherwise an idle host.
+ * The local lane is held, and the host CPU is the busy file every reader honours: `blocked` = every core busy, with the
+ * gate file closed (no slot beside external load), otherwise an idle host.
  */
 function rejectingRunnerSetup({ blocked, rebindIntervalMs = 300, repoLane = {} }) {
   const ctx = rebalanceSetup({ names: ['a', 'b'], paused: [], rebalance: { remoteRebindIntervalMs: rebindIntervalMs }, runnerOpts: { a: { resultPatch: REJECTED_TRANSFER } } });
@@ -828,7 +828,6 @@ function rejectingRunnerSetup({ blocked, rebindIntervalMs = 300, repoLane = {} }
   const cpuBusyFile = path.join(tmpDir('rebind-cpu'), 'busy');
   fs.writeFileSync(cpuBusyFile, `${blocked ? cpuCores : 0},${cpuCores}\n`);
   const writeHostCpu = () => {
-    fs.writeFileSync(paths(ctx.state).cpuSample, JSON.stringify({ lastValid: { at: Date.now(), hostBusyCores: blocked ? cpuCores : 0, cores: cpuCores } }));
     fs.writeFileSync(paths(ctx.state).cpuGate, JSON.stringify({ closed: blocked, consecutiveUnder: 0 }));
   };
   return { ...ctx, env: { ...ctx.env, LANE_BROKER_CPU_BUSY_FILE: cpuBusyFile }, writeHostCpu, admissionLog: () => fs.readFileSync(paths(ctx.state).admissionLog, 'utf8') };
