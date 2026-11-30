@@ -94,6 +94,12 @@ test('a grant that expires without a renewal falls back to the standalone budget
   assert.ok(logs.includes('budget: now standalone'), logs.join('\n'));
 });
 
+test('an idle agent declares its standalone budget as demand, so bosun never shrinks its ceiling to nothing', async (t) => {
+  const { shadow, puts } = await harness(t, { records: () => [] });
+  await shadow.heartbeat();
+  assert.deepEqual([puts[0].body.held, puts[0].body.demand], [{ cpu: 0, mem: 0, items: 0 }, { cpu: STANDALONE.cpu.ceiling, mem: STANDALONE.mem.ceiling }]);
+});
+
 test('the usage heartbeat declares what the live lanes hold and their roots, at most once per interval', async (t) => {
   const lanes = [record('run', { pid: 41, pidStart: 'Mon Nov 24 10:00:00 2026' }), record('fetch', { subphase: 'FETCHING' }), record('gone', { subphase: 'DONE', pid: 42, pidStart: 'Mon Nov 24 10:00:01 2026' })];
   const { shadow, clock, puts } = await harness(t, { records: () => lanes });
@@ -104,7 +110,7 @@ test('the usage heartbeat declares what the live lanes hold and their roots, at 
   assert.deepEqual(puts[0].body, {
     incarnation: 7,
     held: { cpu: 4, mem: 2 * GIB, items: 2 },
-    demand: { cpu: 4, mem: 2 * GIB },
+    demand: { cpu: Math.max(4, STANDALONE.cpu.ceiling), mem: Math.max(2 * GIB, STANDALONE.mem.ceiling) },
     roots: [{ pid: 41, start: 'linux:boot-1:410' }],
   });
   await shadow.heartbeat();

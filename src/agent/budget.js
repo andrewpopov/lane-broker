@@ -18,10 +18,10 @@ export const shadowSamples = ({ source, cpu, mem }) => ({ source, figures: { cpu
 const isLive = (record) => record.subphase !== 'DONE';
 const claimedOf = (record) => ({ cpu: record.claim?.cpuCores ?? record.claim?.header?.cpuCores ?? 0, mem: record.claim?.header?.memoryBytes ?? 0 });
 
-export function usageOf(records) {
+export function usageOf(records, standaloneCeiling = { cpu: 0, mem: 0 }) {
   const live = records.filter(isLive);
   const held = live.reduce((sum, record) => ({ cpu: sum.cpu + claimedOf(record).cpu, mem: sum.mem + claimedOf(record).mem }), { cpu: 0, mem: 0 });
-  return { held: { ...held, items: live.length }, demand: held };
+  return { held: { ...held, items: live.length }, demand: { cpu: Math.max(held.cpu, standaloneCeiling.cpu), mem: Math.max(held.mem, standaloneCeiling.mem) } };
 }
 
 // Bosun matches a root by its own start identity, which differs from the `pidStart` lane-broker records. Both reads are one async `ps` each under one
@@ -77,7 +77,7 @@ export function openBudgetShadow({ readConfig, records, log, now = Date.now, env
       const live = records();
       // A lane left out by the root limit counts as unmanaged until a later beat, which only under-grants.
       const { roots, omitted } = await rootsOf(live);
-      const response = await call(socket, { method: 'PUT', path: `/v1/modules/${encodeURIComponent(module)}/usage`, authorization: `Bearer ${token}`, body: { incarnation, ...usageOf(live), roots } });
+      const response = await call(socket, { method: 'PUT', path: `/v1/modules/${encodeURIComponent(module)}/usage`, authorization: `Bearer ${token}`, body: { incarnation, ...usageOf(live, { cpu: standalone().cpu.ceiling, mem: standalone().mem.ceiling }), roots } });
       report(response.status !== 204 ? `usage heartbeat refused: ${response.status}` : omitted ? `usage heartbeat declares ${roots.length} of ${roots.length + omitted} lane roots (bosun's limit)` : null);
     } catch (err) {
       report(`usage heartbeat failed: ${err.message}`);

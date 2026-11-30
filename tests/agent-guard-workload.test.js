@@ -10,7 +10,7 @@ const EXEC = 'agent/execution.js';
 
 const scenarios = {
   'an explicit 0 in the dispatch header turns the guard off for the lane, while an absent value takes the runner\'s global': async (w, rw, load) => {
-    const ticket = await rw.submit({ code: 'setTimeout(() => process.exit(0), 700); setInterval(() => {}, 1000)', headerOverrides: { noProgressTimeoutMs: 0, silenceTimeoutMs: 0 } });
+    const ticket = await rw.submit({ code: 'setTimeout(() => process.exit(0), 3000); setInterval(() => {}, 1000)', headerOverrides: { noProgressTimeoutMs: 0, silenceTimeoutMs: 0 } });
     const agent = await rw.agent({ load, config: { noProgressTimeoutMs: 600, silenceTimeoutMs: 600 }, timing: { guardMs: 100 } });
     await rw.untilGone(agent, rw.execId(await rw.claimed(ticket)), wait(load));
     assert.deepEqual([(await w.ticket(ticket.id)).result.kind, (await w.ticket(ticket.id)).result.exit], ['completed', 0]);
