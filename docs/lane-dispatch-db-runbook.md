@@ -102,13 +102,13 @@ Two systemd units on pitelite run as a `lane_admin` login (a member of `lane_adm
 One `lane-dispatch-reap.timer` (templates `ops/pull/lane-dispatch-reap.{sh,service,timer}`; the script installs at `/opt/lane-dispatch-reap/`) fires every 15 s (`AccuracySec=1s`) and runs two separate transactions, one SET per parameter, and the guard runs whether or not the reap succeeded:
 
 ```sql
-BEGIN; SET LOCAL lock_timeout = '5s'; SET LOCAL statement_timeout = '10s'; SELECT lane_dispatch.ld_reap(); COMMIT;
+BEGIN; SET LOCAL lock_timeout = '5s'; SET LOCAL statement_timeout = '10s'; SELECT lane_dispatch.ld_reap(p_lost_after => interval '30 minutes'); COMMIT;
 SELECT lane_dispatch.ld_guard('30 seconds');
 ```
 
 On a reap error the unit rolls back, runs the guard in its own transaction, then exits non-zero.
 
-- `ld_reap(lease_ttl '120 seconds', lost_after '2 hours', amnesty_after '60 seconds')` takes the `cluster` row lock, so two reapers and a restore serialise. A claimed row past its lease returns to `queued` (or settles `cancelled` when a cancel was requested). A running row never returns to the queue on expiry alone: it settles `lost` (reason `runner-lost`) only `lost_after` past its lease. A gap since the last tick longer than `amnesty_after` extends every lease first, so an outage settles nothing. It prunes no `none` rows, because `ld_claim` never writes one.
+- `ld_reap(lease_ttl '120 seconds', lost_after '2 hours', amnesty_after '60 seconds')` (the SQL defaults; the reap timer passes `lost_after '30 minutes'`, BRAIN-1464) takes the `cluster` row lock, so two reapers and a restore serialise. A claimed row past its lease returns to `queued` (or settles `cancelled` when a cancel was requested). A running row never returns to the queue on expiry alone: it settles `lost` (reason `runner-lost`) only `lost_after` past its lease. A gap since the last tick longer than `amnesty_after` extends every lease first, so an outage settles nothing. It prunes no `none` rows, because `ld_claim` never writes one.
 - Every return to `queued`, by release or lease expiry, increments `requeues` and sets `not_before` to now plus `least(5 s * 2^requeues, 60 s)` (5, 10, 20, 40, 60 s). The sixth return settles the row `lost` with reason `release-cap`.
 - `ld_guard('30 seconds')` terminates every `lane_agent_*` and `lane_submit_*` backend whose transaction is older than 30 s, whatever its state, and skips superusers. No claim holds a global lock any more (`ld_claim` locks only its own principal row and the ticket it takes), so a pinned claim delays only its own login.
 

@@ -3212,7 +3212,7 @@ stop proof without positive evidence; unknown means unproven.**
   never dies (uninterruptible I/O) persists `guardStop.unproven`; the escalation retries every `guardEscalateMs`.
 - An unproven stop stops heartbeating on both paths: RUNNING checks it (and an escalation in flight) before it heartbeats, and the
   upload's background heartbeat skips it too. A heartbeat already submitted or retrying is dropped as well: its `live()` also checks the
-  unproven flag and an escalation in flight, and because the heartbeat declares `dropWhenNotLive` the client asks it before every retry. So the queue's lease expiry settles the ticket (`ld_reap`: 120 s lease TTL, lost after 2 h).
+  unproven flag and an escalation in flight, and because the heartbeat declares `dropWhenNotLive` the client asks it before every retry. So the queue's lease expiry settles the ticket (`ld_reap`: 120 s lease TTL, lost 30 min after the last heartbeat as the reap timer calls it).
 - The stop is proven only when the supervisor, the command group and every recorded or marked member are positively gone. A proven
   stop finishes the ticket `completed` with `exit: 124`, `stopProven`, `guard: "<reason>"` and `reason` `no-progress`, `silence` or
   `run-limit` (with the window), so the merge train sees a red verdict.
