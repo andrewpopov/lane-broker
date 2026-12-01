@@ -121,12 +121,14 @@ function computeResourceBlock(root, store, cfg, head, held, now) {
   if (!head || !(cfg.resourceSkipLimit > 0)) return null;
   const record = readResourceSkipState(root, store, head.id);
   if (!record || record.headId !== head.id) return null;
+  const futile = futileFresh(record, cfg, now);
   return {
     headId: head.id,
     count: record.count,
     limit: cfg.resourceSkipLimit,
-    reserved: record.reserved && !futileFresh(record, cfg, now),
-    futile: futileFresh(record, cfg, now),
+    reserved: record.reserved && !futile,
+    futile,
+    ...(futile ? { futileCause: record.futile, headCpu: record.headCpu, externalBusy: record.externalBusy } : {}),
     projectedBusy: projectBusy(record.externalBusy, held, ticketCpuEstimate(head, cfg, now, held.length > 0 ? record.budget : undefined), now, cfg, record.budget),
     budget: record.budget,
     deniedAgeMs: now - record.deniedAt,
@@ -556,6 +558,13 @@ function renderMemoryLine(memory) {
 export const renderMemoryGateLine = ({ consecutiveOk = 0, openSamples }) =>
   `memory gate: CLOSED (memory-pressure) — no new local lane starts beside a running one; reopens after ${openSamples ?? '?'} clean samples (${consecutiveOk} so far)`;
 
+/** BRAIN-1510: external load under the budget still rules out a head larger than what it leaves, so name that, not the load. */
+function futileReason(rb) {
+  if (rb.futileCause === 'memory') return 'memory alone rules the head out even with every lane drained';
+  if (rb.externalBusy > rb.budget) return 'external load alone exceeds budget';
+  return `head-of-line ticket (${rb.headCpu.toFixed(2)} cores) larger than remaining capacity (${(rb.budget - rb.externalBusy).toFixed(2)} cores)`;
+}
+
 export function renderStatusText(status) {
   const lines = [];
   lines.push(`capacity: ${status.used}/${status.capacity} used`);
@@ -628,7 +637,7 @@ export function renderStatusText(status) {
     lines.push(
       `resource-blocked: head ${rb.headId} projects ${rb.projectedBusy.toFixed(2)} > budget ${rb.budget.toFixed(2)} cores ` +
         `(denied ${fmtMs(rb.deniedAgeMs)} ago); backfill ${rb.count}/${rb.limit}` +
-        (rb.futile ? ' (futile: external load alone exceeds budget; backfilling)' : '') +
+        (rb.futile ? ` (futile: ${futileReason(rb)}; backfilling)` : '') +
         (rb.reserved ? ', RESERVED — nothing else is admitted past it' : ''),
     );
   }
