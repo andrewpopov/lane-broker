@@ -4,6 +4,20 @@
     "scripts/train-gate.sh",
     ".lane-broker.json"
   ],
+  "release": {
+    "fragments": "changes/",
+    "changelog": "CHANGELOG.md",
+    "versionOnly": {
+      "package.json": [
+        "/version"
+      ],
+      "package-lock.json": [
+        "/version",
+        "/packages//version"
+      ]
+    },
+    "tag": "v{version}"
+  },
   "mode": "master-only",
   "lane": "train",
   "shards": 4,

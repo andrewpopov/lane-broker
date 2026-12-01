@@ -3655,7 +3655,7 @@ files. PR CI has no flake retry of its own, so before this one timing flake in a
 PR CI is batched (`prCi.batch: true`, `batchMaxSize: 4`, PKG-501): the train squashes up to 4 enrolled PRs onto the
 current main tip, tests that tree, and pushes exactly what it tested. A verdict on a PR's own stale base never lands:
 #339 went green on a base without the `@requires pg` gate and broke two canaries on main that nothing re-ran, because
-the master tier runs only `tests/heavy`. Two PRs that both bump the version conflict and go in separate batches. A PR
+the master tier runs only `tests/heavy`. No PR bumps the version: it adds a release-note fragment under `changes/` (see `changes/README.md`), and the train cuts the version, the CHANGELOG section and the `v<version>` tag when it lands the batch (`.train.json` `release`, merge-train 0.57.0, PKG-502). A PR
 that edits a `gatePaths` file (`scripts/train-gate.sh`, `.lane-broker.json`) is not landable by the train and lands on
 the operator path; every other PR runs under main's copy of them.
 Given the train's re-run hint (`TRAIN_RERUN_FAILED=1`, `TRAIN_FAILED_FILES`) whose every line is an existing
