@@ -2543,7 +2543,13 @@ Resource backfill events are explicit `lane-broker-head-block` lines in
 `resource-backfill-start skipPast=<head> count=<n>`, `resource-reserved`, and
 `resource-idle-exempt`. `current=start:ok` is not an admission signal for them.
 `lane status` shows a `resource-blocked:` line (count/limit, reserved,
-projected vs budget) while the head has a record.
+projected vs budget) while the head has a record. A futile head's parenthetical
+names the real cause (BRAIN-1510): `external load alone exceeds budget` only
+when external CPU is over the budget; otherwise the head-of-line ticket is
+larger than the capacity external load leaves (`head-of-line ticket (N cores)
+larger than remaining capacity (M cores)`), and a memory-futile head names
+memory. Backfill stays open either way — a ticket that fits the remaining
+capacity is admitted past the futile head.
 
 Assumptions and limits. Backfill selection looks at CPU claims only; it does not
 pre-check memory, so a small-CPU, large-memory ticket can be selected and then
