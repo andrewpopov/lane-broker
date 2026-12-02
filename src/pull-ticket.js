@@ -2,19 +2,20 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fallbackToLocal, readAttempt, remoteCancelledResult, supervisorAlive, updateAttempt } from './attempts.js';
 import { DEFAULT_GLOBAL_CONFIG } from './config.js';
-import { CANCELLED_BEFORE_ENQUEUE, enqueueOnce } from './pull-enqueue.js';
+import { CANCELLED_BEFORE_ENQUEUE, DISPATCH_KEY_REFUSED, DISPATCH_KEY_REFUSED_REASON, enqueueOnce } from './pull-enqueue.js';
 import { createEnvelope, pullTicketDir, readEnvelope, recordSnapshot, withTicketLock, writeOwedCancel } from './pull-envelope.js';
 import { ledgerAccept, readLedger } from './pull-ledger.js';
 import { queueDownSince as hostQueueDownSince } from './queue-health.js';
 import { blobKey, mapBounded, uploadSnapshot } from './pull-snapshot.js';
 import { artifactLimitsOf, installArtifactsDurable, receiveArtifacts } from './remote-artifacts.js';
 import { isQueueUnreachable, tlsFailure } from './queue-client.js';
-import { CACHE_REJECT_RE, classifyRemoteResult, provesNeverStarted } from './remote-client.js';
+import { CACHE_REJECT_RE, classifyRemoteResult, isSpawnDeadlineRecord, provesNeverStarted } from './remote-client.js';
 import { lostResult } from './remote-reconcile.js';
 import { makeReader } from './remote-stream.js';
 import { sha256AndSize } from './s3-client.js';
 import { sha256Hex } from './s3-presign.js';
 import { relayedRanOn } from './ran-on.js';
+import { relayedSettlement, SPAWN_DEADLINE_REASON } from './reasons.js';
 import { atomicWriteJson, ensureDurableDir, fsyncDirectory, fsyncFile, isCancelled, LockTimeoutError, readJsonSafe } from './state.js';
 import { CappedLogWriter, LOG_CAP_BYTES, publishAttemptTerminal } from './supervisor.js';
 
@@ -41,10 +42,13 @@ const dropStaged = (run) => fs.rmSync(path.join(pullTicketDir(run.root, run.id),
 const installedMarkerOf = (root, id) => path.join(pullTicketDir(root, id), 'installed.json');
 const hook = (run, name) => run.hooks?.[name]?.();
 
+/** A settled decision whose runner log the submitter still gets: the log is the only diagnostic of a guard kill that ran no command. */
+const keepsLog = (decision) => decision.kind === 'finished' || decision.kind === 'cancelled' || (decision.kind === 'lost' && decision.reason === SPAWN_DEADLINE_REASON);
+
 const lost = (reason, detail) => ({ kind: 'lost', exit: 75, reason, ...(detail ? { detail } : {}) });
 const provenNeverStarted = (pull) => pull?.withdrawProof === true || pull?.neverEnqueued === true;
 // a supervisor that died after the proof and before the fallback leaves a ticket nothing ran: the retryable refusal its host would have answered (76 where dispatch-only)
-const neverStartedDecision = (run, pull) => ({ ...lost(pull.withdrawProof === true ? 'withdrawn-never-started' : 'never-enqueued'), exit: run.envelope?.publication?.refusalExit ?? LOST_EXIT });
+const neverStartedDecision = (run, pull) => (pull.neverEnqueuedCause === 'cancelled' || isCancelled(run.root, run.id) ? { kind: 'cancelled', exit: 130, source: 'never-enqueued' } : { ...lost(pull.withdrawProof === true ? 'withdrawn-never-started' : 'never-enqueued'), exit: pull.neverEnqueuedExit ?? run.envelope?.publication?.refusalExit ?? LOST_EXIT });
 const isQueueAuthored = (row) => row?.result?.author === 'queue' && (row.state === 'lost' || (row.state === 'cancelled' && SERVER_CANCEL_SOURCES.has(row.result.source)));
 const lostReasonOf = (row) => (QUEUE_LOST_REASONS.has(row.result?.reason) ? row.result.reason : 'runner-lost');
 
@@ -62,6 +66,7 @@ export function classifyPullTerminal(row, expected) {
   }
   if (result == null) return lost('result-unbound', 'a finished row carries no result');
   if (result.kind === 'rejected' && provesNeverStarted(result, expected)) return lost(CACHE_REJECT_RE.test(result.reason ?? '') ? 'snapshot-blob-missing' : 'runner-rejected', result.reason);
+  if (isSpawnDeadlineRecord(result, expected)) return lost(SPAWN_DEADLINE_REASON, `no command process group was recorded within ${result.spawnDeadlineMs}ms of admission`);
   const classified = classifyRemoteResult(result, expected);
   if (classified.outcome !== 'confirmed') return lost('result-unbound', classified.reason);
   if (result.kind === 'cancelled') return result.cancelConfirmed === true ? { kind: 'cancelled', exit: 130, source: 'runner' } : { kind: 'unproven', source: 'runner' };
@@ -310,7 +315,7 @@ const resultWriterOf = (run) => run.writeResult ?? ((result, { fsync }) => atomi
 
 const defaultFinishedResult = (run, entry, attempt, extra) => ({
   id: run.id, exit: entry.decision.exit, signal: null, executor: 'remote', transport: 'pull', runner: entry.host, startedAt: attempt.startedAt, endedAt: Date.now(),
-  ...(entry.decision.phase ? { phase: entry.decision.phase } : {}), ...extra,
+  ...(entry.decision.phase ? { phase: entry.decision.phase } : {}), ...relayedSettlement(entry.result), ...extra,
 });
 
 export const pullCancelledResult = (id, startedAt, runnerResult) => ({ ...remoteCancelledResult(id, startedAt), transport: 'pull', ...relayedRanOn(runnerResult) });
@@ -318,7 +323,7 @@ export const pullCancelledResult = (id, startedAt, runnerResult) => ({ ...remote
 function resultFor(run, attempt, entry, extra) {
   const { decision } = entry;
   if (decision.kind === 'cancelled') return { ...pullCancelledResult(run.id, attempt.startedAt, entry.result), remoteCancelConfirmed: true, ...extra };
-  if (decision.kind === 'lost') return { ...lostResult(run.id, attempt, decision.reason, decision.detail ?? decision.reason), exit: decision.exit, transport: 'pull' };
+  if (decision.kind === 'lost') return { ...lostResult(run.id, attempt, decision.reason, decision.detail ?? decision.reason), exit: decision.exit, transport: 'pull', ...extra };
   return (run.buildFinishedResult ?? ((...args) => defaultFinishedResult(run, ...args)))(entry, attempt, extra);
 }
 
@@ -352,7 +357,7 @@ async function applyEntry(run, entry) {
   if (attempt && (attempt.generation !== run.generation || entry.generation !== attempt.generation)) return { state: 'stale', decision: entry.decision };
   const warnings = { ...entry.warnings };
   const extra = {};
-  if (entry.decision.kind === 'finished' || entry.decision.kind === 'cancelled') await writeFullLog(run, entry, warnings);
+  if (keepsLog(entry.decision)) await writeFullLog(run, entry, warnings);
   if (entry.decision.kind === 'finished') {
     Object.assign(extra, await installStaged(run, entry, warnings));
     if (isCancelled(run.root, run.id)) extra.cancelRaced = true;
@@ -395,7 +400,7 @@ async function unprovenPass(run, row) {
 async function terminalPass(run, row) {
   const decision = classifyPullTerminal(row, run.envelope.binding);
   if (decision.kind === 'unproven') return unprovenPass(run, row);
-  if (decision.kind !== 'finished' && decision.kind !== 'cancelled') return settle(run, entryFor(run, row, decision));
+  if (!keepsLog(decision)) return settle(run, entryFor(run, row, decision));
   const entry = entryFor(run, row, decision);
   const names = decision.kind === 'finished' ? OUTPUTS.map(([name]) => name) : ['log'];
   const { parts, warnings, transient, deferred } = await stageObjects(run, row, entry.resultSha256?.slice(0, 16) ?? 'queue', names);
@@ -445,6 +450,9 @@ async function observe(run) {
   const row = await run.queue.get(run.id);
   if (row === null) return settle(run, entryFor(run, null, lost('queue-row-missing')));
   if (row.host && row.host !== attempt.pull.host) await persistPull(run, { host: row.host });
+  // PKG-439: why no runner can take the ticket now (class, avoid, target, tags, no-runner), which `lane status` shows beside the stage
+  const unplaceable = row.state === 'queued' ? row.unplaceable ?? null : null;
+  if (unplaceable !== (attempt.pull.unplaceable ?? null)) await persistPull(run, { unplaceable });
   switch (row.state) {
     case 'queued':
       return queuedTooLong(run, attempt) ? expireQueued(run, attempt) : { state: 'queued', next: run.cfg.pollMs };
@@ -512,6 +520,8 @@ export async function stepPullTicket(ctx) {
     await hook(run, 'afterEnqueueStage');
     if (sent.outcome === 'lost') return await afterStep(run, await guarded(run, () => settle(run, entryFor(run, null, lost(sent.reason)))));
     if (sent.outcome === CANCELLED_BEFORE_ENQUEUE) return await afterStep(run, sent.settled);
+    // a decision like any other, so it is ledgered and published, and a recovery after a crash publishes it instead of sending the enqueue again
+    if (sent.outcome === DISPATCH_KEY_REFUSED) return await afterStep(run, await guarded(run, () => settle(run, entryFor(run, null, { ...lost(DISPATCH_KEY_REFUSED_REASON, sent.reason), exit: sent.exitCode }))));
     if (sent.outcome === 'queued') await persistPull(run, { stage: 'QUEUED' }, { phase: 'running' });
     return { state: 'waiting', next: 0 };
   } catch (err) {
@@ -725,7 +735,7 @@ export async function proveNeverEnqueued(ctx) {
   return withTicketLock(run.root, run.id, async () => {
     if (readLedger(run.root, run.id) !== null) return { proof: false, ledgered: true };
     if ((readAttempt(run.root, run.id)?.pull?.enqueue?.attempts ?? []).length > 0) return { proof: false };
-    await persistPull(run, { neverEnqueued: true });
+    await persistPull(run, { neverEnqueued: true, ...(ctx.neverEnqueuedExit === undefined ? {} : { neverEnqueuedExit: ctx.neverEnqueuedExit }), ...(ctx.neverEnqueuedCause === undefined ? {} : { neverEnqueuedCause: ctx.neverEnqueuedCause }) });
     return { proof: true };
   }, { lockTimeoutMs: run.lockTimeoutMs });
 }

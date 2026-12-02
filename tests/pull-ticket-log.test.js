@@ -1,3 +1,4 @@
+// @requires pg
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { Writable } from 'node:stream';
@@ -166,10 +167,10 @@ const SCENARIOS = {
 };
 
 const CANARIES = [
-  ['the full log is fetched at settle from the derived key and forwarded once; nothing is read from the queue before then', 'pull-ticket.js', ["  if (entry.decision.kind === 'finished' || entry.decision.kind === 'cancelled') await writeFullLog(run, entry, warnings);\n", '']],
+  ['the full log is fetched at settle from the derived key and forwarded once; nothing is read from the queue before then', 'pull-ticket.js', ["  if (keepsLog(entry.decision)) await writeFullLog(run, entry, warnings);\n", '']],
   ['the full log is fetched at settle from the derived key and forwarded once; nothing is read from the queue before then', 'pull-ticket.js', ['    forward?.write(chunk);\n', '']],
   ['the log goes through the capped writer: past the cap it is cut with one truncation marker', 'pull-ticket.js', ['{ capBytes: run.logCapBytes, deriveTruncatedFromMarker: true }', '{ deriveTruncatedFromMarker: true }']],
-  ['a runner-confirmed cancel brings its log home too', 'pull-ticket.js', ["entry.decision.kind === 'finished' || entry.decision.kind === 'cancelled') await writeFullLog", "entry.decision.kind === 'finished') await writeFullLog"]],
+  ['a runner-confirmed cancel brings its log home too', 'pull-ticket.js', ["decision.kind === 'finished' || decision.kind === 'cancelled' || (decision.kind === 'lost'", "decision.kind === 'finished' || (decision.kind === 'lost'"]],
   ['a runner-confirmed cancel brings its log home too', 'pull-ticket.js', ["OUTPUTS.map(([name]) => name) : ['log'];", 'OUTPUTS.map(([name]) => name) : [];']],
   ['a replay behind the log write rewrites from where the log began: once, after whatever was already there', 'pull-ticket.js', ['  truncateLogTo(run.logPath, entry.logBase ?? 0);\n', '']],
   ['a replay behind the log write rewrites from where the log began: once, after whatever was already there', 'pull-ticket.js', ['    logBase: logSizeOf(run.logPath),\n', '']],

@@ -62,6 +62,7 @@ export function listLeasesStrict(root) {
 }
 
 export function isGroupAlive(pgid) {
+  if (!Number.isInteger(pgid) || pgid <= 1) return false;
   try {
     process.kill(-pgid, 0);
     return true;

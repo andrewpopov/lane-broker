@@ -145,6 +145,8 @@ function countersUnchanged(prev, snapshot) {
  * cannot give a valid delta; `procWindow` is null when the process table is unreadable (nothing then counts as preemptible).
  */
 export async function measureHostCpuReadOnly({ readCpus = os.cpus, readRows = readProcCpuRows, gapMs = 250, sleep = (ms) => new Promise((r) => setTimeout(r, ms)), clock = Date.now } = {}) {
+  const override = readCpuBusyOverride();
+  if (override) return { hostBusyCores: override.hostBusyCores, cores: override.cores, procWindow: null };
   try {
     const firstCpus = readCpus();
     const first = { at: clock(), cpus: firstCpus.map(cpuTimes) };
@@ -172,14 +174,29 @@ export async function measureHostCpuReadOnly({ readCpus = os.cpus, readRows = re
   }
 }
 
+function persistSample(file, snapshot) {
+  try {
+    const latest = readJsonSafe(file);
+    if (!latest || !Number.isFinite(latest.at) || latest.at <= snapshot.at) {
+      atomicWriteJson(file, snapshot);
+    }
+  } catch {
+    // best-effort: a failed sidecar write must never abort admission
+  }
+}
+
 /**
  * `preemptible` (BRAIN-428, src/preemptible.js): `{ laneNice, niceMin, heldLeases }`, absent = nothing preemptible.
  * The per-process readings ride in the same sidecar as the host counters, so both deltas cover the SAME window.
  */
 export function sampleHostCpu(root, cpus = os.cpus(), { reuseWindowMs = 0, preemptible = null, readProcs = readProcCpuRows } = {}) {
   const override = readCpuBusyOverride();
-  if (override) return override;
   const file = paths(root).cpuSample;
+  if (override) {
+    const at = Date.now();
+    persistSample(file, { at, cpus: cpus.map(cpuTimes), lastValid: { hostBusyCores: override.hostBusyCores, preemptibleBusyCores: override.preemptibleBusyCores, cores: override.cores, at } });
+    return override;
+  }
   const prev = readJsonSafe(file);
   const now = Date.now();
   const snapshot = { at: now, cpus: cpus.map(cpuTimes) };
@@ -212,14 +229,7 @@ export function sampleHostCpu(root, cpus = os.cpus(), { reuseWindowMs = 0, preem
   const preemptibleBusyCores = discount(procWindow, preemptible, measured);
   const lastValid = !stale && Number.isFinite(measured) ? { hostBusyCores: measured, preemptibleBusyCores, cores: capacity.cpuCores, at: now, ...(procWindow ? { procWindow } : {}) } : unchanged ? prev.lastValid : undefined;
   if (lastValid) snapshot.lastValid = lastValid;
-  try {
-    const latest = readJsonSafe(file);
-    if (!latest || !Number.isFinite(latest.at) || latest.at <= snapshot.at) {
-      atomicWriteJson(file, snapshot);
-    }
-  } catch {
-    // best-effort: a failed sidecar write must never abort admission
-  }
+  persistSample(file, snapshot);
   const reusable =
     unchanged &&
     prev.lastValid &&

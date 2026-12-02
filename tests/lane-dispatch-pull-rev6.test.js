@@ -1,7 +1,9 @@
+// @requires pg
 import { describe, test, before, after, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { pgSkipOption } from './lane-db-harness.js';
+import { WINDOW_FIELD } from '../src/reasons.js';
 import {
   startDispatchCluster, World, logins, call, enqueue, claim, start, release, liftBackoff, setNow, tid, finish,
 } from './lane-dispatch-fixture.js';
@@ -51,6 +53,20 @@ const GUARDS = {
     assert.deepEqual([row.result.kind, row.result.cancelConfirmed, row.result.guard, row.result.reason], ['cancelled', true, undefined, undefined]);
     assert.deepEqual(await finish(a1, plain, guardResult), { fenced: false, state: 'finished' });
     assert.deepEqual([(await w.ticket(tid(1))).result.exit, (await w.ticket(tid(1))).result.reason], [124, 'run-limit']);
+  },
+
+  'a cancel recorded first strips every guard window field, whichever reason killed the run': async (w) => {
+    const s1 = await w.as(logins.s1);
+    const a1 = await w.as(logins.a1);
+    const windows = Object.values(WINDOW_FIELD);
+    for (const [i, field] of windows.entries()) {
+      await enqueue(s1, tid(i + 1));
+      const id = await claim(a1);
+      await start(a1, id);
+      await call(s1, 'ld_cancel', tid(i + 1));
+      await finish(a1, id, { kind: 'completed', exit: 124, reason: 'x', [field]: 1000, guard: 'x', stopProven: true });
+      assert.equal((await w.ticket(tid(i + 1))).result[field], undefined, `${field} survives a cancel that won`);
+    }
   },
 
   'the sixth requeue settles lost with release-cap, and each requeue backs off 5, 10, 20, 40 and 60 s': async (w) => {
@@ -350,12 +366,12 @@ const GUARDS = {
     await setNow(w, at(0));
     const s1 = await w.as(logins.s1);
     await enqueue(s1, tid(1), { tags: ['fast'], avoidTags: ['fast'] });
-    assert.equal(await call(s1, 'ld_placeable', 'repoA', ['fast']), 1);
+    assert.equal(await call(s1, 'ld_placeable', 'repoA', ['fast'], 'repoA'), 1);
   },
 };
 
 const MIGRATION_NOT_BEFORE = "ADD COLUMN not_before timestamptz NOT NULL DEFAULT '-infinity'";
-const RESTORE_STAMP = "SET state = 'lost', finished_at = lane_dispatch.now(), result = lane_dispatch.lost_result('queue-restored', epoch)";
+const RESTORE_STAMP = "SET state = 'lost', finished_at = lane_dispatch.now(), status_changed_at = lane_dispatch.now(), result = lane_dispatch.lost_result('queue-restored', epoch)";
 const CANARIES = [
   ['an agent guard kill finished after the queue recorded a cancel is cancelled, while the same finish with no cancel stays finished', 'IF p_result ? \'guard\' AND v_t.cancel_requested THEN', 'IF false THEN'],
   ['a release of a running row is refused and changes nothing, unless a cancel was requested',
@@ -366,7 +382,7 @@ const CANARIES = [
   ['the sixth requeue settles lost with release-cap, and each requeue backs off 5, 10, 20, 40 and 60 s', "interval '5 seconds' * 2 ^ requeues", "interval '5 seconds'"],
   ['the sixth requeue settles lost with release-cap, and each requeue backs off 5, 10, 20, 40 and 60 s', "THEN lane_dispatch.lost_result('release-cap', epoch)", 'THEN NULL'],
   ['a lease expiry returns a claimed ticket to the queue with the same requeue count and backoff as a release',
-    'v_state := lane_dispatch.return_to_queue(v_id, v_now);', "v_state := 'queued'; UPDATE lane_dispatch.tickets SET state = 'queued', claim_token = NULL, host = NULL, lease_until = NULL WHERE id = v_id;"],
+    'v_state := lane_dispatch.return_to_queue(v_id, v_now, \'lease-expired\');', "v_state := 'queued'; UPDATE lane_dispatch.tickets SET state = 'queued', claim_token = NULL, host = NULL, lease_until = NULL WHERE id = v_id;"],
   ['not_before is honoured on a fresh ticket and on a requeued one', 'AND t.not_before <= v_now', ''],
   ['not_before is honoured on a fresh ticket and on a requeued one', MIGRATION_NOT_BEFORE, "ADD COLUMN not_before timestamptz NOT NULL DEFAULT 'infinity'"],
   ['a none answer writes no claim request, whether nothing is queued or the host is full',
@@ -380,31 +396,31 @@ const CANARIES = [
   ['two claims by one login serialise on its principal row, so max_claims holds', "p.kind = 'agent' FOR UPDATE;", "p.kind = 'agent';"],
   ['ld_claim reads the principal under its lock: a max_claims change committed while a claim waits is seen by that claim', "p.kind = 'agent' FOR UPDATE;", "p.kind = 'agent';"],
   ['ld_claim reads the principal under its lock: a max_claims change committed while a claim waits is seen by that claim',
-    "SELECT p.host, p.tags, p.allowed_repos, p.max_claims INTO v_me FROM lane_dispatch.principals p WHERE p.login_role = session_user AND p.kind = 'agent' FOR UPDATE;\n  IF NOT FOUND THEN\n    RAISE EXCEPTION 'no agent principal for %', session_user USING ERRCODE = '42501';\n  END IF;",
-    "SELECT * INTO v_me FROM lane_dispatch.me('agent');\n  PERFORM 1 FROM lane_dispatch.principals p WHERE p.login_role = session_user FOR UPDATE;"],
+    "SELECT p.host, p.tags, p.allowed_repos, p.max_claims, p.repo_mode, p.platform INTO v_me FROM lane_dispatch.principals p WHERE p.login_role = session_user AND p.kind = 'agent' FOR UPDATE;\n  IF NOT FOUND THEN\n    RAISE EXCEPTION 'no agent principal for %', session_user USING ERRCODE = '42501';\n  END IF;",
+    "SELECT m.host, m.tags, m.allowed_repos, m.max_claims, (SELECT p.platform FROM lane_dispatch.principals p WHERE p.login_role = session_user) AS platform INTO v_me FROM lane_dispatch.me('agent') m;\n  PERFORM 1 FROM lane_dispatch.principals p WHERE p.login_role = session_user FOR UPDATE;"],
   ['fresh highs of one score go by scarcity: the scarce host takes the scarce ticket',
     "            CASE WHEN lane_dispatch.eff_score(t.priority, t.ages, extract(epoch FROM v_now - t.created_at)) >= 2.0\n                  AND extract(epoch FROM v_now - t.created_at) >= lane_dispatch.age_horizon_s() THEN t.created_at END NULLS LAST,\n",
     "            CASE WHEN lane_dispatch.eff_score(t.priority, t.ages, extract(epoch FROM v_now - t.created_at)) >= 2.0 THEN t.created_at END NULLS LAST,\n"],
   ['aged work is claimed before fresh scarcer work once it has reached the high level',
     "            CASE WHEN lane_dispatch.eff_score(t.priority, t.ages, extract(epoch FROM v_now - t.created_at)) >= 2.0\n                  AND extract(epoch FROM v_now - t.created_at) >= lane_dispatch.age_horizon_s() THEN t.created_at END NULLS LAST,\n", ''],
-  ['a host takes the ticket fewer hosts can run first, within a tier', 'lane_dispatch.scarcity(t.requires_tags, t.repo_key), t.created_at, t.id', 't.created_at, t.id'],
+  ['a host takes the ticket fewer hosts can run first, within a tier', 'lane_dispatch.scarcity(t.requires_tags, lane_dispatch.ticket_repo(t.header), t.class_platform, t.avoid_hosts), t.created_at, t.id', 't.created_at, t.id'],
   ['eff_score holds an aged low and medium under a fresh high until 60 minutes, then ties it', 'v_credit >= lane_dispatch.age_horizon_s()', 'v_credit >= 360000'],
   ['eff_score holds an aged low and medium under a fresh high until 60 minutes, then ties it', 'ELSE 1.98 END', 'ELSE 2.0 END'],
   ['eff_score holds an aged low and medium under a fresh high until 60 minutes, then ties it', 'CASE WHEN p_priority >= 9 THEN 0.01 ELSE 0 END', '0'],
   ['an aged low ties a fresh priority 8 and wins on age, and a fresh priority 9 beats both', 'CASE WHEN p_priority >= 9 THEN 0.01 ELSE 0 END', '0'],
   ['an aged low ties a fresh priority 8 and wins on age, and a fresh priority 9 beats both', 'v_credit >= lane_dispatch.age_horizon_s()', 'v_credit >= 360000'],
   ['an aged low ties a fresh priority 8 and wins on age, and a fresh priority 9 beats both',
-    "THEN t.created_at END NULLS LAST,\n            lane_dispatch.scarcity(t.requires_tags, t.repo_key), t.created_at, t.id LIMIT 1", "THEN NULL END NULLS LAST,\n            lane_dispatch.scarcity(t.requires_tags, t.repo_key), t.id DESC LIMIT 1"],
+    "THEN t.created_at END NULLS LAST,\n            lane_dispatch.scarcity(t.requires_tags, lane_dispatch.ticket_repo(t.header), t.class_platform, t.avoid_hosts), t.created_at, t.id LIMIT 1", "THEN NULL END NULLS LAST,\n            lane_dispatch.scarcity(t.requires_tags, lane_dispatch.ticket_repo(t.header), t.class_platform, t.avoid_hosts), t.id DESC LIMIT 1"],
   ['eff_score holds an aged low and medium under a fresh high until 60 minutes, then ties it', 'CASE WHEN p_ages THEN greatest(p_age_s, 0) ELSE 0 END', 'greatest(p_age_s, 0)'],
   ['retention selects every queue-authored lost row: reaped, release-capped and restored', RESTORE_STAMP, "SET state = 'lost', result = lane_dispatch.lost_result('queue-restored', epoch)"],
   ['retention selects every queue-authored lost row: reaped, release-capped and restored', "finished_at = CASE WHEN v_state = 'queued' THEN NULL ELSE p_now END", 'finished_at = NULL'],
   ['retention selects every queue-authored lost row: reaped, release-capped and restored',
-    "SET state = 'lost', finished_at = v_now, result = lane_dispatch.lost_result('runner-lost', t.epoch)", "SET state = 'lost', result = lane_dispatch.lost_result('runner-lost', t.epoch)"],
+    "SET state = 'lost', finished_at = v_now, status_changed_at = v_now, result = lane_dispatch.lost_result('runner-lost', t.epoch)", "SET state = 'lost', status_changed_at = v_now, result = lane_dispatch.lost_result('runner-lost', t.epoch)"],
   ['amnesty fires when the gap between reaper ticks passes 60 s, not at 5 s', '> p_amnesty_after;', "> interval '1 second';"],
   ['amnesty fires when the gap between reaper ticks passes 60 s, not at 5 s', '> p_amnesty_after;', "> interval '1 hour';"],
   ['a session SET of lane.test_now never moves the queue clock', "AND 'lane.test_now=' || v_set = ANY (s.setconfig)", 'AND true'],
   ['ld_enqueue and ld_enqueue_fenced store min_protocol, ages, source and est_run_s, and default them for the old call shape',
-    '                                  p_min_protocol, p_ages, p_source, p_est_run_s, p_avoid_tags, p_requires, p_min_cpu_cores);', '                                  1, true, NULL, NULL, p_avoid_tags, p_requires, p_min_cpu_cores);'],
+    '                                  p_min_protocol, p_ages, p_source, p_est_run_s, p_avoid_tags, p_requires, p_min_cpu_cores, p_dispatch_key,', '                                  1, true, NULL, NULL, p_avoid_tags, p_requires, p_min_cpu_cores, p_dispatch_key,'],
   ['ld_enqueue and ld_enqueue_fenced store min_protocol, ages, source and est_run_s, and default them for the old call shape',
     'coalesce(p_min_protocol, 1), coalesce(p_ages, true), p_source, p_est_run_s,', '1, true, NULL, NULL,'],
   ['a runner whose tags overlap a ticket avoid_tags gets none until the ticket has waited the grace period, then claims it', 'NOT t.avoid_tags && v_me.tags OR', 'true OR'],
@@ -414,7 +430,7 @@ const CANARIES = [
   ['a runner without an avoided tag claims at once even when the avoided runner asked first, and the avoided runner still takes other tickets', 'NOT t.avoid_tags && v_me.tags OR', 'NOT t.avoid_tags && \'{}\'::text[] OR'],
   ['a runner without an avoided tag claims at once even when the avoided runner asked first, and the avoided runner still takes other tickets', 'NOT t.avoid_tags && v_me.tags OR', 'false OR'],
   ['a ticket stores its avoid_tags from ld_enqueue and ld_enqueue_fenced, and an old call without them avoids nothing', "coalesce(p_avoid_tags, '{}'), coalesce(p_requires", "'{}', coalesce(p_requires"],
-  ['a ticket stores its avoid_tags from ld_enqueue and ld_enqueue_fenced, and an old call without them avoids nothing', 'p_est_run_s, p_avoid_tags, p_requires, p_min_cpu_cores);', 'p_est_run_s, NULL, p_requires, p_min_cpu_cores);'],
+  ['a ticket stores its avoid_tags from ld_enqueue and ld_enqueue_fenced, and an old call without them avoids nothing', 'p_est_run_s, p_avoid_tags, p_requires, p_min_cpu_cores, p_dispatch_key,', 'p_est_run_s, NULL, p_requires, p_min_cpu_cores, p_dispatch_key,'],
 ];
 
 describe('lane_dispatch pull dispatch queue SQL (rev 6) on a disposable Postgres', { skip: pgSkipOption, timeout: 900000 }, () => {

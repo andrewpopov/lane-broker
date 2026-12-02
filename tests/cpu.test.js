@@ -2,8 +2,10 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { freshEnv } from './helpers.js';
+import { paths } from '../src/state.js';
 import {
   sampleHostCpu,
+  measureHostCpuReadOnly,
   computeBusyCores,
   readMemoryInfo,
   parseProcessTable,
@@ -141,6 +143,25 @@ test('sampleHostCpu never throws when the sidecar write fails (e.g. the state ro
     const result = sampleHostCpu(brokenRoot, fakeCpus([{ idle: 100, total: 200 }]));
     assert.equal(result.stale, true);
   });
+});
+
+test('LANE_BROKER_CPU_BUSY_FILE drives every reader: sampleHostCpu persists it in the sidecar, and the read-only measure returns it', async () => {
+  const { state, base } = freshEnv();
+  const busyFile = `${base}/cpu-busy`;
+  fs.writeFileSync(busyFile, '3,8\n');
+  const prev = process.env.LANE_BROKER_CPU_BUSY_FILE;
+  process.env.LANE_BROKER_CPU_BUSY_FILE = busyFile;
+  try {
+    const sampled = sampleHostCpu(state, fakeCpus([{ idle: 100, total: 200 }]));
+    assert.equal(sampled.hostBusyCores, 3);
+    const stored = JSON.parse(fs.readFileSync(paths(state).cpuSample, 'utf8')).lastValid;
+    assert.deepEqual({ hostBusyCores: stored.hostBusyCores, cores: stored.cores, fresh: Date.now() - stored.at < 5000 }, { hostBusyCores: 3, cores: 8, fresh: true });
+    const measured = await measureHostCpuReadOnly({ readCpus: () => assert.fail('the override must not read real counters') });
+    assert.deepEqual({ hostBusyCores: measured.hostBusyCores, cores: measured.cores }, { hostBusyCores: 3, cores: 8 });
+  } finally {
+    if (prev === undefined) delete process.env.LANE_BROKER_CPU_BUSY_FILE;
+    else process.env.LANE_BROKER_CPU_BUSY_FILE = prev;
+  }
 });
 
 // ps -A -o pid=,ppid=,pgid=,pcpu=,rss= fixture. Lane pgid is 100; its npm child 101 spawns

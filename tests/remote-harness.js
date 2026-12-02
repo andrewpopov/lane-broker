@@ -209,7 +209,7 @@ if (destination === 'die-midstream') {
     process.stdout.write(\`\${JSON.stringify(probe)}\\n\`);
     exitNow(0);
   });
-} else if ((destination === 'slow-result' || destination === 'legacy-result') && commandString.includes('remote-result')) {
+} else if ((destination === 'slow-result' || destination === 'held-result' || destination === 'legacy-result') && commandString.includes('remote-result')) {
   // BRAIN-363: 'slow-result' lands the result well after the run ended (a recovery / poll delay); 'legacy-result' relays a
   // result from a runner that predates \`queuedMs\`.
   const child = spawn('sh', ['-c', commandString], { stdio: ['ignore', 'pipe', 'inherit'] });
@@ -229,7 +229,10 @@ if (destination === 'die-midstream') {
       process.stdout.write(\`\${JSON.stringify(record)}\\n\`);
       exitNow(0);
     };
+    // 'held-result' answers only once the test creates LANE_FAKE_RESULT_GATE, so a test can prove a caller returned before the answer.
+    const held = () => (fs.existsSync(process.env.LANE_FAKE_RESULT_GATE) ? relay() : setTimeout(held, 50));
     if (destination === 'slow-result' && record && !record.missing) setTimeout(relay, 6000);
+    else if (destination === 'held-result' && record && !record.missing) held();
     else relay();
   });
 } else if (destination === 'stuck-running' && /remote-(exec|result|cancel)/.test(commandString)) {

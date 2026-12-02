@@ -134,9 +134,16 @@ const GUARDS = {
     for (const deadline = Date.now() + 20_000; alive(leader.pid) && Date.now() < deadline;) await sleep(20); // a killed child stays a zombie until this process reaps it
     assert.equal(alive(leader.pid), false, 'the orphaned leader was killed');
   },
+
+  'a lease whose supervisor hung before spawning (no childPgid) is stopped and proven once the supervisor is gone': async (load) => {
+    const w = world({ supervisorPid: 2 ** 22 - 9, supervisorStart: 'Mon Jan  1 00:00:00 1990', childPgid: null });
+    assert.equal(await stopWith(load, w), true);
+    assert.equal(fs.existsSync(w.leaseFile), false, 'the lease, and so its capacity, was released');
+  },
 };
 
 const CANARIES = [
+  ['a lease whose supervisor hung before spawning (no childPgid) is stopped and proven once the supervisor is gone', 'if (!Number.isInteger(pgid) || pgid <= 1) return false;', ''],
   ['a group that empties while its ownership is being checked is settled, not reported unproven', 'if (!owns()) return !isGroupAlive(pgid);', 'if (!owns()) return false;'],
   ['a group that gains a stranger after the original member leaves is not SIGKILLed: ownership is re-verified before every signal', 'if (!owns()) return !isGroupAlive(pgid);', ''],
   ['an unmarked orphaned leader with no descendants is killed and proven through its recorded identity', [['(row.marked || recorded.has(row.pid) || isLeader(row))', '(row.marked || recorded.has(row.pid))'], ['  if (leaderStillOurs(lease)) return true;\n', '']]],
@@ -145,6 +152,7 @@ const CANARIES = [
   ['a lease that cannot be read is not proof: the read error surfaces and nothing is killed', 'if (err.code === \'ENOENT\') return null;\n    throw err;', 'return null;'],
 ];
 const FILE_OF = {
+  'a lease whose supervisor hung before spawning (no childPgid) is stopped and proven once the supervisor is gone': 'lease.js',
   'a group that empties while its ownership is being checked is settled, not reported unproven': 'cancel.js',
   'a process group that no live lease member proves is ours is not signalled, and the stop is unproven': 'cancel.js',
   'a group that gains a stranger after the original member leaves is not SIGKILLed: ownership is re-verified before every signal': 'cancel.js',

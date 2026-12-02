@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { overBudgetShadow } from './over-budget.js';
 import fs from 'node:fs';
 import os from 'node:os';
 import { spawn } from 'node:child_process';
@@ -47,12 +48,16 @@ import { isPriorityTier, priorityAuditOf, priorityOf, pullQueuePriority, resolve
 import { CLASS_ENFORCEMENT_ENV, CLASSES_CAPABILITY, isEnforcementRequired, classTransport, resolveClasses } from './classes.js';
 import { effectiveWeightCapacity, detectResourceCapacity, checkResourceBudget, localSimRefusal, noRunnerRefusal, noRunnerLocallyIneligibleRefusal, dispatchOnlyRefusal, LOCAL_REFUSED_EXIT_CODE, NO_RUNNER_EXIT_CODE, locallyRefusedNow, localWindowAllowing, leaseCpuCores, terminalRowDefaults } from './resources.js';
 import { downRunnerReasons, heartbeatUpRunners, recordReadiness, recordEnforcement } from './runner-unreachable.js';
-import { readinessNeeds, hasNeed } from './runner-readiness.js';
+import { readinessNeeds, hasNeed, isPinnedToHost } from './runner-readiness.js';
 import { reconcileRemoteAttempt } from './remote-reconcile.js';
 import { placeForPull } from './pull-placement.js';
-import { publicationBindings, publicationOf } from './pull-publication.js';
+import { dispatchKeyPullRefusal } from './dispatch-key.js';
+import { PLACEMENT_REFUSED_EXIT, PLACEMENT_UNREACHABLE_EXIT, isConstrained, isPlaced, isPullOnly, placementKey, placementPullRefusal, resolvedPlacement } from './placement.js';
+import { DISPATCH_KEY_REFUSED_REASON } from './pull-enqueue.js';
+import { publicationBindings, publicationOf, refusalExitOf } from './pull-publication.js';
 import { pullContextFor } from './pull-services.js';
 import { withRepoIdentity } from './pull-snapshot.js';
+import { withSubmitterStamp } from './repo-name.js';
 import { assertWithdrawCommitted, PrepareAbandoned, PULL_UNREACHABLE_REASON, preparePullTicketWithRetry, proveNeverEnqueued, pullExitCode, runPullTicket, sleepUnlessAborted, withdrawQueued as withdrawPullQueued } from './pull-ticket.js';
 import { remoteCpuAllocation, selectRunner, dispatchRemote, remoteCancel, buildExecHeader, needsProtocol2, rebalanceBlocked, hasMeasuredHeadroom, estimatedFinish, haveDeadlineFor, DRAIN_MOVE_REASON, SOURCE_LEAVING_REASONS, QUEUED_TOO_LONG_REASON, REFUSED_MOVE_TARGET } from './remote-client.js';
 import { runnerUnavailableReason } from './runner-schedule.js';
@@ -66,6 +71,7 @@ import { createAttempt, readAttempt, updateAttempt, runnerPhaseRecorder, fallbac
 import { writeBrokerLog, OBSERVED_HISTORY_MAX, hostCpuLoad, ticketCpuEstimate } from './admission.js';
 import { relayedUsage, relayedDeps, relayedTransfer, snapshotLine } from './remote-relay.js';
 import { ranOnLine, ranOnRecord, relayedRanOn } from './ran-on.js';
+import { relayedSettlement } from './reasons.js';
 import { maybeDailyGc, createLeaseTmpDir, retireLeaseTmpDir, tmpEnv } from './gc.js';
 import { EXCLUSIVE_DEADLINE_EXIT, EXCLUSIVE_DEADLINE_REASON, exclusiveDeadlineExpiredMessage } from './exclusive.js';
 import { NoProgressWatchdog, NO_PROGRESS_EXIT, NO_PROGRESS_REASON, SILENCE_REASON, noProgressMessage, silenceMessage } from './no-progress.js';
@@ -83,6 +89,17 @@ function readTicketFromEnv() {
   const raw = process.env.LANE_BROKER_TICKET;
   if (!raw) throw new Error('lane-broker supervisor: LANE_BROKER_TICKET not set');
   return JSON.parse(Buffer.from(raw, 'base64').toString('utf8'));
+}
+
+const QUEUE_POLL_POSITIONS_PER_STEP = 8;
+const QUEUE_POLL_MAX_MULTIPLE = 4;
+const QUEUE_POLL_JITTER = 0.2;
+
+/** PKG-462: a deep-queued waiter polls admission less often (x1 per 8 positions, up to x4), jittered +-20% so waiters do not synchronise. */
+export function queuedPollDelayMs(started, sampleMs, random = Math.random) {
+  const position = started.reason === 'not-head' ? started.position : null;
+  const multiple = position >= 1 ? Math.min(1 + Math.floor((position - 1) / QUEUE_POLL_POSITIONS_PER_STEP), QUEUE_POLL_MAX_MULTIPLE) : 1;
+  return sampleMs * multiple * (1 - QUEUE_POLL_JITTER + 2 * QUEUE_POLL_JITTER * random());
 }
 
 function sleep(ms) {
@@ -598,6 +615,9 @@ function returnRemoteArtifacts(root, enriched, dispatch) {
  *  local -- run.js skipped both checks specifically so a runner could still take an oversized
  *  or local-refused request (BRAIN-319 T3b-1, BRAIN-320). Shared by both refusal reasons since
  *  they carry the same {exitCode, message} shape. */
+/** What the envelope records of a placement: the canonical request, without the config aliases that were applied to it. */
+const envelopePlacement = ({ capabilityClass, classPlatform, classTags, avoidHosts }) => ({ capabilityClass, classPlatform, classTags, avoidHosts });
+
 function localRefusalResult(ticket, refusal) {
   return { id: ticket.id, exit: refusal.exitCode, signal: null, startedAt: null, endedAt: Date.now(), waitedMs: 0, error: refusal.message.trim(), ...(refusal.failureKind ? { failureKind: refusal.failureKind } : {}) };
 }
@@ -654,6 +674,7 @@ export function historyRow(ticket, result, { fallbackReason, lease, contentKey =
     ...terminalRowDefaults({ resources: ticket.resources, grantedCpuCores: lease?.grantedCpuCores }),
     ...withoutUndefinedPlacement(result),
     executor,
+    ...(executor === 'local' && ticket.configLocal ? { configLocal: true, ...(ticket.configLocalReason ? { configLocalReason: ticket.configLocalReason } : {}), configLocalAccepted: ticket.configLocalAccepted === true } : {}),
     ...(localReason ? { localReason } : {}),
     ...(localReason && localReason === ticket.localReason && ticket.localReasonText ? { localReasonText: ticket.localReasonText } : {}),
   };
@@ -671,6 +692,8 @@ export function localIneligibilityOf(enriched, globalCfg, cpuLimit, { pullFallba
   // BRAIN-634: a dispatch-only host can never run anything; every caller treats that as "no local fallback" (no queue timeout,
   // no local-first, no speed-aware local choice, wait on a busy runner). It wins over a BRAIN-629 localWindow.
   if (isDispatchOnly(globalCfg)) return dispatchOnlyRefusal(enriched.lane);
+  // PKG-468: a ticket pinned to a runner runs there or nowhere, so no local-first, speed-aware, queue-timeout or fallback path may run it here
+  if (isPinnedToHost(enriched.remote?.requiresTags ?? [])) return { exitCode: LOCAL_REFUSED_EXIT_CODE, message: `lane run: lane "${enriched.lane}" is pinned to a runner (${enriched.remote.requiresTags.filter((t) => t.startsWith('host:')).join(', ')}) and never runs here\n` };
   if (!pullFallback && locallyRefusedNow(enriched, globalCfg)) return localSimRefusal(enriched.lane, enriched.class);
   if (enriched.maxExecutionCpuCores !== undefined && (cpuLimit?.mode === 'off' || cpuLimit?.available !== true)) {
     const error = new CpuLimitUnavailableError(cpuLimit?.reason ?? 'quota support unavailable', 'maxExecutionCpuCores was requested');
@@ -1094,6 +1117,14 @@ async function dispatchRemoteAttempt(root, enriched, globalCfg, abortSignal, reb
   };
   const localIneligibility = () => localIneligibilityOf(enriched, globalCfg, cpuLimit);
 
+  async function refusePullOnly(reason, { exitCode } = {}) {
+    const refusal = isPlaced(enriched) ? placementPullRefusal(enriched.lane, reason, exitCode) : dispatchKeyPullRefusal(enriched.lane, reason);
+    process.stderr.write(refusal.message);
+    await testHoldAt('keyed-refusal');
+    await publishAndExit(gen, () => localRefusalResult(enriched, refusal));
+    return { fallback: false };
+  }
+
   /** `rebindable`: this fallback is only "no runner had room right now", so a later probe may still find one.
    *  `retryWhenBlocked`: a runner proved it never started the ticket (rejecting it included), so while this machine cannot admit it
    *  either, another runner may take it (BRAIN-727).
@@ -1101,6 +1132,10 @@ async function dispatchRemoteAttempt(root, enriched, globalCfg, abortSignal, reb
   async function fallbackOrRefuse(runner, reason, { rebindable = false, retryWhenBlocked = false, neverStarted = false, noRunner = false, retryable = noRunner, failureKind } = {}) {
     assertPullFallbackAllowed();
     if (rebind) return abandonRebind(runner, reason, { neverStarted: neverStarted || withdrawn === null });
+    // PKG-438: a keyed submission is found again by its key in the pull queue, so it never runs anywhere else. Its refusal is published from the attempt as it
+    // is, never after the move to local: a supervisor that died in between would leave an abandoned local attempt, which recovery publishes as 75.
+    // PKG-439: so is a placed one, whose placement only the pull queue's claim enforces
+    if (isPullOnly(enriched)) return refusePullOnly(reason);
     const fb = movedByPullFallback ? { ok: true, attempt: readAttempt(root, enriched.id) } : await fallbackToLocal(root, enriched.id, reason);
     if (!fb.ok) {
       if (fb.cancelled) {
@@ -1165,7 +1200,7 @@ async function dispatchRemoteAttempt(root, enriched, globalCfg, abortSignal, reb
 
   // BRAIN-442: a local-first ticket skips the initial dispatch and queues locally; only `tryRebind` may move it, after its wait.
   // A ticket this machine would refuse (local-refused lane, over the local budget) can never run here, so it ignores the policy.
-  if (enriched.localFirst && !rebind) {
+  if (enriched.localFirst && !rebind && !isConstrained(enriched.placementRequest)) {
     const localRefusal = localIneligibility();
     if (localRefusal) {
       enriched.localFirst = false;
@@ -1217,7 +1252,7 @@ async function dispatchRemoteAttempt(root, enriched, globalCfg, abortSignal, reb
   }
 
   // BRAIN-548: a speed-aware ticket this machine can start right now runs here, without probing a (slower) runner.
-  let speed = rebind || localIneligibility() ? null : speedInputs(root, enriched);
+  let speed = rebind || isConstrained(enriched.placementRequest) || localIneligibility() ? null : speedInputs(root, enriched);
   // BRAIN-663: this tree lacks what the runner would install for the lane's remoteDeps, so a local run would fail: stay remote
   const lackingDeps = speed ? missingLocalDeps(enriched.remote.worktreeRoot, enriched.remote.remoteDeps) : [];
   if (lackingDeps.length > 0) {
@@ -1240,13 +1275,15 @@ async function dispatchRemoteAttempt(root, enriched, globalCfg, abortSignal, reb
   // own protocol (inside dispatchRemote) still derives from
   // `needsProtocol2(enriched.remote)` alone, so an optionless lane still
   // sends a protocol-1 header even when this is true.
-  const placeOptions = rebind ? null : selectionOptionsFor('place', enriched, globalCfg, { root, cpuLimit });
+  // PKG-439: a placed ticket is never offered to a push runner: the pull queue's claim is the only thing that enforces its placement
+  const pullOnlyPlacement = isPlaced(enriched);
+  const placeOptions = rebind || pullOnlyPlacement ? null : selectionOptionsFor('place', enriched, globalCfg, { root, cpuLimit });
   const placed = rebind
     ? { runner: rebind.runner, skipped: [], queuedChoice: false, probe: rebind.probe }
-    : await selectRunner(pushRunners(globalCfg), placeOptions);
+    : pullOnlyPlacement ? { runner: null, skipped: [], queuedChoice: false } : await selectRunner(pushRunners(globalCfg), placeOptions);
   let { runner, skipped, queuedChoice, probe, busy, readiness, ready } = placed;
   // a rebind's own selection is logged by tryRebind, which holds the scores this synthetic `placed` deliberately drops
-  if (!rebind) logFinishPlacement(root, enriched, placed);
+  if (!rebind && !pullOnlyPlacement) logFinishPlacement(root, enriched, placed);
   placement = placementOf(rebind?.score);
   // BRAIN-623: `lane status` names a runner that lacked what the lane needs; a runner that passed is ready again
   if (placeOptions && Object.values(placeOptions.readinessNeeds).some(hasNeed)) {
@@ -1272,20 +1309,21 @@ async function dispatchRemoteAttempt(root, enriched, globalCfg, abortSignal, reb
   async function dispatchViaPull(services, reason) {
     testDrainAt(root, 'dispatch');
     viaPull = true;
+    const requiredTags = enriched.remote.requiresTags ?? [];
     try {
-      await updateAttempt(root, enriched.id, gen, { transport: 'pull', ...placementField() }, { refuseWhileMigrating: true });
+      await updateAttempt(root, enriched.id, gen, { transport: 'pull', ...placementField(), ...(requiredTags.length > 0 ? { requiredTags } : {}) }, { refuseWhileMigrating: true });
     } catch (err) {
       if (!(err instanceof MigrationInProgressError)) throw err;
       process.stderr.write(`lane: ${err.message}\n`);
       await publishAndExit(gen, () => migrationRefusalResult(enriched));
       return { fallback: false };
     }
-    const line = `lane: queuing for pull dispatch: ${reason}\n`;
+    const line = `lane: queuing for pull dispatch: ${reason}${requiredTags.length > 0 ? `; waiting for a runner with [${requiredTags.join(', ')}]` : ''}\n`;
     process.stderr.write(line);
     writeBrokerLog(root, line);
     const [pullRunner] = pullRunners(globalCfg);
     const { worktreeRoot } = enriched.remote;
-    const header = withRepoIdentity(buildExecHeader({
+    const header = withRepoIdentity(withSubmitterStamp(buildExecHeader({
       ...enriched.remote,
       runner: pullRunner,
       argv: enriched.cmd,
@@ -1298,12 +1336,13 @@ async function dispatchRemoteAttempt(root, enriched, globalCfg, abortSignal, reb
       group: enriched.group,
       ...classTransport(enriched, resolveClasses(globalCfg, root)),
       priorityAccruedMs: waitedMs(enriched, effectiveNow(root)),
-    }), worktreeRoot);
-    const publication = publicationOf(enriched, { placement, attemptStartedAt, refusalExit: isDispatchOnly(globalCfg) ? NO_RUNNER_EXIT_CODE : undefined });
+    }), enriched.remote.repoName), worktreeRoot);
+    const publication = publicationOf(enriched, { placement, attemptStartedAt, refusalExit: refusalExitOf({ dispatchOnly: isDispatchOnly(globalCfg), pullOnly: isPullOnly(enriched) }, NO_RUNNER_EXIT_CODE) });
     const ctx = {
       ...pullContextFor(root, globalCfg, services, { id: enriched.id, generation: gen }),
+      ...(isPlaced(enriched) ? { neverEnqueuedExit: PLACEMENT_UNREACHABLE_EXIT } : {}),
       ...publicationBindings(root, publication),
-      localFallback: { enabled: pullLocalFallbackEnabled(globalCfg, enriched) && requiredToolsPresent(), couldAdmitNow: async () => (await couldAdmitNow(root, globalCfg, enriched)).admit },
+      localFallback: { enabled: !isPullOnly(enriched) && pullLocalFallbackEnabled(globalCfg, enriched) && requiredToolsPresent(), couldAdmitNow: async () => (await couldAdmitNow(root, globalCfg, enriched)).admit },
       prepare: {
         worktreeRoot,
         manifest,
@@ -1313,10 +1352,12 @@ async function dispatchRemoteAttempt(root, enriched, globalCfg, abortSignal, reb
           repoKey: enriched.remote.repoKey,
           lane: enriched.lane,
           laneKey: enriched.key,
+          ...(enriched.dispatchKey ? { dispatchKey: enriched.dispatchKey } : {}),
           cpuCores: enriched.remote.cpuCores,
           ...(enriched.remote.minCpuCores !== undefined ? { minCpuCores: enriched.remote.minCpuCores } : {}),
           memoryBytes: enriched.remote.memoryBytes ?? 0,
-          requiresTags: enriched.remote.requiresTags ?? [],
+          requiresTags: resolvedPlacement(enriched.remote.requiresTags ?? [], enriched.placementRequest).requiresTags,
+          ...(isConstrained(enriched.placementRequest) ? { placementRequest: envelopePlacement(enriched.placementRequest) } : enriched.dispatchKey && isPinnedToHost(enriched.remote.requiresTags ?? []) ? { pinCompare: true } : {}),
           requires: enriched.remote.requires ?? [],
           avoidTags: enriched.remote.avoidTags ?? [],
           priority: pullQueuePriority(enriched.priorityRequested),
@@ -1338,6 +1379,8 @@ async function dispatchRemoteAttempt(root, enriched, globalCfg, abortSignal, reb
     }
     const outcome = await runPullTicket({ ...ctx, prepare: undefined });
     const exitCode = pullExitCode(outcome);
+    // a keyed enqueue the queue refused inserted nothing: it settled as a published decision, whose reason is the caller's explanation
+    if (outcome.decision?.reason === DISPATCH_KEY_REFUSED_REASON) process.stderr.write(`lane run: ${outcome.decision.detail}\n`);
     if (outcome.outcome === 'unresolved') return exitUnresolved(`pull dispatch unresolved: ${outcome.reason}${outcome.error ? ` (${outcome.error})` : ''}`, exitCode);
     if (exitCode !== undefined) return exitSettled(exitCode);
     if (outcome.outcome === 'local-fallback') {
@@ -1360,14 +1403,16 @@ async function dispatchRemoteAttempt(root, enriched, globalCfg, abortSignal, reb
 
   async function prepareFailed(ctx, err) {
     const reason = `pull snapshot could not be prepared: ${err.message}`;
-    if (!(await proveNeverEnqueued(ctx)).proof) {
+    const cancelled = err instanceof PrepareAbandoned && err.reason === 'cancelled';
+    if (!(await proveNeverEnqueued({ ...ctx, ...(cancelled ? { neverEnqueuedCause: 'cancelled' } : {}) })).proof) {
       await updateAttempt(root, enriched.id, gen, { unresolved: reason });
       return exitUnresolved(reason);
     }
-    if (err instanceof PrepareAbandoned && err.reason === 'cancelled') {
+    if (cancelled) {
       await publishAndExit(gen, () => remoteCancelledResult(enriched.id, attemptStartedAt));
       return { fallback: false };
     }
+    if (isPlaced(enriched)) return refusePullOnly(`${reason}; nothing was enqueued, retry`, { exitCode: PLACEMENT_UNREACHABLE_EXIT });
     return fallbackFromPull(true, null, reason, { neverStarted: true, noRunner: true, retryable: true });
   }
 
@@ -1379,7 +1424,10 @@ async function dispatchRemoteAttempt(root, enriched, globalCfg, abortSignal, reb
       pushChosen: Boolean(runner),
       cfg: globalCfg,
       repoKey: enriched.remote.repoKey,
+      repoName: enriched.remote.repoName,
       requiresTags: enriched.remote.requiresTags,
+      placement: resolvedPlacement(enriched.remote.requiresTags ?? [], enriched.placementRequest),
+      aliasesApplied: enriched.aliasesApplied,
       locallyIneligible: () => localIneligibility() || isDispatchOnly(globalCfg),
       couldRunLocally: async () => (await couldAdmitNow(root, globalCfg, enriched)).admit || (await couldBypassNow(root, globalCfg, enriched)).admit,
     });
@@ -1389,6 +1437,13 @@ async function dispatchRemoteAttempt(root, enriched, globalCfg, abortSignal, reb
       process.stderr.write(line);
       writeBrokerLog(root, line);
     }
+    // a placed ticket that cannot be queued is refused whole: 76 when the queue decided (no runner fits, an unknown host, a queue too old), 75 when it was not reached, so nothing was enqueued and retrying is safe
+    if (pullOnlyPlacement && route.route !== 'pull') {
+      return route.route === 'refuse' ? refusePullOnly(route.reason, { exitCode: route.exitCode ?? PLACEMENT_REFUSED_EXIT })
+        : refusePullOnly(`${route.reason ?? `route ${route.route}`}; nothing was enqueued, retry`, { exitCode: PLACEMENT_UNREACHABLE_EXIT });
+    }
+    // a keyed ticket that is not queued for pull (a push runner, local, legacy) would run where its key cannot find it
+    if (enriched.dispatchKey && route.route !== 'pull') return fallbackOrRefuse(null, route.reason ?? `route ${route.route}`, { noRunner: true });
     if (route.route === 'refuse') return fallbackOrRefuse(null, `${skippedSummary()}; ${route.reason}`, { rebindable: true, noRunner: true, retryable: true });
     if (route.route === 'local') return fallbackOrRefuse(null, `${skippedSummary()}; local can run it now, not queuing for pull`, { rebindable: true });
     if (route.route === 'pull') return dispatchViaPull(route.services, skippedSummary());
@@ -1640,7 +1695,7 @@ async function dispatchRemoteAttempt(root, enriched, globalCfg, abortSignal, reb
       onRunnerPhase: runnerPhaseRecorder(root, enriched.id, gen),
       onBinding: async ({ protocol, ticketId, generation, manifestHash }) =>
         (await updateAttempt(root, enriched.id, gen, { binding: { protocol, generation, manifestHash, runner: runner.name, ...(ticketId === enriched.id ? {} : { ticketId }) } })).ok,
-      rebalance: rebalanceOn && canWithdraw ? {
+      rebalance: rebalanceOn && canWithdraw && !isPullOnly(enriched) ? {
         minQueuedMs: globalCfg.remoteRebalanceMinQueuedMs,
         intervalMs: globalCfg.remoteRebalanceIntervalMs,
         // BRAIN-770: a ticket with no local fallback is refused (76) after this long queued with no runner to move it to
@@ -1897,8 +1952,7 @@ async function dispatchRemoteAttempt(root, enriched, globalCfg, abortSignal, reb
       ...redispatchFields(),
       ...artifactFields,
       ...(omittedSymlinks.length > 0 ? { remoteOmittedSymlinks: omittedSymlinks.length, remoteOmittedSymlinkNames: omittedSymlinks.slice(0, MAX_OMITTED_SYMLINKS_LISTED) } : {}),
-      ...(noProgress ? { reason: NO_PROGRESS_REASON, noProgressTimeoutMs: dispatch.result.noProgressTimeoutMs } : {}),
-      ...(silence ? { reason: SILENCE_REASON, silenceTimeoutMs: dispatch.result.silenceTimeoutMs } : {}),
+      ...relayedSettlement(dispatch.result),
       remoteKind: dispatch.result.kind,
       remotePhase: dispatch.phase ?? null,
       // BRAIN-700: the client reports a signalled remote child as exit 1, so the runner's own signal is kept to tell it from a test failure
@@ -2235,7 +2289,7 @@ async function main() {
   async function tryRebind(localBlocked = false, heldByKey = null) {
     // A ticket never goes back to a runner it left, was refused by, or was ever dispatched to (nor to one it is on).
     const attempt = readAttempt(root, ticket.id);
-    if (attempt?.transport === 'pull') return;
+    if (attempt?.transport === 'pull' || isPullOnly(enriched)) return;
     const left = new Set([...(attempt?.moves ?? []).flatMap((m) => [m.from, m.to]), ...(attempt?.refusedRunners ?? []), ...(attempt?.dispatchedRunners ?? [])]);
     const candidates = pushRunners(globalCfg).filter((r) => !left.has(r.name));
     if (candidates.length === 0) return;
@@ -2412,7 +2466,7 @@ async function main() {
         return exitMigrating(err);
       }
     }
-    await sleep(globalCfg.sampleMs);
+    await sleep(queuedPollDelayMs(started, globalCfg.sampleMs));
   }
 
   enterPhase('running');
@@ -2518,6 +2572,7 @@ async function main() {
     ...(ticket.exclusivePurpose ? { exclusivePurpose: ticket.exclusivePurpose } : {}),
     ...(exclusiveDeadlineMs ? { exclusiveDeadlineAt: startedAt + exclusiveDeadlineMs } : {}),
   });
+  await testHoldAt('spawned');
 
   let finished = false;
   let cancelling = false;
@@ -2526,6 +2581,7 @@ async function main() {
   let leaderExitedBeforeCancel = false; // BRAIN-350: a cancel that lands while a finished command drains its output stopped nothing
   let reapComplete = null; // BRAIN-350: the reap's own verdict (every tracked descendant confirmed gone), null until one ran
   let watchdogKill = null; // BRAIN-431/576: the watchdog reason (no-progress | silence) that began the reap; the first one wins
+  let watchdogLeaderAlive = false; // BRAIN-1421: the leader was still running when the watchdog fired, so the watchdog's own reap is what stopped it (`leaderExited` alone is also set by the watchdog's signal)
   let killPromise = null;
 
   // BRAIN-419: processes that left the leader's group (setsid/setpgid) are invisible to killGroup, so track the tree.
@@ -2567,14 +2623,18 @@ async function main() {
         const observed = tree?.cores ?? null;
         const observedMemory = tree?.memoryBytes ?? null;
         const cgroupPeak = memoryPeak.sample();
+        const now = Date.now();
+        const overBudget = overBudgetShadow(lease, { cores: observed, memoryBytes: observedMemory, now, sampleMs: globalCfg.sampleMs });
+        if (overBudget.line) writeBrokerLog(root, overBudget.line);
         // a gap of more than two heartbeats between good readings ends an overrun streak
         writeLease(root, {
-          ...applyHeartbeatObservation(lease, observed, Date.now(), observedMemory, 2 * globalCfg.sampleMs, {
+          ...applyHeartbeatObservation(lease, observed, now, observedMemory, 2 * globalCfg.sampleMs, {
             intervalCores: watchdog.lastIntervalCores,
             belowFraction: globalCfg.idleCreditBelowFraction,
             hungCores: globalCfg.hungCpuCores,
           }),
           ...(cgroupPeak === null ? {} : { observedCgroupMemoryPeakBytes: Math.max(lease.observedCgroupMemoryPeakBytes ?? 0, cgroupPeak) }),
+          ...overBudget.fields,
           descendants: descendants.snapshot(),
           leader: descendants.leader() ?? lease.leader ?? null,
           noProgressSinceMs: Math.round(idleMs),
@@ -2594,6 +2654,7 @@ async function main() {
     const reason = watchdog.shouldKill(idleMs) ? NO_PROGRESS_REASON : watchdog.shouldKillSilent() ? SILENCE_REASON : null;
     if (!reason) return;
     watchdogKill = reason;
+    watchdogLeaderAlive = !leaderExited;
     reap(reason);
   }
   /** BRAIN-695: the exclusive's deadline ends the run through the same reap as a cancel; an explicit cancel that landed first keeps its 130. */
@@ -2668,11 +2729,14 @@ async function main() {
     } else if (watchdogKill) {
       // BRAIN-431: the kill's own signal is not the story; it is `timeout`'s 124, with the window that elapsed
       const silent = watchdogKill === SILENCE_REASON;
+      // BRAIN-1421: same proof as a cancel, so a runner does not park its record waiting on a run the watchdog already stopped
+      const stopProven = watchdogLeaderAlive && reapComplete === true;
       result = {
         ...result,
         exit: NO_PROGRESS_EXIT,
         signal: null,
         reason: watchdogKill,
+        ...(stopProven ? { stopProven: true } : {}),
         ...(silent ? { silenceTimeoutMs: watchdog.silenceTimeoutMs } : { noProgressTimeoutMs: watchdog.timeoutMs }),
       };
       const message = silent ? silenceMessage(watchdog.silenceTimeoutMs) : noProgressMessage(watchdog.timeoutMs);

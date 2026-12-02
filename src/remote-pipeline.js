@@ -26,6 +26,7 @@ import {
   readRelocation,
   diffAgainstNewestEntry,
   readKeyPartsSecret,
+  lockfileIn,
   relocateRestoredTree,
   scrubDepsEnv,
   allowlistedRootEvents,
@@ -303,7 +304,7 @@ async function installDepsDir({ dir, workDir, depsEnv, depsCache, releaseLeases,
     };
   };
 
-  if (localTree && !fs.existsSync(path.join(cwd, 'package-lock.json'))) return { exitCode: 0, record: done('skip', { reason: 'no-lockfile' }) };
+  if (localTree && !lockfileIn(cwd)) return { exitCode: 0, record: done('skip', { reason: 'no-lockfile' }) };
   if (localTree && localDepsCurrent(cwd)) return { exitCode: 0, record: done('skip', { reason: 'current' }) };
 
   let keyed = { key: null, reason: 'disabled' };
@@ -379,7 +380,7 @@ function missingInstalled(tree, lock) {
 
 /** BRAIN-769: the tree's `node_modules` holds every platform-applicable lock entry on disk, at the locked version, source and integrity, so `npm ci` would change nothing. */
 function localDepsCurrent(cwd) {
-  const lock = readJsonSafe(path.join(cwd, 'package-lock.json'));
+  const lock = readJsonSafe(lockfileIn(cwd));
   const tree = path.join(cwd, 'node_modules');
   if (!lock?.packages || missingInstalled(tree, lock)) return false;
   const installed = readJsonSafe(path.join(tree, '.package-lock.json')).packages;

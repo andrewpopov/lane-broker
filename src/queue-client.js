@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import { parse as parsePgConnectionString } from 'pg-connection-string';
 import { isSocketQueueUrl, laneQueueUrlProblem } from './config.js';
 import { connect } from './lane-db.js';
+import { placementArgument } from './placement.js';
 
 
 export const QUEUE_CONNECT_TIMEOUT_MS = 5_000;
@@ -11,17 +12,34 @@ const MAX_ATTEMPTS = 6;
 const BACKOFF_BASE_MS = 100;
 const BACKOFF_CAP_MS = 2_000;
 const TOO_MANY_CONNECTIONS = '53300';
+// a database from before the 3-argument ld_placeable has only the 2-argument one
+const UNDEFINED_FUNCTION = '42883';
 // a 53300 happens before anything is sent, so every call retries it; a guard kill may follow a commit, so only idempotent calls retry that
 
 // SQL parameter types in order (a call sends as many as it has arguments, so a call that names none of the trailing defaults runs against an older schema); `idempotent` says whether a call that may already have committed can be sent again
-const FUNCTIONS = {
+/** Closes the connection, but never past the caller's deadline: a peer that stalls during shutdown is cut off, and the row already received is still returned. */
+async function endWithin(client, deadlineAt) {
+  if (deadlineAt === undefined) return client.end();
+  let timer;
+  const expired = new Promise((resolve) => { timer = setTimeout(() => resolve('expired'), Math.max(0, deadlineAt - Date.now())); });
+  try {
+    if ((await Promise.race([client.end().then(() => 'ended', () => 'ended'), expired])) === 'expired') client.connection?.stream?.destroy();
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export const FUNCTIONS = {
   ld_queue_ref: { types: [], idempotent: true },
-  ld_enqueue_fenced: { types: ['text', 'uuid', 'text', 'text', 'text', 'jsonb', 'jsonb', 'jsonb', 'text[]', 'real', 'bigint', 'int', 'int', 'boolean', 'text', 'real', 'text[]', 'text[]', 'real'], idempotent: false },
+  ld_enqueue_fenced: { types: ['text', 'uuid', 'text', 'text', 'text', 'jsonb', 'jsonb', 'jsonb', 'text[]', 'real', 'bigint', 'int', 'int', 'boolean', 'text', 'real', 'text[]', 'text[]', 'real', 'text', 'text', 'text[]'], idempotent: false },
+  ld_ticket_by_key: { types: ['text', 'jsonb'], idempotent: true },
   ld_get: { types: ['uuid'], idempotent: true },
   ld_list_mine: { types: ['text[]', 'int'], idempotent: true },
   ld_withdraw: { types: ['uuid'], idempotent: false },
   ld_cancel: { types: ['uuid'], idempotent: false },
-  ld_placeable: { types: ['text', 'text[]'], idempotent: true },
+  ld_placeable: { types: ['text', 'text[]', 'text', 'text', 'text[]'], idempotent: true },
+  ld_placeable_detail: { types: ['text', 'text[]', 'text', 'text', 'text[]'], idempotent: true },
+  ld_known_hosts: { types: [], idempotent: true },
   // lane_admin only (`lane pull gc`); every one is safe to send again
   ld_prune_candidates: { types: ['interval', 'interval', 'timestamptz', 'uuid', 'int'], idempotent: true },
   ld_prune: { types: ['uuid[]', 'interval'], idempotent: true },
@@ -94,7 +112,7 @@ export function createQueueClient({
   const problem = laneQueueUrlProblem(url);
   if (problem !== null) throw new QueueError(`laneQueueUrl ${problem}`);
 
-  async function invoke(name, args, { attempts = MAX_ATTEMPTS, ...timeouts } = {}) {
+  async function invoke(name, args, { attempts = MAX_ATTEMPTS, deadlineAt, ...timeouts } = {}) {
     const { idempotent } = FUNCTIONS[name];
     const types = FUNCTIONS[name].types.slice(0, args.length);
     const sql = `SELECT lane_dispatch.${name}(${types.map((type, i) => `$${i + 1}::${type}`).join(', ')}) AS v`;
@@ -103,11 +121,17 @@ export function createQueueClient({
       let client;
       let phase = 'connect';
       try {
-        client = await connectClient(connectionConfig({ url, passwordFile, caFile }, timeouts));
+        // one clock read decides both the expiry and the connect cap: a second read could reach 0, which pg takes as "no connect timeout"
+        const left = deadlineAt === undefined ? undefined : deadlineAt - Date.now();
+        if (left !== undefined && left <= 0) throw new QueueError(`${name} failed: the caller's deadline passed`, { code: 'ETIMEDOUT' });
+        client = await connectClient(connectionConfig({ url, passwordFile, caFile }, left === undefined ? timeouts : { ...timeouts, connectTimeoutMs: Math.min(timeouts.connectTimeoutMs ?? QUEUE_CONNECT_TIMEOUT_MS, left) }));
         client.on('error', () => {});
         phase = 'query';
-        const { rows: [row] } = await client.query(sql, values);
-        await client.end();
+        // under a caller's deadline the query is allowed what is left of it once connected, not a share fixed beforehand
+        const { rows: [row] } = deadlineAt === undefined
+          ? await client.query(sql, values)
+          : await client.query({ text: sql, values, query_timeout: Math.max(1, Math.min(timeouts.queryTimeoutMs ?? QUEUE_QUERY_TIMEOUT_MS, deadlineAt - Date.now())) });
+        await endWithin(client, deadlineAt);
         return row.v;
       } catch (err) {
         client?.connection?.stream?.destroy();
@@ -120,17 +144,40 @@ export function createQueueClient({
     }
   }
 
+  async function withTwoArgFallback(name, repoKey, requiresTags, repoName, options) {
+    try {
+      return await invoke(name, [repoKey, requiresTags, repoName ?? null], options);
+    } catch (err) {
+      if (err.code !== UNDEFINED_FUNCTION) throw err;
+      return invoke(name, [repoKey, requiresTags], options);
+    }
+  }
+
+  const placedCall = (name, repoKey, requiresTags, repoName, options, placement) => (placement?.constrained
+    ? invoke(name, [repoKey, requiresTags, repoName ?? null, placement.classPlatform, placement.avoidHosts], options)
+    : withTwoArgFallback(name, repoKey, requiresTags, repoName, options));
+
   return {
         queueRef: (options) => invoke('ld_queue_ref', [], options),
 
-        enqueueFenced: ({ expectRef, id, repoKey, lane, laneKey, binding, header, snapshot, requiresTags, avoidTags = [], requires = [], cpuCores, minCpuCores, memoryBytes, priority = 0, minProtocol = 1 }) => {
-      // only a lane that sets avoidTags (007), requires (008) or an elastic floor (009) needs the longer function, so every other enqueue still works against an older queue
+        enqueueFenced: ({ expectRef, id, repoKey, lane, laneKey, binding, header, snapshot, requiresTags, avoidTags = [], requires = [], cpuCores, minCpuCores, memoryBytes, priority = 0, minProtocol = 1, dispatchKey, capabilityClass, avoidHosts = [], placed: namedPlaced = false }) => {
+      // only a lane that sets avoidTags (007), requires (008), an elastic floor (009), a dispatch key (014) or a placement (015) needs the longer function, so every other enqueue still works against an older queue
+      // a dispatch key or a placement is never trimmed off: the long form carries it, and a queue without it answers 42883, which the caller turns into a refusal
       const elastic = Number.isFinite(minCpuCores) && minCpuCores < cpuCores;
-      const trailing = elastic ? [true, null, null, avoidTags, requires, minCpuCores]
+      const placed = namedPlaced || capabilityClass !== undefined || avoidHosts.length > 0;
+      const trailing = placed ? [true, null, null, avoidTags, requires, elastic ? minCpuCores : null, dispatchKey ?? null, capabilityClass ?? null, avoidHosts]
+        : dispatchKey !== undefined ? [true, null, null, avoidTags, requires, elastic ? minCpuCores : null, dispatchKey]
+        : elastic ? [true, null, null, avoidTags, requires, minCpuCores]
         : requires.length > 0 ? [true, null, null, avoidTags, requires]
         : avoidTags.length > 0 ? [true, null, null, avoidTags] : [];
       return invoke('ld_enqueue_fenced', [expectRef, id, repoKey, lane, laneKey, binding, header, snapshot, requiresTags, cpuCores, memoryBytes, priority, minProtocol, ...trailing]);
     },
+
+        /** The caller's own live ticket under `dispatchKey`, or null. With a `placement` ({capabilityClass, avoidHosts}) or the `pinTags` (host: tags) of a pin the queue refuses (LK423) a holder placed otherwise. */
+        ticketByKey: (dispatchKey, options, placement, pinTags = []) => invoke('ld_ticket_by_key', placement === undefined && pinTags.length === 0 ? [dispatchKey] : [dispatchKey, placementArgument(placement, pinTags)], options),
+
+        /** Every host id the queue knows: current runners, and hosts on retained tickets and attempts. */
+        knownHosts: (options) => invoke('ld_known_hosts', [], options),
 
         get: (id) => invoke('ld_get', [id]),
 
@@ -140,7 +187,10 @@ export function createQueueClient({
 
         cancel: (id) => invoke('ld_cancel', [id]),
 
-        placeable: (repoKey, requiresTags, options) => invoke('ld_placeable', [repoKey, requiresTags], options),
+        /** `placement` is a resolvedPlacement: the longer call carries the class platform and avoided hosts; an unconstrained ticket keeps the three-argument call, which an older queue answers too. */
+        placeable: (repoKey, requiresTags, repoName, options, placement) => placedCall('ld_placeable', repoKey, requiresTags, repoName, options, placement),
+
+        placeableDetail: (repoKey, requiresTags, repoName, options, placement) => placedCall('ld_placeable_detail', repoKey, requiresTags, repoName, options, placement),
 
         pruneCandidates: ({ objectsAfterMs, rowsAfterMs, after = null, limit = 200 }) =>
       invoke('ld_prune_candidates', [intervalOf(objectsAfterMs), intervalOf(rowsAfterMs), after?.finished_at ?? null, after?.id ?? null, limit]),

@@ -60,7 +60,7 @@ function holdLease(state, id, weight, extra = {}) {
   writeLease(state, { ...extra, id, key: `held:${id}`, bootId: bootId(), supervisorPid: process.pid, supervisorStart: null, childPgid: null, heartbeatAt: Date.now(), weight, state: LEASE_STATE.RUNNING });
 }
 
-test('futile: external load alone rules the head out, so a ticket behind it is admitted without spending the skip budget', async () => {
+test('futile: the head cannot fit even on a drained broker, so a ticket behind it is admitted without spending the skip budget', async () => {
   const { home, state } = freshEnv();
   const head = ticket('head', { weight: 4 });
   await enqueue(state, head);
@@ -81,8 +81,49 @@ test('futile: external load alone rules the head out, so a ticket behind it is a
   assert.match(readLog(state), /candidate=s0 .*reservation=futile futileCause=cpu headCpu=4\.00/);
 
   const status = await statusText(home, state);
-  assert.match(status, /resource-blocked: head head .*\(futile: external load alone exceeds budget; backfilling\)/);
+  assert.match(status, /resource-blocked: head head .*\(futile: head-of-line ticket \(4\.00 cores\) larger than remaining capacity \(2\.00 cores\); backfilling\)/);
   assert.doesNotMatch(status, /RESERVED/);
+});
+
+test('BRAIN-1510: 7 external of 9 budget with a blocked 8-core head admits a 1-core ticket and names the head-of-line cause', async () => {
+  const { home, state } = freshEnv();
+  const head = ticket('head', { weight: 1, resources: { cpuCores: 8 } });
+  await enqueue(state, head);
+  const denied = await poll(state, head, { ext: 7 }); // 7 + 8 > 9 even drained, but 7 alone is under the 9 budget
+  assert.equal(denied.reason, 'cpu-admission');
+  const record = readResourceSkipState(state);
+  assert.equal(record.futile, 'cpu');
+  assert.equal(record.headCpu, 8);
+
+  const small = ticket('small');
+  await enqueue(state, small);
+  const result = await poll(state, small, { ext: 7 }); // 7 + 1 = 8 <= 9
+  assert.equal(result.started, true, `a ticket that fits backfills past the futile head, got ${result.reason}`);
+  removeLease(state, small.id);
+
+  const status = await statusText(home, state);
+  assert.match(status, /\(futile: head-of-line ticket \(8\.00 cores\) larger than remaining capacity \(2\.00 cores\); backfilling\)/);
+  assert.doesNotMatch(status, /external load alone exceeds budget/);
+});
+
+test('BRAIN-1510: external load over the budget is named as such, and nothing fits behind it', async () => {
+  const { home, state } = freshEnv();
+  const openGate = { ...cfg, cpuClosePercent: 100, cpuOpenPercent: 99 }; // default 90% close would shut the gate at 9.5/10 cores before the projection is judged
+  const head = ticket('head', { weight: 4 });
+  await enqueue(state, head);
+  const denied = await poll(state, head, { ext: 9.5, cfg: openGate }); // 9.5 > 9 with nothing running
+  assert.equal(denied.reason, 'cpu-admission');
+  assert.equal(denied.cpuReason, 'projected-over-budget');
+  assert.equal(readResourceSkipState(state).futile, 'cpu');
+
+  const small = ticket('small');
+  await enqueue(state, small);
+  const refused = await poll(state, small, { ext: 9.5, cfg: openGate }); // 9.5 + 1 > 9: nothing fits behind the futile head, so no candidate is selected
+  assert.equal(refused.started, false);
+  assert.equal(refused.reason, 'not-head');
+
+  const status = await statusText(home, state);
+  assert.match(status, /\(futile: external load alone exceeds budget; backfilling\)/);
 });
 
 test('not futile: lane load is what blocks the head, so the reservation holds once the skip budget is exhausted', async () => {
@@ -104,7 +145,7 @@ test('not futile: lane load is what blocks the head, so the reservation holds on
 });
 
 test('memory-futile: CPU fits but memory cannot fit even with zero lane reservations', async () => {
-  const { state } = freshEnv();
+  const { home, state } = freshEnv();
   const head = ticket('head', { weight: 1, resources: { cpuCores: 1, memoryBytes: 8 * GIB } });
   const small = ticket('small');
   await enqueue(state, head);
@@ -115,6 +156,7 @@ test('memory-futile: CPU fits but memory cannot fit even with zero lane reservat
   assert.equal(readResourceSkipState(state).futile, 'memory');
   assert.equal((await poll(state, small, { ext: 1, mem })).started, true, 'a 1 GiB ticket fits and backfills');
   assert.match(readLog(state), /reservation=futile futileCause=memory/);
+  assert.match(await statusText(home, state), /\(futile: memory alone rules the head out even with every lane drained; backfilling\)/);
 });
 
 test('when external load drops the head starts, ahead of tickets that queued after it', async () => {

@@ -1,17 +1,17 @@
 import { openAgentCore } from './agent.js';
 import { AgentConfigError } from './config.js';
-import { loadGlobalConfig } from '../config.js';
 import { brokerConfigReader, claimBlock, claimFigures, claimOnce, drainOwners, drainsOf, isDraining, presentTools } from './claims.js';
 import { ExecutionDriver } from './execution.js';
 import { createS3Client } from '../s3-client.js';
 import { Waker } from './waker.js';
 import { writeAgentMetrics } from './metrics.js';
+import { capByGrant, openBudgetShadow } from './budget.js';
 import { userManagerEnv } from '../cpu-limit.js';
-import { sampleDevice, updateDeviceGates } from '../device-gates.js';
+import { loadApproaching, sampleDevice, updateDeviceGates } from '../device-gates.js';
 
 export const STOP_SETTLE_MS = 45_000;
 
-const UNKNOWN_DEVICE_SAMPLE = { thermal: {}, power: {}, memory: {} };
+const UNKNOWN_DEVICE_SAMPLE = { thermal: {}, power: {}, memory: {}, load: {} };
 
 export const s3ClientOf = ({ endpoint, region, creds }, options = {}) => createS3Client({ endpoint, region, creds, ...options });
 
@@ -28,11 +28,15 @@ const LIVENESS_CALLS = new Set(['ld_claim', 'ld_heartbeat', 'ld_register']);
  * The broker's home and state directory come from `config` and replace whatever the environment says, here and in the lane processes this
  * agent spawns, so a supervisor's minimal environment and an operator's shell behave the same.
  */
-export async function startAgent({ remoteRoot, config, version, log = (line) => process.stderr.write(`${line}\n`), figures, draining, now = Date.now, timing, s3 = s3ClientOf(config.rustfs), spawnEnv = process.env, laneBin, Driver = ExecutionDriver, coreOptions = {}, textfileDir = config.metricsTextfileDir ?? process.env.BOSUN_TEXTFILE_DIR, stopSettleMs = STOP_SETTLE_MS, platform = process.platform, driverOptions = {}, tools, deviceSampler = (gates) => sampleDevice(gates, { platform }) }) {
+export async function startAgent({ remoteRoot, config, version, log = (line) => process.stderr.write(`${line}\n`), figures, draining, now = Date.now, timing, s3 = s3ClientOf(config.rustfs), spawnEnv = process.env, laneBin, Driver = ExecutionDriver, coreOptions = {}, textfileDir = config.metricsTextfileDir ?? process.env.BOSUN_TEXTFILE_DIR, stopSettleMs = STOP_SETTLE_MS, platform = process.platform, driverOptions = {}, tools, deviceSampler = (gates) => sampleDevice(gates, { platform }), budgetOptions = {} }) {
   const brokerEnv = { LANE_BROKER_HOME: config.brokerHome, LANE_BROKER_STATE: config.stateDir, ...userManagerEnv({ ...process.env, ...spawnEnv }, { platform }) };
   Object.assign(process.env, brokerEnv);
   const readBrokerConfig = brokerConfigReader({ log });
-  const claimFiguresOf = figures ?? ((pending) => claimFigures({ cfg: readBrokerConfig(), ...pending }));
+  let budget;
+  const claimFiguresOf = figures ?? (async (pending) => {
+    const cfg = readBrokerConfig();
+    return capByGrant(await claimFigures({ cfg, ...pending }), budget.enforced(cfg), core.table.all());
+  });
   const isDrainingNow = draining ?? (() => isDraining(config.stateDir));
   const waker = new Waker();
   let driver;
@@ -47,6 +51,7 @@ export async function startAgent({ remoteRoot, config, version, log = (line) => 
     await core.close();
     throw new AgentConfigError(`"runnerName" is ${config.runnerName} but the queue registers this login as ${core.ld.registered.host}`);
   }
+  budget = openBudgetShadow({ readConfig: readBrokerConfig, records: () => core.table.all(), log, now, ...budgetOptions });
   const laneEnv = { ...spawnEnv, ...brokerEnv };
   const claimTools = tools ?? (() => presentTools({ ld: core.ld, envPath: laneEnv.PATH }));
   driver = new Driver({ core, remoteRoot, config, s3, timing, waker, log, spawnEnv: laneEnv, laneBin, draining: isDrainingNow, now, onScopeChange: () => { poked = true; waker.poke(); }, ...driverOptions });
@@ -61,28 +66,19 @@ export async function startAgent({ remoteRoot, config, version, log = (line) => 
   let deviceSampledAt = -Infinity;
   let deviceSampleError = null;
   let deviceGatesConfig = config.deviceGates;
-  let deviceConfigError = null;
   let metricsWrittenAt = -Infinity;
   const writeMetrics = (tickAt) => {
     if (!textfileDir || tickAt - metricsWrittenAt < config.pollMs) return;
     metricsWrittenAt = tickAt;
     try {
-      writeAgentMetrics(textfileDir, { now: now(), records: core.table.all(), claimed, claimAttempts, listening: core.ld.listening, registered: core.ld.registeredOnConnection, scopeAvailable: driver.scopeAvailable, version, deviceGates });
+      writeAgentMetrics(textfileDir, { now: now(), records: core.table.all(), claimed, claimAttempts, listening: core.ld.listening, registered: core.ld.registeredOnConnection, scopeAvailable: driver.scopeAvailable, version, deviceGates, budgetShadow: budget.shadow() });
     } catch (err) {
       log(`metrics: ${err.message}`);
     }
   };
-  const block = () => stopped ? 'stopping' : driver.scopeBlock() ?? claimBlock({ schedule: config.schedule, stopClaimingBeforeCloseMs: config.stopClaimingBeforeCloseMs, now: now(), draining: isDrainingNow, owners: () => drainOwners(config.stateDir), deviceGates });
+  const block = () => stopped ? 'stopping' : driver.scopeBlock() ?? claimBlock({ schedule: config.schedule, stopClaimingBeforeCloseMs: config.stopClaimingBeforeCloseMs, now: now(), draining: isDrainingNow, owners: () => drainOwners(config.stateDir), deviceGates, idle: !core.table.all().some((r) => r.subphase !== 'DONE') });
 
-  const reloadDeviceGatesConfig = () => {
-    try {
-      deviceGatesConfig = loadGlobalConfig({ home: config.brokerHome }).deviceGates ?? null;
-      deviceConfigError = null;
-    } catch (err) {
-      if (err.message !== deviceConfigError) log(`device gates: broker config unreadable, keeping the last good thresholds: ${err.message}`);
-      deviceConfigError = err.message;
-    }
-  };
+  const reloadDeviceGatesConfig = () => { deviceGatesConfig = readBrokerConfig().deviceGates ?? null; };
 
   async function refreshDeviceGates() {
     if (now() - deviceSampledAt < config.pollMs) return;
@@ -103,8 +99,11 @@ export async function startAgent({ remoteRoot, config, version, log = (line) => 
 
   const deviceGateStatus = () => Object.fromEntries(Object.entries(deviceGates).map(([name, { closed, consecutiveOk, reading, sensor }]) => [name, { closed, consecutiveOk, reading, ...(sensor ? { sensor } : {}) }]));
 
+  // PKG-440: a NOTIFY (including the one our own claim raises) starts a tick at once, so while load approaches its limit the pace is one claim per pollMs, not per tick.
+  let hotClaimAt = -Infinity;
   async function claimRound() {
     while (!stopped && !upgradeRequired) {
+      if (loadApproaching(deviceGates, deviceGatesConfig) && now() - hotClaimAt < config.pollMs) return;
       let answer;
       try {
         answer = await claimOnce({ core, remoteRoot, figures: claimFiguresOf, block, now, tools: claimTools, log });
@@ -118,6 +117,12 @@ export async function startAgent({ remoteRoot, config, version, log = (line) => 
       else if (answer.status === 'claimed') {
         claimed += 1;
         driver.adopt(answer.execId);
+        const claimedAt = now();
+        await refreshDeviceGates(); // self-gating: a sample that fell due during a long round is taken before the next claim, so block() and the pacing see it
+        if (loadApproaching(deviceGates, deviceGatesConfig)) {
+          hotClaimAt = claimedAt;
+          return;
+        }
       }
       else return;
     }
@@ -138,6 +143,7 @@ export async function startAgent({ remoteRoot, config, version, log = (line) => 
         const blocked = block();
         core.tick({ claims: upgradeRequired ? 'stopped: upgrade required' : blocked ? `paused:${blocked}` : 'running', drains: drainsOf(config.stateDir), ...(Object.keys(deviceGates).length ? { deviceGates: deviceGateStatus() } : {}) });
         writeMetrics(tickAt);
+        budget.heartbeat();
       }
       const lastSignOfLife = () => Math.max(lastLivenessAt, pingAt);
       if (!stopped && now() - lastSignOfLife() >= config.pollMs) {
@@ -157,6 +163,7 @@ export async function startAgent({ remoteRoot, config, version, log = (line) => 
       await driver.close({ settleMs: stopSettleMs });
       await core.close();
       await done;
+      await budget.close();
     },
   };
 }

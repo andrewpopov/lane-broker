@@ -1,7 +1,8 @@
+// @requires pg
 import { describe, test, before, after, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { PgCluster, PG_SKIP_REASON, roleNames, ago, gid, addGroup, setParent, jobsJson, claimAs } from './lane-db-harness.js';
+import { PgCluster, pgSkipOption, roleNames, ago, gid, addGroup, setParent, jobsJson, claimAs } from './lane-db-harness.js';
 
 /**
  * BRAIN-400: the rev11 counterexamples (Codex vets of rev8-rev10 plus amendment A1), each as a named test, and each guard
@@ -10,7 +11,7 @@ import { PgCluster, PG_SKIP_REASON, roleNames, ago, gid, addGroup, setParent, jo
  */
 const claimedGroup = async (agent, extra) => (await claimAs(agent, extra))?.group_id ?? null;
 
-describe('lane.claim_next rev11 counterexamples', { skip: PG_SKIP_REASON ?? false, timeout: 300000 }, () => {
+describe('lane.claim_next rev11 counterexamples', { skip: pgSkipOption, timeout: 300000 }, () => {
   let cluster;
   before(() => { cluster = PgCluster.start(); });
   after(async () => { await cluster?.closeClients(); cluster?.stop(); });

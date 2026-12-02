@@ -1,13 +1,14 @@
+// @requires pg
 import { describe, test, before, after, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { PgCluster, PG_SKIP_REASON, roleNames, ago, gid, addGroup, setParent, jobsJson, claimAs } from './lane-db-harness.js';
+import { PgCluster, pgSkipOption, roleNames, ago, gid, addGroup, setParent, jobsJson, claimAs } from './lane-db-harness.js';
 
 /**
  * BRAIN-400: the Codex review of task 3 (findings F1, F3-F9; F2 is lane-migrations.test.js). Each test was written first and watched
  * failing on the reviewed commit, then the fix landed. Numbers in the names are the review's finding numbers.
  */
-describe('lane review findings', { skip: PG_SKIP_REASON ?? false, timeout: 300000 }, () => {
+describe('lane review findings', { skip: pgSkipOption, timeout: 300000 }, () => {
   let cluster;
   before(() => { cluster = PgCluster.start(); });
   after(async () => { await cluster?.closeClients(); cluster?.stop(); });

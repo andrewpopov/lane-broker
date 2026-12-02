@@ -34,6 +34,12 @@ const KEY_VERSION = 'v6';
 /** npm reads npm-shrinkwrap.json in preference to package-lock.json. */
 const LOCKFILES = ['npm-shrinkwrap.json', 'package-lock.json'];
 
+/** The lockfile npm installs `dir` from, or null when it has neither. */
+export function lockfileIn(dir) {
+  const name = LOCKFILES.find((n) => fs.existsSync(path.join(dir, n)));
+  return name === undefined ? null : path.join(dir, name);
+}
+
 /** npm_config_* values that name a file whose BYTES also shape an install. */
 const NPM_CONFIG_FILE_ENVS = ['npm_config_userconfig', 'npm_config_globalconfig'];
 

@@ -1,3 +1,4 @@
+// @requires pg
 import { describe, test, before, after, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
@@ -100,13 +101,40 @@ const GUARDS = {
 
   'ld_placeable counts the agents eligible for the repo and tags': async (w) => {
     const [s1, admin] = [await w.as(logins.s1), await w.as(logins.admin)];
-    assert.equal(await call(s1, 'ld_placeable', 'repoA', []), 3, 'a1 (repoA), a2 and x (*) are eligible with no tags');
-    assert.equal(await call(s1, 'ld_placeable', 'repoB', []), 2, 'a1 does not allow repoB');
-    assert.equal(await call(s1, 'ld_placeable', 'repoA', ['fast']), 1, 'only a1 has the fast tag');
-    assert.equal(await call(s1, 'ld_placeable', 'repoA', ['gpu']), 0);
-    assert.equal(await call(s1, 'ld_placeable', 'repoA', null), 3);
+    assert.equal(await call(s1, 'ld_placeable', 'repoA', [], 'repoA'), 3, 'a1 (repoA enforced), a2 and x (open) are eligible with no tags');
+    assert.equal(await call(s1, 'ld_placeable', 'repoB', [], 'repoB'), 2, 'a1 does not list repoB');
+    assert.equal(await call(s1, 'ld_placeable', 'repoA', ['fast'], 'repoA'), 1, 'only a1 has the fast tag');
+    assert.equal(await call(s1, 'ld_placeable', 'repoA', ['gpu'], 'repoA'), 0);
+    assert.equal(await call(s1, 'ld_placeable', 'repoA', null, 'repoA'), 3);
+    assert.equal(await call(s1, 'ld_placeable', 'repoA', []), 2, 'the 2-argument probe sends no name, so it scores the ticket as adhoc: a1 does not list adhoc');
     await call(admin, 'ld_set_principal', logins.x, 'agent', 'x', [], ['*'], 0);
-    assert.equal(await call(s1, 'ld_placeable', 'repoA', []), 2, 'a principal with max_claims 0 never counts');
+    assert.equal(await call(s1, 'ld_placeable', 'repoA', [], 'repoA'), 2, 'a principal with max_claims 0 never counts');
+  },
+
+  'every agent principal carries host:<its host>, an admin cannot set another host: tag, and a ticket pinned to one host is claimable only by it': async (w) => {
+    const [s1, admin, a1, a2] = [await w.as(logins.s1), await w.as(logins.admin), await w.as(logins.a1), await w.as(logins.a2)];
+    const tagsOf = async () => Object.fromEntries((await (await w.su()).query("SELECT host, tags FROM lane_dispatch.principals WHERE kind = 'agent'")).rows.map((r) => [r.host, r.tags]));
+    assert.deepEqual((await tagsOf()).a1, ['linux', 'fast', 'host:a1']);
+    assert.deepEqual((await tagsOf()).x, ['host:x']);
+    await call(admin, 'ld_set_principal', logins.a2, 'agent', 'a2', ['host:a1', 'linux'], ['*'], 1);
+    assert.deepEqual((await tagsOf()).a2, ['linux', 'host:a2'], 'a foreign host: tag is dropped');
+    assert.equal(await call(s1, 'ld_placeable', 'repoA', ['host:a2']), 1);
+    assert.equal(await call(s1, 'ld_placeable', 'repoA', ['host:nowhere']), 0);
+    await enqueue(s1, tid(1), { tags: ['host:a2'] });
+    assert.equal((await claim(a1, {})).status, 'none', 'a1 is eligible for the repo but is not host a2');
+    assert.equal((await claim(a2, {})).id, tid(1));
+  },
+
+  'ld_placeable_detail names the runners that could claim a ticket and when each last polled the queue': async (w) => {
+    const s1 = await w.as(logins.s1);
+    const detail = await call(s1, 'ld_placeable_detail', 'repoA', ['host:a2']);
+    assert.equal(detail.eligible, 1);
+    assert.equal(detail.runners[0].host, 'a2');
+    assert.ok(detail.runners[0].seenAgoS >= 0 && detail.runners[0].seenAgoS < 60);
+    assert.deepEqual(await call(s1, 'ld_placeable_detail', 'repoA', ['host:nowhere']), { eligible: 0, runners: [] });
+    assert.equal((await call(s1, 'ld_placeable_detail', 'repoB', [])).eligible, 2, 'the 2-argument form scores adhoc, which a1 does not list');
+    assert.equal((await call(s1, 'ld_placeable_detail', 'k', ['host:a1'], 'repoA')).eligible, 1, 'a1 lists repoA');
+    assert.equal((await call(s1, 'ld_placeable_detail', 'k', ['host:a1'], 'repoB')).eligible, 0, 'a1 does not list repoB');
   },
 
   'ld_prune_candidates pages by keyset from a NULL first page and marks row_due; a half-null cursor raises': async (w) => {
@@ -271,15 +299,21 @@ const CANARIES = [
   ['ld_enqueue_fenced inserts nothing on a stale ref, inserts on a matching ref, replays idempotently and survives a restore',
     'IF p_expect_ref IS DISTINCT FROM v_ref THEN', 'IF false THEN'],
   ['ticket_view carries a stable attempt_ref per claim and never the claim token',
-    "ELSE encode(sha256(convert_to('lane-attempt-ref:' || t.claim_token::text, 'UTF8')), 'hex') END)", "ELSE t.claim_token::text END, 'claim_token', t.claim_token)"],
+    "ELSE encode(sha256(convert_to('lane-attempt-ref:' || t.claim_token::text, 'UTF8')), 'hex') END,", "ELSE t.claim_token::text END, 'claim_token', t.claim_token,"],
   ['ticket_view carries a stable attempt_ref per claim and never the claim token',
-    "ELSE encode(sha256(convert_to('lane-attempt-ref:' || t.claim_token::text, 'UTF8')), 'hex') END)", "ELSE 'constant' END)"],
+    "ELSE encode(sha256(convert_to('lane-attempt-ref:' || t.claim_token::text, 'UTF8')), 'hex') END,", "ELSE 'constant' END,"],
   ['ld_cancel stores a server-authored result and a replay never upgrades confirmation',
     "coalesce(CASE WHEN jsonb_typeof(v_t.result->'cancelConfirmed') = 'boolean' THEN (v_t.result->>'cancelConfirmed')::boolean END, v_t.state = 'cancelled' AND v_t.result IS NULL)", "v_t.state = 'cancelled'"],
   ['ld_finish never stores an author key, so only the queue itself can write a queue-authored record', "(p_result - 'author') ||", 'p_result ||'],
   ['ld_cancel stores a server-authored result and a replay never upgrades confirmation', "'epoch', v_t.epoch, 'author', 'queue')", "'epoch', v_t.epoch)"],
-  ['ld_placeable counts the agents eligible for the repo and tags', ' AND lane_dispatch.eligible(coalesce(p_requires_tags, \'{}\'), p_repo_key, p.tags, p.allowed_repos));', ');'],
-  ['ld_placeable counts the agents eligible for the repo and tags', "p.kind = 'agent' AND p.max_claims > 0", "p.kind = 'agent'"],
+  ['ld_placeable counts the agents eligible for the repo and tags', "\n                  AND lane_dispatch.eligible(coalesce(p_requires_tags, '{}'), p_repo_name, p.tags, p.allowed_repos, p.repo_mode)\n                  AND lane_dispatch.placeable_on(p_class_platform, p_avoid_hosts, p.host, p.platform);", ';'],
+  ['ld_placeable counts the agents eligible for the repo and tags', "WHERE p.kind = 'agent' AND p.max_claims > 0\n", "WHERE p.kind = 'agent'\n"],
+  ['every agent principal carries host:<its host>, an admin cannot set another host: tag, and a ticket pinned to one host is claimable only by it',
+    "|| ARRAY['host:' || NEW.host];", "|| '{}'::text[];"],
+  ['every agent principal carries host:<its host>, an admin cannot set another host: tag, and a ticket pinned to one host is claimable only by it',
+    "WHERE t NOT LIKE 'host:%'", 'WHERE true'],
+  ['ld_placeable_detail names the runners that could claim a ticket and when each last polled the queue',
+    "lane_dispatch.placeable_hosts(p_requires_tags, coalesce(nullif(p_repo_name, ''), 'adhoc'), p_class_platform, v_avoid) AS h(host)", "lane_dispatch.placeable_hosts('{}', coalesce(nullif(p_repo_name, ''), 'adhoc'), p_class_platform, v_avoid) AS h(host)"],
   ['ld_prune_candidates pages by keyset from a NULL first page and marks row_due; a half-null cursor raises',
     'OR (p_after_finished IS NOT NULL AND p_after_id IS NOT NULL AND (t.finished_at, t.id) > (p_after_finished, p_after_id)))', 'OR true)'],
   ['ld_prune_candidates pages by keyset from a NULL first page and marks row_due; a half-null cursor raises',

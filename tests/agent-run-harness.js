@@ -10,7 +10,7 @@ import { makeTmpDir } from './helpers/tmp.js';
 import { startS3Stub, STUB_CREDS, STUB_REGION } from './helpers/s3-stub.js';
 import { setupRunner, makeHeader } from './helpers/remote-exec-fixture.js';
 import { assertCanaryFails, realSrc } from './helpers/mutant-module.js';
-import { World, call, logins, startDispatchCluster } from './lane-dispatch-fixture.js';
+import { World, call, logins, openRepoMode, startDispatchCluster } from './lane-dispatch-fixture.js';
 import { agentPg, closeAgents } from './agent-harness.js';
 import { pgSkipOption } from './lane-db-harness.js';
 import { encodeSnapshot } from '../src/remote-stream.js';
@@ -62,6 +62,7 @@ export class RunnerWorld {
     const ctx = setupRunner({}, { remoteBlobCache: true, ...runnerConfig });
     const s3 = await startS3Stub();
     s3.objects.set('lane-snap/.probe', { body: Buffer.from('probe'), lastModified: Date.now() });
+    await openRepoMode(w, logins.a1);
     const world = new RunnerWorld(w, ctx, s3);
     world.saved = { state: process.env.LANE_BROKER_STATE, home: process.env.LANE_BROKER_HOME };
     process.env.LANE_BROKER_STATE = ctx.state;
@@ -98,6 +99,9 @@ export class RunnerWorld {
     const calls = [];
     const { startAgent } = await load('agent/run.js');
     const { createS3Client } = await load('s3-client.js');
+    const { sampleDevice } = await load('device-gates.js');
+    // PKG-440: the default-on load and memory gates must never read this host's real load or memory pressure inside a test (a paging host closed the memory gate and no claim was made); a test that drives it passes its own deviceSampler.
+    const deviceSampler = (gates) => sampleDevice(gates, { platform: rest.platform ?? process.platform, cpuLoad: async () => null, memoryPressure: () => null });
     const rustfs = { ...this.rustfs, ...config.rustfs };
     const agent = await startAgent({
       remoteRoot: this.root, version: 'test', figures: () => ({ freeCpu: 8, freeMem: 4e9 }), spawnEnv: this.ctx.env, laneBin: BIN, log: (line) => this.logs.push(line),
@@ -107,6 +111,7 @@ export class RunnerWorld {
       coreOptions: { onCall: (name, args) => calls.push([name, args, Date.now()]), backoff: { minMs: 20, maxMs: 100 }, ...coreOptions },
       ...(Driver ? { Driver } : {}),
       driverOptions: { scopeRequired: false, probeScope: async () => ({ available: false, reason: 'tests: no scope' }), ...driverOptions },
+      deviceSampler,
       ...rest,
     });
     this.agents.push(agent);

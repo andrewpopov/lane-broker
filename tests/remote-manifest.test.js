@@ -315,6 +315,10 @@ test('validateRemoteDeps: missing lockfile makes the dir ineligible', () => {
   assert.match(result.reason, /package-lock\.json/);
 });
 
+test('validateRemoteDeps: a shrinkwrap as the only lockfile is eligible', () => {
+  assert.deepEqual(validateRemoteDeps(manifestOf(['web/package.json', 'web/npm-shrinkwrap.json']), ['web']), { ok: true });
+});
+
 test('validateRemoteDeps: a shrinkwrap alongside the lockfile makes the dir ineligible', () => {
   const manifest = manifestOf(['web/package-lock.json', 'web/npm-shrinkwrap.json']);
   const result = validateRemoteDeps(manifest, ['web']);

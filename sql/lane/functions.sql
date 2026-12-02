@@ -603,6 +603,17 @@ DROP FUNCTION IF EXISTS lane_dispatch.ld_enqueue_fenced(text, uuid, text, text, 
 DROP FUNCTION IF EXISTS lane_dispatch.ld_claim(uuid, real, bigint, text[], text[]);
 -- BRAIN-1106 (migration 010) adds the trailing p_free_weight, p_weight_limit to ld_claim.
 DROP FUNCTION IF EXISTS lane_dispatch.ld_claim(uuid, real, bigint, text[], text[], real, bigint);
+-- BRAIN-1116 (migration 013): eligible takes the repo mode, and scarcity renames its second parameter, which CREATE OR REPLACE refuses.
+DROP FUNCTION IF EXISTS lane_dispatch.eligible(text[], text, text[], text[]);
+DROP FUNCTION IF EXISTS lane_dispatch.scarcity(text[], text);
+-- PKG-437 adds the trailing p_reason to return_to_queue (an internal function; no caller outside this file).
+DROP FUNCTION IF EXISTS lane_dispatch.return_to_queue(uuid, timestamptz);
+-- PKG-438 (migration 014) adds the trailing p_dispatch_key to both enqueues; a default on a longer overload would make the old 18- and 19-argument calls ambiguous.
+DROP FUNCTION IF EXISTS lane_dispatch.ld_enqueue(uuid, text, text, text, jsonb, jsonb, jsonb, text[], real, bigint, int, int, boolean, text, real, text[], text[], real);
+DROP FUNCTION IF EXISTS lane_dispatch.ld_enqueue_fenced(text, uuid, text, text, text, jsonb, jsonb, jsonb, text[], real, bigint, int, int, boolean, text, real, text[], text[], real);
+-- PKG-439 (migration 015) adds the trailing p_capability_class, p_avoid_hosts to both enqueues; scarcity (dropped above) comes back with the two placement arguments, defaulted.
+DROP FUNCTION IF EXISTS lane_dispatch.ld_enqueue(uuid, text, text, text, jsonb, jsonb, jsonb, text[], real, bigint, int, int, boolean, text, real, text[], text[], real, text);
+DROP FUNCTION IF EXISTS lane_dispatch.ld_enqueue_fenced(text, uuid, text, text, text, jsonb, jsonb, jsonb, text[], real, bigint, int, int, boolean, text, real, text[], text[], real, text);
 
 -- Every clock read in lane_dispatch goes through now(). The GUC lane.test_now moves it for tests, but only when the value is the one stored by ALTER DATABASE or
 -- ALTER ROLE (pg_db_role_setting): a session SET to anything else, which any login can issue, is ignored, so a runner cannot move the queue's clock.
@@ -633,15 +644,29 @@ BEGIN
   RETURN jsonb_build_object('kind', 'lost', 'reason', p_reason, 'author', 'queue', 'epoch', p_epoch);
 END $$;
 
+-- PKG-437: the JSON change event for a ticket, on channel lane_ticket_events. Unlike the empty-payload hint channels (ld_work, ld_host_*) this payload is
+-- a contract: merge-train reads it. Called at each transition site in the transaction that makes the change, so a rollback sends nothing. repo and lane are
+-- cut so the payload stays far under pg_notify's 8000-byte limit (an oversized payload would abort the transition).
+CREATE OR REPLACE FUNCTION lane_dispatch.notify_ticket(p_id uuid, p_state text, p_epoch int, p_reason text) RETURNS void
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, lane_dispatch, pg_temp AS $$
+BEGIN
+  PERFORM pg_notify('lane_ticket_events', (SELECT jsonb_build_object('ticket', p_id, 'state', p_state, 'epoch', p_epoch, 'reason', left(p_reason, 200),
+                                                                     'repo', left(t.repo_key, 200), 'lane', left(t.lane, 200))::text
+                                             FROM lane_dispatch.tickets t WHERE t.id = p_id));
+END $$;
+
 -- A restore settles every non-terminal ticket lost and forgets every claim request; runners are fenced on their next heartbeat. The caller holds the cluster row lock.
 CREATE OR REPLACE FUNCTION lane_dispatch.settle_restore(p_timeline int) RETURNS int
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, lane_dispatch, pg_temp AS $$
-DECLARE v_lost int;
+DECLARE v_lost int; v_id uuid;
 BEGIN
   UPDATE lane_dispatch.cluster SET timeline = p_timeline, incarnation = incarnation + 1 WHERE id = 1;
-  UPDATE lane_dispatch.tickets SET state = 'lost', finished_at = lane_dispatch.now(), result = lane_dispatch.lost_result('queue-restored', epoch)
-   WHERE state NOT IN ('finished','cancelled','withdrawn','lost');
-  GET DIAGNOSTICS v_lost = ROW_COUNT;
+  v_lost := 0;
+  FOR v_id IN WITH u AS (UPDATE lane_dispatch.tickets SET state = 'lost', finished_at = lane_dispatch.now(), status_changed_at = lane_dispatch.now(), result = lane_dispatch.lost_result('queue-restored', epoch)
+                          WHERE state NOT IN ('finished','cancelled','withdrawn','lost') RETURNING id) SELECT u.id FROM u LOOP
+    PERFORM lane_dispatch.notify_ticket(v_id, 'lost', (SELECT t.epoch FROM lane_dispatch.tickets t WHERE t.id = v_id), 'queue-restored');
+    v_lost := v_lost + 1;
+  END LOOP;
   DELETE FROM lane_dispatch.claim_requests;
   RETURN v_lost;
 END $$;
@@ -695,18 +720,63 @@ BEGIN
   RETURN coalesce(p_row_state IN ('claimed','running') AND p_row_epoch = p_epoch AND p_row_token = p_token AND p_row_host = p_host, false);
 END $$;
 
-CREATE OR REPLACE FUNCTION lane_dispatch.eligible(p_requires_tags text[], p_repo_key text, p_tags text[], p_allowed_repos text[]) RETURNS boolean
+-- A ticket's repo name, as its submitter stamped it in the header; a ticket with no name is an ad hoc clone and carries the name 'adhoc'.
+CREATE OR REPLACE FUNCTION lane_dispatch.ticket_repo(p_header jsonb) RETURNS text
+LANGUAGE plpgsql IMMUTABLE SECURITY DEFINER SET search_path = pg_catalog, lane_dispatch, pg_temp AS $$
+BEGIN
+  RETURN coalesce(nullif(p_header->>'repoName', ''), 'adhoc');
+END $$;
+
+-- Under enforce a runner claims only the repos its list names ('*' names nothing); open and audit ignore the list.
+CREATE OR REPLACE FUNCTION lane_dispatch.eligible(p_requires_tags text[], p_repo_name text, p_tags text[], p_allowed_repos text[], p_repo_mode text) RETURNS boolean
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, lane_dispatch, pg_temp AS $$
 BEGIN
-  RETURN p_requires_tags <@ p_tags AND (p_repo_key = ANY (p_allowed_repos) OR '*' = ANY (p_allowed_repos));
+  RETURN p_requires_tags <@ p_tags AND (p_repo_mode <> 'enforce' OR (p_repo_name = ANY (p_allowed_repos)) IS TRUE);
+END $$;
+
+-- PKG-439: the one placement predicate. A ticket that names a class platform runs only on a principal of that platform (a principal with no platform never matches one) and never on a host it avoids.
+-- A pin to one runner is not here: it is the `host:<runner>` tag in requires_tags, which eligible() already tests. Every claim-side copy of "may this runner take this ticket" (ld_claim's candidate and
+-- head-reserve queries, ld_needed_tools, placeable_hosts) calls it.
+CREATE OR REPLACE FUNCTION lane_dispatch.placeable_on(p_class_platform text, p_avoid_hosts text[], p_host text, p_platform text) RETURNS boolean
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, lane_dispatch, pg_temp AS $$
+BEGIN
+  RETURN (p_class_platform IS NULL OR coalesce(p_class_platform = p_platform, false))
+     AND NOT coalesce(p_host = ANY (coalesce(p_avoid_hosts, '{}')), false);
+END $$;
+
+-- The agent principals (max_claims > 0) that could ever run the ticket: the one eligibility predicate, shared by scarcity (the count) and ld_placeable_detail (the list).
+-- It applies repo authorization (eligible) and the placement (placeable_on) together, so a class or an avoid list can never count a runner the repo mode refuses.
+CREATE OR REPLACE FUNCTION lane_dispatch.placeable_hosts(p_requires_tags text[], p_repo_name text, p_class_platform text, p_avoid_hosts text[]) RETURNS SETOF text
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, lane_dispatch, pg_temp AS $$
+BEGIN
+  RETURN QUERY SELECT p.host FROM lane_dispatch.principals p
+                WHERE p.kind = 'agent' AND p.max_claims > 0
+                  AND lane_dispatch.eligible(coalesce(p_requires_tags, '{}'), p_repo_name, p.tags, p.allowed_repos, p.repo_mode)
+                  AND lane_dispatch.placeable_on(p_class_platform, p_avoid_hosts, p.host, p.platform);
 END $$;
 
 -- Agent principals that could ever run the ticket: the order key that lets a host take what few hosts can run first, and what ld_placeable reports.
-CREATE OR REPLACE FUNCTION lane_dispatch.scarcity(p_requires_tags text[], p_repo_key text) RETURNS int
+-- The placement arguments default to "unconstrained", so an unconstrained ticket orders exactly as before PKG-439.
+CREATE OR REPLACE FUNCTION lane_dispatch.scarcity(p_requires_tags text[], p_repo_name text, p_class_platform text DEFAULT NULL, p_avoid_hosts text[] DEFAULT '{}') RETURNS int
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, lane_dispatch, pg_temp AS $$
 BEGIN
-  RETURN (SELECT count(*)::int FROM lane_dispatch.principals p
-           WHERE p.kind = 'agent' AND p.max_claims > 0 AND lane_dispatch.eligible(coalesce(p_requires_tags, '{}'), p_repo_key, p.tags, p.allowed_repos));
+  RETURN (SELECT count(*)::int FROM lane_dispatch.placeable_hosts(p_requires_tags, p_repo_name, p_class_platform, p_avoid_hosts));
+END $$;
+
+-- Why a queued ticket can run on no agent principal now, or NULL: the scarcity principal set (agent, max_claims > 0), narrowed one test at a time in this order:
+-- no-runner (none allows the repo), tags, class, avoid. The same eligible and placeable_on tests as scarcity, so it is non-NULL exactly when scarcity is 0.
+CREATE OR REPLACE FUNCTION lane_dispatch.unplaceable_reason(p_state text, p_requires_tags text[], p_repo_name text, p_class_platform text, p_avoid_hosts text[]) RETURNS text
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, lane_dispatch, pg_temp AS $$
+DECLARE v_repo int; v_tags int; v_class int; v_avoid int;
+BEGIN
+  IF p_state <> 'queued' THEN RETURN NULL; END IF;
+  SELECT count(*) FILTER (WHERE r), count(*) FILTER (WHERE r AND t), count(*) FILTER (WHERE r AND t AND c),
+         count(*) FILTER (WHERE r AND t AND c AND lane_dispatch.placeable_on(p_class_platform, p_avoid_hosts, h, pf))
+    INTO v_repo, v_tags, v_class, v_avoid
+    FROM (SELECT lane_dispatch.eligible('{}', p_repo_name, p.tags, p.allowed_repos, p.repo_mode) AS r, coalesce(p_requires_tags, '{}') <@ p.tags AS t,
+                 (p_class_platform IS NULL OR coalesce(p_class_platform = p.platform, false)) AS c, p.host AS h, p.platform AS pf
+            FROM lane_dispatch.principals p WHERE p.kind = 'agent' AND p.max_claims > 0) x;
+  RETURN CASE WHEN v_repo = 0 THEN 'no-runner' WHEN v_tags = 0 THEN 'tags' WHEN v_class = 0 THEN 'class' WHEN v_avoid = 0 THEN 'avoid' END;
 END $$;
 
 -- Seconds a non-high must wait before it ties a high (3 x the 20 minute age window); eff_score and the claim order share it.
@@ -736,7 +806,9 @@ BEGIN
                                     'result', t.result, 'incarnation', t.incarnation, 'created_at', t.created_at,
                                     'started_at', t.started_at, 'finished_at', t.finished_at,
                                     'attempt_ref', CASE WHEN t.claim_token IS NULL THEN NULL
-                                                        ELSE encode(sha256(convert_to('lane-attempt-ref:' || t.claim_token::text, 'UTF8')), 'hex') END)
+                                                        ELSE encode(sha256(convert_to('lane-attempt-ref:' || t.claim_token::text, 'UTF8')), 'hex') END,
+                                    'capability_class', t.capability_class, 'avoid_hosts', to_jsonb(t.avoid_hosts),
+                                    'unplaceable', lane_dispatch.unplaceable_reason(t.state, t.requires_tags, lane_dispatch.ticket_repo(t.header), t.class_platform, t.avoid_hosts))
             FROM lane_dispatch.tickets t WHERE t.id = p_id AND t.owner = p_owner);
 END $$;
 
@@ -760,39 +832,285 @@ BEGIN
   RETURN lane_dispatch.claim_view(v_prev.ticket, v_prev.epoch, v_prev.claim_token);
 END $$;
 
+-- The 6-argument form (an older lane-runner-admin) leaves an existing principal's repo_mode alone; a new principal starts at enforce.
 CREATE OR REPLACE FUNCTION lane_dispatch.ld_set_principal(p_login_role text, p_kind text, p_host text, p_tags text[], p_allowed_repos text[], p_max_claims int)
 RETURNS void LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, lane_dispatch, pg_temp AS $$
+BEGIN
+  PERFORM lane_dispatch.ld_set_principal(p_login_role, p_kind, p_host, p_tags, p_allowed_repos, p_max_claims, NULL);
+END $$;
+
+-- The pre-read picks the mode of the row to insert, so the guard trigger (which fires before ON CONFLICT is resolved) sees the mode the host really has.
+-- The conflict path keeps the stored mode whenever none was given, so a concurrent insert the pre-read missed cannot flip it.
+CREATE OR REPLACE FUNCTION lane_dispatch.ld_set_principal(p_login_role text, p_kind text, p_host text, p_tags text[], p_allowed_repos text[], p_max_claims int, p_repo_mode text)
+RETURNS void LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, lane_dispatch, pg_temp AS $$
+DECLARE v_mode text;
 BEGIN
   PERFORM lane_dispatch.ld_entry();
   IF p_host IS NOT NULL AND p_host !~ '^[a-z0-9][a-z0-9-]{0,54}$' THEN
     RAISE EXCEPTION 'host % is not a valid channel name', p_host USING ERRCODE = '22023';
   END IF;
-  INSERT INTO lane_dispatch.principals (login_role, kind, host, tags, allowed_repos, max_claims)
-    VALUES (p_login_role, p_kind, p_host, coalesce(p_tags, '{}'), coalesce(p_allowed_repos, '{}'), coalesce(p_max_claims, 1))
+  SELECT p.repo_mode INTO v_mode FROM lane_dispatch.principals p WHERE p.login_role = p_login_role FOR UPDATE;
+  INSERT INTO lane_dispatch.principals (login_role, kind, host, tags, allowed_repos, max_claims, repo_mode)
+    VALUES (p_login_role, p_kind, p_host, coalesce(p_tags, '{}'), coalesce(p_allowed_repos, '{}'), coalesce(p_max_claims, 1), coalesce(p_repo_mode, v_mode, 'enforce'))
     ON CONFLICT (login_role) DO UPDATE SET kind = EXCLUDED.kind, host = EXCLUDED.host, tags = EXCLUDED.tags,
-                                           allowed_repos = EXCLUDED.allowed_repos, max_claims = EXCLUDED.max_claims;
+                                           allowed_repos = EXCLUDED.allowed_repos, max_claims = EXCLUDED.max_claims,
+                                           repo_mode = CASE WHEN p_repo_mode IS NULL THEN lane_dispatch.principals.repo_mode ELSE EXCLUDED.repo_mode END;
 END $$;
 
+-- Moves one agent between open, audit and enforce without touching its list: the per-host rollback is ld_set_repo_mode(host, 'open').
+CREATE OR REPLACE FUNCTION lane_dispatch.ld_set_repo_mode(p_host text, p_repo_mode text) RETURNS void
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, lane_dispatch, pg_temp AS $$
+BEGIN
+  PERFORM lane_dispatch.ld_entry();
+  UPDATE lane_dispatch.principals SET repo_mode = p_repo_mode WHERE host = p_host AND kind = 'agent';
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'no agent principal for host %', p_host USING ERRCODE = 'P0002';
+  END IF;
+END $$;
+
+-- Default-deny needs a list to deny against: an enforcing row never holds '*', and a change to enforce or to the list never leaves it empty.
+-- A row whose mode and list are unchanged passes (a credential re-add, tags, max_claims), and a new principal may start enforcing an empty list.
+CREATE OR REPLACE FUNCTION lane_dispatch.principals_repo_guard() RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, lane_dispatch, pg_temp AS $$
+BEGIN
+  IF NEW.repo_mode = 'enforce' THEN
+    IF '*' = ANY (NEW.allowed_repos) THEN
+      RAISE EXCEPTION 'principal % enforces repo authorization, so allowed_repos cannot hold *', NEW.login_role USING ERRCODE = '23514';
+    END IF;
+    IF TG_OP = 'UPDATE' AND cardinality(NEW.allowed_repos) = 0
+       AND (NEW.repo_mode IS DISTINCT FROM OLD.repo_mode OR NEW.allowed_repos IS DISTINCT FROM OLD.allowed_repos) THEN
+      RAISE EXCEPTION 'principal % would enforce an empty allowed_repos and claim nothing', NEW.login_role USING ERRCODE = '23514';
+    END IF;
+  END IF;
+  RETURN NEW;
+END $$;
+
+DO $$
+BEGIN
+  IF EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = to_regclass('lane_dispatch.principals') AND attname = 'repo_mode' AND NOT attisdropped) THEN
+    CREATE OR REPLACE TRIGGER principals_repo_guard BEFORE INSERT OR UPDATE ON lane_dispatch.principals
+      FOR EACH ROW EXECUTE FUNCTION lane_dispatch.principals_repo_guard();
+  END IF;
+END $$;
+
+-- PKG-439: sets a runner's platform and nothing else (tags, repos and max_claims are left as they are, which ld_set_principal cannot promise). NULL clears it.
+CREATE OR REPLACE FUNCTION lane_dispatch.ld_set_platform(p_host text, p_platform text)
+RETURNS void LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, lane_dispatch, pg_temp AS $$
+BEGIN
+  PERFORM lane_dispatch.ld_entry();
+  IF p_platform IS NOT NULL AND p_platform NOT IN ('darwin', 'linux', 'win32') THEN
+    RAISE EXCEPTION 'platform % is not one of darwin, linux, win32', p_platform USING ERRCODE = '22023';
+  END IF;
+  UPDATE lane_dispatch.principals SET platform = p_platform WHERE host = p_host AND kind = 'agent';
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'no agent principal for host %', p_host USING ERRCODE = '22023';
+  END IF;
+END $$;
+
+-- PKG-439: placement values are canonical at rest: a class is `<platform>[+tag...]` with its tags de-duplicated and sorted, host ids are lower-case, and lists are de-duplicated and sorted
+-- (C collation, so the client's sort of the same ASCII agrees). A malformed value is refused with 22023.
+CREATE OR REPLACE FUNCTION lane_dispatch.canonical_class(p_class text) RETURNS text
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, lane_dispatch, pg_temp AS $$
+DECLARE v_parts text[]; v_tags text[];
+BEGIN
+  IF p_class IS NULL THEN RETURN NULL; END IF;
+  v_parts := string_to_array(lower(p_class), '+');
+  IF v_parts[1] IS NULL OR v_parts[1] NOT IN ('darwin', 'linux', 'win32') THEN
+    RAISE EXCEPTION 'capability class % must start with darwin, linux or win32', p_class USING ERRCODE = '22023';
+  END IF;
+  IF EXISTS (SELECT 1 FROM unnest(v_parts[2:]) AS g(tag) WHERE g.tag !~ '^[a-z0-9][a-z0-9-]{0,62}$') THEN
+    RAISE EXCEPTION 'capability class % has a malformed tag', p_class USING ERRCODE = '22023';
+  END IF;
+  SELECT array_agg(DISTINCT g.tag COLLATE "C" ORDER BY g.tag COLLATE "C") INTO v_tags FROM unnest(v_parts[2:]) AS g(tag);
+  RETURN v_parts[1] || coalesce('+' || array_to_string(v_tags, '+'), '');
+END $$;
+
+CREATE OR REPLACE FUNCTION lane_dispatch.canonical_host(p_host text) RETURNS text
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, lane_dispatch, pg_temp AS $$
+BEGIN
+  IF p_host IS NULL THEN RETURN NULL; END IF;
+  IF lower(p_host) !~ '^[a-z0-9][a-z0-9-]{0,54}$' THEN
+    RAISE EXCEPTION 'host id % is malformed', p_host USING ERRCODE = '22023';
+  END IF;
+  RETURN lower(p_host);
+END $$;
+
+CREATE OR REPLACE FUNCTION lane_dispatch.canonical_hosts(p_hosts text[]) RETURNS text[]
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, lane_dispatch, pg_temp AS $$
+BEGIN
+  RETURN coalesce((SELECT array_agg(DISTINCT h COLLATE "C" ORDER BY h COLLATE "C") FROM (SELECT lane_dispatch.canonical_host(x) AS h FROM unnest(coalesce(p_hosts, '{}')) AS u(x)) c WHERE c.h IS NOT NULL), '{}');
+END $$;
+
+-- The pin to a runner is the host: tags of requires_tags, in C order: a placed submission is compared on them too, so a key or id held for runner a is never answered to a request for runner b.
+CREATE OR REPLACE FUNCTION lane_dispatch.host_pins(p_requires_tags text[]) RETURNS text[]
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, lane_dispatch, pg_temp AS $$
+BEGIN
+  RETURN coalesce((SELECT array_agg(DISTINCT g.tag COLLATE "C" ORDER BY g.tag COLLATE "C") FROM unnest(coalesce(p_requires_tags, '{}')) AS g(tag) WHERE g.tag LIKE 'host:%'), '{}');
+END $$;
+
+-- The one definition of "this stored placement answers that request": an unconstrained request adopts any holder (it ran under a placement at least as strict, and an older client must never meet a new SQLSTATE), a placed one needs the exact canonical values.
+CREATE OR REPLACE FUNCTION lane_dispatch.same_placement(p_class text, p_avoid_hosts text[], p_pins text[], p_want_class text, p_want_avoid text[], p_want_pins text[]) RETURNS boolean
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, lane_dispatch, pg_temp AS $$
+BEGIN
+  RETURN (p_want_class IS NULL AND coalesce(cardinality(p_want_avoid), 0) = 0 AND coalesce(cardinality(p_want_pins), 0) = 0)
+      OR (p_class IS NOT DISTINCT FROM p_want_class AND coalesce(p_avoid_hosts, '{}') = coalesce(p_want_avoid, '{}') AND coalesce(p_pins, '{}') = coalesce(p_want_pins, '{}'));
+END $$;
+
+-- A host id the queue has ever known: a current agent principal, or a host on a retained ticket or attempt, so the failed host of a removed runner can still be avoided.
+CREATE OR REPLACE FUNCTION lane_dispatch.known_host(p_host text) RETURNS boolean
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, lane_dispatch, pg_temp AS $$
+BEGIN
+  RETURN EXISTS (SELECT 1 FROM lane_dispatch.principals p WHERE p.kind = 'agent' AND p.host = p_host)
+      OR EXISTS (SELECT 1 FROM lane_dispatch.tickets t WHERE t.host = p_host)
+      OR EXISTS (SELECT 1 FROM lane_dispatch.attempts a WHERE a.host = p_host);
+END $$;
+
+-- LK422: an unknown spelling never silently bypasses avoidance, so avoid_hosts takes only a known id.
+CREATE OR REPLACE FUNCTION lane_dispatch.check_placement_hosts(p_avoid_hosts text[]) RETURNS void
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, lane_dispatch, pg_temp AS $$
+DECLARE v_host text;
+BEGIN
+  FOREACH v_host IN ARRAY coalesce(p_avoid_hosts, '{}') LOOP
+    IF NOT lane_dispatch.known_host(v_host) THEN RAISE EXCEPTION 'unknown host %', v_host USING ERRCODE = 'LK422'; END IF;
+  END LOOP;
+END $$;
+
+-- The one definition of "this key is taken": a withdrawn row has given its key up, a terminal ticket keeps it.
+CREATE OR REPLACE FUNCTION lane_dispatch.key_holder(p_dispatch_key text) RETURNS TABLE (id uuid, owner text)
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, lane_dispatch, pg_temp AS $$
+BEGIN
+  RETURN QUERY SELECT t.id, t.owner FROM lane_dispatch.tickets t WHERE t.dispatch_key = p_dispatch_key AND t.state <> 'withdrawn';
+END $$;
+
+-- The answer to a repeated submission: the caller's own row, which must carry the placement now asked for (LK423 otherwise; the id, or the key, was used by a ticket with another).
+CREATE OR REPLACE FUNCTION lane_dispatch.replay_view(p_id uuid, p_dispatch_key text, p_class text, p_avoid_hosts text[], p_pins text[]) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, lane_dispatch, pg_temp AS $$
+DECLARE v_t record;
+BEGIN
+  SELECT t.dispatch_key, t.capability_class, t.avoid_hosts, lane_dispatch.host_pins(t.requires_tags) AS pins INTO v_t FROM lane_dispatch.tickets t WHERE t.id = p_id AND t.owner = session_user;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'ticket % already exists', p_id USING ERRCODE = '23505';
+  END IF;
+  -- the id is taken by a ticket that never held this key (the key was not attached), so it is not the submission the caller means
+  IF p_dispatch_key IS NOT NULL AND v_t.dispatch_key IS DISTINCT FROM p_dispatch_key THEN
+    RAISE EXCEPTION 'ticket % already exists under another dispatch key', p_id USING ERRCODE = '23505';
+  END IF;
+  IF NOT lane_dispatch.same_placement(v_t.capability_class, v_t.avoid_hosts, v_t.pins, p_class, p_avoid_hosts, p_pins) THEN
+    RAISE EXCEPTION 'ticket % already exists with different placement', p_id USING ERRCODE = 'LK423';
+  END IF;
+  RETURN lane_dispatch.ticket_view(p_id, session_user);
+END $$;
+
+-- The view of the live ticket that holds the key, for its owner, when it was placed as asked; LK423 when it was not.
+CREATE OR REPLACE FUNCTION lane_dispatch.held_view(p_id uuid, p_dispatch_key text, p_class text, p_avoid_hosts text[], p_pins text[]) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, lane_dispatch, pg_temp AS $$
+DECLARE v_t record;
+BEGIN
+  SELECT t.capability_class, t.avoid_hosts, lane_dispatch.host_pins(t.requires_tags) AS pins INTO v_t FROM lane_dispatch.tickets t WHERE t.id = p_id;
+  IF FOUND AND NOT lane_dispatch.same_placement(v_t.capability_class, v_t.avoid_hosts, v_t.pins, p_class, p_avoid_hosts, p_pins) THEN
+    RAISE EXCEPTION 'dispatch key % is held by a ticket with different placement', p_dispatch_key USING ERRCODE = 'LK423';
+  END IF;
+  RETURN lane_dispatch.ticket_view(p_id, session_user);
+END $$;
+
+-- p_capability_class, p_avoid_hosts (PKG-439): the ticket's placement. The values are canonicalised here too, so a caller that skipped the client's own cannot store another spelling.
+-- A repeat of an earlier submission (same id, or the live ticket under the key) is answered before the hosts are looked up, so it still works after an avoided runner is removed.
 CREATE OR REPLACE FUNCTION lane_dispatch.ld_enqueue(p_id uuid, p_repo_key text, p_lane text, p_lane_key text, p_binding jsonb, p_header jsonb, p_snapshot jsonb,
                                                     p_requires_tags text[], p_cpu_cores real, p_memory_bytes bigint, p_priority int DEFAULT 0, p_min_protocol int DEFAULT 1,
                                                     p_ages boolean DEFAULT true, p_source text DEFAULT NULL, p_est_run_s real DEFAULT NULL, p_avoid_tags text[] DEFAULT '{}',
-                                                    p_requires text[] DEFAULT '{}', p_min_cpu_cores real DEFAULT NULL)
+                                                    p_requires text[] DEFAULT '{}', p_min_cpu_cores real DEFAULT NULL, p_dispatch_key text DEFAULT NULL,
+                                                    p_capability_class text DEFAULT NULL, p_avoid_hosts text[] DEFAULT '{}')
 RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, lane_dispatch, pg_temp AS $$
+DECLARE v_me record; v_held record; v_try int; v_class text; v_class_platform text; v_avoid text[]; v_requires_tags text[]; v_pins text[];
+BEGIN
+  PERFORM lane_dispatch.ld_entry();
+  SELECT * INTO v_me FROM lane_dispatch.me('submit');
+  v_class := lane_dispatch.canonical_class(p_capability_class);
+  v_class_platform := split_part(v_class, '+', 1);
+  v_avoid := lane_dispatch.canonical_hosts(p_avoid_hosts);
+  v_requires_tags := coalesce(p_requires_tags, '{}');
+  IF v_class IS NOT NULL THEN
+    SELECT coalesce(array_agg(DISTINCT g.tag COLLATE "C" ORDER BY g.tag COLLATE "C"), '{}') INTO v_requires_tags FROM unnest(v_requires_tags || coalesce((string_to_array(v_class, '+'))[2:], '{}')) AS g(tag);
+  END IF;
+  v_pins := lane_dispatch.host_pins(v_requires_tags);
+  IF p_dispatch_key IS NOT NULL THEN
+    IF p_dispatch_key !~ '^[A-Za-z0-9:._/-]{1,200}$' THEN
+      RAISE EXCEPTION 'dispatch key must be 1-200 characters of [A-Za-z0-9:._/-]' USING ERRCODE = '22023';
+    END IF;
+    -- a live ticket under this key is the submission: the same ticket whatever id this call carries
+    SELECT h.id, h.owner INTO v_held FROM lane_dispatch.key_holder(p_dispatch_key) h;
+    IF FOUND THEN
+      IF v_held.owner <> session_user THEN RAISE EXCEPTION 'dispatch key % is held by another owner', p_dispatch_key USING ERRCODE = 'LK409'; END IF;
+      RETURN lane_dispatch.held_view(v_held.id, p_dispatch_key, v_class, v_avoid, v_pins);
+    END IF;
+  END IF;
+  -- the caller's own row under this id is the submission again, whatever has happened to the hosts since
+  IF EXISTS (SELECT 1 FROM lane_dispatch.tickets t WHERE t.id = p_id AND t.owner = session_user) THEN
+    RETURN lane_dispatch.replay_view(p_id, p_dispatch_key, v_class, v_avoid, v_pins);
+  END IF;
+  PERFORM lane_dispatch.check_placement_hosts(v_avoid);
+  -- another try (up to three) only when the holder that beat this insert is already gone (withdrawn in between): the key is free again
+  FOR v_try IN 1..3 LOOP
+    BEGIN
+      INSERT INTO lane_dispatch.tickets (id, owner, repo_key, lane, lane_key, binding, header, snapshot, requires_tags, cpu_cores, memory_bytes, priority, incarnation,
+                                         min_protocol, ages, source, est_run_s, avoid_tags, requires, min_cpu_cores, dispatch_key, capability_class, class_platform, avoid_hosts,
+                                         created_at, status_changed_at)
+        VALUES (p_id, session_user, p_repo_key, p_lane, p_lane_key, p_binding, p_header, p_snapshot, v_requires_tags, p_cpu_cores, p_memory_bytes,
+                coalesce(p_priority, 0), (SELECT c.incarnation FROM lane_dispatch.cluster c), coalesce(p_min_protocol, 1), coalesce(p_ages, true), p_source, p_est_run_s,
+                coalesce(p_avoid_tags, '{}'), coalesce(p_requires, '{}'), CASE WHEN p_min_cpu_cores < p_cpu_cores THEN p_min_cpu_cores END, p_dispatch_key,
+                v_class, v_class_platform, v_avoid, lane_dispatch.now(), lane_dispatch.now())
+        ON CONFLICT (id) DO NOTHING;
+      IF FOUND THEN PERFORM pg_notify('ld_work', ''); END IF;
+      EXIT;
+    EXCEPTION WHEN unique_violation THEN
+      -- only the key index can raise here (the id conflict is absorbed above): a concurrent submit with this key committed first, so its ticket is the answer
+      SELECT h.id, h.owner INTO v_held FROM lane_dispatch.key_holder(p_dispatch_key) h;
+      IF NOT FOUND THEN
+        IF v_try = 3 THEN RAISE; END IF;
+        CONTINUE;
+      END IF;
+      IF v_held.owner <> session_user THEN RAISE EXCEPTION 'dispatch key % is held by another owner', p_dispatch_key USING ERRCODE = 'LK409'; END IF;
+      RETURN lane_dispatch.held_view(v_held.id, p_dispatch_key, v_class, v_avoid, v_pins);
+    END;
+  END LOOP;
+  RETURN lane_dispatch.replay_view(p_id, p_dispatch_key, v_class, v_avoid, v_pins);
+END $$;
+
+CREATE OR REPLACE FUNCTION lane_dispatch.ld_ticket_by_key(p_dispatch_key text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, lane_dispatch, pg_temp AS $$
 DECLARE v_me record;
 BEGIN
   PERFORM lane_dispatch.ld_entry();
   SELECT * INTO v_me FROM lane_dispatch.me('submit');
-  INSERT INTO lane_dispatch.tickets (id, owner, repo_key, lane, lane_key, binding, header, snapshot, requires_tags, cpu_cores, memory_bytes, priority, incarnation,
-                                     min_protocol, ages, source, est_run_s, avoid_tags, requires, min_cpu_cores, created_at)
-    VALUES (p_id, session_user, p_repo_key, p_lane, p_lane_key, p_binding, p_header, p_snapshot, coalesce(p_requires_tags, '{}'), p_cpu_cores, p_memory_bytes,
-            coalesce(p_priority, 0), (SELECT c.incarnation FROM lane_dispatch.cluster c), coalesce(p_min_protocol, 1), coalesce(p_ages, true), p_source, p_est_run_s,
-            coalesce(p_avoid_tags, '{}'), coalesce(p_requires, '{}'), CASE WHEN p_min_cpu_cores < p_cpu_cores THEN p_min_cpu_cores END, lane_dispatch.now())
-    ON CONFLICT (id) DO NOTHING;
-  IF FOUND THEN PERFORM pg_notify('ld_work', ''); END IF;
-  IF NOT EXISTS (SELECT 1 FROM lane_dispatch.tickets t WHERE t.id = p_id AND t.owner = session_user) THEN
-    RAISE EXCEPTION 'ticket % already exists', p_id USING ERRCODE = '23505';
-  END IF;
-  RETURN lane_dispatch.ticket_view(p_id, session_user);
+  RETURN (SELECT lane_dispatch.ticket_view(h.id, session_user) FROM lane_dispatch.key_holder(p_dispatch_key) h WHERE h.owner = session_user);
+END $$;
+
+-- PKG-439: the same lookup for a caller that asks for a placement ({capability_class, avoid_hosts, pin_tags}); a holder that was placed otherwise is refused with LK423, never adopted.
+CREATE OR REPLACE FUNCTION lane_dispatch.ld_ticket_by_key(p_dispatch_key text, p_placement jsonb) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, lane_dispatch, pg_temp AS $$
+DECLARE v_me record; v_held record; v_class text; v_avoid text[]; v_pins text[];
+BEGIN
+  PERFORM lane_dispatch.ld_entry();
+  SELECT * INTO v_me FROM lane_dispatch.me('submit');
+  v_class := lane_dispatch.canonical_class(p_placement ->> 'capability_class');
+  v_avoid := lane_dispatch.canonical_hosts(ARRAY(SELECT jsonb_array_elements_text(coalesce(p_placement -> 'avoid_hosts', '[]'::jsonb))));
+  v_pins := lane_dispatch.host_pins(ARRAY(SELECT jsonb_array_elements_text(coalesce(p_placement -> 'pin_tags', '[]'::jsonb))));
+  SELECT h.id INTO v_held FROM lane_dispatch.key_holder(p_dispatch_key) h WHERE h.owner = session_user;
+  IF NOT FOUND THEN RETURN NULL; END IF;
+  RETURN lane_dispatch.held_view(v_held.id, p_dispatch_key, v_class, v_avoid, v_pins);
+END $$;
+
+-- PKG-439: every host id the queue knows (the tests of an alias map: an alias must never shadow one).
+CREATE OR REPLACE FUNCTION lane_dispatch.ld_known_hosts() RETURNS text[]
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, lane_dispatch, pg_temp AS $$
+DECLARE v_me record;
+BEGIN
+  PERFORM lane_dispatch.ld_entry();
+  SELECT * INTO v_me FROM lane_dispatch.me('submit');
+  RETURN coalesce((SELECT array_agg(DISTINCT k.h COLLATE "C" ORDER BY k.h COLLATE "C") FROM (
+                     SELECT p.host AS h FROM lane_dispatch.principals p WHERE p.kind = 'agent'
+                     UNION SELECT t.host FROM lane_dispatch.tickets t WHERE t.host IS NOT NULL
+                     UNION SELECT a.host FROM lane_dispatch.attempts a) k), '{}');
 END $$;
 
 CREATE OR REPLACE FUNCTION lane_dispatch.ld_get(p_id uuid) RETURNS jsonb
@@ -818,14 +1136,15 @@ END $$;
 
 CREATE OR REPLACE FUNCTION lane_dispatch.ld_withdraw(p_id uuid) RETURNS text
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, lane_dispatch, pg_temp AS $$
-DECLARE v_me record; v_state text;
+DECLARE v_me record; v_state text; v_epoch int;
 BEGIN
   PERFORM lane_dispatch.ld_entry();
   SELECT * INTO v_me FROM lane_dispatch.me('submit');
-  SELECT t.state INTO v_state FROM lane_dispatch.tickets t WHERE t.id = p_id AND t.owner = session_user FOR UPDATE;
+  SELECT t.state, t.epoch INTO v_state, v_epoch FROM lane_dispatch.tickets t WHERE t.id = p_id AND t.owner = session_user FOR UPDATE;
   IF NOT FOUND THEN RETURN 'missing'; END IF;
   IF v_state = 'queued' THEN
-    UPDATE lane_dispatch.tickets SET state = 'withdrawn', finished_at = lane_dispatch.now() WHERE id = p_id;
+    UPDATE lane_dispatch.tickets SET state = 'withdrawn', finished_at = lane_dispatch.now(), status_changed_at = lane_dispatch.now() WHERE id = p_id;
+    PERFORM lane_dispatch.notify_ticket(p_id, 'withdrawn', v_epoch, NULL);
     RETURN 'withdrawn';
   END IF;
   RETURN v_state;
@@ -840,9 +1159,10 @@ BEGIN
   SELECT t.state, t.cancel_requested, t.claim_token, t.host, t.epoch, t.result INTO v_t FROM lane_dispatch.tickets t WHERE t.id = p_id AND t.owner = session_user FOR UPDATE;
   IF NOT FOUND THEN RETURN jsonb_build_object('state', 'missing', 'cancel_requested', false, 'confirmed', false); END IF;
   IF v_t.state = 'queued' THEN
-    UPDATE lane_dispatch.tickets SET state = 'cancelled', cancel_requested = true, finished_at = lane_dispatch.now(),
+    UPDATE lane_dispatch.tickets SET state = 'cancelled', cancel_requested = true, finished_at = lane_dispatch.now(), status_changed_at = lane_dispatch.now(),
            result = jsonb_build_object('kind', 'cancelled', 'cancelConfirmed', true, 'source', 'queued', 'epoch', v_t.epoch, 'author', 'queue')
      WHERE id = p_id;
+    PERFORM lane_dispatch.notify_ticket(p_id, 'cancelled', v_t.epoch, 'cancelled-while-queued');
     RETURN jsonb_build_object('state', 'cancelled', 'cancel_requested', true, 'confirmed', true);
   END IF;
   IF v_t.state IN ('claimed','running') THEN
@@ -909,7 +1229,7 @@ DECLARE v_me record; v_out jsonb; v_now timestamptz; v_protocol int; v_held int;
         v_head record; v_t record; v_grant real;
 BEGIN
   PERFORM lane_dispatch.ld_entry();
-  SELECT p.host, p.tags, p.allowed_repos, p.max_claims INTO v_me FROM lane_dispatch.principals p WHERE p.login_role = session_user AND p.kind = 'agent' FOR UPDATE;
+  SELECT p.host, p.tags, p.allowed_repos, p.max_claims, p.repo_mode, p.platform INTO v_me FROM lane_dispatch.principals p WHERE p.login_role = session_user AND p.kind = 'agent' FOR UPDATE;
   IF NOT FOUND THEN
     RAISE EXCEPTION 'no agent principal for %', session_user USING ERRCODE = '42501';
   END IF;
@@ -926,7 +1246,8 @@ BEGIN
   IF v_held >= v_me.max_claims THEN RETURN jsonb_build_object('status', 'none'); END IF;
   SELECT t.id, t.cpu_cores, lane_dispatch.claim_need(t.cpu_cores, t.min_cpu_cores, v_now - t.created_at, v_floor_after) AS need INTO v_t FROM lane_dispatch.tickets t
    WHERE t.state = 'queued' AND NOT t.cancel_requested AND t.min_protocol <= v_protocol AND t.not_before <= v_now
-     AND lane_dispatch.eligible(t.requires_tags, t.repo_key, v_me.tags, v_me.allowed_repos)
+     AND lane_dispatch.eligible(t.requires_tags, lane_dispatch.ticket_repo(t.header), v_me.tags, v_me.allowed_repos, v_me.repo_mode)
+     AND lane_dispatch.placeable_on(t.class_platform, t.avoid_hosts, v_me.host, v_me.platform)
      AND (NOT t.avoid_tags && v_me.tags OR v_now - t.created_at >= v_avoid_grace)
      AND lane_dispatch.claim_need(t.cpu_cores, t.min_cpu_cores, v_now - t.created_at, v_floor_after) <= p_free_cpu AND t.memory_bytes <= p_free_mem
      AND NOT (t.lane_key = ANY (coalesce(p_held_keys, '{}')))
@@ -935,14 +1256,15 @@ BEGIN
    ORDER BY lane_dispatch.eff_score(t.priority, t.ages, extract(epoch FROM v_now - t.created_at)) DESC,
             CASE WHEN lane_dispatch.eff_score(t.priority, t.ages, extract(epoch FROM v_now - t.created_at)) >= 2.0
                   AND extract(epoch FROM v_now - t.created_at) >= lane_dispatch.age_horizon_s() THEN t.created_at END NULLS LAST,
-            lane_dispatch.scarcity(t.requires_tags, t.repo_key), t.created_at, t.id LIMIT 1 FOR UPDATE SKIP LOCKED;
+            lane_dispatch.scarcity(t.requires_tags, lane_dispatch.ticket_repo(t.header), t.class_platform, t.avoid_hosts), t.created_at, t.id LIMIT 1 FOR UPDATE SKIP LOCKED;
   IF NOT FOUND THEN RETURN jsonb_build_object('status', 'none'); END IF;
   v_token := gen_random_uuid();
   IF p_capacity_cpu IS NOT NULL AND v_held > 0 THEN
     SELECT t.id, lane_dispatch.claim_need(t.cpu_cores, t.min_cpu_cores, v_now - t.created_at, v_floor_after) AS need, t.memory_bytes,
            lane_dispatch.ticket_weight(t.header, p_weight_limit) AS weight, CASE WHEN t.ages THEN v_now - t.created_at ELSE interval '0' END AS credited INTO v_head FROM lane_dispatch.tickets t
    WHERE t.state = 'queued' AND NOT t.cancel_requested AND t.min_protocol <= v_protocol AND t.not_before <= v_now
-     AND lane_dispatch.eligible(t.requires_tags, t.repo_key, v_me.tags, v_me.allowed_repos)
+     AND lane_dispatch.eligible(t.requires_tags, lane_dispatch.ticket_repo(t.header), v_me.tags, v_me.allowed_repos, v_me.repo_mode)
+     AND lane_dispatch.placeable_on(t.class_platform, t.avoid_hosts, v_me.host, v_me.platform)
      AND (NOT t.avoid_tags && v_me.tags OR v_now - t.created_at >= v_avoid_grace)
      AND lane_dispatch.claim_need(t.cpu_cores, t.min_cpu_cores, v_now - t.created_at, v_floor_after) <= p_capacity_cpu AND t.memory_bytes <= coalesce(p_capacity_mem, p_free_mem)
      AND NOT (t.lane_key = ANY (coalesce(p_held_keys, '{}')))
@@ -950,7 +1272,7 @@ BEGIN
    ORDER BY lane_dispatch.eff_score(t.priority, t.ages, extract(epoch FROM v_now - t.created_at)) DESC,
             CASE WHEN lane_dispatch.eff_score(t.priority, t.ages, extract(epoch FROM v_now - t.created_at)) >= 2.0
                   AND extract(epoch FROM v_now - t.created_at) >= lane_dispatch.age_horizon_s() THEN t.created_at END NULLS LAST,
-            lane_dispatch.scarcity(t.requires_tags, t.repo_key), t.created_at, t.id LIMIT 1;
+            lane_dispatch.scarcity(t.requires_tags, lane_dispatch.ticket_repo(t.header), t.class_platform, t.avoid_hosts), t.created_at, t.id LIMIT 1;
     IF FOUND AND extract(epoch FROM v_head.credited) >= lane_dispatch.age_horizon_s()
        AND NOT (v_head.need <= p_free_cpu AND v_head.memory_bytes <= p_free_mem AND v_head.weight <= coalesce(p_free_weight::numeric, 'Infinity'::numeric)) THEN
       RETURN jsonb_build_object('status', 'none', 'reserved_for', v_head.id);
@@ -958,10 +1280,11 @@ BEGIN
   END IF;
   v_id := v_t.id;
   v_grant := CASE WHEN v_t.cpu_cores <= p_free_cpu THEN v_t.cpu_cores ELSE greatest(v_t.need, floor(p_free_cpu)) END;
-  UPDATE lane_dispatch.tickets SET state = 'claimed', epoch = epoch + 1, claim_token = v_token, host = v_me.host, lease_until = v_now + interval '120 seconds',
+  UPDATE lane_dispatch.tickets SET state = 'claimed', epoch = epoch + 1, claim_token = v_token, host = v_me.host, status_changed_at = v_now, lease_until = v_now + interval '120 seconds',
          claimed_cpu_cores = v_grant
    WHERE id = v_id RETURNING epoch INTO v_epoch;
   INSERT INTO lane_dispatch.attempts (ticket, epoch, host, claim_token) VALUES (v_id, v_epoch, v_me.host, v_token);
+  PERFORM lane_dispatch.notify_ticket(v_id, 'claimed', v_epoch, NULL);
   INSERT INTO lane_dispatch.claim_requests (login_role, req, ticket, epoch, claim_token) VALUES (session_user, p_req, v_id, v_epoch, v_token);
   RETURN lane_dispatch.claim_view(v_id, v_epoch, v_token);
 END $$;
@@ -971,9 +1294,13 @@ LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, lane_dispatch, p
 DECLARE v_me record;
 BEGIN
   PERFORM lane_dispatch.ld_entry();
-  SELECT * INTO v_me FROM lane_dispatch.me('agent');
+  SELECT p.host, p.tags, p.allowed_repos, p.repo_mode, p.platform INTO v_me FROM lane_dispatch.principals p WHERE p.login_role = session_user AND p.kind = 'agent';
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'no agent principal for %', session_user USING ERRCODE = '42501';
+  END IF;
   RETURN (SELECT coalesce(array_agg(DISTINCT r.name ORDER BY r.name), '{}') FROM lane_dispatch.tickets t, unnest(t.requires) AS r(name)
-           WHERE t.state = 'queued' AND lane_dispatch.eligible(t.requires_tags, t.repo_key, v_me.tags, v_me.allowed_repos));
+           WHERE t.state = 'queued' AND lane_dispatch.eligible(t.requires_tags, lane_dispatch.ticket_repo(t.header), v_me.tags, v_me.allowed_repos, v_me.repo_mode)
+             AND lane_dispatch.placeable_on(t.class_platform, t.avoid_hosts, v_me.host, v_me.platform));
 END $$;
 
 CREATE OR REPLACE FUNCTION lane_dispatch.ld_start(p_id uuid, p_epoch int, p_token uuid) RETURNS boolean
@@ -988,7 +1315,8 @@ BEGIN
   IF v_t.state <> 'claimed' THEN RETURN false; END IF;
   IF v_t.cancel_requested THEN RETURN false; END IF;
   IF v_t.lease_until <= lane_dispatch.now() THEN RETURN false; END IF;
-  UPDATE lane_dispatch.tickets SET state = 'running', started_at = lane_dispatch.now(), lease_until = lane_dispatch.now() + interval '120 seconds' WHERE id = p_id;
+  UPDATE lane_dispatch.tickets SET state = 'running', started_at = lane_dispatch.now(), status_changed_at = lane_dispatch.now(), lease_until = lane_dispatch.now() + interval '120 seconds' WHERE id = p_id;
+  PERFORM lane_dispatch.notify_ticket(p_id, 'running', p_epoch, NULL);
   RETURN true;
 END $$;
 
@@ -1019,7 +1347,7 @@ BEGIN
     v_dead := coalesce(p_result->>'kind' = 'unfinished' AND p_result->>'reason' = 'supervisor-died-while-queued' AND p_result->>'neverStarted' = 'true', false);
     IF v_dead AND NOT v_t.cancel_requested THEN
       IF v_t.requeues < 3 THEN
-        v_state := lane_dispatch.return_to_queue(p_id, lane_dispatch.now());
+        v_state := lane_dispatch.return_to_queue(p_id, lane_dispatch.now(), 'supervisor-died-while-queued');
         PERFORM pg_notify('ld_work', '');
         RETURN jsonb_build_object('fenced', false, 'state', v_state);
       END IF;
@@ -1027,32 +1355,40 @@ BEGIN
     END IF;
     -- PKG-397: the agent's own guard kill (no-progress, silence, run limit) is a completed-124 result; a cancel the queue recorded first wins, whatever the agent last heard.
     IF p_result ? 'guard' AND v_t.cancel_requested THEN
-      p_result := (p_result - 'guard' - 'reason' - 'noProgressTimeoutMs' - 'silenceTimeoutMs' - 'runLimitMs') || jsonb_build_object('kind', 'cancelled', 'exit', null, 'cancelConfirmed', true);
+      p_result := (p_result - 'guard' - 'reason' - 'noProgressTimeoutMs' - 'silenceTimeoutMs' - 'runLimitMs' - 'spawnDeadlineMs' - 'deadlineMs') || jsonb_build_object('kind', 'cancelled', 'exit', null, 'cancelConfirmed', true);
     END IF;
     v_state := CASE WHEN p_result->>'kind' = 'cancelled' THEN 'cancelled' ELSE 'finished' END;
-    UPDATE lane_dispatch.tickets SET state = v_state, result = (p_result - 'author') || jsonb_build_object('epoch', p_epoch), finished_at = lane_dispatch.now() WHERE id = p_id;
+    UPDATE lane_dispatch.tickets SET state = v_state, result = (p_result - 'author') || jsonb_build_object('epoch', p_epoch), finished_at = lane_dispatch.now(), status_changed_at = lane_dispatch.now() WHERE id = p_id;
+    PERFORM lane_dispatch.notify_ticket(p_id, v_state, p_epoch, p_result->>'kind');
     RETURN jsonb_build_object('fenced', false, 'state', v_state);
   END IF;
   IF v_t.state IN ('finished','cancelled') AND v_t.result IS NOT NULL AND v_t.epoch = p_epoch AND v_t.claim_token = p_token AND v_t.host = v_me.host THEN
     RETURN jsonb_build_object('fenced', false, 'state', v_t.state);
   END IF;
+  -- PKG-437: a result that arrives after the ticket settled (lost, cancelled, ...) is kept for diagnostics, never applied: the state stays. Only an
+  -- attempt this agent really held is kept, so a guessed id and epoch store nothing. Latest wins.
+  IF v_t.state IN ('finished','cancelled','withdrawn','lost')
+     AND EXISTS (SELECT 1 FROM lane_dispatch.attempts a WHERE a.ticket = p_id AND a.epoch = p_epoch AND a.claim_token = p_token AND a.host = v_me.host) THEN
+    UPDATE lane_dispatch.tickets SET late_result = CASE WHEN jsonb_typeof(p_result) = 'object' THEN p_result - 'author' ELSE p_result END, late_result_at = lane_dispatch.now() WHERE id = p_id;
+  END IF;
   RETURN jsonb_build_object('fenced', true, 'state', v_t.state);
 END $$;
 
 -- A claimed ticket that goes back to the queue (release or lease expiry), the one place the requeue cap and backoff live. The caller holds the row lock.
--- Returns the state it settled: cancelled when a cancel was requested, lost (release-cap) on the sixth return, otherwise queued with a not_before backoff.
-CREATE OR REPLACE FUNCTION lane_dispatch.return_to_queue(p_id uuid, p_now timestamptz) RETURNS text
+-- Sends the queued / cancelled / lost event, p_reason saying why the claim ended. Returns the state it settled: cancelled when a cancel was requested, lost (release-cap) on the sixth return, otherwise queued with a not_before backoff.
+CREATE OR REPLACE FUNCTION lane_dispatch.return_to_queue(p_id uuid, p_now timestamptz, p_reason text DEFAULT NULL) RETURNS text
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, lane_dispatch, pg_temp AS $$
 DECLARE v_t record; v_state text;
 BEGIN
   SELECT t.cancel_requested, t.requeues, t.epoch INTO v_t FROM lane_dispatch.tickets t WHERE t.id = p_id;
   v_state := CASE WHEN v_t.cancel_requested THEN 'cancelled' WHEN v_t.requeues >= 5 THEN 'lost' ELSE 'queued' END;
-  UPDATE lane_dispatch.tickets SET state = v_state, claim_token = NULL, host = NULL, lease_until = NULL, started_at = NULL, claimed_cpu_cores = NULL,
+  UPDATE lane_dispatch.tickets SET state = v_state, status_changed_at = p_now, claim_token = NULL, host = NULL, lease_until = NULL, started_at = NULL, claimed_cpu_cores = NULL,
          requeues = requeues + CASE WHEN v_state = 'queued' THEN 1 ELSE 0 END,
          not_before = CASE WHEN v_state = 'queued' THEN p_now + least(interval '5 seconds' * 2 ^ requeues, interval '60 seconds') ELSE not_before END,
          finished_at = CASE WHEN v_state = 'queued' THEN NULL ELSE p_now END,
          result = CASE WHEN v_state = 'lost' THEN lane_dispatch.lost_result('release-cap', epoch) ELSE result END
    WHERE id = p_id;
+  PERFORM lane_dispatch.notify_ticket(p_id, v_state, v_t.epoch, CASE WHEN v_state = 'lost' THEN 'release-cap' ELSE p_reason END);
   RETURN v_state;
 END $$;
 
@@ -1071,10 +1407,11 @@ BEGIN
   END IF;
   IF v_t.state = 'running' THEN
     IF NOT (v_t.cancel_requested AND p_proof = 'cancel-confirmed') THEN RETURN jsonb_build_object('refused', 'started'); END IF;
-    UPDATE lane_dispatch.tickets SET state = 'cancelled', claim_token = NULL, host = NULL, lease_until = NULL, finished_at = lane_dispatch.now() WHERE id = p_id;
+    UPDATE lane_dispatch.tickets SET state = 'cancelled', claim_token = NULL, host = NULL, lease_until = NULL, finished_at = lane_dispatch.now(), status_changed_at = lane_dispatch.now() WHERE id = p_id;
+    PERFORM lane_dispatch.notify_ticket(p_id, 'cancelled', p_epoch, 'cancel-confirmed');
     RETURN jsonb_build_object('fenced', false, 'state', 'cancelled');
   END IF;
-  v_state := lane_dispatch.return_to_queue(p_id, lane_dispatch.now());
+  v_state := lane_dispatch.return_to_queue(p_id, lane_dispatch.now(), 'released-' || p_proof);
   IF v_state = 'queued' THEN PERFORM pg_notify('ld_work', ''); END IF;
   RETURN jsonb_build_object('fenced', false, 'state', v_state);
 END $$;
@@ -1084,7 +1421,7 @@ END $$;
 CREATE OR REPLACE FUNCTION lane_dispatch.ld_reap(p_lease_ttl interval DEFAULT interval '120 seconds', p_lost_after interval DEFAULT interval '2 hours',
                                                  p_amnesty_after interval DEFAULT interval '60 seconds') RETURNS jsonb
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, lane_dispatch, pg_temp AS $$
-DECLARE v_now timestamptz; v_amnesty boolean; v_id uuid; v_state text; v_requeued int := 0; v_cancelled int := 0; v_lost int := 0; v_runner_lost int;
+DECLARE v_now timestamptz; v_amnesty boolean; v_id uuid; v_state text; v_requeued int := 0; v_cancelled int := 0; v_lost int := 0; v_runner_lost int := 0; v_epoch int;
 BEGIN
   PERFORM lane_dispatch.ld_entry();
   PERFORM 1 FROM lane_dispatch.cluster WHERE id = 1 FOR UPDATE;
@@ -1095,14 +1432,22 @@ BEGIN
   END IF;
   UPDATE lane_dispatch.cluster SET last_tick = v_now WHERE id = 1;
   FOR v_id IN SELECT t.id FROM lane_dispatch.tickets t WHERE t.state = 'claimed' AND t.lease_until < v_now ORDER BY t.id FOR UPDATE LOOP
-    v_state := lane_dispatch.return_to_queue(v_id, v_now);
+    v_state := lane_dispatch.return_to_queue(v_id, v_now, 'lease-expired');
     v_requeued := v_requeued + (v_state = 'queued')::int;
     v_cancelled := v_cancelled + (v_state = 'cancelled')::int;
     v_lost := v_lost + (v_state = 'lost')::int;
   END LOOP;
-  UPDATE lane_dispatch.tickets t SET state = 'lost', finished_at = v_now, result = lane_dispatch.lost_result('runner-lost', t.epoch)
-   WHERE t.state = 'running' AND t.lease_until + (p_lost_after - p_lease_ttl) < v_now;
-  GET DIAGNOSTICS v_runner_lost = ROW_COUNT;
+  FOR v_id, v_epoch IN WITH u AS (UPDATE lane_dispatch.tickets t SET state = 'lost', finished_at = v_now, status_changed_at = v_now, result = lane_dispatch.lost_result('runner-lost', t.epoch)
+                                   WHERE t.state = 'running' AND t.lease_until + (p_lost_after - p_lease_ttl) < v_now RETURNING t.id, t.epoch) SELECT u.id, u.epoch FROM u LOOP
+    PERFORM lane_dispatch.notify_ticket(v_id, 'lost', v_epoch, 'runner-lost');
+    v_runner_lost := v_runner_lost + 1;
+  END LOOP;
+  -- PKG-437: the agent puts logSha256 in the result before ld_finish, so a finished ticket still without one 10 minutes on has no log. Marked once, and only within 24 hours of finishing, so old rows never burst events.
+  FOR v_id, v_epoch IN WITH u AS (UPDATE lane_dispatch.tickets t SET log_state = 'missing', status_changed_at = v_now
+                                   WHERE t.state = 'finished' AND t.log_state IS NULL AND t.result->>'logSha256' IS NULL AND t.finished_at < v_now - interval '10 minutes' AND t.finished_at > v_now - interval '24 hours'
+                                   RETURNING t.id, t.epoch) SELECT u.id, u.epoch FROM u LOOP
+    PERFORM lane_dispatch.notify_ticket(v_id, 'log-missing', v_epoch, 'no-log-sha256');
+  END LOOP;
   IF v_requeued > 0 THEN PERFORM pg_notify('ld_work', ''); END IF;
   DELETE FROM lane_dispatch.claim_requests WHERE ctid IN (
     SELECT c.ctid FROM lane_dispatch.claim_requests c JOIN lane_dispatch.tickets t ON t.id = c.ticket
@@ -1123,7 +1468,8 @@ END $$;
 CREATE OR REPLACE FUNCTION lane_dispatch.ld_enqueue_fenced(p_expect_ref text, p_id uuid, p_repo_key text, p_lane text, p_lane_key text, p_binding jsonb,
                                                            p_header jsonb, p_snapshot jsonb, p_requires_tags text[], p_cpu_cores real, p_memory_bytes bigint, p_priority int DEFAULT 0, p_min_protocol int DEFAULT 1,
                                                            p_ages boolean DEFAULT true, p_source text DEFAULT NULL, p_est_run_s real DEFAULT NULL, p_avoid_tags text[] DEFAULT '{}',
-                                                           p_requires text[] DEFAULT '{}', p_min_cpu_cores real DEFAULT NULL)
+                                                           p_requires text[] DEFAULT '{}', p_min_cpu_cores real DEFAULT NULL, p_dispatch_key text DEFAULT NULL,
+                                                           p_capability_class text DEFAULT NULL, p_avoid_hosts text[] DEFAULT '{}')
 RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, lane_dispatch, pg_temp AS $$
 DECLARE v_me record; v_ref text;
 BEGIN
@@ -1137,16 +1483,65 @@ BEGIN
     RETURN jsonb_build_object('state', 'stale-queue-ref', 'queue_ref', v_ref);
   END IF;
   RETURN lane_dispatch.ld_enqueue(p_id, p_repo_key, p_lane, p_lane_key, p_binding, p_header, p_snapshot, p_requires_tags, p_cpu_cores, p_memory_bytes, p_priority,
-                                  p_min_protocol, p_ages, p_source, p_est_run_s, p_avoid_tags, p_requires, p_min_cpu_cores);
+                                  p_min_protocol, p_ages, p_source, p_est_run_s, p_avoid_tags, p_requires, p_min_cpu_cores, p_dispatch_key,
+                                  p_capability_class, p_avoid_hosts);
 END $$;
 
-CREATE OR REPLACE FUNCTION lane_dispatch.ld_placeable(p_repo_key text, p_requires_tags text[]) RETURNS int
+-- p_repo_key is the lease key the legacy probe sent; only the name decides who can run the ticket. The 2-argument form is a submitter that sends no name: an ad hoc ticket.
+CREATE OR REPLACE FUNCTION lane_dispatch.ld_placeable(p_repo_key text, p_requires_tags text[], p_repo_name text) RETURNS int
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, lane_dispatch, pg_temp AS $$
 DECLARE v_me record;
 BEGIN
   PERFORM lane_dispatch.ld_entry();
   SELECT * INTO v_me FROM lane_dispatch.me('submit');
-  RETURN lane_dispatch.scarcity(p_requires_tags, p_repo_key);
+  RETURN lane_dispatch.scarcity(p_requires_tags, coalesce(nullif(p_repo_name, ''), 'adhoc'));
+END $$;
+
+CREATE OR REPLACE FUNCTION lane_dispatch.ld_placeable(p_repo_key text, p_requires_tags text[]) RETURNS int
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, lane_dispatch, pg_temp AS $$
+BEGIN
+  RETURN lane_dispatch.ld_placeable(p_repo_key, p_requires_tags, NULL);
+END $$;
+
+-- PKG-439: the same count for a ticket with a placement. p_requires_tags already carries the class's tags (the client unions them, as ld_enqueue does). An avoided id the queue does not know is refused (LK422).
+-- The repo name follows main's convention (an empty one is 'adhoc') and goes through the same eligible() test as the 3-argument form.
+CREATE OR REPLACE FUNCTION lane_dispatch.ld_placeable(p_repo_key text, p_requires_tags text[], p_repo_name text, p_class_platform text, p_avoid_hosts text[]) RETURNS int
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, lane_dispatch, pg_temp AS $$
+DECLARE v_me record; v_avoid text[];
+BEGIN
+  PERFORM lane_dispatch.ld_entry();
+  SELECT * INTO v_me FROM lane_dispatch.me('submit');
+  v_avoid := lane_dispatch.canonical_hosts(p_avoid_hosts);
+  PERFORM lane_dispatch.check_placement_hosts(v_avoid);
+  RETURN lane_dispatch.scarcity(p_requires_tags, coalesce(nullif(p_repo_name, ''), 'adhoc'), p_class_platform, v_avoid);
+END $$;
+
+-- PKG-468: who could claim a ticket with these tags, and when each last polled the queue (NULL = never registered), so `lane run --runner x` can say why nothing will take it.
+-- Named like ld_placeable: the 3-argument form scores the repo name it is sent, the 2-argument form a ticket with no name (adhoc).
+CREATE OR REPLACE FUNCTION lane_dispatch.ld_placeable_detail(p_repo_key text, p_requires_tags text[], p_repo_name text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, lane_dispatch, pg_temp AS $$
+BEGIN
+  RETURN lane_dispatch.ld_placeable_detail(p_repo_key, p_requires_tags, p_repo_name, NULL, '{}');
+END $$;
+
+CREATE OR REPLACE FUNCTION lane_dispatch.ld_placeable_detail(p_repo_key text, p_requires_tags text[]) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, lane_dispatch, pg_temp AS $$
+BEGIN
+  RETURN lane_dispatch.ld_placeable_detail(p_repo_key, p_requires_tags, NULL);
+END $$;
+
+-- PKG-439: the same list for a ticket with a placement; the principals are placeable_hosts, the set ld_placeable counts.
+CREATE OR REPLACE FUNCTION lane_dispatch.ld_placeable_detail(p_repo_key text, p_requires_tags text[], p_repo_name text, p_class_platform text, p_avoid_hosts text[]) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, lane_dispatch, pg_temp AS $$
+DECLARE v_me record; v_avoid text[]; v_runners jsonb;
+BEGIN
+  PERFORM lane_dispatch.ld_entry();
+  SELECT * INTO v_me FROM lane_dispatch.me('submit');
+  v_avoid := lane_dispatch.canonical_hosts(p_avoid_hosts);
+  PERFORM lane_dispatch.check_placement_hosts(v_avoid);
+  SELECT coalesce(jsonb_agg(jsonb_build_object('host', h.host, 'seenAgoS', floor(extract(epoch FROM lane_dispatch.now() - r.last_seen))) ORDER BY h.host), '[]'::jsonb) INTO v_runners
+    FROM lane_dispatch.placeable_hosts(p_requires_tags, coalesce(nullif(p_repo_name, ''), 'adhoc'), p_class_platform, v_avoid) AS h(host) LEFT JOIN lane_dispatch.runners r ON r.host = h.host;
+  RETURN jsonb_build_object('eligible', jsonb_array_length(v_runners), 'runners', v_runners);
 END $$;
 
 CREATE OR REPLACE FUNCTION lane_dispatch.ld_prune_candidates(p_objects_after interval, p_rows_after interval, p_after_finished timestamptz DEFAULT NULL,
@@ -1283,16 +1678,82 @@ END $$;
 -- lane_dispatch nor a column grant there, and they never expose claim_token, login_role, or a ticket's header beyond its argv hash.
 -- A view is checked when it is created, unlike a plpgsql body, so they wait for the columns they read (migration 006's requeues).
 DO $$
+DECLARE v_repo_mode boolean := EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = to_regclass('lane_dispatch.principals') AND attname = 'repo_mode' AND NOT attisdropped);
+        v_placement boolean := EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = to_regclass('lane_dispatch.tickets') AND attname = 'capability_class' AND NOT attisdropped)
+                           AND EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = to_regclass('lane_dispatch.principals') AND attname = 'platform' AND NOT attisdropped);
 BEGIN
   IF EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = to_regclass('lane_dispatch.tickets') AND attname = 'requeues' AND NOT attisdropped) THEN
-    CREATE OR REPLACE VIEW lane.pull_tickets AS
-      SELECT id, repo_key, lane, state, host, cpu_cores, requeues, result, created_at, started_at, finished_at, requires_tags,
-             md5(header ->> 'argv') AS argv_md5
-        FROM lane_dispatch.tickets;
-    CREATE OR REPLACE VIEW lane.pull_principals AS
-      SELECT host, tags, allowed_repos, max_claims FROM lane_dispatch.principals WHERE kind = 'agent';
+    -- repo_mode, then the PKG-439 placement columns, are appended last; a view cannot drop a column, so once they are there every apply keeps them.
+    IF v_placement THEN
+      CREATE OR REPLACE VIEW lane.pull_tickets AS
+        SELECT id, repo_key, lane, state, host, cpu_cores, requeues, result, created_at, started_at, finished_at, requires_tags,
+               md5(header ->> 'argv') AS argv_md5, capability_class, avoid_hosts
+          FROM lane_dispatch.tickets;
+      CREATE OR REPLACE VIEW lane.pull_principals AS
+        SELECT host, tags, allowed_repos, max_claims, repo_mode, platform FROM lane_dispatch.principals WHERE kind = 'agent';
+    ELSE
+      CREATE OR REPLACE VIEW lane.pull_tickets AS
+        SELECT id, repo_key, lane, state, host, cpu_cores, requeues, result, created_at, started_at, finished_at, requires_tags,
+               md5(header ->> 'argv') AS argv_md5
+          FROM lane_dispatch.tickets;
+      IF v_repo_mode THEN
+        CREATE OR REPLACE VIEW lane.pull_principals AS
+          SELECT host, tags, allowed_repos, max_claims, repo_mode FROM lane_dispatch.principals WHERE kind = 'agent';
+      ELSE
+        CREATE OR REPLACE VIEW lane.pull_principals AS
+          SELECT host, tags, allowed_repos, max_claims FROM lane_dispatch.principals WHERE kind = 'agent';
+      END IF;
+    END IF;
     CREATE OR REPLACE VIEW lane.pull_runners AS
       SELECT host, last_seen FROM lane_dispatch.runners;
+  END IF;
+  -- BRAIN-1116: pull_repo_audit is bounded to the states the collector reads once a minute (queued, held, finished in the last 15 minutes),
+  -- one branch per partial index, with coverage worked out once per distinct (repo, requires_tags) rather than per ticket. The submit login is a role name, not a secret.
+  IF v_repo_mode THEN
+    CREATE OR REPLACE VIEW lane.pull_repo_audit AS
+      WITH scope AS (
+        SELECT t.owner, t.state, t.host, t.requires_tags, t.header FROM lane_dispatch.tickets t WHERE t.state = 'queued'
+        UNION ALL
+        SELECT t.owner, t.state, t.host, t.requires_tags, t.header FROM lane_dispatch.tickets t WHERE t.state IN ('claimed','running')
+        UNION ALL
+        SELECT t.owner, t.state, t.host, t.requires_tags, t.header FROM lane_dispatch.tickets t
+         WHERE t.state IN ('finished','cancelled','withdrawn','lost') AND t.finished_at > now() - interval '15 minutes'
+      ), tagged AS (
+        SELECT s.owner, s.state, s.host, s.requires_tags, s.header, lane_dispatch.ticket_repo(s.header) AS repo FROM scope s
+      ), coverage AS (
+        SELECT k.repo, k.requires_tags,
+               EXISTS (SELECT 1 FROM lane_dispatch.principals p
+                        WHERE p.kind = 'agent' AND p.max_claims > 0 AND k.requires_tags <@ p.tags AND k.repo = ANY (p.allowed_repos)) AS covered_configured,
+               EXISTS (SELECT 1 FROM lane_dispatch.principals p JOIN lane_dispatch.runners r ON r.host = p.host
+                        WHERE p.kind = 'agent' AND p.max_claims > 0 AND k.requires_tags <@ p.tags AND k.repo = ANY (p.allowed_repos)
+                          AND r.last_seen > now() - interval '10 minutes') AS covered_live
+          FROM (SELECT DISTINCT repo, requires_tags FROM tagged) k
+      )
+      SELECT r.repo, r.named, r.submitter, r.submitter_version, r.state, r.host, r.covered_configured, r.covered_live, r.holder_would_deny, count(*) AS n
+        FROM (SELECT g.repo, nullif(g.header->>'repoName', '') IS NOT NULL AS named, g.owner AS submitter, g.header->>'brokerVersion' AS submitter_version,
+                     g.state, g.host, c.covered_configured, c.covered_live,
+                     g.host IS NOT NULL AND ((g.repo = ANY (h.allowed_repos)) IS NOT TRUE) AS holder_would_deny
+                FROM tagged g
+                JOIN coverage c ON c.repo = g.repo AND c.requires_tags = g.requires_tags
+                LEFT JOIN lane_dispatch.principals h ON h.host = g.host AND h.kind = 'agent') r
+       GROUP BY r.repo, r.named, r.submitter, r.submitter_version, r.state, r.host, r.covered_configured, r.covered_live, r.holder_would_deny;
+  END IF;
+  -- PKG-437: merge-train's read contract. The _v1 column list is final; a change is a new view. dispatch_key is filled in place by PKG-438.
+  -- updated_at is monotonic: status_changed_at is stamped at every state transition and log_state mark, late_result_at at every late result.
+  IF EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = to_regclass('lane_dispatch.tickets') AND attname = 'status_changed_at' AND NOT attisdropped) THEN
+    CREATE OR REPLACE VIEW lane.ticket_status_v1 AS
+      SELECT NULL::text AS dispatch_key, id AS ticket_id, repo_key, lane, state, epoch AS claim_generation, host, lease_until, result,
+             (result ->> 'logSha256') IS NOT NULL AS log_ready, result ->> 'logSha256' AS log_sha256, log_state, late_result_at,
+             greatest(status_changed_at, late_result_at) AS updated_at
+        FROM lane_dispatch.tickets;
+  END IF;
+  -- PKG-438: the same view with the real key, once migration 014 has added the column (the column list and order are the _v1 contract).
+  IF EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = to_regclass('lane_dispatch.tickets') AND attname = 'dispatch_key' AND NOT attisdropped) THEN
+    CREATE OR REPLACE VIEW lane.ticket_status_v1 AS
+      SELECT t.dispatch_key, t.id AS ticket_id, t.repo_key, t.lane, t.state, t.epoch AS claim_generation, t.host, t.lease_until, t.result,
+             (t.result ->> 'logSha256') IS NOT NULL AS log_ready, t.result ->> 'logSha256' AS log_sha256, t.log_state, t.late_result_at,
+             greatest(t.status_changed_at, t.late_result_at) AS updated_at
+        FROM lane_dispatch.tickets t;
   END IF;
 END $$;
 
@@ -1325,6 +1786,34 @@ BEGIN
   IF to_regclass('lane.pull_tickets') IS NOT NULL THEN
     GRANT SELECT ON lane.pull_tickets, lane.pull_principals, lane.pull_runners TO lane_reader;
   END IF;
+  IF to_regclass('lane.pull_repo_audit') IS NOT NULL THEN
+    GRANT SELECT ON lane.pull_repo_audit TO lane_reader;
+  END IF;
+END $$;
+-- The views are single-table and so auto-updatable: the blanket grant above would let lane_admin write ticket state through them, past the fence.
+DO $$
+DECLARE v text;
+BEGIN
+  FOREACH v IN ARRAY ARRAY['pull_tickets', 'pull_principals', 'pull_runners', 'pull_repo_audit', 'ticket_status_v1'] LOOP
+    IF to_regclass('lane.' || v) IS NOT NULL THEN
+      EXECUTE format('REVOKE ALL ON lane.%I FROM lane_admin', v);
+      EXECUTE format('GRANT SELECT ON lane.%I TO lane_admin', v);
+    END IF;
+  END LOOP;
+END $$;
+-- PKG-437: train_reader is created by migration 011 only when the applier may create roles (a superuser, or CREATEROLE); otherwise a superuser creates it once
+-- (docs/lane-dispatch-db-runbook.md) and the next apply grants it. SELECT on the one view and USAGE on schema lane, nothing else.
+DO $$
+BEGIN
+  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'train_reader') THEN
+    REVOKE ALL ON ALL TABLES IN SCHEMA lane FROM train_reader;
+    REVOKE ALL ON ALL SEQUENCES IN SCHEMA lane FROM train_reader;
+    REVOKE ALL ON ALL TABLES IN SCHEMA lane_dispatch FROM train_reader;
+    GRANT USAGE ON SCHEMA lane TO train_reader;
+    IF to_regclass('lane.ticket_status_v1') IS NOT NULL THEN
+      GRANT SELECT ON lane.ticket_status_v1 TO train_reader;
+    END IF;
+  END IF;
 END $$;
 GRANT EXECUTE ON FUNCTION lane.claim_next(bigint, real, jsonb, text[], bigint, text[], uuid) TO lane_agent, lane_admin;
 GRANT EXECUTE ON FUNCTION lane.submit_group(uuid, text, text, text, jsonb, text, jsonb, timestamptz) TO lane_submit, lane_admin;
@@ -1339,10 +1828,16 @@ GRANT USAGE ON SCHEMA lane_dispatch TO lane_agent, lane_submit, lane_admin;
 GRANT EXECUTE ON FUNCTION lane_dispatch.ld_register(text, int, jsonb), lane_dispatch.ld_claim(uuid, real, bigint, text[], text[], real, bigint, real, real), lane_dispatch.ld_needed_tools(), lane_dispatch.ld_start(uuid, int, uuid),
   lane_dispatch.ld_heartbeat(uuid, int, uuid), lane_dispatch.ld_finish(uuid, int, uuid, jsonb), lane_dispatch.ld_release(uuid, int, uuid, text),
   lane_dispatch.ld_log(uuid, int, uuid, int, bytea) TO lane_agent;
-GRANT EXECUTE ON FUNCTION lane_dispatch.ld_enqueue(uuid, text, text, text, jsonb, jsonb, jsonb, text[], real, bigint, int, int, boolean, text, real, text[], text[], real), lane_dispatch.ld_get(uuid),
+GRANT EXECUTE ON FUNCTION lane_dispatch.ld_enqueue(uuid, text, text, text, jsonb, jsonb, jsonb, text[], real, bigint, int, int, boolean, text, real, text[], text[], real, text, text, text[]), lane_dispatch.ld_get(uuid), lane_dispatch.ld_ticket_by_key(text),
+  lane_dispatch.ld_ticket_by_key(text, jsonb), lane_dispatch.ld_known_hosts(),
   lane_dispatch.ld_list_mine(text[], int), lane_dispatch.ld_withdraw(uuid), lane_dispatch.ld_cancel(uuid), lane_dispatch.ld_attach_urls(uuid, int, jsonb),
   lane_dispatch.ld_log_read(uuid, int, int), lane_dispatch.ld_log_ack(uuid, int, int), lane_dispatch.ld_queue_ref(),
-  lane_dispatch.ld_enqueue_fenced(text, uuid, text, text, text, jsonb, jsonb, jsonb, text[], real, bigint, int, int, boolean, text, real, text[], text[], real), lane_dispatch.ld_placeable(text, text[]) TO lane_submit;
-GRANT EXECUTE ON FUNCTION lane_dispatch.ld_set_principal(text, text, text, text[], text[], int), lane_dispatch.ld_reap(interval, interval, interval),
+  lane_dispatch.ld_enqueue_fenced(text, uuid, text, text, text, jsonb, jsonb, jsonb, text[], real, bigint, int, int, boolean, text, real, text[], text[], real, text, text, text[]), lane_dispatch.ld_placeable(text, text[]), lane_dispatch.ld_placeable_detail(text, text[]),
+  lane_dispatch.ld_placeable(text, text[], text), lane_dispatch.ld_placeable_detail(text, text[], text),
+  lane_dispatch.ld_placeable(text, text[], text, text, text[]), lane_dispatch.ld_placeable_detail(text, text[], text, text, text[]) TO lane_submit;
+GRANT EXECUTE ON FUNCTION lane_dispatch.ld_set_principal(text, text, text, text[], text[], int), lane_dispatch.ld_set_principal(text, text, text, text[], text[], int, text), lane_dispatch.ld_set_platform(text, text),
+  lane_dispatch.ld_set_repo_mode(text, text), lane_dispatch.ld_reap(interval, interval, interval),
   lane_dispatch.ld_restore_reset(), lane_dispatch.ld_guard(interval), lane_dispatch.ld_prune_candidates(interval, interval, timestamptz, uuid, int),
   lane_dispatch.ld_prune(uuid[], interval), lane_dispatch.ld_prune_chunks(interval, int), lane_dispatch.ld_blobs_live(jsonb) TO lane_admin;
+-- The audit view calls ticket_repo as lane_reader, and EXECUTE is checked against the caller, not the view owner. The function is pure: it reads only its argument.
+GRANT EXECUTE ON FUNCTION lane_dispatch.ticket_repo(jsonb) TO lane_reader, lane_admin;

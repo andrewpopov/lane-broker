@@ -1,3 +1,4 @@
+// @requires pg
 import { describe, test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
@@ -5,7 +6,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { applyMigrations, claimNext, LANE_SQL_DIR } from '../src/lane-db.js';
 import { makeTmpDir } from './helpers/tmp.js';
-import { PgCluster, PG_SKIP_REASON, roleNames, addGroup, gid, FREE } from './lane-db-harness.js';
+import { PgCluster, pgSkipOption, roleNames, addGroup, gid, FREE } from './lane-db-harness.js';
 
 const MIGRATIONS = fs.readdirSync(path.join(LANE_SQL_DIR, 'migrations')).filter((f) => f.endsWith('.sql')).length;
 
@@ -13,7 +14,7 @@ const MIGRATIONS = fs.readdirSync(path.join(LANE_SQL_DIR, 'migrations')).filter(
  * BRAIN-400: on pitelite an ordinary admin role (not a superuser) owns the database and applies the migrations.
  * Roles are cluster-wide, so this file owns its own cluster: the first apply must be able to create them.
  */
-describe('applying sql/lane as a non-superuser database owner', { skip: PG_SKIP_REASON ?? false, timeout: 60000 }, () => {
+describe('applying sql/lane as a non-superuser database owner', { skip: pgSkipOption, timeout: 60000 }, () => {
   let cluster;
   before(() => { cluster = PgCluster.start(); });
   after(async () => { await cluster?.closeClients(); cluster?.stop(); });

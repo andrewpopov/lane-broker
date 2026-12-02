@@ -1,8 +1,9 @@
+// @requires pg
 import { describe, test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { claimNext } from '../../src/lane-db.js';
-import { PgCluster, PG_SKIP_REASON, seedScale } from '../lane-db-harness.js';
+import { PgCluster, pgSkipOption, seedScale } from '../lane-db-harness.js';
 
 /**
  * BRAIN-400: claim_next at the size the spec plans for (60,000 queued jobs, about 40 active groups, 3 classes, 5 hosts).
@@ -50,7 +51,7 @@ async function assertNeverAnalysed(su) {
   assert.deepEqual(r, { last_analyze: null, last_autoanalyze: null }, 'the fixture must not have statistics for lane.jobs');
 }
 
-describe('lane.claim_next at scale', { skip: PG_SKIP_REASON ?? false, timeout: 600000 }, () => {
+describe('lane.claim_next at scale', { skip: pgSkipOption, timeout: 600000 }, () => {
   let cluster;
   before(() => { cluster = PgCluster.start(); });
   after(async () => { await cluster?.closeClients(); cluster?.stop(); });

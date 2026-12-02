@@ -1,22 +1,33 @@
 {
   "version": 1,
+  "gatePaths": [
+    "scripts/train-gate.sh",
+    ".lane-broker.json"
+  ],
+  "release": {
+    "fragments": "changes/",
+    "changelog": "CHANGELOG.md",
+    "versionOnly": {
+      "package.json": [
+        "/version"
+      ],
+      "package-lock.json": [
+        "/version",
+        "/packages//version"
+      ]
+    },
+    "tag": "v{version}"
+  },
+  "mode": "master-only",
   "lane": "train",
   "shards": 4,
   "command": [
     "sh",
-    "scripts/train-gate.sh"
-  ],
-  "fastTier": "verify:fast",
-  "batchSize": 4,
-  "maxExtraRunsPerBatch": 2,
-  "maxRebuilds": 2,
-  "soloPaths": [
-    ".githooks/**",
-    ".train.json",
-    "package-lock.json"
+    "scripts/train-gate.sh",
+    "heavy"
   ],
   "verifyMaster": true,
-  "masterCommand": ["sh", "scripts/train-gate.sh", "heavy"],
+  "failFirst": false,
   "prCi": {
     "lane": "pr",
     "command": [
@@ -29,6 +40,9 @@
     ],
     "maxConcurrent": 1,
     "shards": 4,
-    "failFirst": true
+    "failFirst": true,
+    "batch": true,
+    "checkUnenrolled": false,
+    "batchMaxSize": 4
   }
 }

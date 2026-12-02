@@ -59,7 +59,10 @@ const gateScenario = async (load) => {
   const { gateConfigOf, updateDeviceGate } = await load('device-gates.js');
   const cfg = gateConfigOf('memory', undefined);
   const closed = (...readings) => gateAfter(updateDeviceGate, cfg, readings).closed;
-  assert.equal(closed({ vmPressureLevel: 2 }), true, 'macOS warn closes it');
+  assert.equal(closed({ vmPressureLevel: 4 }), true, 'macOS critical closes it');
+  assert.equal(closed({ vmPressureLevel: 2 }), false, 'macOS warn is occupancy, not paging (BRAIN-1369): it leaves it open');
+  assert.equal(closed({ vmPressureLevel: 2, swapBytes: 0, at: 0 }, { vmPressureLevel: 2, swapBytes: Math.round(0.05 * 15 * MiB), at: 15_000 }), false, 'warn with 0.05 MiB/s of swap traffic stays open');
+  assert.equal(gateAfter(updateDeviceGate, gateConfigOf('memory', { memory: { maxVmPressureLevel: 1 } }), [{ vmPressureLevel: 2 }]).closed, true, 'an explicit maxVmPressureLevel 1 still closes on warn');
   assert.equal(closed({ vmPressureLevel: 1 }), false, 'macOS normal leaves it open');
   assert.equal(closed({ psiSomeAvg10: 12 }), true, 'Linux PSI over 10 closes it');
   assert.equal(closed({ psiSomeAvg10: 3 }), false);
@@ -103,20 +106,24 @@ test('canary: with the memory violation removed, the gate scenario fails by name
   await assertCanaryFails('device-gates.js', ["      return paging ? 'memory-pressure' : null;", '      return null;'], gateScenario);
 });
 
+test('canary: with the default maxVmPressureLevel back at 1, a level-2 reading closes the gate and the gate scenario fails by name', async () => {
+  await assertCanaryFails('device-gates.js', ['defaults: { maxVmPressureLevel: 2,', 'defaults: { maxVmPressureLevel: 1,'], gateScenario);
+});
+
 test('canary: with occupancy (the swap counter itself) read as the signal, retained swap closes the gate and the scenario fails by name', async () => {
   await assertCanaryFails('device-gates.js', ['    derive: (prev, reading) => ({ ...reading, swapMiBPerSec: swapRate(prev, reading) }),', '    derive: (prev, reading) => ({ ...reading, swapMiBPerSec: Number.isFinite(reading.swapBytes) ? reading.swapBytes / 1048576 : null }),'], gateScenario);
 });
 
 const defaultOnScenario = async (load) => {
   const { gateConfigOf, updateDeviceGates, deviceGatesProblem } = await load('device-gates.js');
-  const defaults = { maxVmPressureLevel: 1, maxPsiSomeAvg10: 10, maxSwapMiBPerSec: 10 };
+  const defaults = { maxVmPressureLevel: 2, maxPsiSomeAvg10: 10, maxSwapMiBPerSec: 10 };
   assert.deepEqual(gateConfigOf('memory', undefined), defaults, 'no deviceGates at all');
   assert.deepEqual(gateConfigOf('memory', { thermal: { maxPressureLevel: 1 } }), defaults, 'an overlay that sets only thermal keeps it');
   assert.deepEqual(gateConfigOf('memory', { memory: { maxSwapMiBPerSec: 40 } }), { ...defaults, maxSwapMiBPerSec: 40 });
   assert.equal(gateConfigOf('memory', { memory: false }), null, '"memory": false turns it off');
   assert.equal(gateConfigOf('thermal', undefined), null, 'the other gates stay opt-in');
-  assert.deepEqual(Object.keys(updateDeviceGates(undefined, null, {})), ['memory']);
-  assert.deepEqual(Object.keys(updateDeviceGates(undefined, { memory: false }, {})), []);
+  assert.deepEqual(Object.keys(updateDeviceGates(undefined, null, {})), ['memory', 'load']);
+  assert.deepEqual(Object.keys(updateDeviceGates(undefined, { memory: false, load: false }, {})), []);
   for (const good of [{ memory: false }, { memory: {} }, { memory: { maxVmPressureLevel: 4, maxSwapMiBPerSec: 150, maxPsiSomeAvg10: 0, openSamples: 1 } }]) assert.equal(deviceGatesProblem(good), null, JSON.stringify(good));
   for (const [bad, pattern] of [[{ memory: { maxVmPressureLevel: 0 } }, /maxVmPressureLevel" must be an integer from 1 to 4/], [{ memory: { maxPsiSomeAvg10: 101 } }, /maxPsiSomeAvg10/], [{ memory: { maxOffloadPercent: 60 } }, /"deviceGates.memory" has unknown key "maxOffloadPercent"/], [{ thermal: false }, /"deviceGates.thermal" must be an object/]]) {
     assert.match(deviceGatesProblem(bad) ?? 'accepted', pattern, JSON.stringify(bad));
@@ -132,7 +139,7 @@ test('canary: with the memory defaults ignored, the default-on scenario fails by
 test('hysteresis: one paging sample closes the gate; it reopens only after openSamples clean ones', async () => {
   const { gateConfigOf, updateDeviceGate } = await realSrc('device-gates.js');
   const cfg = gateConfigOf('memory', undefined);
-  let state = updateDeviceGate(undefined, 'memory', cfg, { vmPressureLevel: 2 });
+  let state = updateDeviceGate(undefined, 'memory', cfg, { vmPressureLevel: 4 });
   for (const [reading, closed, ok] of [[{ vmPressureLevel: 1 }, true, 1], [{}, true, 1], [{ vmPressureLevel: 1 }, true, 2], [{ vmPressureLevel: 4 }, true, 0], [{ vmPressureLevel: 1 }, true, 1], [{ vmPressureLevel: 1 }, true, 2], [{ vmPressureLevel: 1 }, false, 0]]) {
     state = updateDeviceGate(state, 'memory', cfg, reading);
     assert.deepEqual([state.closed, state.consecutiveOk], [closed, ok], JSON.stringify(reading));
@@ -194,7 +201,7 @@ test('lane status renders a closed local memory gate and the live memory reading
   const { liveDeviceGates, renderDeviceGatesLine } = await realSrc('device-gates.js');
   assert.equal(renderMemoryGateLine({ closed: true, consecutiveOk: 1, openSamples: 3 }), 'memory gate: CLOSED (memory-pressure) — no new local lane starts beside a running one; reopens after 3 clean samples (1 so far)');
   const live = liveDeviceGates(undefined, { memory: { vmPressureLevel: 1, swapBytes: 300 * MiB, at: 10_000 } }, { memory: { swapBytes: 0, at: 0 } });
-  assert.equal(renderDeviceGatesLine(live), 'device gates: memory CLOSED (vm pressure 1/≤1, swap 30.0 MiB/s/≤10)');
+  assert.equal(renderDeviceGatesLine(live), 'device gates: memory CLOSED (vm pressure 1/≤2, swap 30.0 MiB/s/≤10)');
   assert.equal(renderDeviceGatesLine(liveDeviceGates(undefined, {})), 'device gates: memory ok (readings unknown)');
 });
 
@@ -260,7 +267,7 @@ const localScenario = async (load) => {
   try {
     await happens('the first lane starts on a calm host', () => leased(state, holder), 30_000);
     await sleep(5500);
-    const paging = { ...env, LANE_BROKER_TEST_MEMORY_PRESSURE: '2,,' };
+    const paging = { ...env, LANE_BROKER_TEST_MEMORY_PRESSURE: '4,,' };
     const second = await detached('second', ['--', 'node', '-e', '0'], paging, repoDir, load.laneBin);
     await happens('the second lane sampled the paging host', () => readJsonSafe(paths(state).memoryGate)?.closed === true, 30_000);
     await sleep(1000);

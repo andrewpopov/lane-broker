@@ -1,3 +1,4 @@
+// @requires pg
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -10,7 +11,7 @@ import { pgSkipOption } from './lane-db-harness.js';
 import { startDispatchCluster, World } from './lane-dispatch-fixture.js';
 import { assertCanaryFails, realSrc } from './helpers/mutant-module.js';
 import { pullE2E } from './helpers/pull-e2e.js';
-import { scaledMs } from './helpers.js';
+import { gitFixture, scaledMs } from './helpers.js';
 
 /**
  * BRAIN-1036 R7: the placement hook and the settle mapping, through the shipped caller path. `lane run` spawns a real supervisor
@@ -18,6 +19,7 @@ import { scaledMs } from './helpers.js';
  * the exit code are all production code; a stub runner plays the S2 agent.
  */
 
+const PACKAGE_VERSION = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 async function until(fn, timeoutMs = 60_000, detail = () => '') {
   for (const deadline = Date.now() + scaledMs(timeoutMs); !(await fn()); await sleep(100)) if (Date.now() > deadline) assert.fail(`timed out waiting for the ticket state ${detail()}`);
@@ -223,10 +225,12 @@ const SCENARIOS = {
     await fx.runner.start();
     const cancelling = fx.lane(['cancel', id]);
     await until(() => fx.attempt(id)?.pull?.cancel?.requestedAt !== undefined);
-    const before = fx.queueCalls();
+    const since = Date.now();
     await sleep(3000);
-    const steps = fx.queueCalls() - before;
-    assert.ok(steps <= 12, `${steps} queue connections in 3 s after the cancel at a 1 s poll: the supervisor is stepping without a pause`);
+    const ats = fx.queueConnectTimes().filter((at) => at >= since);
+    const pauses = ats.slice(1).map((at, i) => at - ats[i]);
+    const longest = pauses.length === 0 ? Infinity : Math.max(...pauses);
+    assert.ok(longest >= 750, `the longest pause between queue connections in 3 s after the cancel was ${longest} ms at a 1 s poll (${ats.length} connections): the supervisor is stepping without a pause`);
     await fx.runner.finish({ cancelled: true });
     await cancelling;
   },
@@ -247,6 +251,17 @@ const SCENARIOS = {
     assert.equal((await fx.ticket(second)).priority, 4);
     await fx.run1();
     await medium;
+  },
+
+  'a pull ticket carries the canonical repo name of the checkout\'s origin and the submitter\'s broker version in its header': async (load, w, t) => {
+    const fx = await pullE2E(t, w, { load, localPaused: true });
+    gitFixture(['remote', 'add', 'origin', 'git@github-personal:PopovLabs/TowerPower.git'], fx.repoDir);
+    const running = fx.run();
+    const id = await fx.enqueued();
+    const { header } = await fx.ticket(id);
+    assert.deepEqual([header.repoName, header.brokerVersion], ['popovlabs/towerpower', PACKAGE_VERSION]);
+    await fx.run1();
+    await running;
   },
 
   'a second supervisor reuses the readiness verdict the first stored: no lifecycle read, no queue login': async (load, w, t) => {
@@ -320,7 +335,10 @@ const RECOVERED_SWEEP = 'a ticket whose supervisor died after the enqueue settle
 const RECOVERED_WAIT = 'a ticket whose supervisor died after the enqueue settles through lane wait exactly as the live path publishes it: one history row, the same result fields, the tail in the custom log';
 const NOT_PREPARED = 'a snapshot upload that fails permanently before anything is enqueued is the never-started path: nothing is queued, a dispatch-only host exits 76, another runs it locally';
 
+const STAMPED_HEADER = 'a pull ticket carries the canonical repo name of the checkout\'s origin and the submitter\'s broker version in its header';
 const CANARIES = [
+  [STAMPED_HEADER, 'run.js', ['      repoName: submitRepoName,\n      weight', "      repoName: 'adhoc',\n      weight"]],
+  [STAMPED_HEADER, 'repo-name.js', ['brokerVersion: BROKER_VERSION }', '}']],
   ['after a cancel the supervisor keeps polling at its own pace: a held ticket whose runner has not yet answered is not stepped in a busy loop', ...pullTicket('  const timer = setTimeout(done, ms);\n  signal?.addEventListener', '  if (signal?.aborted) return resolve();\n  const timer = setTimeout(done, ms);\n  signal?.addEventListener')],
   [RECOVERED_SWEEP, 'pull-services.js', ['    ...publicationBindingsFor(root, id),\n', '']],
   [RECOVERED_WAIT, 'pull-services.js', ['    ...publicationBindingsFor(root, id),\n', '']],
@@ -332,8 +350,8 @@ const CANARIES = [
   ['a SIGINT with no proven stop never makes `lane run` exit 130: the unconfirmed cancel is unresolved, exit 1', 'run.js', ['(ended.code === 0 || ended.code === 130)', 'true']],
   ['a requested priority tier reaches the queue\'s priority column: medium 4 by default, high 7', ...supervisor('priority: pullQueuePriority(enriched.priorityRequested)', 'priority: 0')],
   ['a second supervisor reuses the readiness verdict the first stored: no lifecycle read, no queue login', 'pull-placement.js', ['if (stored?.key === key && age >= 0 && age < ttl && !failedSince) return stored.verdict;', '']],
-  [NOT_PREPARED, ...supervisor('if (!(await proveNeverEnqueued(ctx)).proof) {', 'if (true) {')],
-  [NOT_PREPARED, ...pullTicket('    await persistPull(run, { neverEnqueued: true });\n', '')],
+  [NOT_PREPARED, ...supervisor('if (!(await proveNeverEnqueued({ ...ctx, ...(cancelled ? { neverEnqueuedCause: \'cancelled\' } : {}) })).proof) {', 'if (true) {')],
+  [NOT_PREPARED, ...pullTicket('    await persistPull(run, { neverEnqueued: true, ...(ctx.neverEnqueuedExit === undefined ? {} : { neverEnqueuedExit: ctx.neverEnqueuedExit }), ...(ctx.neverEnqueuedCause === undefined ? {} : { neverEnqueuedCause: ctx.neverEnqueuedCause }) });\n', '')],
 
   ['T32: no eligible principal on a dispatch-only host is a retryable refusal, exit 76, and nothing is enqueued', ...supervisor('{ rebindable: true, noRunner: true, retryable: true }', '{ rebindable: true, noRunner: true, retryable: false }')],
   ['T32: a withdraw the queue committed on a dispatch-only host is a retryable refusal, exit 76', ...supervisor("'withdrawn from the pull queue', { neverStarted: true, noRunner: true, retryable: true }", "'withdrawn from the pull queue', { neverStarted: true, noRunner: true, retryable: false }")],

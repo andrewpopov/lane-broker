@@ -1,3 +1,4 @@
+// @requires pg
 import assert from 'node:assert/strict';
 import { readAttempt } from '../src/attempts.js';
 import { readLedger } from '../src/pull-ledger.js';

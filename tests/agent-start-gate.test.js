@@ -1,3 +1,4 @@
+// @requires pg
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { call, claim, holdLock, logins, waitBlocked } from './lane-dispatch-fixture.js';

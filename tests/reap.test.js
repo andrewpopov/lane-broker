@@ -4,6 +4,7 @@ import { spawn } from 'node:child_process';
 import { freshEnv } from './helpers.js';
 import { writeLease, readLease, reapAll, reapIfStale, LEASE_STATE, processStartTime } from '../src/lease.js';
 import { bootId } from '../src/state.js';
+import { assertCanaryFails, realSrc } from './helpers/mutant-module.js';
 
 async function deadPid() {
   const child = spawn('node', ['-e', 'process.exit(0)']);
@@ -122,4 +123,20 @@ test('a boot id change reaps a lease even if the supervisor pid still looks aliv
   writeLease(state, lease);
   const action = reapIfStale(state, lease, bootId());
   assert.equal(action, 'reaped');
+});
+
+async function neverSpawnedLeaseScenario(load) {
+  const lease = await load('lease.js');
+  const { bootId: bootOf } = await load('state.js');
+  const { state } = freshEnv();
+  for (const pgid of [null, undefined, 0, 1, -5]) assert.equal(lease.isGroupAlive(pgid), false, `no process group is alive for pgid ${pgid} (kill(0) would probe the caller's own group)`);
+  lease.writeLease(state, { id: 'never-spawned', key: 'r:default', bootId: bootOf(), supervisorPid: await deadPid(), supervisorStart: null, childPgid: null, heartbeatAt: Date.now(), weight: 2, state: lease.LEASE_STATE.RUNNING });
+  assert.equal(lease.reapAll(state, bootOf()).find((r) => r.id === 'never-spawned').action, 'reaped', 'a lease whose supervisor died before any child was spawned is reaped');
+  assert.equal(lease.readLease(state, 'never-spawned'), null);
+}
+
+test('a lease with no childPgid is no live group, and one whose supervisor died is reaped, not left ORPHANED', () => neverSpawnedLeaseScenario(realSrc));
+
+test('canary: with the pgid guard removed, the never-spawned lease scenario fails', async () => {
+  await assertCanaryFails('lease.js', ['if (!Number.isInteger(pgid) || pgid <= 1) return false;', ''], neverSpawnedLeaseScenario, null, /no process group is alive/);
 });
