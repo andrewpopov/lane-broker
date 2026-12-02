@@ -8,7 +8,7 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import * as lib from '../ops/runner/runner-admin-lib.js';
 import { importMutant } from './helpers/mutant-module.js';
-import { waitFor } from './helpers.js';
+import { gitFixture, waitFor } from './helpers.js';
 import { makeTmpDir } from './helpers/tmp.js';
 import { findBin, PG_REQUIRED } from './helpers/pg-bin.js';
 
@@ -814,20 +814,40 @@ test('the vault is asked once per operation, and operations without a vault neve
   assert.ok(!platform.vaultLookups, 'set-platform does not call op-bot');
 });
 
-test('canary: with the bot vault hard-coded as BotAccess again, the fake that reports another vault fails the add by name', async () => {
-  const mutant = await importMutant(LIB_FILE, ['const vault = await this.botVault();\n    const result', "const vault = 'BotAccess';\n    const result"]);
+test('canary: with a vault hard-coded again, the fake that reports another vault fails the add by name', async () => {
+  const mutant = await importMutant(LIB_FILE, ['const vault = await this.botVault();\n    const result', "const vault = 'NotTheBotVault';\n    const result"]);
   const { code, text } = await cli(fakeWorld(), ADD, mutant);
   assert.notEqual(code, 0);
-  assert.match(text, /"BotAccess" isn't a vault in this account/);
+  assert.match(text, /"NotTheBotVault" isn't a vault in this account/);
 });
 
-test('the bot vault name and ID are written nowhere in this repo outside this test', () => {
-  const files = spawnSync('git', ['ls-files', '-z'], { cwd: REPO, encoding: 'utf8' }).stdout.split('\0').filter(Boolean);
-  const literal = /BotAccess|bot_worker|t36gjrojit33px7xewbvfoxkc4/;
-  const hits = files.filter((f) => fs.existsSync(path.join(REPO, f)) && literal.test(fs.readFileSync(path.join(REPO, f), 'utf8')));
-  assert.deepEqual(hits, ['tests/runner-admin.test.js']);
+const FORBIDDEN_DIGESTS = new Set([
+  '5d65e7d532772b211d06ab337d2f5a577e8d0917149caf62d84acfd660252fef',
+  '0d3ec8b3248ad2f65e8403559ef3e30f6e295c3ad355fb7e4a25bbf83e41cfdf',
+  '7bd0fc7143e060591915ed2b5166b21002c196fec51623df48174b596b3357a5',
+]);
+const digestOf = (token) => crypto.createHash('sha256').update(token).digest('hex');
+const forbiddenTokensIn = (text) => (text.match(/[A-Za-z0-9_]+/g) ?? []).filter((token) => FORBIDDEN_DIGESTS.has(digestOf(token)));
+
+test('the bot vault name and ID are written in no tracked file, this one included', () => {
+  const files = gitFixture(['ls-files', '-z'], REPO).split('\0').filter(Boolean);
+  const hits = files.filter((f) => fs.existsSync(path.join(REPO, f)) && forbiddenTokensIn(fs.readFileSync(path.join(REPO, f), 'utf8')).length > 0);
+  assert.deepEqual(hits, []);
+  assert.equal(forbiddenTokensIn(`prefix ${'Bot'}${'Access'} suffix`).length, 1, 'the scan finds a planted old name');
 });
 
+test('a first --apply whose vault lookup fails creates no lock file or cache dir', () => {
+  const home = makeTmpDir('runner-admin-home-');
+  const bin = makeTmpDir('runner-admin-bin-');
+  const fakeOpBot = path.join(bin, 'op-bot');
+  fs.writeFileSync(fakeOpBot, '#!/bin/sh\necho boom >&2\nexit 3\n', { mode: 0o755 });
+  for (const argv of [[...ADD, '--apply'], ['remove', 'evo-x2', '--force', '--apply']]) {
+    const run = spawnSync(process.execPath, [SCRIPT, ...argv], { encoding: 'utf8', env: { ...process.env, HOME: home, PATH: `${bin}:${process.env.PATH}`, [lib.LOCK_ENV]: '' } });
+    assert.equal(run.status, 1, run.stderr);
+    assert.match(run.stderr, /cannot find the bot vault: `op-bot --bot-vault` failed.*boom/);
+    assert.equal(fs.existsSync(path.join(home, '.cache')), false, `${argv[0]}: nothing created under the cache`);
+  }
+});
 test('remove tolerates only the not-found of the resource it removes, never a DNS failure', async () => {
   const registered = () => ({ hba: lib.editHba(HBA, ENTRY, 'add'), train: lib.editTrainRunners(TRAIN, 'evo-x2', 'add'), item: heldItem, roleExists: true });
   const failing = (message) => {

@@ -387,6 +387,17 @@ const secretForms = (value) => [
   Buffer.from(value).toString('base64'), Buffer.from(value).toString('base64url'),
 ];
 
+export const BOT_VAULT_ENV = 'LANE_RUNNER_ADMIN_BOT_VAULT';
+
+export async function lookupBotVault(exec) {
+  const fail = (why) => new Error(`cannot find the bot vault: \`op-bot --bot-vault\` ${why}; install or update op-bot from agent_brain (global/bin/op-bot)`);
+  const result = await exec('op-bot', ['--bot-vault'], {}).catch((err) => { throw fail(`failed (${err.message})`); });
+  if (result.code !== 0) throw fail(`failed (exit ${result.code}: ${(result.stderr || result.stdout).trim()})`);
+  const id = result.stdout.trim();
+  if (!id) throw fail('printed nothing');
+  return id;
+}
+
 class Context {
   constructor({ exec, random = defaultRandom, fsImpl = fs, opts }) {
     Object.assign(this, { exec, random, fs: fsImpl, opts, secrets: null, rootCreds: null });
@@ -453,13 +464,7 @@ class Context {
 
   // Asked of op-bot, the one place that names the bot vault, the first time an operation needs it; never at import.
   botVault() {
-    this.botVaultId ??= (async () => {
-      const fail = (why) => new Error(`cannot find the bot vault: \`op-bot --bot-vault\` ${why}; install or update op-bot from agent_brain (global/bin/op-bot)`);
-      const result = await this.run('op-bot', ['--bot-vault'], { label: 'op-bot --bot-vault' }).catch((err) => { throw fail(`failed (${err.message})`); });
-      const id = result.stdout.trim();
-      if (!id) throw fail('printed nothing');
-      return id;
-    })();
+    this.botVaultId ??= lookupBotVault(this.exec);
     return this.botVaultId;
   }
 
@@ -994,6 +999,7 @@ export async function runCli(argv, { exec, out = (text) => process.stdout.write(
   let opts;
   try { opts = parseCli(argv); } catch (e) { err(e.message); return 2; }
   const ctx = new Context({ exec, opts, ...injected });
+  if (env[LOCK_ENV] === opts.host && env[BOT_VAULT_ENV]) ctx.botVaultId = Promise.resolve(env[BOT_VAULT_ENV]);
   try {
     if (opts.command === 'status') return (await statusReport(ctx, out)).length ? 1 : 0;
     if (opts.apply && env[LOCK_ENV] !== opts.host) throw new Error(`--apply must run under the per-host lock; run it as node ${scriptPath} …`);
