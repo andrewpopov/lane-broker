@@ -12,7 +12,6 @@ export const HBA_PATH = '/etc/postgresql/17/main/pg_hba.conf';
 export const CA_PATH = '/etc/postgresql/17/main/homelab-postgres-ca.pem';
 export const RUSTFS_ENV_PATH = '/home/admin/rustfs/rustfs.env';
 export const TRAIN_CONFIG_PATH = '/data/train/config/lane-broker/config.json';
-export const OP_VAULT = 'BotAccess';
 export const REDACTED = '<redacted>';
 const MC_ALIAS = 'pl';
 const HOST_RE = /^[a-z][a-z0-9-]{0,30}$/;
@@ -452,8 +451,21 @@ class Context {
     try { return await use(dir); } finally { this.fs.rmSync(dir, { recursive: true, force: true }); }
   }
 
+  // Asked of op-bot, the one place that names the bot vault, the first time an operation needs it; never at import.
+  botVault() {
+    this.botVaultId ??= (async () => {
+      const fail = (why) => new Error(`cannot find the bot vault: \`op-bot --bot-vault\` ${why}; install or update op-bot from agent_brain (global/bin/op-bot)`);
+      const result = await this.run('op-bot', ['--bot-vault'], { label: 'op-bot --bot-vault' }).catch((err) => { throw fail(`failed (${err.message})`); });
+      const id = result.stdout.trim();
+      if (!id) throw fail('printed nothing');
+      return id;
+    })();
+    return this.botVaultId;
+  }
+
   async getItem() {
-    const result = await this.run('op-bot', ['item', 'get', opItemTitle(this.opts.host), '--vault', OP_VAULT, '--format', 'json'], { label: 'op-bot item get', allow: /isn't an item|not found|no item/i });
+    const vault = await this.botVault();
+    const result = await this.run('op-bot', ['item', 'get', opItemTitle(this.opts.host), '--vault', vault, '--format', 'json'], { label: 'op-bot item get', allow: /isn't an item|not found|no item/i });
     if (result.code !== 0) return null;
     const item = JSON.parse(result.stdout);
     const field = (match) => item.fields?.find(match)?.value;
@@ -481,13 +493,14 @@ class Context {
         { id: 'rustfs_secret_key', label: 'rustfs_secret_key', type: 'CONCEALED', value: this.secrets.secretKey },
       ],
     };
+    const vault = await this.botVault();
     await this.withPrivateDir(async (dir) => {
       const file = path.join(dir, 'item.json');
       this.fs.writeFileSync(file, JSON.stringify(template), { mode: 0o600 });
-      await this.run('op-bot', ['item', 'create', '--vault', OP_VAULT, '--template', file], { label: 'op-bot item create', quiet: true });
+      await this.run('op-bot', ['item', 'create', '--vault', vault, '--template', file], { label: 'op-bot item create', quiet: true });
     });
     const title = opItemTitle(this.opts.host);
-    const same = JSON.parse((await this.run('op-bot', ['item', 'list', '--vault', OP_VAULT, '--format', 'json'], { label: 'op-bot item list' })).stdout).filter((item) => item.title === title);
+    const same = JSON.parse((await this.run('op-bot', ['item', 'list', '--vault', vault, '--format', 'json'], { label: 'op-bot item list' })).stdout).filter((item) => item.title === title);
     if (same.length !== 1) throw new Error(`${same.length} 1Password items titled "${title}" exist (ids ${same.map((item) => item.id).join(', ')}): another admin run raced this one. Delete the extra by hand, then re-run`);
     this.secrets = await this.getItem();
     return 'created the item with generated values';
@@ -723,7 +736,7 @@ function buildAddPlan(ctx) {
   };
   const steps = [
     {
-      title: `1Password: item "${opItemTitle(host)}" in vault ${OP_VAULT} (password, rustfs_access_key, rustfs_secret_key)`,
+      title: `1Password: item "${opItemTitle(host)}" in the bot vault (password, rustfs_access_key, rustfs_secret_key)`,
       kind: 'secrets',
       async preview() { await refuseExistingForPlatform(); return (await ctx.getItem()) ? 'item exists: its values will be reused' : 'item absent: would generate a 32-byte password, a 20-char access key and a 40-char secret and create it'; },
       async apply() { await refuseExistingForPlatform(); return ctx.ensureSecrets(); },
@@ -819,7 +832,14 @@ function buildRemovePlan(ctx) {
   ctx.hbaEntry = { role, host };
   const held = () => ctx.psqlRows(heldTicketsSql(host), 'list held tickets').then(parseTickets);
   const accessKeyOf = async () => (await ctx.getItem())?.accessKey ?? null;
+  const archiveCommand = async () => `op-bot item delete "${opItemTitle(host)}" --vault ${await ctx.botVault()} --archive`;
   return [
+    {
+      title: 'check the bot vault resolves (op-bot --bot-vault) before anything is changed',
+      kind: 'check',
+      preview: async () => `vault id: ${await ctx.botVault()}`,
+      apply: async () => `vault id: ${await ctx.botVault()}`,
+    },
     {
       title: `check ${host} holds no claimed or running tickets${force ? ' (--force: proceed regardless)' : ''}`,
       kind: 'check',
@@ -868,8 +888,8 @@ function buildRemovePlan(ctx) {
     {
       title: `1Password: leave "${opItemTitle(host)}" in place`,
       kind: 'note',
-      preview: async () => `archive it once the host is retired: op-bot item delete "${opItemTitle(host)}" --vault ${OP_VAULT} --archive`,
-      apply: async () => `left in place; archive it with: op-bot item delete "${opItemTitle(host)}" --vault ${OP_VAULT} --archive`,
+      preview: async () => `archive it once the host is retired: ${await archiveCommand()}`,
+      apply: async () => `left in place; archive it with: ${await archiveCommand()}`,
     },
   ];
 }
