@@ -9,7 +9,7 @@ import { ensureStateDirs, writeReleasedMarkerFile, withLock, paths, stateHome, r
 import { classTransportMismatch } from './classes.js';
 import { remoteExcludePreflight } from './remote-exclude.js';
 import { MIN_CPU_GRANT_CORES } from './cpu-limit.js';
-import { resolveTicketConfig, reloadGlobalConfig, isDispatchOnly, pullConfigured, resolvePriority, assertHostConfigHookless, ConfigError, CONFIG_FROM_ENV, deadlineProblem, resolveDeadline } from './config.js';
+import { resolveTicketConfig, reloadGlobalConfig, isDispatchOnly, localExecutionMode, pullConfigured, resolvePriority, assertHostConfigHookless, ConfigError, CONFIG_FROM_ENV, deadlineProblem, resolveDeadline } from './config.js';
 import { isPidAlive, readLease, LEASE_STATE, NOT_FOUND_GRACE_MS } from './lease.js';
 import { listQueue } from './scheduler.js';
 import { writePending } from './pending.js';
@@ -24,7 +24,7 @@ import { DUPLICATE_SUBMISSION_EXIT, readAttempt } from './attempts.js';
 import { waitCommand } from './wait.js';
 import { stampPriorityOrigin } from './priority-clock.js';
 import { isValidGroupId } from './priority.js';
-import { NO_RUNNER_EXIT_CODE, detectResourceCapacity, leaseResources, resolveTicketResources, capUnapprovedCpu, checkResourceBudget, localSimRefusal, dispatchOnlyRefusal, locallyRefusedNow } from './resources.js';
+import { NO_RUNNER_EXIT_CODE, detectResourceCapacity, leaseResources, resolveTicketResources, capUnapprovedCpu, checkResourceBudget, localSimRefusal, dispatchOnlyRefusal, dispatchOnlyPolicy, locallyRefusedNow } from './resources.js';
 import { hostOnlyPaths, hostPathsRefusal } from './host-paths.js';
 import { acceptedLocalReason, LOCAL_REASON_CATEGORIES, localReasonRefusal } from './local-reason.js';
 import { argvFingerprint } from './cpu-estimates.js';
@@ -539,7 +539,8 @@ export async function runCommand({
   // itself the remote-exec child of an already-remote run (I5: a runner
   // never re-dispatches).
   // BRAIN-634: on a dispatch-only host every ticket is remote-only whatever the repo config says (`--local` included).
-  const dispatchOnly = isDispatchOnly(globalCfg);
+  const dispatchOnly = isDispatchOnly(globalCfg, resolved);
+  const executionMode = localExecutionMode(globalCfg);
   const remoteCapable =
     (resolved.remote === true || dispatchOnly) &&
     !runnerIntake &&
@@ -548,7 +549,7 @@ export async function runCommand({
     !exclusive &&
     !process.env.LANE_BROKER_LEASE;
   const { forced, text: localReasonText } = resolveForcedLocal({ local, localReason: localReasonOpt, lane, remoteCapable });
-  if (dispatchOnly && forced) process.stderr.write(`lane: --local ignored: localExecution is refused on this host (dispatch-only)\n`);
+  if (dispatchOnly && forced) process.stderr.write(`lane: --local ignored: ${dispatchOnlyPolicy(executionMode)}\n`);
   // BRAIN-724
   if (forced && localReasonText && remoteCapable && !dispatchOnly && !acceptedLocalReason(localReasonText)) {
     for (const line of localReasonRefusal(resolved.lane, localReasonText)) process.stderr.write(`${line}\n`);
@@ -709,7 +710,7 @@ export async function runCommand({
           );
           return { exitCode: 64 };
         }
-        if (dispatchOnly) return refuseDispatchOnly(lane, { reason: 'nested run inside a lease' });
+        if (dispatchOnly) return refuseDispatchOnly(lane, { reason: 'nested run inside a lease', mode: executionMode });
         // Reentrant: an ancestor already holds a lease covering this run. Run directly, no new acquisition.
         const child = spawn(cmd[0], cmd.slice(1), { cwd, stdio: 'inherit', env: scrubCommandEnv({ ...process.env, LANE_BROKER_PRIORITY: priority }, parseScrubCommandEnv(process.env[SCRUB_COMMAND_ENV_VAR])) });
         return new Promise((resolve) => {
@@ -742,7 +743,7 @@ export async function runCommand({
           : !(Array.isArray(globalCfg.runners) && globalCfg.runners.length > 0)
             ? 'no runners configured'
             : 'the tree cannot be snapshotted for a runner';
-    return refuseDispatchOnly(lane, { reason });
+    return refuseDispatchOnly(lane, { reason, mode: executionMode });
   }
 
   // BRAIN-320 (local-refused + remote): a `localRefused` lane that is ALSO

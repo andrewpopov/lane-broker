@@ -545,7 +545,7 @@ passed — print a refusal message and exit `69` instead. The message points at
 `localWindow` (global config, default `null`; BRAIN-629) lets named `localRefused`
 lanes run on this machine during a window, e.g. the Mac taking nightly
 release-candidate e2e. A dispatch-only host (`localExecution: "refused"`, BRAIN-634)
-ignores it: nothing runs locally there, window or not.
+ignores it: nothing runs locally there, window or not; a `"sim-only"` host (PKG-505) ignores it for every non-sim lane.
 
 ```json
 "localWindow": {
@@ -1992,7 +1992,7 @@ Running leases and results distinguish `executionCpuCores` from the unchanged re
 
 ### Dispatch-only host (`localExecution`)
 
-`"localExecution": "refused"` (default `"allowed"`; any other value is a config error) makes this host dispatch-only,
+`"localExecution": "refused"` (default `"allowed"`; `"sim-only"` is the third value, below; any other value is a config error) makes this host dispatch-only,
 for a controller that must never execute a lane payload (BRAIN-634, e.g. a Pi that also hosts production Postgres).
 Every ticket behaves as remote-only whatever the repo's `.lane-broker.json` says: a lane not marked `remote`, an
 `undeclaredLanes` lane, `--local` and `LANE_BROKER_LOCAL=1` all dispatch to a runner, and `remoteQueueTimeoutMs`
@@ -2016,6 +2016,18 @@ A permanent rejection by a runner, or runners that can never fit the ticket, exi
 A ticket already queued locally when the setting is turned on is refused on its next poll instead of started (`76`
 if it was remote-eligible, else `69`). `lane capabilities --json` then lists `dispatch-only/1`, and `lane status`
 prints `local execution: refused`.
+
+`"localExecution": "sim-only"` (PKG-505) keeps a host running sims while it runs no tests: a ticket whose lane is
+`class: "sim"` (rouge's `sim`, `fleet`, the `sim-harness` daemon's lane) runs here exactly as under `"allowed"`, with
+the sim class caps, `--allow-local-sim` and `lanePull.localFallbackWhenUnreachable` unchanged; every other ticket is
+dispatch-only as above (exit `76`/`69`, the message naming `localExecution is sim-only`, `--local` ignored, no pull-queue
+local fallback, and `localWindow` does not let it in). A command with no lane config resolves to `class: "test"`, so it
+is dispatched too; run host-only commands (ssh, `gh`) outside `lane`. The marker file and
+`LANE_BROKER_LOCAL_EXECUTION=refused` still refuse everything, sims included, so a broken config fails closed.
+`lane remote-pipeline` reads the ticket's class from `pipeline.json` (`laneClass`), so a sim ticket's deps, setup and
+command run here and a test ticket's are refused. `lane capabilities --json` reports the mode as `localExecution`
+(`dispatch-only/1` stays for `"refused"` only, since this host still takes sims), and `lane status` prints
+`local execution: sim-only`.
 
 ### Queue timeout
 

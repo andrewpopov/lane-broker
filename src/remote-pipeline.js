@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn, execFileSync } from 'node:child_process';
-import { reloadGlobalConfig, isDispatchOnly } from './config.js';
+import { reloadGlobalConfig, isDispatchOnly, localExecutionMode } from './config.js';
 import { dispatchOnlyRefusal, LOCAL_REFUSED_EXIT_CODE } from './resources.js';
 import { atomicWriteFile, atomicWriteJson, readJsonSafe, withLock, ensureStateDirs } from './state.js';
 import {
@@ -49,9 +49,13 @@ class DispatchOnlyError extends Error {}
 /** BRAIN-769: a local run's own preparation (deps or setup) failed, so the command never ran: infrastructure, not a verdict on the command. */
 export const LOCAL_SETUP_FAILED_EXIT_CODE = 77;
 
+// PKG-505: this process's one pipeline's class, so a `sim-only` host still runs a sim ticket's phases.
+let pipelineLaneClass;
+
 /** BRAIN-634: re-evaluated (fresh config read + marker + env) at every point this pipeline would execute something. */
 function assertLocalExecutionAllowed() {
-  if (isDispatchOnly(reloadGlobalConfig(undefined))) throw new DispatchOnlyError(dispatchOnlyRefusal('remote-pipeline').message.trim());
+  const cfg = reloadGlobalConfig(undefined);
+  if (isDispatchOnly(cfg, { class: pipelineLaneClass })) throw new DispatchOnlyError(dispatchOnlyRefusal('remote-pipeline', { mode: localExecutionMode(cfg) }).message.trim());
 }
 
 const NPM_CONFIG_ENV_RE = /^npm_config_/i;
@@ -431,6 +435,7 @@ export async function remotePipelineCommand(ticketDir) {
     process.stderr.write(`lane remote-pipeline: missing or invalid pipeline.json in ${ticketDir}\n`);
     return { exitCode: 1 };
   }
+  pipelineLaneClass = payload.laneClass;
   if (!payload.pipelineLockPath) return runPipeline(ticketDir, payload);
   // BRAIN-769: the supervisor's tree lock dies with a SIGKILLed supervisor; this one is owned by the pipeline, which outlives it. Losing both
   // while a grandchild survives is an accepted residual.

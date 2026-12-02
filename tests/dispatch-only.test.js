@@ -215,7 +215,7 @@ test('an invalid localExecution value is a config error naming the key', async (
   const ctx = setup({ ssh: 'normal' });
   refuse(ctx, { localExecution: 'sometimes' });
   const res = await run(ctx, markerCmd(markerPath(), 0));
-  assert.match(res.stderr + res.stdout, /"localExecution" must be "allowed" or "refused"/);
+  assert.match(res.stderr + res.stdout, /"localExecution" must be one of "allowed", "sim-only", "refused"/);
 });
 
 // ---- Codex review fixes ----
