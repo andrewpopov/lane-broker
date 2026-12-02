@@ -650,6 +650,7 @@ export async function remoteExecCommand({ root = defaultRemoteRoot(), stdin = pr
       remoteDeps: header.remoteDeps || [],
       remoteSetup: header.remoteSetup || [],
       argv: header.argv,
+      laneClass: header.laneClass,
       npmCacheDir: path.join(remoteRootAbs, 'npm-cache'),
       npmUserConfig: path.join(remoteRootAbs, 'npmrc'),
       // BRAIN-389: the runner's own config decides whether and how far to cache; the lane can only opt out.

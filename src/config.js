@@ -34,6 +34,8 @@ export function resolveDeadline({ cli, lane, global }) {
   return { deadlineMs: global, deadlineSource: 'global' };
 }
 
+export const LOCAL_EXECUTION_MODES = Object.freeze(['allowed', 'sim-only', 'refused']);
+
 export const DEFAULT_GLOBAL_CONFIG = {
   version: 1,
   capacity: 'auto',
@@ -209,6 +211,7 @@ export const DEFAULT_GLOBAL_CONFIG = {
   // PKG-439: spellings of a runner that `--avoid-host`, `--runner` and `--target-host` accept, mapped to its one canonical id (the runner's `principals.host`); keys are lower-case.
   hostAliases: {},
   // BRAIN-634: `refused` makes this host dispatch-only: no lane payload ever executes here, whatever a repo config says.
+  // PKG-505: `sim-only` does that for every ticket whose class is not `sim`; sim-class tickets run here as under `allowed`.
   localExecution: 'allowed',
   // BRAIN-627: the nice a lane runs at, by the tier it was ADMITTED at; a tier not named uses laneNice, and a lane's own
   // `nice` wins over both. A human-waiting `high` lane runs ahead of medium/low ones, so admission trusts the kernel to
@@ -547,8 +550,8 @@ function validateGlobalConfig(cfg, sourcePath) {
   assert(cfg.idleCreditMode !== 'active', `${sourcePath}: "idleCreditMode" "active" is not implemented until BRAIN-532 step 3`);
   assert(['off', 'shadow'].includes(cfg.idleCreditMode), `${sourcePath}: "idleCreditMode" must be "off" or "shadow"`);
   assert(
-    cfg.localExecution === 'allowed' || cfg.localExecution === 'refused',
-    `${sourcePath}: "localExecution" must be "allowed" or "refused"`,
+    LOCAL_EXECUTION_MODES.includes(cfg.localExecution),
+    `${sourcePath}: "localExecution" must be one of ${LOCAL_EXECUTION_MODES.map((m) => `"${m}"`).join(', ')}`,
   );
   // BRAIN-320 S1a: how long a remote ticket may sit queued on the runner
   // before it is cancelled and treated as unconfirmed (fallback to local).
@@ -739,7 +742,7 @@ export function noPushRunnersReason(cfg) {
 
 /** How long a pull ticket may sit unclaimed before the supervisor withdraws it, per lane then globally; undefined is unbounded. */
 /** Whether this host may run `ticket` itself while the pull queue is unreachable: opted in per host, not opted out per lane, and never a dispatch-only host. */
-export const pullLocalFallbackEnabled = (cfg, ticket) => cfg?.lanePull?.localFallbackWhenUnreachable === true && ticket?.pullLocalFallback !== false && !isDispatchOnly(cfg);
+export const pullLocalFallbackEnabled = (cfg, ticket) => cfg?.lanePull?.localFallbackWhenUnreachable === true && ticket?.pullLocalFallback !== false && !isDispatchOnly(cfg, ticket);
 
 export const pullQueuedTimeoutMs = (cfg, lane) => cfg?.lanePull?.queuedTimeoutMsByLane?.[lane] ?? cfg?.lanePull?.queuedTimeoutMs;
 
@@ -1299,8 +1302,18 @@ export const LOCAL_EXECUTION_MARKER = 'local-execution-refused';
  * exists in the broker home, or when LANE_BROKER_LOCAL_EXECUTION=refused: the last two do not depend on parsing config.json,
  * so a missing or invalid config (which loads as defaults) cannot silently restore local execution.
  */
-export function isDispatchOnly(cfg) {
-  return cfg?.localExecution === 'refused' || process.env.LANE_BROKER_LOCAL_EXECUTION === 'refused' || fs.existsSync(path.join(brokerHome(), LOCAL_EXECUTION_MARKER));
+export function localExecutionMode(cfg) {
+  if (cfg?.localExecution === 'refused' || process.env.LANE_BROKER_LOCAL_EXECUTION === 'refused' || fs.existsSync(path.join(brokerHome(), LOCAL_EXECUTION_MARKER))) return 'refused';
+  return cfg?.localExecution === 'sim-only' ? 'sim-only' : 'allowed';
+}
+
+/**
+ * PKG-505: whether `ticket` is dispatch-only here. Under `sim-only` every ticket that is not `class: "sim"` is, so a caller
+ * that has no ticket gets the conservative answer.
+ */
+export function isDispatchOnly(cfg, ticket) {
+  const mode = localExecutionMode(cfg);
+  return mode === 'refused' || (mode === 'sim-only' && ticket?.class !== 'sim');
 }
 
 export function reloadGlobalConfig(previous, { onError } = {}) {

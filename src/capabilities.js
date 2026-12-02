@@ -9,7 +9,7 @@ import { EXCLUSIVE_CAPABILITY } from './exclusive.js';
 import { LEASE_CHECK_CAPABILITY } from './lease.js';
 import { stateHome } from './state.js';
 import { readSchedulerFence } from './fairness.js';
-import { loadGlobalConfig, DEFAULT_GLOBAL_CONFIG, isDispatchOnly } from './config.js';
+import { loadGlobalConfig, DEFAULT_GLOBAL_CONFIG, localExecutionMode } from './config.js';
 import { CLASSES_CAPABILITY, resolveClasses } from './classes.js';
 import { CPU_LIMIT_CAPABILITY, ENFORCED_LEASES_CAPABILITY, resolveCpuLimit, enforcementOf } from './cpu-limit.js';
 
@@ -24,7 +24,8 @@ export const ATTEMPT_LOGPATH_CAPABILITY = 'attempt-logpath/1';
 // BRAIN-520: `lane drain`/`undrain`; a probe may carry `remoteDrain`. Informational: selection keys off the probe field.
 export const REMOTE_DRAIN_CAPABILITY = 'remote-drain/1';
 // BRAIN-518: `lane priority` re-tiers a ticket still queued on this runner; a submitter checks this before sending one.
-// BRAIN-634: advertised only while the global config sets `localExecution: "refused"`.
+// BRAIN-634: advertised only while the global config sets `localExecution: "refused"`; a `sim-only` host can still run sims, so it
+// does not advertise it (PKG-505: the payload's `localExecution` field names the mode).
 export const DISPATCH_ONLY_CAPABILITY = 'dispatch-only/1';
 // BRAIN-700: `lane run --no-reuse` answers nothing from history (neither a cached pass nor a known-red refusal).
 export const REUSE_GREEN_CAPABILITY = 'reuse-green/1';
@@ -97,7 +98,8 @@ export function capabilitiesCommand({ root = stateHome() } = {}) {
   const cpuLimit = resolveCpuLimit(cfg);
   const payload = {
     version: pkg.version,
-    capabilities: [...advertisedCapabilities(cfg, cpuLimit), ...(isDispatchOnly(cfg) ? [DISPATCH_ONLY_CAPABILITY] : [])],
+    capabilities: [...advertisedCapabilities(cfg, cpuLimit), ...(localExecutionMode(cfg) === 'refused' ? [DISPATCH_ONLY_CAPABILITY] : [])],
+    localExecution: localExecutionMode(cfg),
     schedulerMode: readSchedulerFence(root).status === 'valid' ? 'priority' : 'legacy',
     admissionMode: cfg.schedulerMode,
     classes: { mode, configHash, stateRoot, valid },

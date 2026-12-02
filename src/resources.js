@@ -416,19 +416,23 @@ export function noRunnerLocallyIneligibleRefusal(lane, reason, localMessage) {
   };
 }
 
+export const dispatchOnlyPolicy = (mode) =>
+  mode === 'sim-only' ? 'localExecution is sim-only on this host (non-sim lanes dispatch only)' : 'localExecution is refused on this host (dispatch-only)';
+
 /**
- * BRAIN-634: `localExecution: "refused"` makes this host dispatch-only. `retryable` is a ticket that could go remote but no runner
+ * BRAIN-634: `localExecution: "refused"` makes this host dispatch-only (PKG-505: `sim-only` does so for non-sim tickets). `retryable` is a ticket that could go remote but no runner
  * can take it now (exit 76); otherwise it can never go remote from here (exit 69).
  */
-export function dispatchOnlyRefusal(lane, { retryable = false, reason, failureKind } = {}) {
+export function dispatchOnlyRefusal(lane, { retryable = false, reason, failureKind, mode = 'refused' } = {}) {
   const detail = reason ? ` (${failureKind === TRANSPORT_FAILURE ? `${TRANSPORT_FAILURE}: ` : ''}${reason})` : '';
+  const policy = dispatchOnlyPolicy(mode);
   return {
     ok: false,
     ...(retryable && failureKind ? { failureKind } : {}),
     exitCode: retryable ? NO_RUNNER_EXIT_CODE : LOCAL_REFUSED_EXIT_CODE,
     message: retryable
-      ? `lane run: localExecution is refused on this host (dispatch-only) and no runner can take lane "${lane}" now${detail}. Retry later.\n`
-      : `lane run: localExecution is refused on this host (dispatch-only) and lane "${lane}" cannot run on a runner${detail}.\n`,
+      ? `lane run: ${policy} and no runner can take lane "${lane}" now${detail}. Retry later.\n`
+      : `lane run: ${policy} and lane "${lane}" cannot run on a runner${detail}.\n`,
   };
 }
 

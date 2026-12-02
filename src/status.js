@@ -16,7 +16,7 @@ import { listAttempts, supervisorAlive, moveInterruptedLabel, isStrandedWithdraw
 import { readGateState } from './load.js';
 import { liveDeviceGates, readMemoryGate, renderDeviceGatesLine, sampleDevice } from './device-gates.js';
 import { readMemorySample, classifyMemorySample } from './memory.js';
-import { loadGlobalConfigOrError, isDispatchOnly, pullLocalFallbackEnabled } from './config.js';
+import { loadGlobalConfigOrError, localExecutionMode, pullLocalFallbackEnabled } from './config.js';
 import { queueDownSince } from './queue-health.js';
 import { resolveCpuLimit, enforcementOf } from './cpu-limit.js';
 import { collectRunnerStates, renderRunnersLines } from './runner-unreachable.js';
@@ -387,7 +387,7 @@ export async function collectStatus({ lockTimeoutMs = 5000, scanExternal = false
     },
     externalCpu,
     paused,
-    ...(isDispatchOnly(cfg) ? { localExecution: 'refused' } : {}),
+    ...(localExecutionMode(cfg) === 'allowed' ? {} : { localExecution: localExecutionMode(cfg) }),
     ...(pullQueueDownSince(root, cfg) === null ? {} : { pullQueue: { downSince: pullQueueDownSince(root, cfg) } }),
     // BRAIN-651 L1: whether lane CPU grants can be enforced with a systemd quota here (never probes while mode is "off")
     cpuLimit,
@@ -689,6 +689,7 @@ export function renderStatusText(status) {
     lines.push(`HOLD (exclusive) ${h.id} (${h.key}) waiting for ${h.waitingFor} running lane(s)`);
   }
   if (status.localExecution === 'refused') lines.push('local execution: refused (dispatch-only host)');
+  if (status.localExecution === 'sim-only') lines.push('local execution: sim-only (sim-class lanes run here; every other lane dispatches to a runner)');
   if (status.pullQueue) lines.push(`pull queue: unreachable since ${new Date(status.pullQueue.downSince).toTimeString().slice(0, 8)}, local fallback active`);
   lines.push(`pause: ${status.paused ? `PAUSED — ${status.paused}` : 'not paused'}`);
   lines.push(renderRemoteDrainLine(status.remoteDrain, { running: status.running.length, queued: status.queued.length }));

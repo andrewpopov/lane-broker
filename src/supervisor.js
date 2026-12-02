@@ -32,7 +32,7 @@ import { readLease, writeLease, removeLease, listLeases, isGroupAlive, processSt
 import { isPidAlive, isProcessAlive } from './process-liveness.js';
 import { selectLeaseTree } from './cpu.js';
 import { DescendantTracker, hasLiveMembers, leaderIdentityOf, reapLogLine, cancelGraceMs, REAP_TAG_VAR } from './descendants.js';
-import { reloadGlobalConfig, isDispatchOnly, pushRunners, pullRunners, pullQueuedTimeoutMs, pullLocalFallbackEnabled, noPushRunnersReason } from './config.js';
+import { reloadGlobalConfig, isDispatchOnly, localExecutionMode, pushRunners, pullRunners, pullQueuedTimeoutMs, pullLocalFallbackEnabled, noPushRunnersReason } from './config.js';
 import { toolsOnPath } from './agent/claims.js';
 import { localFallbackActive } from './queue-health.js';
 import { enforceCpuLimitStartup, CpuLimitUnavailableError, resolveExecutionCpuCores, CPU_LIMIT_CAPABILITY, spawnInCpuScope, stopLeaseCpuScope, scopeMemoryPeakReader, scopeMemoryPeakTracker, enforcementLabel } from './cpu-limit.js';
@@ -450,6 +450,7 @@ function writeLocalPreparation(root, ticket, lockWaitMs) {
     remoteDeps: remoteDeps || [],
     remoteSetup: remoteSetup || [],
     argv: ticket.cmd,
+    laneClass: ticket.class,
     npmCacheDir: path.join(root, 'npm-cache'),
     npmUserConfig: path.join(root, 'npmrc'),
     depsCache: { enabled: false },
@@ -691,7 +692,7 @@ function migrationRefusalResult(ticket) {
 export function localIneligibilityOf(enriched, globalCfg, cpuLimit, { pullFallback = false } = {}) {
   // BRAIN-634: a dispatch-only host can never run anything; every caller treats that as "no local fallback" (no queue timeout,
   // no local-first, no speed-aware local choice, wait on a busy runner). It wins over a BRAIN-629 localWindow.
-  if (isDispatchOnly(globalCfg)) return dispatchOnlyRefusal(enriched.lane);
+  if (isDispatchOnly(globalCfg, enriched)) return dispatchOnlyRefusal(enriched.lane, { mode: localExecutionMode(globalCfg) });
   // PKG-468: a ticket pinned to a runner runs there or nowhere, so no local-first, speed-aware, queue-timeout or fallback path may run it here
   if (isPinnedToHost(enriched.remote?.requiresTags ?? [])) return { exitCode: LOCAL_REFUSED_EXIT_CODE, message: `lane run: lane "${enriched.lane}" is pinned to a runner (${enriched.remote.requiresTags.filter((t) => t.startsWith('host:')).join(', ')}) and never runs here\n` };
   if (!pullFallback && locallyRefusedNow(enriched, globalCfg)) return localSimRefusal(enriched.lane, enriched.class);
@@ -862,7 +863,7 @@ export function remoteSelectOptions(enriched, globalCfg, root = stateHome(), cpu
     ...(Object.keys(downRunners).length > 0 ? { downRunners } : {}),
     deadlineMs: globalCfg.remoteProbeDeadlineMs,
     // BRAIN-602: a lane this machine refuses has nowhere else to go, so a busy-but-up runner's timed-out probe is retried once
-    ...(isDispatchOnly(globalCfg) || locallyRefusedNow(enriched, globalCfg) ? { retryTimedOut: heartbeatUpRunners(root, globalCfg) } : {}),
+    ...(isDispatchOnly(globalCfg, enriched) || locallyRefusedNow(enriched, globalCfg) ? { retryTimedOut: heartbeatUpRunners(root, globalCfg) } : {}),
     maxRemoteQueue: globalCfg.maxRemoteQueue,
     requireProtocol2: needsProtocol2(enriched.remote) || Boolean(queueTimeoutFor(enriched, globalCfg, cpuLimit)),
     requireCapabilities: [...(isEnforcementRequired(enriched) ? [CLASSES_CAPABILITY] : []), ...(enriched.maxExecutionCpuCores !== undefined ? [EXECUTION_CEILING_CAPABILITY, CPU_LIMIT_CAPABILITY] : []), ...(enriched.remote?.remoteDepsCacheKeyFiles?.length > 0 ? [DEPS_KEY_FILES_CAPABILITY] : [])],
@@ -1147,14 +1148,14 @@ async function dispatchRemoteAttempt(root, enriched, globalCfg, abortSignal, reb
       throw new Error(`lane-broker supervisor: could not fall back to local for ${enriched.id} (attempt record missing)`);
     }
 
-    const dispatchOnly = isDispatchOnly(globalCfg);
+    const dispatchOnly = isDispatchOnly(globalCfg, enriched);
     const pullFallback = pullFallbackNow();
     const fallbackIneligibility = () => localIneligibilityOf(enriched, globalCfg, cpuLimit, { pullFallback });
     const refusedHere = dispatchOnly || (!pullFallback && locallyRefusedNow(enriched, globalCfg));
     const otherwiseIneligible = fallbackIneligibility();
     const windowLabel = !refusedHere && !pullFallback && enriched.localRefused && !enriched.allowLocalSim ? localWindowAllowing(enriched, globalCfg) : null;
     const where = dispatchOnly
-      ? 'not running locally (localExecution refused)'
+      ? `not running locally (localExecution ${localExecutionMode(globalCfg)})`
       : refusedHere
         ? 'not running locally (localRefused)'
         : otherwiseIneligible
@@ -1177,7 +1178,7 @@ async function dispatchRemoteAttempt(root, enriched, globalCfg, abortSignal, reb
     // ordering: local-sim refusal, then budget).
     if (refusedHere) {
       const refusal = dispatchOnly
-        ? dispatchOnlyRefusal(enriched.lane, { retryable, reason, failureKind })
+        ? dispatchOnlyRefusal(enriched.lane, { retryable, reason, failureKind, mode: localExecutionMode(globalCfg) })
         : noRunner
           ? noRunnerRefusal(enriched.lane, reason)
           : localSimRefusal(enriched.lane, enriched.class);
@@ -1337,7 +1338,7 @@ async function dispatchRemoteAttempt(root, enriched, globalCfg, abortSignal, reb
       ...classTransport(enriched, resolveClasses(globalCfg, root)),
       priorityAccruedMs: waitedMs(enriched, effectiveNow(root)),
     }), enriched.remote.repoName), worktreeRoot);
-    const publication = publicationOf(enriched, { placement, attemptStartedAt, refusalExit: refusalExitOf({ dispatchOnly: isDispatchOnly(globalCfg), pullOnly: isPullOnly(enriched) }, NO_RUNNER_EXIT_CODE) });
+    const publication = publicationOf(enriched, { placement, attemptStartedAt, refusalExit: refusalExitOf({ dispatchOnly: isDispatchOnly(globalCfg, enriched), pullOnly: isPullOnly(enriched) }, NO_RUNNER_EXIT_CODE) });
     const ctx = {
       ...pullContextFor(root, globalCfg, services, { id: enriched.id, generation: gen }),
       ...(isPlaced(enriched) ? { neverEnqueuedExit: PLACEMENT_UNREACHABLE_EXIT } : {}),
@@ -1428,7 +1429,7 @@ async function dispatchRemoteAttempt(root, enriched, globalCfg, abortSignal, reb
       requiresTags: enriched.remote.requiresTags,
       placement: resolvedPlacement(enriched.remote.requiresTags ?? [], enriched.placementRequest),
       aliasesApplied: enriched.aliasesApplied,
-      locallyIneligible: () => localIneligibility() || isDispatchOnly(globalCfg),
+      locallyIneligible: () => localIneligibility() || isDispatchOnly(globalCfg, enriched),
       couldRunLocally: async () => (await couldAdmitNow(root, globalCfg, enriched)).admit || (await couldBypassNow(root, globalCfg, enriched)).admit,
     });
     if (route.reason && route.route === 'legacy') {
@@ -2248,7 +2249,7 @@ async function main() {
    * 76 when it is remote-eligible (retry once a runner has room), else 69. `lease` is true once tryStart has already leased it.
    */
   async function refuseDispatchOnlyAndExit(options = {}) {
-    return refuseLocalAndExit(dispatchOnlyRefusal(enriched.lane, { retryable: Boolean(enriched.remote), reason: 'queued locally' }), options);
+    return refuseLocalAndExit(dispatchOnlyRefusal(enriched.lane, { retryable: Boolean(enriched.remote), reason: 'queued locally', mode: localExecutionMode(reloadGlobalConfig(globalCfg)) }), options);
   }
 
   async function refuseLocalAndExit(refusal, { lease = false } = {}) {
@@ -2373,7 +2374,7 @@ async function main() {
         await finalizeQueuedAndExit(PUSH_ABANDONED);
       }
     }
-    if (isDispatchOnly(globalCfg)) await refuseDispatchOnlyAndExit();
+    if (isDispatchOnly(globalCfg, enriched)) await refuseDispatchOnlyAndExit();
     if (!enriched.exclusive) {
       const budget = checkResourceBudget({ resources: enriched.resources, globalCfg, host: detectResourceCapacity() });
       if (!budget.ok) await refuseQueuedOverBudgetAndExit(budget);
@@ -2472,7 +2473,7 @@ async function main() {
   enterPhase('running');
   const startedAt = Date.now();
   // the host may have turned dispatch-only since admission (config flip or marker): re-read it at the last moment, release the lease unused
-  if (isDispatchOnly(reloadGlobalConfig(globalCfg))) await refuseDispatchOnlyAndExit({ lease: true });
+  if (isDispatchOnly(reloadGlobalConfig(globalCfg), enriched)) await refuseDispatchOnlyAndExit({ lease: true });
   const localPreparation = fallbackReason !== undefined && declaresTreePreparation(ticket.remote) ? writeLocalPreparation(root, ticket, globalCfg.localTreeLockWaitMs) : null;
   let treeLock = null;
   let releasedLocalPreparation = false;
