@@ -8,6 +8,10 @@ reference restates it as of the installed 0.34.0.** Its release commits
 (`lane-broker <version> (...)`) are the other release-by-release source; this
 changelog keeps the fleet-specific incidents and install notes that are not there.
 
+## 0.129.1
+
+- Releases are cut by the merge train: a PR adds a `changes/` fragment instead of bumping the version, and the train writes the version, the CHANGELOG section and the `v<version>` tag when it lands (PKG-502).
+
 ## v0.117.0 (2026-11-25): GC collects finished cancelled tickets
 
 - **GC reclaims finished cancelled tickets past retention, with their markers** (PKG-424, lane-broker #299). Before this, a cancelled ticket's directory and marker were never collected, so wintop's ticket store grew to 1891 dirs / 18G. Installed on wintop and this Mac 2026-11-25; GC drains the backlog on its own.
