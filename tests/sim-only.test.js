@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { laneRun, writeRepoConfig } from './helpers.js';
 import { setup, tmpDir, markerCmd } from './remote-harness.js';
+import { assertCanaryFails, realSrc } from './helpers/mutant-module.js';
 
 /**
  * PKG-505: `localExecution: "sim-only"` keeps a host running `class: "sim"` lanes while every other lane is dispatch-only
@@ -81,8 +82,8 @@ test('sim-only host: the marker file still refuses a sim lane (fail closed wins 
   fs.writeFileSync(path.join(ctx.home, 'local-execution-refused'), '');
   const marker = markerPath();
   const res = await run(ctx, 'sim', markerCmd(marker, 0));
-  assert.equal(res.code, 69, res.stderr);
-  assert.match(res.stderr, /localExecution is refused/);
+  assert.equal(res.code, 76, res.stderr);
+  assert.match(res.stderr, /localExecution is refused on this host \(dispatch-only\)/);
   ranNowhere(marker);
 });
 
@@ -120,3 +121,28 @@ test('sim-only host: remote-pipeline runs a sim ticket\'s phases and refuses a t
   assert.match(refused.stderr, /localExecution is sim-only/);
   ranNowhere(testCmd);
 });
+
+const SCENARIOS = {
+  'sim-only: a sim ticket may run here, a test ticket and a ticket with no class are dispatch-only': async (load) => {
+    const { isDispatchOnly } = await load('config.js');
+    process.env.LANE_BROKER_HOME = tmpDir('sim-only-home');
+    delete process.env.LANE_BROKER_LOCAL_EXECUTION;
+    const cfg = { localExecution: 'sim-only' };
+    assert.equal(isDispatchOnly(cfg, { class: 'sim' }), false, 'a sim ticket runs on a sim-only host');
+    assert.equal(isDispatchOnly(cfg, { class: 'test' }), true, 'a test ticket is dispatch-only on a sim-only host');
+    assert.equal(isDispatchOnly(cfg), true, 'a caller with no ticket gets the conservative answer');
+    assert.equal(isDispatchOnly({ localExecution: 'allowed' }, { class: 'test' }), false, 'allowed is unchanged');
+  },
+};
+
+const CANARIES = [
+  ['sim-only: a sim ticket may run here, a test ticket and a ticket with no class are dispatch-only', 'config.js', [" && ticket?.class !== 'sim'", ''], /a sim ticket runs on a sim-only host/],
+  ['sim-only: a sim ticket may run here, a test ticket and a ticket with no class are dispatch-only', 'config.js', ["(mode === 'sim-only' && ticket?.class !== 'sim')", 'false'], /a test ticket is dispatch-only/],
+];
+
+for (const [name, scenario] of Object.entries(SCENARIOS)) test(name, () => scenario(realSrc));
+for (const [name, file, mutation, pattern] of CANARIES) {
+  test(`canary: with "${mutation[0].trim()}" removed, "${name}" fails`, async () => {
+    await assertCanaryFails(file, mutation, SCENARIOS[name], null, pattern);
+  });
+}
