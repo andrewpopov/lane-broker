@@ -8,7 +8,7 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import * as lib from '../ops/runner/runner-admin-lib.js';
 import { importMutant } from './helpers/mutant-module.js';
-import { waitFor } from './helpers.js';
+import { gitFixture, waitFor } from './helpers.js';
 import { makeTmpDir } from './helpers/tmp.js';
 import { findBin, PG_REQUIRED } from './helpers/pg-bin.js';
 
@@ -235,6 +235,7 @@ test('shellQuote survives the remote shell: a psql field separator stays one wor
   assert.equal(lib.shellQuote('|'), "'|'");
 });
 
+const FAKE_VAULT = 'fakevault0000000000000000zz';
 const HBA_STAT = 'postgres:postgres 640';
 const TRAIN_STAT = 'train:train 644';
 
@@ -273,8 +274,18 @@ function fakeWorld({ hba = HBA, train = TRAIN, held = [], hbaErrors = 0, item = 
     const args = cmd === 'ssh' ? [rawArgs[0], ...lib.shellSplit(rawArgs[1])] : rawArgs;
     world.calls.push({ cmd, args: [...args], input, env });
     const joined = args.join(' ');
+    if (cmd === 'op-bot' && args[0] === '--bot-vault') {
+      world.vaultLookups = (world.vaultLookups ?? 0) + 1;
+      if (world.vaultLookup === 'missing') throw Object.assign(new Error('spawn op-bot ENOENT'), { code: 'ENOENT' });
+      if (world.vaultLookup === 'fail') return bad('op-bot: boom', 3);
+      return ok(world.vaultLookup === 'empty' ? '\n' : `${FAKE_VAULT}\n`);
+    }
+    if (cmd === 'op-bot') {
+      const vault = args[args.indexOf('--vault') + 1];
+      if (vault !== FAKE_VAULT) return bad(`"${vault}" isn't a vault in this account`);
+    }
     if (cmd === 'op-bot' && args[1] === 'get') {
-      if (!world.item) return bad('"lane-agent evo-x2" isn\'t an item in vault BotAccess');
+      if (!world.item) return bad(`"lane-agent evo-x2" isn't an item in vault ${FAKE_VAULT}`);
       return ok(JSON.stringify({ fields: world.item.fields }));
     }
     if (cmd === 'op-bot' && args[1] === 'list') return ok(JSON.stringify([...(world.item ? [{ id: 'item-1', title: 'lane-agent evo-x2' }] : []), ...world.extraItems]));
@@ -386,12 +397,12 @@ test('apply runs the steps in order, keeps every secret out of argv and output, 
   const { code, text } = await cli(world, [...ADD, '--out', dir, '--apply']);
   assert.equal(code, 0, text);
   const order = world.calls.map((c) => {
-    if (c.cmd === 'op-bot') return `op-bot ${c.args[1]}`;
+    if (c.cmd === 'op-bot') return `op-bot ${c.args[0] === '--bot-vault' ? 'vault' : c.args[1]}`;
     if (c.cmd === 'mc') return `mc ${c.args.slice(0, 3).join(' ')}`;
     if (isEditCall(c)) return `edit ${c.args[c.args.indexOf('--') + 5]}`;
     return c.input?.includes('CREATE ROLE') ? 'create role' : null;
   }).filter(Boolean);
-  assert.deepEqual(order, ['op-bot get', 'op-bot create', 'op-bot list', 'op-bot get', 'create role', 'edit hba', 'mc admin user add', 'mc admin policy create', 'mc admin policy attach', 'edit json']);
+  assert.deepEqual(order, ['op-bot vault', 'op-bot get', 'op-bot create', 'op-bot list', 'op-bot get', 'create role', 'edit hba', 'mc admin user add', 'mc admin policy create', 'mc admin policy attach', 'edit json']);
 
   const password = passwordOf(world);
   const secretKey = secretKeyOf(world);
@@ -709,7 +720,7 @@ test('remove refuses while the host holds claimed or running tickets, and --forc
   const hbaAt = forced.calls.findIndex((c) => isEditCall(c) && c.args.includes('hba'));
   assert.ok(txAt >= 0 && dropAt > txAt && hbaAt > dropAt);
   assert.ok(!forced.calls[txAt].input.includes('held tickets'), '--force drops the in-transaction check');
-  assert.match(done.text, /op-bot item delete "lane-agent evo-x2" --vault BotAccess --archive/);
+  assert.match(done.text, /op-bot item delete "lane-agent evo-x2" --vault fakevault0000000000000000zz --archive/);
   assert.ok(!forced.calls.some((c) => c.cmd === 'op-bot' && c.args[1] === 'delete'));
 });
 
@@ -764,6 +775,79 @@ test('status treats a DNS "no such host" as unknown, and a user-not-found messag
   assert.match(mixed.text, /rustfs policy +unknown/);
 });
 
+const lookupFailures = { missing: /cannot find the bot vault: `op-bot --bot-vault` failed.*ENOENT/, fail: /cannot find the bot vault: `op-bot --bot-vault` failed.*boom/, empty: /cannot find the bot vault: `op-bot --bot-vault` printed nothing/ };
+
+test('a missing, failing or empty `op-bot --bot-vault` fails loudly by name, with no literal fallback and nothing written', async () => {
+  for (const [how, expected] of Object.entries(lookupFailures)) {
+    const world = fakeWorld();
+    world.vaultLookup = how;
+    const { code, text } = await cli(world, ADD, lib, {});
+    assert.notEqual(code, 0, how);
+    assert.match(text, expected, how);
+    assert.ok(!world.calls.some((c) => c.cmd === 'op-bot' && c.args[0] !== '--bot-vault'), `${how}: no op-bot item call`);
+    assert.equal(world.item, null, how);
+  }
+});
+
+test('remove --apply resolves the vault before it touches the database role or pg_hba', async () => {
+  for (const how of Object.keys(lookupFailures)) {
+    const registered = { hba: lib.editHba(HBA, ENTRY, 'add'), train: lib.editTrainRunners(TRAIN, 'evo-x2', 'add'), roleExists: true };
+    const world = fakeWorld(registered);
+    world.vaultLookup = how;
+    const { code, text } = await cli(world, ['remove', 'evo-x2', '--force', '--apply']);
+    assert.notEqual(code, 0, how);
+    assert.match(text, lookupFailures[how], how);
+    assert.ok(!world.calls.some((c) => c.input?.includes('NOLOGIN') || c.input?.includes('DROP ROLE') || isEditCall(c) || c.cmd === 'mc'), `${how}: no state change before the lookup`);
+    assert.equal(world.hba, registered.hba);
+  }
+});
+
+test('the vault is asked once per operation, and operations without a vault never ask', async () => {
+  const world = fakeWorld();
+  assert.equal((await cli(world, ADD)).code, 0);
+  assert.equal(world.vaultLookups, 1);
+  assert.ok(world.calls.filter((c) => c.cmd === 'op-bot' && c.args[0] !== '--bot-vault').every((c) => c.args.includes(FAKE_VAULT)));
+  const platform = fakeWorld({ principalRow: ['{browser}', '{rouge,jun}', '3', '-'] });
+  platform.vaultLookup = 'missing';
+  const set = await cli(platform, ['set-platform', 'evo-x2', 'linux', '--apply']);
+  assert.equal(set.code, 0, set.text);
+  assert.ok(!platform.vaultLookups, 'set-platform does not call op-bot');
+});
+
+test('canary: with a vault hard-coded again, the fake that reports another vault fails the add by name', async () => {
+  const mutant = await importMutant(LIB_FILE, ['const vault = await this.botVault();\n    const result', "const vault = 'NotTheBotVault';\n    const result"]);
+  const { code, text } = await cli(fakeWorld(), ADD, mutant);
+  assert.notEqual(code, 0);
+  assert.match(text, /"NotTheBotVault" isn't a vault in this account/);
+});
+
+const FORBIDDEN_DIGESTS = new Set([
+  '5d65e7d532772b211d06ab337d2f5a577e8d0917149caf62d84acfd660252fef',
+  '0d3ec8b3248ad2f65e8403559ef3e30f6e295c3ad355fb7e4a25bbf83e41cfdf',
+  '7bd0fc7143e060591915ed2b5166b21002c196fec51623df48174b596b3357a5',
+]);
+const digestOf = (token) => crypto.createHash('sha256').update(token).digest('hex');
+const forbiddenTokensIn = (text) => (text.match(/[A-Za-z0-9_]+/g) ?? []).filter((token) => FORBIDDEN_DIGESTS.has(digestOf(token)));
+
+test('the bot vault name and ID are written in no tracked file, this one included', () => {
+  const files = gitFixture(['ls-files', '-z'], REPO).split('\0').filter(Boolean);
+  const hits = files.filter((f) => fs.existsSync(path.join(REPO, f)) && forbiddenTokensIn(fs.readFileSync(path.join(REPO, f), 'utf8')).length > 0);
+  assert.deepEqual(hits, []);
+  assert.equal(forbiddenTokensIn(`prefix ${'Bot'}${'Access'} suffix`).length, 1, 'the scan finds a planted old name');
+});
+
+test('a first --apply whose vault lookup fails creates no lock file or cache dir', () => {
+  const home = makeTmpDir('runner-admin-home-');
+  const bin = makeTmpDir('runner-admin-bin-');
+  const fakeOpBot = path.join(bin, 'op-bot');
+  fs.writeFileSync(fakeOpBot, '#!/bin/sh\necho boom >&2\nexit 3\n', { mode: 0o755 });
+  for (const argv of [[...ADD, '--apply'], ['remove', 'evo-x2', '--force', '--apply']]) {
+    const run = spawnSync(process.execPath, [SCRIPT, ...argv], { encoding: 'utf8', env: { ...process.env, HOME: home, PATH: `${bin}:${process.env.PATH}`, [lib.LOCK_ENV]: '' } });
+    assert.equal(run.status, 1, run.stderr);
+    assert.match(run.stderr, /cannot find the bot vault: `op-bot --bot-vault` failed.*boom/);
+    assert.equal(fs.existsSync(path.join(home, '.cache')), false, `${argv[0]}: nothing created under the cache`);
+  }
+});
 test('remove tolerates only the not-found of the resource it removes, never a DNS failure', async () => {
   const registered = () => ({ hba: lib.editHba(HBA, ENTRY, 'add'), train: lib.editTrainRunners(TRAIN, 'evo-x2', 'add'), item: heldItem, roleExists: true });
   const failing = (message) => {
@@ -1014,7 +1098,7 @@ test('1Password create is re-read, and two items with the title fail loudly nami
   assert.ok(!world.calls.some((c) => c.input?.includes('CREATE ROLE')), 'nothing after the secrets step ran');
   const fine = fakeWorld();
   assert.equal((await cli(fine, [...ADD, '--apply'])).code, 0);
-  assert.deepEqual(fine.calls.filter((c) => c.cmd === 'op-bot').map((c) => c.args[1]), ['get', 'create', 'list', 'get']);
+  assert.deepEqual(fine.calls.filter((c) => c.cmd === 'op-bot').map((c) => (c.args[0] === '--bot-vault' ? 'vault' : c.args[1])), ['vault', 'get', 'create', 'list', 'get']);
 });
 
 async function reloadUnconfirmedScenario(mod = lib) {
