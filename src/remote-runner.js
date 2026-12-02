@@ -7,7 +7,7 @@ import { childExitSafeFlags } from './node-exit-safe.js';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { pipeline } from 'node:stream/promises';
-import { atomicWriteFile, atomicWriteJson, ensureStateDirs, paths, processStartTime, readJsonSafe, readRemoteDrain, stateHome, writeCancelMarkerFile, writeWithdrawMarkerFile, syncWithdrawMarkers, isWithdrawn, isCancelled, assertNotMigrating, drainBlocksIntake, testDrainAt, testHoldAt, withLock, MigrationInProgressError, LockTimeoutError, isUuid, isExecutionId, executionIdOf, parseExecutionId, tombstonePath, RUNNER_SHUTDOWN_REASON, RUNNER_SHUTDOWN_UNPROVEN_REASON, DEAD_QUEUED_SUPERVISOR_REASON, kernelBootId } from './state.js';
+import { atomicWriteFile, atomicWriteJson, ensureStateDirs, paths, processStartTime, readJsonSafe, readRemoteDrain, stateHome, writeCancelMarkerFile, writeWithdrawMarkerFile, syncWithdrawMarkers, isWithdrawn, isCancelled, assertNotMigrating, drainBlocksIntake, testDrainAt, testHoldAt, withLock, MigrationInProgressError, LockTimeoutError, isUuid, isExecutionId, readIfExists, executionIdOf, parseExecutionId, tombstonePath, RUNNER_SHUTDOWN_REASON, RUNNER_SHUTDOWN_UNPROVEN_REASON, DEAD_QUEUED_SUPERVISOR_REASON, kernelBootId } from './state.js';
 import { checkRemoteDepsDirsOnDisk, manifestHashOf, scrubbedGitEnv, validateRemoteDeps, verifyManifestNoGit } from './remote-manifest.js';
 import { isValidDepsKeyFilesShape, isValidRemoteDepsShape, isValidRemoteSetupShape, isValidRemoteArtifactsShape, REMOTE_ARTIFACTS_ON, RUNNER_NAME_RE, loadGlobalConfig, loadGlobalConfigOrError } from './config.js';
 import { advertisedCapabilities } from './capabilities.js';
@@ -15,7 +15,7 @@ import { enforcementOf } from './cpu-limit.js';
 import { createStrictGunzip, TRANSFER_GZIP, REMOTE_EXEC_NO_TICKET_EXIT } from './remote-gzip.js';
 import { blobNamespace, evictBlobs, acquireBlobLeases, haveBlobs, isBlobHash, isCacheable, HAVE_LEASE_TTL_MS } from './remote-blobs.js';
 import { reportReadiness } from './runner-readiness.js';
-import { NO_PROGRESS_REASON, SILENCE_REASON } from './no-progress.js';
+import { relayedSettlement } from './reasons.js';
 import { artifactLimitsOf, collectArtifacts, encodeArtifacts, pruneStaleArtifacts } from './remote-artifacts.js';
 import { isValidGroupId, remotePriorityFrom } from './priority.js';
 import { detectResourceCapacity, effectiveWeightCapacity, cpuBudgetCores } from './resources.js';
@@ -34,6 +34,7 @@ import { measureHostCpuReadOnly } from './cpu.js';
 import { preemptibleCores } from './preemptible.js';
 import { starvedStaleMs } from './external-cpu.js';
 import { sanitizeObservedCpu, sanitizeRssPeak, sanitizeCpuSeconds } from './observed.js';
+import { relayedRanOn } from './ran-on.js';
 
 // BRAIN-320 S1b (1b): the absolute path to `bin/lane.js`, so a protocol-2
 // pipeline's argv (`[node, lane.js, 'remote-pipeline', ticketDir]`) is
@@ -260,7 +261,7 @@ function readPhasesMs(ticketDir, own) {
   return Object.keys(merged).length > 0 ? merged : undefined;
 }
 
-export function buildResult(header, ticketDir, { kind, exit = null, signal = null, remoteLaneId = null, reason = null, noProgressTimeoutMs, silenceTimeoutMs, runMs, queuedMs, grantedCpuCores, executionCpuCores, observedCpu, observedRssPeakBytes, observedCgroupMemoryPeakBytes, cpuSeconds, phasesMs, artifacts, neverStarted, stopProven, shutdownProof }) {
+export function buildResult(header, ticketDir, { kind, exit = null, signal = null, remoteLaneId = null, reason = null, settlement = {}, runMs, queuedMs, grantedCpuCores, executionCpuCores, observedCpu, observedRssPeakBytes, observedCgroupMemoryPeakBytes, cpuSeconds, phasesMs, artifacts, ranOn, neverStarted, stopProven, shutdownProof }) {
   const isProtocol2 = header.protocol === 2;
   return {
     protocol: isProtocol2 ? 2 : 1,
@@ -272,9 +273,8 @@ export function buildResult(header, ticketDir, { kind, exit = null, signal = nul
     signal,
     remoteLaneId,
     reason,
-    // BRAIN-431: additive; the window a 'no-progress' kill elapsed, so the submitter can say how long
-    noProgressTimeoutMs,
-    silenceTimeoutMs, // BRAIN-576: the window a 'silence' kill elapsed
+    // BRAIN-431/576: additive; the window a 'no-progress' or 'silence' kill elapsed (plus the run-limit and deadline fields), so the submitter can say how long
+    ...settlement,
     // Omitted entirely (not merely null) for a protocol-1 result -- JSON.stringify
     // drops an `undefined` value, so the shape stays byte-identical to before
     // this slice (I6).
@@ -298,6 +298,7 @@ export function buildResult(header, ticketDir, { kind, exit = null, signal = nul
     // BRAIN-425: additive; CPU seconds and phase wall times measured on the runner
     cpuSeconds,
     phasesMs,
+    ranOn, // PKG-402: additive; where the command ran, as the runner's supervisor recorded it
     // BRAIN-398: additive summary of the stored artifacts; the bytes travel separately (`lane remote-artifacts`)
     artifacts,
     // BRAIN-642: additive; blob-store hit/miss/corrupt/published counts, present only when this exec used the store
@@ -356,16 +357,6 @@ function cleanupWork(workDir, tmpDir) {
 function isRegisteredInBroker(brokerRoot, id) {
   const has = (records) => records.some((r) => r.id === id);
   return has(listLeasesStrict(brokerRoot)) || has(listAttemptsStrict(brokerRoot)) || has(listQueueStrict(brokerRoot));
-}
-
-/** The text of `file`, or null only when it genuinely does not exist (ENOENT/ENOTDIR). Any other read error throws. */
-function readIfExists(file) {
-  try {
-    return fs.readFileSync(file, 'utf8').trim();
-  } catch (err) {
-    if (err.code === 'ENOENT' || err.code === 'ENOTDIR') return null;
-    throw err;
-  }
 }
 
 export const brokerLock = (fn) => withLock(stateHome(), fn);
@@ -712,6 +703,7 @@ export async function remoteExecCommand({ root = defaultRemoteRoot(), stdin = pr
     // change the lease key -- pin it to repoKey regardless.
     repoIdentityOverride: header.repoKey,
     idOverride: remoteLaneId,
+    dispatchedAs: { transport: epoch === undefined ? 'push' : 'pull', ticket: header.ticketId, runner: header.runnerName },
     // BRAIN-320 S1d: opt-in queue timeout, relative ms, straight from the
     // validated header field -- see run.js's own doc comment on
     // `startDeadlineMs` for how it becomes an absolute deadline.
@@ -774,14 +766,14 @@ export async function remoteExecCommand({ root = defaultRemoteRoot(), stdin = pr
   let exit = null;
   let signal = null;
   let reason = null;
-  let noProgressTimeoutMs;
-  let silenceTimeoutMs;
+  let settlement = {};
   let runMs;
   let queuedMs;
   let observedCpu;
   let observedRssPeakBytes;
   let observedCgroupMemoryPeakBytes;
   let cpuSeconds;
+  let ranOn;
   // A user cancel that landed after the expiry still wins (kind cancelled below).
   if (structured && structured.reason === 'withdrawn' && !cancelled) {
     // BRAIN-436: the submitter took this QUEUED ticket back to move it to another runner. Nothing ran (no deps, no
@@ -807,17 +799,13 @@ export async function remoteExecCommand({ root = defaultRemoteRoot(), stdin = pr
   } else if (structured && structured.provenanceOnly !== true) {
     exit = structured.exit;
     signal = structured.signal;
-    if (structured.reason === NO_PROGRESS_REASON && Number.isFinite(structured.noProgressTimeoutMs)) {
-      reason = NO_PROGRESS_REASON;
-      noProgressTimeoutMs = structured.noProgressTimeoutMs;
-    } else if (structured.reason === SILENCE_REASON && Number.isFinite(structured.silenceTimeoutMs)) {
-      reason = SILENCE_REASON;
-      silenceTimeoutMs = structured.silenceTimeoutMs;
-    }
+    settlement = relayedSettlement({ ...structured, kind: cancelled ? 'cancelled' : 'completed' });
+    reason = settlement.reason ?? null;
     observedCpu = sanitizeObservedCpu(structured.observedCpu) ?? undefined;
     observedRssPeakBytes = sanitizeRssPeak(structured.observedRssPeakBytes);
     observedCgroupMemoryPeakBytes = sanitizeRssPeak(structured.observedCgroupMemoryPeakBytes);
     cpuSeconds = sanitizeCpuSeconds(structured.cpuSeconds);
+    ranOn = relayedRanOn(structured).ranOn;
     if (Number.isFinite(structured.startedAt) && Number.isFinite(structured.endedAt)) {
       runMs = Math.max(0, structured.endedAt - structured.startedAt);
     }
@@ -844,7 +832,7 @@ export async function remoteExecCommand({ root = defaultRemoteRoot(), stdin = pr
   const artifacts = storeArtifacts(header, ticketDir, workDir, { kind, exit, signal });
   if (artifacts !== undefined) ownPhasesMs.artifactsMs = Date.now() - artifactsStartedAt;
   try {
-    const built = buildResult(header, ticketDir, { kind, exit, signal, remoteLaneId, reason, noProgressTimeoutMs, silenceTimeoutMs, runMs, queuedMs, ...remoteCpuAllocation(structured ?? {}), observedCpu, observedRssPeakBytes, observedCgroupMemoryPeakBytes, cpuSeconds, phasesMs: readPhasesMs(ticketDir, ownPhasesMs), artifacts, neverStarted, stopProven: structured?.stopProven === true, shutdownProof });
+    const built = buildResult(header, ticketDir, { kind, exit, signal, remoteLaneId, reason, settlement, runMs, queuedMs, ...remoteCpuAllocation(structured ?? {}), observedCpu, observedRssPeakBytes, observedCgroupMemoryPeakBytes, cpuSeconds, phasesMs: readPhasesMs(ticketDir, ownPhasesMs), artifacts, ranOn, neverStarted, stopProven: structured?.stopProven === true, shutdownProof });
     // BRAIN-350: an unproven stop names the boot it happened in; a later boot proves the job died with it (servedRecord)
     publishResult(reason === RUNNER_SHUTDOWN_UNPROVEN_REASON ? { ...built, shutdownBootId: kernelBootId() } : built);
   } finally {

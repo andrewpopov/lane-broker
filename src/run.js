@@ -9,21 +9,32 @@ import { ensureStateDirs, writeReleasedMarkerFile, withLock, paths, stateHome, r
 import { classTransportMismatch } from './classes.js';
 import { remoteExcludePreflight } from './remote-exclude.js';
 import { MIN_CPU_GRANT_CORES } from './cpu-limit.js';
-import { resolveTicketConfig, reloadGlobalConfig, isDispatchOnly, resolvePriority, assertHostConfigHookless, ConfigError, CONFIG_FROM_ENV } from './config.js';
+import { resolveTicketConfig, reloadGlobalConfig, isDispatchOnly, pullConfigured, resolvePriority, assertHostConfigHookless, ConfigError, CONFIG_FROM_ENV, deadlineProblem, resolveDeadline } from './config.js';
 import { isPidAlive, readLease, LEASE_STATE, NOT_FOUND_GRACE_MS } from './lease.js';
 import { listQueue } from './scheduler.js';
 import { writePending } from './pending.js';
+import { DISPATCH_KEY_HELD_ELSEWHERE_EXIT, dispatchKeyPullRefusal, heldTicketLine, isDispatchKey, liveHolder } from './dispatch-key.js';
+import { aliasShadow, lookupTicketByKey } from './ticket-by-key.js';
+import { PLACEMENT_MISMATCH_SQLSTATE, PLACEMENT_REFUSED_EXIT, PLACEMENT_UNREACHABLE_EXIT, PLACEMENT_USAGE_EXIT, PlacementUsageError, adoptsPlacement, canonicalPlacement, canonicalRunTags, hostPinTags, placementKeyOfView, placementPullRefusal, placementRefusal, resolvedPlacement } from './placement.js';
+import { timeoutBudget } from './run-budget.js';
+import { QUEUE_CONNECT_TIMEOUT_MS, QUEUE_PROBE, QUEUE_QUERY_TIMEOUT_MS } from './queue-client.js';
+import { peekLedger } from './pull-ledger.js';
+import { enqueueAckFile } from './pull-enqueue.js';
+import { DUPLICATE_SUBMISSION_EXIT, readAttempt } from './attempts.js';
+import { waitCommand } from './wait.js';
 import { stampPriorityOrigin } from './priority-clock.js';
 import { isValidGroupId } from './priority.js';
-import { detectResourceCapacity, leaseResources, resolveTicketResources, capUnapprovedCpu, checkResourceBudget, localSimRefusal, dispatchOnlyRefusal, locallyRefusedNow } from './resources.js';
+import { NO_RUNNER_EXIT_CODE, detectResourceCapacity, leaseResources, resolveTicketResources, capUnapprovedCpu, checkResourceBudget, localSimRefusal, dispatchOnlyRefusal, locallyRefusedNow } from './resources.js';
 import { hostOnlyPaths, hostPathsRefusal } from './host-paths.js';
-import { acceptedLocalReason, localReasonRefusal } from './local-reason.js';
+import { acceptedLocalReason, LOCAL_REASON_CATEGORIES, localReasonRefusal } from './local-reason.js';
 import { argvFingerprint } from './cpu-estimates.js';
 import { readHistoryRows } from './suggest.js';
 import { rightSizedCpuCores } from './right-size.js';
 import { scrubbedGitEnv } from './remote-manifest.js';
+import { repoName, originUrlOf } from './repo-name.js';
 import { isExclusive, oversizedWeight, oversizedWeightMessage, EXCLUSIVE_PURPOSES, exclusiveDeadlineProblem } from './exclusive.js';
 import { parseScrubCommandEnv, scrubCommandEnv, SCRUB_COMMAND_ENV_VAR } from './scrub-command-env.js';
+import { checkRunnable, effectiveRequiresTags } from './run-tags.js';
 import { computeContentKey, configIdentityOf, decideReuse } from './result-cache.js';
 import { detectPushGate, isSuperseded, PUSH_GATE_LANE } from './push-gate.js';
 
@@ -41,6 +52,40 @@ export function parseDuration(spec) {
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/** Whether this machine submitted (or has any record of) the ticket: reads only. */
+const heldLocally = (root, id) => readAttempt(root, id) !== null || fs.existsSync(path.join(paths(root).results, `${id}.json`)) || peekLedger(root, id) !== null;
+
+// a zero or tiny --timeout never reaches pg as a zero (no deadline) or a few milliseconds
+const KEYED_ENQUEUE_POLL_MS = 100;
+const KEYED_ENQUEUE_CAP_MS = 60_000;
+
+/**
+ * PKG-438: waits for what the keyed supervisor's enqueue came to. The supervisor writes the queue-chosen ticket id to a durable ack file before anything
+ * is published, so a ticket that finishes at once still tells us its id. Returns `{id}` (print it), or `{exitCode, note, held?}`: a refusal's exit, 73 when
+ * the winner is a ticket this machine did not submit, 1 when the supervisor ended without an answer, 75 when the deadline passed (`--timeout`, else a fixed cap).
+ */
+export async function awaitKeyedEnqueue({ root, id, resultPath, supervisorEnded, timeoutMs, keyed = true, now = Date.now }) {
+  let ended = null;
+  supervisorEnded.then((how) => { ended = how ?? {}; });
+  const deadline = now() + (timeoutMs ?? KEYED_ENQUEUE_CAP_MS);
+  for (;;) {
+    // the result is read before the ack: the ack is always written first, so a published result implies an ack that is already there
+    const published = readJsonSafe(resultPath);
+    const ack = readJsonSafe(enqueueAckFile(root, id));
+    if (ack?.ticketId === id) return { id };
+    if (ack?.ticketId) {
+      return heldLocally(root, ack.ticketId) ? { id: ack.ticketId } : { exitCode: DISPATCH_KEY_HELD_ELSEWHERE_EXIT, held: { id: ack.ticketId, state: ack.state, host: ack.host }, note: `dispatch key is held by ticket ${ack.ticketId}, which this machine did not submit` };
+    }
+    if (published !== null) return { exitCode: Number.isInteger(published.exit) ? published.exit : 1, note: published.error ?? `${id} ended (exit ${published.exit}) before it was queued` };
+    // a duplicate supervisor (exit 78) is the same submission arriving twice: the original one is followed through its ack, refusal or the deadline
+    if (ended !== null && ended.code !== DUPLICATE_SUBMISSION_EXIT) return { exitCode: 1, note: `the supervisor of ${id} ended before the queue answered the enqueue` };
+    // the read above was the last one at or after the deadline, so an answer that was there on time is never discarded
+    const remaining = deadline - now();
+    if (remaining <= 0) return { exitCode: 75, timedOut: true, note: `the queue had not answered the enqueue of ${id} within the time left (${timeoutMs ?? KEYED_ENQUEUE_CAP_MS}ms); not failed, ${keyed ? 'retry the same key' : `follow it with: lane wait ${id}`}` };
+    await sleep(Math.min(KEYED_ENQUEUE_POLL_MS, remaining));
+  }
 }
 
 /** Await a readable stream reaching 'end'/'close'. Bounded by IDLE time, not total time: a stream that never ends
@@ -145,6 +190,21 @@ const HISTORY_COMMAND_MAX = 300;
 /** BRAIN-700: the `lane run` exit when byte-identical content already failed (README "Known-red refusal"). */
 const REFUSED_KNOWN_RED_EXIT = 79;
 const RETRY_REASON_MAX = 200;
+
+/** BRAIN-752: a non-push-gate lane this machine runs by its own config (not a runner's intake, not a dispatch) is stamped. */
+function configLocalStamp(resolved, { remoteEligible, runnerIntake }) {
+  if (resolved.remote === true || remoteEligible || runnerIntake || PUSH_GATE_LANE.test(resolved.lane)) return {};
+  const text = resolved.localReason;
+  return { configLocal: true, ...(text ? { configLocalReason: text } : {}), configLocalAccepted: text ? acceptedLocalReason(text) : false };
+}
+
+function warnConfigLocal(lane, stamp) {
+  if (!stamp.configLocal || stamp.configLocalAccepted) return;
+  const declared = stamp.configLocalReason ? `declared localReason "${stamp.configLocalReason}" names no need for this machine` : 'it declares no localReason';
+  process.stderr.write(
+    `lane: warning: lane ${lane} runs on this machine by config and ${declared}. Set remote: true with remoteSetup/remoteDeps, or declare a localReason naming one of: ${LOCAL_REASON_CATEGORIES.map((c) => c.label).join('; ')}.\n`,
+  );
+}
 
 /** Why a run of a remote-capable lane (`remote: true`) is executing locally,
  *  decided at ticket creation. A remote attempt that later falls back is
@@ -278,12 +338,16 @@ export async function runCommand({
   memoryOverride,
   noProgressTimeoutOverride,
   silenceTimeoutOverride,
+  // BRAIN-940: `--deadline` (raw text, validated here); the lane's `deadlineMs` and the global are the other ways in
+  deadline: deadlineOverride,
   // BRAIN-403: `--exclusive`; the lane config's `exclusive` is the other way in
   exclusive: exclusiveOverride,
   // BRAIN-695: `--exclusive-purpose` / `--exclusive-deadline` (raw text, validated here); the lane config's keys are the other way in
   exclusivePurpose: exclusivePurposeOverride,
   exclusiveDeadline: exclusiveDeadlineOverride,
   // BRAIN-549: `--no-cache` (env LANE_BROKER_NO_CACHE=1 is the other way): run even when a cached pass exists
+  // PKG-468: `--tag <t>` / `--runner <name>` (= `--tag host:<name>`): tags this one ticket requires of a runner, on top of the lane's `requiresTags`
+  runTags,
   noCache,
   // BRAIN-700: `--no-reuse` (answer nothing from history) and `--retry "<why>"` (env LANE_BROKER_RETRY_REASON): re-run content that already failed
   noReuse,
@@ -339,14 +403,31 @@ export async function runCommand({
   // BRAIN-321: `lane run --detach --id <id>`: a client-supplied ticket id, so a retried submission is idempotent
   // (the broker's enqueue returns the existing ticket for an id it already knows). Same use as idOverride below.
   ticketId,
+  // PKG-438: `lane run --dispatch-key <key>`: a caller-supplied idempotency key (raw text, validated here, exit 64). A key the queue already holds is that ticket, whatever id this call would have made.
+  dispatchKey,
+  // PKG-438: `lane run --json` prints a held ticket as one JSON object
+  json = false,
+  // PKG-439: `--class <c>` and repeatable `--avoid-host <h>` (raw text, validated here, exit 64): a hard placement the pull queue enforces at claim time
+  capabilityClass,
+  avoidHosts = [],
+  // PKG-438 test seam: how the key is looked up in the queue
+  lookupKey = lookupTicketByKey,
+  // PKG-439 test seam: how an applied host alias is checked against the queue's known hosts
+  shadowCheck = aliasShadow,
   // BRAIN-319: called with the ticket id as soon as it exists (before the
   // supervisor is spawned, so before any child can start). Returning
   // `false` aborts the run without ever spawning the supervisor.
   onTicketCreated,
+  // PKG-402 (`lane remote-exec` only): `{transport, ticket, runner}` of the dispatch that brought this job here, for the ran-on record.
+  dispatchedAs,
 }) {
   if (!cmd || cmd.length === 0) {
     process.stderr.write('lane run: no command given (pass it after --)\n');
     return { exitCode: 2 };
+  }
+  if (ticketId !== undefined && (capabilityClass !== undefined || avoidHosts.length > 0)) {
+    process.stderr.write('lane run: placement constraints cannot be combined with --id; use --dispatch-key for idempotent resubmission\n');
+    return { exitCode: PLACEMENT_USAGE_EXIT };
   }
 
   let resolved;
@@ -416,6 +497,20 @@ export async function runCommand({
       if (exclusiveDeadlineMs !== null) return refuse(`lane "${resolved.lane}": exclusiveDeadlineMs is set but the run is not exclusive; it applies only to an exclusive run`);
     }
   }
+  let cliDeadlineMs = null;
+  if (deadlineOverride !== undefined) {
+    try {
+      cliDeadlineMs = parseDuration(deadlineOverride);
+    } catch (err) {
+      process.stderr.write(`lane run: --deadline: ${err.message}\n`);
+      return { exitCode: 64 };
+    }
+    const problem = deadlineProblem(cliDeadlineMs);
+    if (problem) {
+      process.stderr.write(`lane run: --deadline ${problem}\n`);
+      return { exitCode: 64 };
+    }
+  }
   // BRAIN-380: resolved and validated before the reentrancy check below, so a bad value exits 64 on every path.
   let priority;
   try {
@@ -466,6 +561,7 @@ export async function runCommand({
   // re-enable the local budget check, not just omit `ticket.remote`.
   const remoteWorktreeRoot = remoteWanted ? resolveWorktreeRoot(cwd) : null;
   const remoteEligible = remoteWanted && remoteWorktreeRoot !== null;
+  const submitRepoName = remoteEligible ? repoName(originUrlOf(remoteWorktreeRoot), { baseDir: remoteWorktreeRoot }) : undefined;
   if (remoteEligible) {
     const hostOnly = hostOnlyPaths(cmd, { worktreeRoot: remoteWorktreeRoot, cwd });
     if (hostOnly.length > 0) {
@@ -473,7 +569,50 @@ export async function runCommand({
       return { exitCode: 64 };
     }
   }
+  if (dispatchKey !== undefined) {
+    if (!isDispatchKey(dispatchKey)) {
+      process.stderr.write('lane run: --dispatch-key must be 1-200 characters of [A-Za-z0-9:._/-]\n');
+      return { exitCode: 64 };
+    }
+    if (ticketId !== undefined) {
+      process.stderr.write('lane run: --dispatch-key and --id both name the ticket; pass one\n');
+      return { exitCode: 64 };
+    }
+    // the caller finds the run again by its key, so a run that never reaches the pull queue is refused, not run unkeyed
+    if (!remoteEligible || !pullConfigured(globalCfg)) {
+      const refusal = dispatchKeyPullRefusal(resolved.lane, remoteEligible ? 'pull dispatch is not configured here' : 'this lane would not be dispatched');
+      process.stderr.write(refusal.message);
+      return { exitCode: refusal.exitCode };
+    }
+  }
+  // PKG-439: a placement is enforced only by the pull queue's claim, so a ticket that names one (or pins a runner) runs nowhere else. That is decided here, before any nested run, local-first or speed-aware policy, push runner or rebind could move it.
+  let placement = null;
+  let perRunTags = [];
+  let aliasesApplied = [];
+  try {
+    placement = canonicalPlacement({ capabilityClass, avoidHosts }, globalCfg.hostAliases);
+    const pin = canonicalRunTags(runTags ?? [], avoidHosts, globalCfg.hostAliases);
+    perRunTags = pin.tags;
+    aliasesApplied = [...new Set([...(placement?.aliasesApplied ?? []), ...pin.aliasesApplied])];
+  } catch (err) {
+    if (!(err instanceof PlacementUsageError)) throw err;
+    process.stderr.write(`lane run: ${err.message}\n`);
+    return { exitCode: PLACEMENT_USAGE_EXIT };
+  }
+  if (perRunTags.length > 0) {
+    if (!remoteEligible) {
+      process.stderr.write(`lane run: --tag/--runner pins a run to a runner, but this run is not remote-eligible (lane "${resolved.lane}" runs here)\n`);
+      return { exitCode: 64 };
+    }
+    resolved = { ...resolved, requiresTags: effectiveRequiresTags(resolved.requiresTags, perRunTags) };
+  }
+  if (placement !== null && (!remoteEligible || !pullConfigured(globalCfg))) {
+    const refusal = placementPullRefusal(resolved.lane, remoteEligible ? 'pull dispatch is not configured here' : 'this lane would not be dispatched');
+    process.stderr.write(refusal.message);
+    return { exitCode: refusal.exitCode };
+  }
   const localReason = localReasonFor(resolved, remoteEligible, forced, exclusive);
+  const configLocal = configLocalStamp(resolved, { remoteEligible, runnerIntake });
   const { headTree, checkoutRoot } = gitTreeAndRoot(cwd);
   // No fingerprint (so no history relief, charge declared) when the checkout root is
   // unknown: falling back to cwd would fold a sub-package into the repo-root workload.
@@ -535,6 +674,10 @@ export async function runCommand({
     const root = ensureStateDirs().root;
     const inheritedLeaseRecord = readLease(root, inheritedLease);
     if (inheritedLeaseRecord) {
+      if (cliDeadlineMs !== null) {
+        process.stderr.write('lane run: --deadline is refused on a run inside a lease (the enclosing run owns the deadline)\n');
+        return { exitCode: 64 };
+      }
       const inheritedRepoId = inheritedKey && inheritedKey.includes(':') ? inheritedKey.slice(0, inheritedKey.indexOf(':')) : null;
       const sameKey = inheritedKey === resolved.key;
       // BRAIN-403: an exclusive nested under another lane would wait on its own parent forever, and one nested under
@@ -639,15 +782,87 @@ export async function runCommand({
     return { exitCode: 64 };
   }
 
+  // one clock for `--timeout` over the alias probe, the lookup, the ack wait and the foreground wait, so no later wait gets a fresh full timeout
+  const runStartedAt = Date.now();
+  const budget = timeoutBudget(timeoutMs, runStartedAt);
+  const timedOut = (what) => {
+    process.stderr.write(`lane run: waited ${timeoutMs}ms, not failed: ${what}\n`);
+    return { exitCode: 75 };
+  };
+  const waitWithinBudget = (waitId) => {
+    const wait = budget.waitLeft();
+    return wait.expired ? timedOut(`the budget ran out before ${waitId} could be followed; next: lane wait ${waitId}`) : waitCommand(waitId, { timeoutMs: wait.timeoutMs });
+  };
+  let adoptionBlocked = false;
+  // a host alias that is itself a known runner is refused before anything can be adopted; a probe that could not reach the queue is not a clean check
+  if (aliasesApplied.length > 0 && pullConfigured(globalCfg)) {
+    const shadowed = await shadowCheck(globalCfg, aliasesApplied, { options: budget.limits(2_000, 3_000) });
+    if (budget.expired()) return timedOut('nothing was submitted');
+    if (shadowed?.route === 'legacy') {
+      process.stderr.write(`lane run: ${shadowed.reason}; nothing was submitted, retry\n`);
+      return { exitCode: PLACEMENT_UNREACHABLE_EXIT };
+    }
+    if (shadowed?.exitCode === PLACEMENT_USAGE_EXIT) {
+      process.stderr.write(`lane run: ${shadowed.reason}\n`);
+      return { exitCode: shadowed.exitCode };
+    }
+    // a queue that cannot answer the alias check (42883) adopts nothing: the supervisor publishes the refusal
+    adoptionBlocked = shadowed !== null;
+  }
+  // PKG-438: a ticket the queue already holds under this key is this submission, so nothing is submitted again. A ticket this machine has a record of
+  // is answered from that record (`lane wait` semantics); one it never submitted is reported (id, state, host) and ended with a distinct exit, and
+  // the caller follows it through `lane status --dispatch-key` or the status view. This runs before the state directory is created or the priority clock
+  // is stamped, and reads only: a hit writes nothing here. The one write before it is the config reload's `classes-configured` marker (config.js
+  // `setClassesFence`), made only when a `classes` block comes into or goes out of force, which happens before any run can be told apart. A lookup that fails is not fatal: the enqueue is keyed too, and the queue refuses a second
+  // ticket under the key. A withdrawn view holds nothing, so it counts as no holder and the enqueue decides.
+  if (dispatchKey !== undefined && !idOverride && !adoptionBlocked) {
+    if (budget.expired()) return timedOut('nothing was submitted');
+    const probeRoot = stateHome();
+    let held = null;
+    const pinTags = hostPinTags(resolved.requiresTags);
+    const asksPlacement = placement !== null || pinTags.length > 0;
+    try {
+      held = await lookupKey(globalCfg, undefined, dispatchKey, { options: budget.limits(QUEUE_CONNECT_TIMEOUT_MS, QUEUE_QUERY_TIMEOUT_MS), ...(asksPlacement ? { placement: placement ?? undefined, pinTags } : {}) });
+    } catch (err) {
+      // a queue that answers the lookup with a placement refusal (a holder placed otherwise, or no placement support at all) has decided: nothing is adopted and nothing is submitted
+      // a holder placed otherwise (LK423) is final; a queue without the placement lookup (42883) is left to the supervisor, whose refusal is published and durable
+      const refusal = !asksPlacement || err.code !== PLACEMENT_MISMATCH_SQLSTATE ? null : placementRefusal(err);
+      if (refusal !== null) {
+        process.stderr.write(`lane run: ${refusal.reason}; nothing was submitted\n`);
+        return { exitCode: refusal.exitCode };
+      }
+      process.stderr.write(`lane run: dispatch key lookup failed (${err.message}); the queue will decide at enqueue\n`);
+    }
+    held = liveHolder(held);
+    if (held !== null && !adoptsPlacement(placementKeyOfView(held), placement)) {
+      process.stderr.write(`lane run: dispatch key ${dispatchKey} is held by ticket ${held.id} with different placement; use a fresh dispatch key for a placed re-run\n`);
+      return { exitCode: PLACEMENT_REFUSED_EXIT };
+    }
+    if (held !== null) {
+      if (!heldLocally(probeRoot, held.id)) {
+        process.stderr.write(`lane run: dispatch key ${dispatchKey} is held by ticket ${held.id} (${held.state}), which this machine did not submit; nothing was submitted\n`);
+        process.stdout.write(heldTicketLine(dispatchKey, held, json));
+        return { exitCode: DISPATCH_KEY_HELD_ELSEWHERE_EXIT };
+      }
+      process.stderr.write(`lane run: dispatch key ${dispatchKey} is ticket ${held.id} (${held.state}); not submitting again\n`);
+      if (detach) {
+        process.stdout.write(`${held.id}\n`);
+        return { exitCode: 0 };
+      }
+      return waitWithinBudget(held.id);
+    }
+  }
+
   const root = ensureStateDirs().root;
   // BRAIN-549/700: a run gets a content key unless caching is off for it or both TTLs are 0; a runner (snapshot intake) and an exclusive never key.
   const passTtlMs = globalCfg.resultCacheTtlSec * 1000;
   const redTtlMs = globalCfg.knownRedTtlSec * 1000;
-  const contentKey = !runnerIntake && !exclusive && resolved.cache && (passTtlMs > 0 || redTtlMs > 0) ? computeContentKey({ cwd, key: resolved.key, cmdFingerprint, configIdentity: configIdentityOf(configProvenance) }) : null;
+  const contentKey = !runnerIntake && !exclusive && resolved.cache && (passTtlMs > 0 || redTtlMs > 0) ? computeContentKey({ cwd, key: resolved.key, cmdFingerprint, configIdentity: configIdentityOf(configProvenance), requiredTags: perRunTags.length > 0 ? resolved.requiresTags : [] }) : null;
   const envRetry = (process.env.LANE_BROKER_RETRY_REASON ?? '').trim();
   const retryReason = (retryReasonFlag !== undefined ? retryReasonFlag.trim() : envRetry).slice(0, RETRY_REASON_MAX) || undefined;
-  // A client-supplied --id may be a resubmission of a ticket that already ran: its idempotent answer is that ticket, never a history verdict.
-  if (contentKey && !noReuse && !retryReason && !ticketId) {
+  // A client-supplied --id or --dispatch-key may be a resubmission of a ticket that already ran: its idempotent answer is that ticket, never a history verdict.
+  // A placed run asks where it runs, so a cached pass or a known-red from another host answers nothing.
+  if (contentKey && !noReuse && !retryReason && !ticketId && dispatchKey === undefined && placement === null && !adoptionBlocked) {
     const now = Date.now();
     // A detached caller waits on a ticket id, which a cached answer has none of, so it always runs (and still records its key).
     // `--no-cache` skips only the pass; the known-red refusal also covers detached runs and ignores `--no-cache`.
@@ -680,15 +895,18 @@ export async function runCommand({
       });
       return { exitCode: REFUSED_KNOWN_RED_EXIT };
     }
-    const hit = decision.action === 'serve' ? decision.row : null;
+    const served = decision.action === 'serve' ? decision.row : null;
+    // BRAIN-1204: a caller that passed `--log` reads the output afterwards (a gate looks for its completion line), so a pass whose log is gone is not served.
+    const sourceLog = served ? [served.logPath, path.join(paths(root).logs, `${served.id}.log`)].find((candidate) => candidate && fs.existsSync(candidate)) : undefined;
+    const hit = served && (!log || sourceLog) ? served : null;
     if (hit) {
       const cachedLine = `lane: cached pass from ${hit.id} at ${new Date(hit.endedAt).toISOString()} (pass --no-cache to re-run)\n`;
       process.stderr.write(cachedLine);
-      // BRAIN-558: a gate that checks `--log` is non-empty after exit 0 must see a record of the cached answer too.
       if (log) {
-        const sourceLog = path.join(paths(root).logs, `${hit.id}.log`);
         fs.mkdirSync(path.dirname(log), { recursive: true });
-        fs.appendFileSync(log, cachedLine + (fs.existsSync(sourceLog) ? `source log: ${sourceLog}\n` : ''));
+        fs.appendFileSync(log, cachedLine);
+        // The original run may have written to this very path, where its output is already.
+        if (path.resolve(sourceLog) !== path.resolve(log)) fs.appendFileSync(log, fs.readFileSync(sourceLog));
       }
       appendHistory(root, {
         id: crypto.randomUUID(),
@@ -717,6 +935,14 @@ export async function runCommand({
   // advances the high-water mark. Under lock contention there is no trustworthy `nowEff` to read: an unlocked read
   // can be BEHIND the mark, which would back-date the origin and invent age. The origin is left null instead, and
   // `enqueue` assigns `nowEff` under the lock, so the ticket starts with zero age. `lane run` must not fail here.
+  if (perRunTags.length > 0) {
+    const runnable = await checkRunnable({ cfg: globalCfg, root, repoKey: resolved.repoId, repoName: submitRepoName, tags: resolved.requiresTags, placement: resolvedPlacement(resolved.requiresTags, placement), options: budget.limits(QUEUE_PROBE.connectTimeoutMs, QUEUE_PROBE.queryTimeoutMs) });
+    if (budget.expired()) return timedOut('nothing was submitted');
+    if (!runnable.ok) {
+      process.stderr.write(`lane run: ${runnable.message}\n`);
+      return { exitCode: NO_RUNNER_EXIT_CODE };
+    }
+  }
   let prioOriginAt = null;
   try {
     prioOriginAt = await stampPriorityOrigin(root);
@@ -750,11 +976,15 @@ export async function runCommand({
   const resultPath = path.join(p.results, `${id}.json`);
 
   const scrubNames = parseScrubCommandEnv(process.env[SCRUB_COMMAND_ENV_VAR]);
+  warnConfigLocal(resolved.lane, configLocal);
   const pushGate = !detach && PUSH_GATE_LANE.test(resolved.lane) ? detectPushGate({ cwd }) : null;
   const ticket = {
     id,
     ...(pushGate ? { pushGate } : {}),
     ...(ticketId ? { clientId: true } : {}),
+    ...(dispatchKey !== undefined ? { dispatchKey } : {}),
+    ...(placement === null ? {} : { placementRequest: placement }),
+    ...(aliasesApplied.length > 0 ? { aliasesApplied } : {}),
     key: resolved.key,
     repoId: resolved.repoId,
     lane: resolved.lane,
@@ -770,6 +1000,7 @@ export async function runCommand({
     // BRAIN-431: a remote runner's value is the submitter's own resolved one, never this host's config
     noProgressTimeoutMs: noProgressTimeoutOverride ?? resolved.noProgressTimeoutMs ?? globalCfg.noProgressTimeoutMs,
     silenceTimeoutMs: silenceTimeoutOverride ?? resolved.silenceTimeoutMs ?? globalCfg.silenceTimeoutMs,
+    ...resolveDeadline({ cli: cliDeadlineMs, lane: resolved.deadlineMs, global: globalCfg.deadlineMs }),
     maxConcurrent: resolved.maxConcurrent,
     class: resolved.class,
     aging: resolved.aging,
@@ -783,6 +1014,7 @@ export async function runCommand({
     // refusal if/when a remote-eligible localRefused lane falls back to
     // running locally -- see the immediate-refusal comment above.
     localRefused: resolved.localRefused,
+    pullLocalFallback: resolved.pullLocalFallback,
     allowLocalSim: Boolean(allowLocalSim),
     cwd,
     cmd,
@@ -799,6 +1031,7 @@ export async function runCommand({
     // side (BRAIN-308): a `--detach` caller's own stdio is irrelevant to the
     // supervisor, which never even inherits it (stdio stays 'ignore' below).
     forwardOutput: !detach,
+    ...(dispatchedAs ? { dispatchedAs } : {}),
     // BRAIN-347: history provenance, stamped once here and read back by the
     // supervisor's single history-row builder. `headTree` is omitted outside
     // a git repo; it must never fail the run.
@@ -806,13 +1039,15 @@ export async function runCommand({
     ...(cmdFingerprint ? { cmdFingerprint } : {}),
     ...(headTree ? { headTree } : {}),
     ...(contentKey ? { contentKey } : {}),
+    ...(contentKey && perRunTags.length > 0 ? { contentKeyTags: resolved.requiresTags } : {}),
     ...(retryReason ? { retryReason } : {}),
+    ...configLocal,
     ...(localReason ? { localReason } : {}),
     ...(localReason && localReason === forced && localReasonText ? { localReasonText } : {}),
     // BRAIN-442: a local-first lane enqueues locally and only becomes rebind-eligible after its wait (lane value, else global)
-    ...(remoteEligible && resolved.remotePolicy === 'local-first' ? { localFirst: true, localFirstWaitMs: resolved.localFirstWaitMs ?? globalCfg.localFirstWaitMs } : {}),
+    ...(remoteEligible && placement === null && resolved.remotePolicy === 'local-first' ? { localFirst: true, localFirstWaitMs: resolved.localFirstWaitMs ?? globalCfg.localFirstWaitMs } : {}),
     // BRAIN-548: a remote-eligible lane without a stricter policy is placed wherever it is expected to finish soonest
-    ...(remoteEligible && resolved.remotePolicy === 'speed-aware' ? { speedAware: true } : {}),
+    ...(remoteEligible && placement === null && resolved.remotePolicy === 'speed-aware' ? { speedAware: true } : {}),
   };
 
   // BRAIN-320 S1d: stamped once, here, from the same Date.now() this
@@ -863,6 +1098,7 @@ export async function runCommand({
       worktreeRoot: remoteWorktreeRoot,
       relCwd,
       repoKey: resolved.repoId,
+      repoName: submitRepoName,
       weight,
       cpuCores: resources.cpuCores,
       ...(maxExecutionCpuCores !== undefined ? { maxExecutionCpuCores } : {}),
@@ -945,8 +1181,22 @@ export async function runCommand({
       process.stderr.write(`lane run: could not record detached ${id}: ${err.message}\n`);
       return { exitCode: 1 };
     }
-    process.stdout.write(`${id}\n`);
-    process.stderr.write(`lane run: detached ${id}; log ${logPath}; reattach with: lane wait ${id}\n`);
+    // PKG-438: a keyed caller is told an id only once the queue has answered the enqueue, and the id is the one the queue holds for the key
+    // PKG-439: so is a placed one, whose refusal (an unknown host, a queue too old) must reach the caller as an exit, not as an id
+    let printedId = id;
+    if (dispatchKey !== undefined || placement !== null) {
+      const answer = await awaitKeyedEnqueue({ root, id, resultPath, supervisorEnded, keyed: dispatchKey !== undefined, timeoutMs: budget.bounded ? Math.max(0, budget.left()) : undefined });
+      if (answer.exitCode !== undefined) {
+        if (answer.held) process.stdout.write(heldTicketLine(dispatchKey, answer.held, json));
+        // an unkeyed submission that the queue had not answered yet still exists: its id is the only handle on it
+        if (answer.timedOut && dispatchKey === undefined) process.stdout.write(json ? `${JSON.stringify({ id, pending: true })}\n` : `${id}\n`);
+        process.stderr.write(`lane run: ${answer.note}\n`);
+        return { exitCode: answer.exitCode };
+      }
+      printedId = answer.id;
+    }
+    process.stdout.write(`${printedId}\n`);
+    process.stderr.write(`lane run: detached ${printedId}; log ${logPath}; reattach with: lane wait ${printedId}\n`);
     return { exitCode: 0 };
   }
 
@@ -1009,10 +1259,31 @@ export async function runCommand({
   process.on('SIGINT', forwardCancel);
   process.on('SIGTERM', forwardCancel);
 
-  const deadline = timeoutMs ? Date.now() + timeoutMs : null;
+  const deadline = timeoutMs ? runStartedAt + timeoutMs : null;
   try {
     for (;;) {
+      // PKG-438: another ticket won the key at the enqueue (the supervisor recorded it durably). It is answered as a lookup hit is: this machine's own
+      // ticket is waited on, any other is reported and ends 73, never the loser's own refusal.
+      // the result is read before the ack, as the detached path does: the ack is written first, so a published refusal implies an ack that is already there
       const result = readJsonSafe(resultPath);
+      const collided = dispatchKey === undefined ? null : readJsonSafe(enqueueAckFile(root, id));
+      if (collided?.ticketId && collided.ticketId !== id) {
+        if (heldLocally(root, collided.ticketId)) {
+          // this run is over: its supervisor's signal handlers and pipes go before the wait on the winner takes over the terminal
+          process.off('SIGINT', forwardCancel);
+          process.off('SIGTERM', forwardCancel);
+          supervisor.stdout.unpipe(process.stdout);
+          supervisor.stderr.unpipe(process.stderr);
+          process.stdout.off('error', onStdoutError);
+          process.stderr.off('error', onStderrError);
+          supervisor.stdout.destroy();
+          supervisor.stderr.destroy();
+          return await waitWithinBudget(collided.ticketId);
+        }
+        process.stdout.write(heldTicketLine(dispatchKey, { id: collided.ticketId, state: collided.state, host: collided.host }, json));
+        process.stderr.write(`lane run: dispatch key ${dispatchKey} is held by ticket ${collided.ticketId}, which this machine did not submit\n`);
+        return abortReturn(DISPATCH_KEY_HELD_ELSEWHERE_EXIT);
+      }
       if (result) {
         return await finishedReturn(resultExit('lane run', result));
       }

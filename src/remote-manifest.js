@@ -375,13 +375,12 @@ export function validateRemoteDeps(manifest, dirs) {
   }
 
   for (const dir of dirs) {
-    const lockfile = dir === '.' ? 'package-lock.json' : `${dir}/package-lock.json`;
-    if (!pathSet.has(lockfile)) {
-      return { ok: false, reason: `remoteDeps dir "${dir}" has no ${lockfile} in the manifest` };
+    const lockfiles = ['package-lock.json', 'npm-shrinkwrap.json'].map((name) => (dir === '.' ? name : `${dir}/${name}`)).filter((p) => pathSet.has(p));
+    if (lockfiles.length === 0) {
+      return { ok: false, reason: `remoteDeps dir "${dir}" has no package-lock.json or npm-shrinkwrap.json in the manifest` };
     }
-    const shrinkwrap = dir === '.' ? 'npm-shrinkwrap.json' : `${dir}/npm-shrinkwrap.json`;
-    if (pathSet.has(shrinkwrap)) {
-      return { ok: false, reason: `remoteDeps dir "${dir}" has a ${shrinkwrap} (would override the lockfile)` };
+    if (lockfiles.length > 1) {
+      return { ok: false, reason: `remoteDeps dir "${dir}" has both ${lockfiles.join(' and ')} (the shrinkwrap would override the lockfile)` };
     }
     const nodeModulesPrefix = dir === '.' ? 'node_modules/' : `${dir}/node_modules/`;
     const nodeModulesExact = dir === '.' ? 'node_modules' : `${dir}/node_modules`;

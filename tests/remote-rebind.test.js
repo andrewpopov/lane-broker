@@ -328,9 +328,20 @@ test('legacy scheduler: a failed snapshot write rolls the withdrawal back, so th
   const before = listQueue(state).map((r) => [r.id, r.seq]);
   const queueDir = path.dirname(listQueue(state)[0].file ?? path.join(paths(state).queue, 'x'));
   const realWrite = fs.writeFileSync;
-  // Fail only the snapshot's temp-file write in the queue dir (the broker lock and everything else still write).
+  const realOpen = fs.openSync;
+  const isQueueTemp = (target) => typeof target === 'string' && path.dirname(target) === queueDir && path.basename(target).startsWith('.tmp-');
+  const queueTempFds = new Set();
+  let injected = 0;
+  // Fail only the snapshot's temp-file write in the queue dir (the broker lock and everything else still write). The durable write
+  // opens the temp file and writes through its fd, so the fds opened on queue temp files are failed too.
+  const open = mock.method(fs, 'openSync', function (target, ...rest) {
+    const fd = realOpen.call(this, target, ...rest);
+    if (isQueueTemp(target)) queueTempFds.add(fd);
+    return fd;
+  });
   const write = mock.method(fs, 'writeFileSync', function (target, ...rest) {
-    if (typeof target === 'string' && path.dirname(target) === queueDir && path.basename(target).startsWith('.tmp-')) {
+    if (isQueueTemp(target) || queueTempFds.has(target)) {
+      injected += 1;
       throw Object.assign(new Error('ENOSPC: no space left on device'), { code: 'ENOSPC' });
     }
     return realWrite.call(this, target, ...rest);
@@ -340,7 +351,9 @@ test('legacy scheduler: a failed snapshot write rolls the withdrawal back, so th
     taken = await withdrawQueued(state, 'a');
   } finally {
     write.mock.restore();
+    open.mock.restore();
   }
+  assert.ok(injected > 0, 'the snapshot write was reached and failed');
   assert.equal(taken, null, 'the withdrawal reports failure');
   assert.deepEqual(listQueue(state).map((r) => [r.id, r.seq]), before, 'the ticket is back in the queue at its original seq');
 });
@@ -412,7 +425,10 @@ child.on('close', (code) => process.exit(code == null ? 1 : code));
   const globalPath = path.join(ctx.home, 'config.json');
   const base = JSON.parse(fs.readFileSync(globalPath, 'utf8'));
   fs.writeFileSync(globalPath, JSON.stringify({ ...base, remoteRebindIntervalMs: 300 }));
-  return { ...ctx, setMode: (mode) => fs.writeFileSync(control, mode), admissionLog: () => fs.readFileSync(paths(ctx.state).admissionLog, 'utf8').toString() };
+  // one host CPU reading for admission, the supervisor's `localBlocked` and the runner's probe, so a loaded machine cannot move a rebind decision
+  const cpuBusyFile = path.join(tmpDir('rebind-cpu'), 'busy');
+  fs.writeFileSync(cpuBusyFile, `0,${detectResourceCapacity().cpuCores}\n`);
+  return { ...ctx, env: { ...ctx.env, LANE_BROKER_CPU_BUSY_FILE: cpuBusyFile }, setMode: (mode) => fs.writeFileSync(control, mode), admissionLog: () => fs.readFileSync(paths(ctx.state).admissionLog, 'utf8').toString() };
 }
 
 /** The runner's own broker (a separate home) refuses every job at preflight: its memory reserve leaves no budget. */
@@ -696,9 +712,9 @@ async function reboundThenSupervisorKilled(ctx) {
   await waitFor(() => queuedIds(ctx.state).includes(id), { timeoutMs: 30_000 });
   ctx.setMode('ok');
   await waitFor(() => linesOf(ran).length === 1, { timeoutMs: 60_000 });
+  await waitFor(() => readAttempt(ctx.state, id)?.phase === 'running', { timeoutMs: 30_000 });
   const attempt = readAttempt(ctx.state, id);
   assert.equal(attempt.executor, 'remote');
-  assert.equal(attempt.phase, 'running');
   assert.equal(parkedFiles(ctx.state).length, 1, 'the withdrawal record is still parked while the job runs on the runner');
   assert.equal(readJsonSafe(path.join(paths(ctx.state).queue, parkedFiles(ctx.state)[0])).supervisorPid, attempt.supervisor.pid);
   process.kill(attempt.supervisor.pid, 'SIGKILL');
@@ -754,7 +770,7 @@ test('a rebind dispatch persists the binding of the attempt generation it runs a
   await waitFor(() => queuedIds(ctx.state).includes(id), { timeoutMs: 30_000 });
   ctx.setMode('ok');
   try {
-    await waitFor(() => linesOf(ran).length === 1, { timeoutMs: 60_000 });
+    await waitFor(() => linesOf(ran).length === 1 && readAttempt(ctx.state, id)?.binding, { timeoutMs: 60_000 });
     const attempt = readAttempt(ctx.state, id);
     assert.ok(attempt.generation >= 1, `a rebind runs at the fallback's generation, got ${attempt.generation}`);
     assert.equal(attempt.binding.generation, attempt.generation);
@@ -800,8 +816,8 @@ const REJECTED_TRANSFER = { kind: 'rejected', reason: 'file body: truncated gzip
 
 /**
  * Runner `a` (first in config order) answers every job with the rejection record of BRAIN-727's incident; runner `b` is idle.
- * The local lane is held, and the host CPU state is WRITTEN as the supervisor reads it: `blocked` = every core busy with the
- * gate closed (no slot beside external load), otherwise an idle host.
+ * The local lane is held, and the host CPU is the busy file every reader honours: `blocked` = every core busy, with the
+ * gate file closed (no slot beside external load), otherwise an idle host.
  */
 function rejectingRunnerSetup({ blocked, rebindIntervalMs = 300, repoLane = {} }) {
   const ctx = rebalanceSetup({ names: ['a', 'b'], paused: [], rebalance: { remoteRebindIntervalMs: rebindIntervalMs }, runnerOpts: { a: { resultPatch: REJECTED_TRANSFER } } });
@@ -809,11 +825,12 @@ function rejectingRunnerSetup({ blocked, rebindIntervalMs = 300, repoLane = {} }
   writeGlobalConfig(ctx.runners.a.home, { schedulerMode: 'active', sampleMs: 50, capacity: 4, memoryReserveBytes: 1e15 });
   writeRepoConfig(ctx.repoDir, { version: 1, lanes: { default: { weight: 1, remote: true, remotePolicy: 'remote-first', ...repoLane } } });
   const { cpuCores } = detectResourceCapacity();
+  const cpuBusyFile = path.join(tmpDir('rebind-cpu'), 'busy');
+  fs.writeFileSync(cpuBusyFile, `${blocked ? cpuCores : 0},${cpuCores}\n`);
   const writeHostCpu = () => {
-    fs.writeFileSync(paths(ctx.state).cpuSample, JSON.stringify({ lastValid: { at: Date.now(), hostBusyCores: blocked ? cpuCores : 0, cores: cpuCores } }));
     fs.writeFileSync(paths(ctx.state).cpuGate, JSON.stringify({ closed: blocked, consecutiveUnder: 0 }));
   };
-  return { ...ctx, writeHostCpu, admissionLog: () => fs.readFileSync(paths(ctx.state).admissionLog, 'utf8') };
+  return { ...ctx, env: { ...ctx.env, LANE_BROKER_CPU_BUSY_FILE: cpuBusyFile }, writeHostCpu, admissionLog: () => fs.readFileSync(paths(ctx.state).admissionLog, 'utf8') };
 }
 
 test('blocked rebind: a ticket a runner rejected (never started) moves to another runner when no local CPU slot is left', async () => {
@@ -855,7 +872,7 @@ test('blocked rebind: client-wide ineligibility never rebinds, even when blocked
   ctx.writeHostCpu();
   const id = await detach(ctx, ctx.cmdArgv);
   await waitFor(() => listQueue(ctx.state).some((t) => t.id === id), { timeoutMs: 30_000 });
-  assert.match(ctx.admissionLog(), /remote-skip: none: .*remoteDeps|remote-skip: none/);
+  await waitFor(() => /remote-skip: none/.test(ctx.admissionLog()), { timeoutMs: 30_000 });
   await sleep(1500);
   assert.equal(ctx.fake.count('exec a') + ctx.fake.count('exec b'), 0, 'no runner was dispatched to');
   assert.deepEqual(listQueue(ctx.state).map((t) => t.id), [id]);

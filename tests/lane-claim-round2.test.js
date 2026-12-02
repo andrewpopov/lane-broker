@@ -1,7 +1,8 @@
+// @requires pg
 import { describe, test, before, after, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { PgCluster, PG_SKIP_REASON, roleNames, ago, gid, addGroup, setParent, jobsJson, claimAs } from './lane-db-harness.js';
+import { PgCluster, pgSkipOption, roleNames, ago, gid, addGroup, setParent, jobsJson, claimAs } from './lane-db-harness.js';
 
 /**
  * BRAIN-400 round 2: the Codex re-review's N1-N4 (N5 and the 003 backfill are in lane-migrations.test.js). Each test was written first
@@ -10,7 +11,7 @@ import { PgCluster, PG_SKIP_REASON, roleNames, ago, gid, addGroup, setParent, jo
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const NOW = new Date('2026-03-01T12:00:00Z');
 
-describe('lane review round 2', { skip: PG_SKIP_REASON ?? false, timeout: 300000 }, () => {
+describe('lane review round 2', { skip: pgSkipOption, timeout: 300000 }, () => {
   let cluster;
   before(() => { cluster = PgCluster.start(); });
   after(async () => { await cluster?.closeClients(); cluster?.stop(); });

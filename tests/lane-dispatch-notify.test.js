@@ -1,3 +1,4 @@
+// @requires pg
 import { describe, test, before, after, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { pgSkipOption } from './lane-db-harness.js';
@@ -82,14 +83,14 @@ const GUARDS = {
   'ld_set_principal refuses a host that is not a safe channel name': async (w) => {
     const admin = await w.as(logins.admin);
     for (const host of ['Bad_Host', '-x', 'a1; DROP', '', 'a'.repeat(56), 'a.b', 'a_1']) {
-      await assert.rejects(call(admin, 'ld_set_principal', logins.a1, 'agent', host, [], ['*'], 1), /not a valid channel name/, `host ${JSON.stringify(host)}`);
+      await assert.rejects(call(admin, 'ld_set_principal', logins.a1, 'agent', host, [], ['repoA'], 1), /not a valid channel name/, `host ${JSON.stringify(host)}`);
     }
-    for (const host of ['workbook-pro', 'mac-mbp2', 'a'.repeat(55), '1']) await call(admin, 'ld_set_principal', logins.a1, 'agent', host, [], ['*'], 1);
+    for (const host of ['workbook-pro', 'mac-mbp2', 'a'.repeat(55), '1']) await call(admin, 'ld_set_principal', logins.a1, 'agent', host, [], ['repoA'], 1);
   },
 };
 
 const CANARIES = [
-  ['ld_enqueue sends an empty ld_work hint', "IF FOUND THEN PERFORM pg_notify('ld_work', ''); END IF;\n  IF NOT EXISTS", 'IF NOT EXISTS'],
+  ['ld_enqueue sends an empty ld_work hint', "IF FOUND THEN PERFORM pg_notify('ld_work', ''); END IF;\n      EXIT;", 'EXIT;'],
   ['ld_release to queued sends an empty ld_work hint', "IF v_state = 'queued' THEN PERFORM pg_notify('ld_work', ''); END IF;", ''],
   ['ld_reap that requeues an expired claim sends an empty ld_work hint', "IF v_requeued > 0 THEN PERFORM pg_notify('ld_work', ''); END IF;", ''],
   ['ld_cancel of a claimed row sends an empty ld_host_<host> hint to its host', "PERFORM pg_notify('ld_host_' || v_t.host, '');", ''],

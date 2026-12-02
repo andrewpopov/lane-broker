@@ -4,7 +4,7 @@ import os from 'node:os';
 import crypto from 'node:crypto';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { execFileSync } from 'node:child_process';
-import { isPidAlive, processStartTime, isProcessAlive } from './process-liveness.js';
+import { isPidAlive, processStartTime, isProcessAlive, sameProcessStart } from './process-liveness.js';
 
 export { isPidAlive, processStartTime };
 
@@ -72,6 +72,7 @@ export function paths(root = stateHome()) {
     pause: path.join(root, 'PAUSE'),
     lock: path.join(root, 'lock'),
     loadGate: path.join(root, 'load-gate.json'),
+    memoryGate: path.join(root, 'memory-gate.json'),
     configWarning: path.join(root, 'config-warning.json'),
     cpuSample: path.join(root, 'cpu-sample.json'),
     cpuGate: path.join(root, 'cpu-gate.json'),
@@ -139,6 +140,16 @@ export function paths(root = stateHome()) {
 
 const UUID_PATTERN = '[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}';
 const UUID_RE = new RegExp(`^${UUID_PATTERN}$`);
+
+/** The text of `file`, or null only when it genuinely does not exist (ENOENT/ENOTDIR). Any other read error throws. */
+export function readIfExists(file) {
+  try {
+    return fs.readFileSync(file, 'utf8').trim();
+  } catch (err) {
+    if (err.code === 'ENOENT' || err.code === 'ENOTDIR') return null;
+    throw err;
+  }
+}
 
 export function isUuid(v) {
   return typeof v === 'string' && UUID_RE.test(v);
@@ -276,6 +287,11 @@ export function releasedMarkerPath(root, id) {
   return path.join(paths(root).released, id);
 }
 
+/** Every per-ticket marker file for `id`: the one list `clearTicketMarkers` and GC both delete from. */
+export function ticketMarkerPaths(root, id) {
+  return [cancelMarkerPath(root, id), expireMarkerPath(root, id), withdrawMarkerPath(root, id), supersededMarkerPath(root, id), releasedMarkerPath(root, id)];
+}
+
 export function removeReleasedMarker(root, id) {
   try {
     fs.unlinkSync(releasedMarkerPath(root, id));
@@ -314,8 +330,9 @@ export function ensureStateDirs(root = stateHome()) {
 
 /**
  * Write `data` to `file` atomically: write to a temp file in the same dir, then rename. Never follows symlinks.
- * `fsync` (BRAIN-380's migration writes only) makes the result durable across power loss: the file is fsynced before
- * the rename and the directory after it, so neither the bytes nor the rename can be lost behind a later write.
+ * `fsync` makes the result durable across power loss: the file is fsynced before the rename and the directory after it,
+ * so neither the bytes nor the rename can be lost behind a later write. Without it a crash can leave a zero-byte file,
+ * so every record a later read must find intact (queue records, the queue seq, migration and pending writes) passes it.
  */
 export function atomicWriteFile(file, data, { fsync = false } = {}) {
   const dir = path.dirname(file);
@@ -738,10 +755,10 @@ function isLockOwnerAlive(owner) {
   if (!owner || owner.unreadable) return false;
   if (!isPidAlive(owner.pid)) return false;
   if (!owner.start) return true; // couldn't capture a start time at acquire time; fall back to pid-alive
-  const current = processStartTime(owner.pid);
-  if (current === undefined) return true; // probe failed: fail closed, never steal
-  if (current === null) return isPidAlive(owner.pid); // `ps` alone cannot declare a pid that kill(0) just saw alive dead
-  return current === owner.start;
+  const same = sameProcessStart(owner.pid, owner.start);
+  if (same === undefined) return true; // probe failed: fail closed, never steal
+  if (same === null) return isPidAlive(owner.pid); // the probe alone cannot declare a pid that kill(0) just saw alive dead
+  return same;
 }
 
 /**
@@ -820,6 +837,30 @@ export function setLockContentionPolicy({ onContention }) {
 
 export function resetLockContentionPolicy() {
   lockContentionPolicy = null;
+}
+
+const BUSY_WAIT_CAP_MS = 250;
+
+/**
+ * PKG-462: how a contender waits on a lock whose owner is alive. Full-jitter exponential backoff from `pollMs`, capped at
+ * BUSY_WAIT_CAP_MS (never below `pollMs`), restarting whenever the holder (its token) changes or `reset()` is called.
+ */
+function createBusyBackoff(pollMs, random = Math.random) {
+  let streak = 0;
+  let holderToken;
+  return {
+    next(token) {
+      if (token !== holderToken) streak = 0;
+      holderToken = token;
+      const ceiling = Math.min(pollMs * 2 ** streak, Math.max(BUSY_WAIT_CAP_MS, pollMs));
+      streak = Math.min(streak + 1, 30);
+      return random() * ceiling;
+    },
+    reset() {
+      streak = 0;
+      holderToken = undefined;
+    },
+  };
 }
 
 const CONTENTION_BACKOFF_MIN_MS = 100;
@@ -1090,11 +1131,32 @@ export async function withLock(root, fn, { timeoutMs, pollMs = 25, lockPath = pa
   };
   const token = crypto.randomUUID();
   const start = processStartTime(process.pid);
+  const busyBackoff = createBusyBackoff(pollMs);
+  // The deadline and wait for a live holder; staging while one is visible only burns filesystem operations for a rename that cannot win.
+  const waitOnLiveOwner = async (owner) => {
+    if (Date.now() > deadline) {
+      const err = new LockTimeoutError(`lane-broker: timed out waiting for the global lock held by pid ${owner.pid}`);
+      // our own process holding it may be an awaited nested acquisition, which waiting can never end
+      if (!retryContention || owner.pid === process.pid) throw err;
+      await backOff(err);
+      return;
+    }
+    await sleep(busyBackoff.next(owner.token));
+  };
 
   gcTombs(root);
   gcStages(root);
 
   for (;;) {
+    if (fs.existsSync(lockDir)) {
+      const holder = observeLockOwner(ownerFile);
+      if (holder && isLockOwnerAlive(holder)) {
+        unreadableDeadlines = 0;
+        await waitOnLiveOwner(holder);
+        continue;
+      }
+    }
+    busyBackoff.reset();
     const staging = path.join(root, `.lock-stage-${process.pid}-${crypto.randomBytes(6).toString('hex')}`);
     let acquired = false;
     try {
@@ -1175,14 +1237,7 @@ export async function withLock(root, fn, { timeoutMs, pollMs = 25, lockPath = pa
       await sleep(pollMs);
       continue;
     }
-    if (Date.now() > deadline) {
-      const err = new LockTimeoutError(`lane-broker: timed out waiting for the global lock held by pid ${owner.pid}`);
-      // our own process holding it may be an awaited nested acquisition, which waiting can never end
-      if (!retryContention || owner.pid === process.pid) throw err;
-      await backOff(err);
-      continue;
-    }
-    await sleep(pollMs);
+    await waitOnLiveOwner(owner);
   }
 
   try {
@@ -1302,4 +1357,4 @@ export function bootTimeMs() {
 }
 
 /** Test-only access to the lock takeover's internal steps, so tests can drive the CAS directly instead of racing real processes. Not part of the public API. */
-export const __test = { tombPath, recoverDeadLock, isLockOwnerAlive, gcTombs, gcStages, observeLockOwner };
+export const __test = { tombPath, recoverDeadLock, isLockOwnerAlive, gcTombs, gcStages, observeLockOwner, createBusyBackoff };

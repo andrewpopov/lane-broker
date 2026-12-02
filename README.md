@@ -40,6 +40,8 @@ lane run --repo rouge --lane default -- npm test
 lane run --repo rouge --lane lint    -- npm run lint
 lane run --exclusive --exclusive-purpose upgrade --exclusive-deadline 20m --lane upgrade -- ./upgrade.sh   # whole-host maintenance (BRAIN-695)
 lane status [--json]
+lane status --dispatch-key <key> [--json]   # the ticket a dispatch key names: id, state, host (PKG-438)
+lane run --repo rouge --lane e2e --class darwin+browser --avoid-host evo-x2 -- npm run e2e   # hard placement constraints, pull queue only (PKG-439)
 lane capabilities --json
 lane suggest [--repo <name>] [--days 7] [--json]
 lane report cost --repo zirkbot,jun --since 2026-10-01 --until 2026-10-08 --prs zirkbot=z.json,jun=j.json [--json]   # gate-cost scorecard (BRAIN-529)
@@ -79,6 +81,20 @@ removed when the ticket starts or ends, and files of tickets no longer queued ar
 pruned by the next admission pass; status ignores them. Telemetry only: admission
 never reads it.
 
+**Where a lane ran (PKG-402).** Whichever supervisor spawns the command writes one line to the lane's log, and to
+`lane run`'s stderr when it waits, just before the command's first output:
+`lane: executing on <host> via <local|push|pull> (ticket <id>, cpu <n>, mem <m>[, runner <name>])`. `<host>` is that
+machine's hostname; `<id>` is the ticket `lane run` printed, also for a remote run, where the runner's own lane id
+never appears; `cpu` is the grant the command was spawned with (the same number as `LANE_BROKER_CPU_CORES`), `mem` the
+lane's memory claim (its `memoryBytes`, else `defaultMemoryBytesPerWeight` times its weight), and `runner` the runner name a push or pull dispatch used. On a
+runner the line comes from the runner's supervisor, so it travels back with the command's output; a runner older than
+this records nothing. The result record (`lane result <id> --json`) carries the same fields as `ranOn`:
+`{ host, transport, ticket, cpuCores, memoryBytes, runner }` (null where unknown), relayed by push, pull and
+`lane reconcile` from the runner's own record. A pull run cancelled after it started keeps `ranOn`, relayed from the runner's
+cancelled result. A cancelled push run has none: push brings back no structured runner record for a cancel, and the log line is
+output the command could forge, so it is never parsed back. A cached pass, a refusal and a run cancelled before it started have no
+`ranOn`, since nothing executed.
+
 Everything after `--` is the command, passed as `argv` (not through a shell —
 `spawn(cmd[0], cmd.slice(1))`). Use `sh -c '...'` explicitly if you need shell
 features like pipes or globbing.
@@ -93,11 +109,17 @@ features like pipes or globbing.
 | `--cpu <cores>` | Override the lane's CPU reservation; fractional cores are supported. |
 | `--memory <size>` | Override the lane's memory reservation, e.g. `768MiB` or `4GiB`. |
 | `--id <ticket-id>` | With `--detach` only: a client-supplied ticket id (`[A-Za-z0-9._-]`, up to 128 chars) that makes the submission idempotent. An id the broker already knows (queued, leased, finished or mid remote attempt) is returned as the same ticket: no new queue sequence and, for a remote-eligible lane, no second dispatch (the check runs before any probe). A remote-eligible lane needs a UUID id. |
+| `--dispatch-key <key>` | PKG-438: a caller-supplied idempotency key (1-200 chars of `[A-Za-z0-9:._/-]`, global: namespace it, e.g. `train:<repo>:<attempt>:<shard>`; invalid exits `64`). The pull queue keeps one live ticket per key: a resubmit returns it instead of queueing another, also after the first `lane run` was killed, and a finished ticket keeps the key, so its result is reported and it never runs again. Needs the pull queue: a run that would go local, to a push runner or the legacy flow, or a queue below migration 012, is refused (exit `76`), never run unkeyed. Idempotency lasts as long as the queue keeps the ticket row (`lanePull.rowRetentionMs`, 7 days by default): use attempt-scoped keys and never resubmit one after that. Exclusive with `--id`. Look the ticket up with `lane status --dispatch-key <key>`; see docs/lane-dispatch-db-runbook.md. |
+| `--class <platform[+tag...]>` | PKG-439: a capability class, a hard claim filter: `darwin`, `linux` or `win32`, optionally followed by `+tag` runner capability tags (`linux+browser`; tags `[a-z0-9][a-z0-9-]{0,62}`). Only a runner whose recorded platform is the class's, and whose tags include the class's tags, may claim the ticket; a runner with no platform recorded never claims one. The class is stored lower-case with its tags sorted and de-duplicated. See "Placement constraints" below. |
+| `--avoid-host <host>` | PKG-439: repeatable. A runner id (`lane_dispatch.principals.host`, e.g. `evo-x2`) that must never claim this ticket. Hard, unlike the soft `avoidTags`: it holds however long the ticket waits. Spellings are lower-cased and mapped through the config's `hostAliases`; the queue refuses (exit `76`) an id it has never known. |
+| `--target-host <host>` | PKG-439: an alias of `--runner`, a `host:<host>` pin (a quarantine canary or a confirmation on a named host). Mapped through the config's `hostAliases` like `--avoid-host`, and may not also be `--avoid-host` (exit `64`). A runner the queue has no principal for exits `76`, as for `--runner`. |
 | `--priority high\|medium\|low` | BRAIN-380 priority tier (default `medium`). Beats env `LANE_BROKER_PRIORITY`, which beats the lane's `priority` in `.lane-broker.json` (an `undeclaredLanes.as` template passes its tier on), which beats `medium`. Any invalid value from any of the three exits `64`. See "Priority (foundations)" below. |
 | `--group <id>` | BRAIN-894: shards of one job share one slot of the per-repo high cap (see "The high cap"). Invalid id exits `64`. |
 | `--exclusive` | BRAIN-403 v1: claim the whole host for this run. A maintenance class (host upgrade, calibration), not a way to run tests: it requires both `--exclusive-purpose` and `--exclusive-deadline` (exit `64` without). See "Exclusive lanes (BRAIN-403 v1)" below. The lane config key `lanes.<name>.exclusive: true` does the same. |
 | `--exclusive-purpose upgrade\|calibration` | BRAIN-695: why the run needs the whole host. Config key `exclusivePurpose`. Without `--exclusive` it exits `64`. |
 | `--exclusive-deadline <dur>` | BRAIN-695: the hard limit on an exclusive run, from 60000 ms to 2 h: an integer in ms, or `30s`, `20m`, `2h`. Config key `exclusiveDeadlineMs` (integer ms). Without `--exclusive` it exits `64`. Not `--timeout`, which only stops *waiting* (exit `75`). |
+| `--tag <tag>` (repeatable), `--runner <name>` (alias `--target-host`) | PKG-468: tags this one ticket requires of a runner, added to the lane's `requiresTags`; `--runner x` is `--tag host:x`. See "Pinning a run to a runner" below. Needs a remote-eligible lane (exit `64` otherwise); no online runner can claim it: exit `76` with `waiting: no online runner has [host:x]`. |
+| `--deadline <dur>` | BRAIN-940: this run's wall-clock deadline, from 60000 ms to 24 h: `90s`, `20m`, `6h`; a bare number means seconds, as for `--timeout`. Beats the lane's `deadlineMs` and the global one (see "Run deadline" below). Out of range or not a duration exits `64`; so does a run inside an inherited lease (a reentrant or nested run), where the enclosing run owns the deadline. |
 | `--no-cache` | BRAIN-549: run even if the same command already passed on identical content (env `LANE_BROKER_NO_CACHE=1` does the same). See "Result cache" below. |
 | `--no-reuse` | BRAIN-700: answer nothing from history: neither a cached pass nor a known-red refusal. Advertised as capability `reuse-green/1`. See "Known-red refusal" below. |
 | `--retry "<why>"` | BRAIN-700: re-run content that already failed (env `LANE_BROKER_RETRY_REASON`; the flag wins; blank is usage exit `2`). Also bypasses serving a pass. The reason is recorded on the history row as `retryReason`. |
@@ -184,6 +206,8 @@ never told to forward to it — both still get the `--log` file.
   "noProgressTimeoutMs": 0
 }
 ```
+
+`hostAliases` (default `{}`, PKG-439): `{"WinTop-WSL": "wintop"}` maps the spellings `--avoid-host`, `--runner` and `--target-host` accept to one runner id each (keys lower-case; values runner ids; no key may also be a value); see "Placement constraints".
 
 By default lane-broker detects the resources visible to its process and
 actively reserves CPU and memory before starting a worker. On Linux this
@@ -316,7 +340,7 @@ blocks a start — not for an idle broker, not for one already holding
 non-conflicting leases. Set `true` to make a closed gate hard-deny again
 (pre-BRAIN-207 behaviour, including the BRAIN-197 idle exemption).
 
-`deviceGates` (BRAIN-1088, optional; absent means off): worker-side limits on device state. While a gate is closed the pull
+`deviceGates` (BRAIN-1088, optional; absent means only the default `memory` and `load` gates): worker-side limits on device state. While a gate is closed the pull
 agent (`lane agent`) takes no new claim; running work continues, and `status.json` shows `claims: paused:thermal`, `paused:on-battery`
 or `paused:battery-low`. Every gate and every threshold is optional, a gate needs at least one, and unknown keys are refused.
 `thermal` takes `maxPressureLevel` (0-4; macOS `notifyutil -g com.apple.system.thermalpressurelevel`), `minCpuSpeedLimit` (1-100;
@@ -331,13 +355,56 @@ parse failure or a failed sample leaves an open gate open and shows as `unknown`
 judge by (no configured reading known; for `power`, AC state unknown): it neither reopens nor loses its countdown, so editing a
 closed gate down to thresholds this platform cannot read holds it closed until a restart or until `deviceGates` is removed. Linux battery
 and thermal reads skip unreadable entries and `scope: Device` batteries (a wireless mouse), so a missing file is never read as 0. `lane status` samples live and prints one `device gates:` line; the agent's `status.json` carries each gate's
-`{closed, consecutiveOk, reading}` and its textfile metrics `lane_agent_device_gate_closed{gate="thermal|power"}` (0/1, configured
-gates only).
+`{closed, consecutiveOk, reading}` and its textfile metrics `lane_agent_device_gate_closed{gate="thermal|power|memory|load"}` (0/1, active
+gates only; the raw gate state, so a closed `load` gate reads 1 even while an idle runner still claims).
+
+**The `memory` gate (PKG-404) is on by default**; `"memory": false` turns it off (and clears local admission's stored state), and
+`"memory": {}` or any subset of its keys keeps the defaults for the rest. It closes only on signs the host is paging now, never on how
+much sits in swap or the compressor (BRAIN-273: occupancy outlives the pressure, so a recovered host would stay excluded):
+`maxVmPressureLevel` (1-4, default 2, so only level 4 closes it; macOS `kern.memorystatus_vm_pressure_level`, 1 normal, 2 warn, 4 critical), `maxPsiSomeAvg10`
+(0-100, default 10; Linux `/proc/pressure/memory` `some avg10`, the share of the last 10 s some task stalled on memory) and
+`maxSwapMiBPerSec` (0.1-10000, default 10; swap traffic between two samples: macOS `vm_stat` Swapins plus Swapouts at the page size
+its header states, Linux `/proc/vmstat` pswpin plus pswpout at the host's page size from `getconf PAGESIZE`, read once, and read only
+where PSI is missing). A rate needs two samples that each carry a counter and a time, no more than 60 s apart: a failed read, a switch
+from PSI to the fallback, a counter that went backwards (a reboot) or a longer gap gives that sample no rate and starts a new baseline,
+so a fresh process judges its first sample by the other signals and a recovered counter is never read as one huge burst. An unknown
+page size means no counter, never a guess. **Why 10 MiB/s** (VictoriaMetrics, the 7 days to 2026-11-23, 5-minute rate of
+`macos_swap_in/out_bytes_total` on workbook-pro): p50 0.01, p95 4.85 and max 299 MiB/s; above 10 MiB/s 2.5% of the week and above
+5 MiB/s 4.5%. That day's thrash (swap 22016/23552 MB, compressor 20757 MB, a train shard about 3x slow until it failed) averaged
+14.5 MiB/s with a 54.5 MiB/s peak. The kernel level never left normal (max 1) on any host all week, even at 98% swap, so on macOS the
+rate is the signal that actually fires; the kernel level stays as a backstop for critical (4) only. **Why the level default is 2, not 1** (BRAIN-1369, workbook-pro 2026-11-26): the kernel level sat at 2 (warn) for about 3 hours and, against the old default of 1, refused every new local lane while paging was nil (swap traffic about 0.05 MiB/s against the 10 MiB/s bound, 40-48% of system memory free, swap 6.8 of 8 GB occupied). On macOS the level behaves like occupancy, which this gate excludes; real paging is caught by the swap rate (and PSI on Linux). Set `maxVmPressureLevel: 1` on a host that wants warn to close it. `openSamples` defaults to 3. **Unknown never holds the gate closed for good:** after 3 consecutive samples with no
+readable signal a closed memory gate reopens and reports `sensor-unavailable` (agent log line, `status.json` `sensor`, and
+`lane_agent_device_gate_sensor_unavailable{gate="memory"}`); the other gates keep holding on unknown as described above. The pull agent
+stops claiming while the gate is closed (`claims: paused:memory-pressure`) and publishes the readings as
+`lane_agent_memory_pressure{signal="vm_pressure_level|psi_some_avg10|swap_mib_per_second"}`. Local admission keeps its own copy of the
+same gate in `<state>/memory-gate.json`, sampled under the broker lock and reused for 5 s (which is also its rate window): in
+`schedulerMode: "active"` a closed gate denies a start (`memory-pressure`, waiting label "the memory gate") while another lane holds a
+lease, like the load gate, so a paging host runs one lane at a time rather than none, and a local-first lane goes to a runner instead.
+`lane status` adds a `memory gate: CLOSED` line while it is closed, and its `device gates:` line shows the live rate against the stored
+sample. macOS `critical` still denies every start, idle or not (`memory-critical`, BRAIN-207).
+
+**The `load` gate (PKG-440) is on by default**; `"load": false` turns it off and `"load": {}` or any subset of its keys keeps the defaults
+for the rest. Pull runners stop claiming while the host is genuinely overloaded (zirkbot reached load 29.6 on 12 logical cores with 4 lanes;
+workbook-pro ran an 8-slot runner at load 23 on 12 cores and merge-train's suite took 2 h against a 36-minute median). **Load average alone
+misleads** (Linux counts uninterruptible I/O waiters: zirkbot showed load 16 at 56% idle, workbook-pro load 35 at 0.5% idle), so the gate
+closes only when BOTH signals hold: the 5-minute load average per logical core (`os.loadavg()[1] / os.cpus().length`) exceeds
+`maxLoadPerCore` (0.1-100, default 1.2) AND the host's busy fraction is at least `minBusyFraction` (0.01-1, default 0.85), measured as busy delta over total delta across every logical CPU between two whole-host snapshots about 250 ms apart, uncapped by any cgroup limit. On Linux the snapshots are the aggregate `cpu` line of `/proc/stat` with iowait and steal counted as not busy (so an I/O-bound window reads low), elsewhere `os.cpus()`. A reading that is
+unavailable never violates, and like `memory` a closed load gate reopens and reports `sensor-unavailable` after 3 samples missing a signal.
+`openSamples` defaults to 3. **Idle exemption:** a runner with no non-terminal execution is never blocked by the load gate, so a runner
+always keeps at least one lane ("nothing should ever hold the machine"; a held agent reserves nothing in the queue, and a ticket only this
+runner may take would otherwise wait forever); `memory` still blocks when idle. **One claim per tick:** while the load per core is above
+80% of `maxLoadPerCore` (the load average lags by about 3.5 minutes and cannot see this tick's own claims) a claim round takes at most one
+ticket. The pull agent shows `claims: paused:load`, and `lane status` shows the gate with its readings even while open
+(`load ok (load5/core 0.90/≤1.2, busy 50%/≥85%)`). **WSL caveat:** on WSL (wintop, skybox) the loadavg and CPU counters describe only the VM,
+not the Windows host it shares, so the gate sees VM-local overload only. It is separate from `admissionLoadGate`, the local scheduler's
+absolute 1-minute load gate, which never reaches the pull agent.
 
 ```json
 "deviceGates": {
   "thermal": { "maxPressureLevel": 1, "minCpuSpeedLimit": 100, "maxTempC": 90, "openSamples": 3 },
-  "power":   { "requireAc": true, "minBatteryPercent": 20, "openSamples": 1 }
+  "power":   { "requireAc": true, "minBatteryPercent": 20, "openSamples": 1 },
+  "memory":  { "maxVmPressureLevel": 2, "maxPsiSomeAvg10": 10, "maxSwapMiBPerSec": 10, "openSamples": 3 },
+  "load":    { "maxLoadPerCore": 1.2, "minBusyFraction": 0.85, "openSamples": 3 }
 }
 ```
 
@@ -584,12 +651,12 @@ agent's status shows `claims: paused:draining (bosun)`, naming every owner.
 - `--lift` removes the `bosun` marker. Exit 0, also when there was none.
 - `--status` exits 1 when there is no unexpired `bosun` marker, or it carries another id or mode. It is 75 until the agent's last tick lists this id with this marker's `applied` under `drains` in its status (a host with no live agent counts as observed), so a reapplied id is never acknowledged by an earlier application. Then `interrupt` is 0. `wait` is 0 only when, in addition, every execution record on disk is DONE and no remote (submitter-owned) ticket is leased or queued here. Stale leases and orphaned queue entries are reaped first, and leases and queue are read under the broker lock. Only an entry positively identified as local (a cwd outside `<remote root>/tickets/`, and no `remote-id` naming it) is ignored; one that is malformed, lacks a cwd, or whose ownership cannot be read counts as remote. The marker is read again before a 0 is returned, and a change gives 1 or 75. Any other failure, such as an unreadable agent config, exits 1.
 
-**bosun module.** `bosun/lane.yaml` is the module manifest bosun loads from this package's store path for the `lane agent` runner (kind `service`, darwin). `run` is `${node} ${self}/bin/lane.js agent`; `drain` is `kind: exec` calling `${node} ${self}/bin/lane.js drain-hook` (bosun appends `--apply`, `--lift` or `--status`) with modes `wait` and `interrupt`; `compat.capabilities` names `exec-drain`. `setup` runs `${self}/bosun/mac-runner-prereqs.sh` with `--path ${param:runnerPath}`, so it never resolves through PATH. `survivesStop` is an overridable instance param (default `"true"`); bosun's manifest schema has no `drain` field to carry it yet, so it is declared and not yet read. The lane-runner assets ship in the same directory (`mac-runner-prereqs.sh`, `Brewfile.lane-runner`, `requirements.lane-runner.txt`, `playwright.lane-runner.txt`; the script reads its siblings next to itself). agent-fleet still ships copies until every host's config names this package's script. `tests/bosun-manifest.test.js` checks the manifest against the documented schema (bosun's own parser is not a dependency).
+**bosun module.** `bosun/lane.yaml` is the module manifest bosun loads from this package's store path for the `lane agent` runner (kind `service`, darwin and linux). `run` is `${node} ${self}/bin/lane.js agent`; `drain` is `kind: exec` calling `${node} ${self}/bin/lane.js drain-hook` (bosun appends `--apply`, `--lift` or `--status`) with modes `wait` and `interrupt`; `compat.capabilities` names `exec-drain`. `setup` runs `${self}/bosun/runner-prereqs.sh` with `--path ${param:runnerPath}`, so it never resolves through PATH. The script branches on `uname -s`: Darwin installs the system tools with Homebrew; Linux (WSL, the node-bootstrap nodes) checks the same capabilities, installs only what needs no root (the PyPI wheels with `pip --user` and the Playwright browsers), and reports a missing bash, timeout, flock, python3 or node as `missing: ...` with its apt fix and exit 1; any other platform exits 2. `--wheels-only` (PKG-464) narrows it to python3 >= 3.11 and the PyPI wheels: no Homebrew, system tools or Playwright browsers. It is for a dispatch host that is no runner but runs `default`/`focused` lanes locally on fallback, which bosun gets as a disabled child (`enabled: false`) whose `setup` is this script with `--wheels-only --path <service path>`, applied by `bosun setup --config <yaml> --module <name> --apply`. `mac-runner-prereqs.sh` stays as a wrapper that execs it, because installed configs name it. `survivesStop` is an overridable instance param (default `"true"`); bosun's manifest schema has no `drain` field to carry it yet, so it is declared and not yet read. The lane-runner assets ship in the same directory (`runner-prereqs.sh`, `Brewfile.lane-runner`, `requirements.lane-runner.txt`, `playwright.lane-runner.txt`; the script reads its siblings next to itself). agent-fleet still ships copies until every host's config names this package's script. `tests/bosun-manifest.test.js` checks the manifest against the documented schema (bosun's own parser is not a dependency).
 
 **What bosun reads.** The agent's textfile metrics are the `lane_agent_*` families documented under "Textfile metrics" in
 [Pull agent client core](#pull-agent-client-core-brain-1035) (`lane_agent_last_tick_timestamp_seconds`,
 `lane_agent_executions{subphase}`, `lane_agent_claims_total{answer}`, `lane_agent_listen_up`, `lane_agent_registered`,
-`lane_agent_scope_available`, `lane_agent_device_gate_closed{gate}`, `lane_agent_info{version}`).
+`lane_agent_scope_available`, `lane_agent_device_gate_closed{gate}`, `lane_agent_memory_pressure{signal}`, `lane_agent_info{version}`).
 
 ## Remote runners (BRAIN-319)
 
@@ -993,6 +1060,17 @@ the submitter sends `--tags browser` in the probe it already makes, the runner a
 lacks a tag, or an older one that answers nothing, is **not ready** and shows `missing tag browser` in `lane status`. Use it to keep a lane off
 a runner whose OS or tooling the repo does not support (Playwright on an unsupported distro) by leaving the tag off that runner.
 
+### Pinning a run to a runner (`--tag` / `--runner`, PKG-468)
+
+`lane run --runner evo-x2` runs the ticket only on the pull runner named `evo-x2` (`--target-host evo-x2` is the same flag by another name, PKG-439); `--tag t` (repeatable) adds any tag. It stays a **claim filter**, not a push: the ticket is enqueued with
+`requires_tags = <lane requiresTags> + <per-run tags>` and the queue's `eligible()` lets a runner claim it only when its principal's tags cover all of them.
+
+- **Identity tag.** Every agent principal carries `host:<its host>` in `lane_dispatch.principals.tags` (migration 012: a trigger adds it on insert and update, and drops any other `host:` tag an admin sets), so no runner needs config. `runnerTags` in a runner's own config stays plain names and cannot start with `host:`. Pinning is pull dispatch only: a push runner is not matched.
+- **Fail fast.** Before enqueuing, `lane run` asks `ld_placeable_detail(repo, tags)` (with the class platform and avoided hosts when the run names them, and the refusal then names them too): the agent principals that could claim it, the same set `ld_placeable` counts, and when each last polled the queue. None registered: `waiting: no runner has [host:x]`; all of them silent for more than 120 s: `waiting: no online runner has [host:x]; offline: x (last seen 3h ago)`; both exit **76**, and nothing is enqueued. A host without pull dispatch refuses a `host:` pin outright (exit 76). A queue without migration 012 is asked `ld_placeable` instead, which still catches "no runner has it"; an unreachable queue skips the check. A pinned ticket is never locally eligible (`localIneligibilityOf`): no local-first, speed-aware choice, queue timeout or fallback runs it here, so a runner that goes offline after enqueue leaves the ticket queued; `lane status` shows `tags=[...]` on it.
+- **Result cache.** The effective tags join the content key of a run that has per-run tags, so the same content pinned to another machine is neither served another machine's pass nor refused (exit `79`) for another machine's failure; the ticket carries them as `contentKeyTags` so the finished run's history row is keyed the same way. A run without per-run tags keeps its old key.
+- **Old runners.** The filter is in the queue, so a runner of any version sees only tickets whose tags its principal covers; none needs an upgrade for pinning. The lane-broker release must be installed on the Mac that submits.
+- **Use.** `--runner` is a debugging and canary tool: it takes the ticket off every other runner, so a pin to a busy or drained runner waits for it.
+
 ### Keeping a lane off a scarce runner (`avoidTags`, BRAIN-1072)
 
 `requiresTags` is a hard filter. `"avoidTags": ["gpu-d3d12-iris-xe"]` on a lane is a soft one: a runner that declares one of those tags in
@@ -1015,6 +1093,22 @@ drained), the avoided runners rank with the rest as before. Use it for a runner 
 - **Probe.** The tags are asked in the same `--tags` flag as `requiresTags`, so every runner that answers `requiresTags` answers these
   too. A runner that answers no tags at all (one older than `requiresTags`) avoids nothing. An avoided tag is never a readiness gap.
 - **Pull dispatch** (`lanePull.enabled`) honours it softly, in the queue. The ticket is enqueued with the lane's `avoidTags` (`tickets.avoid_tags`), and `ld_claim` skips it for an agent whose principal tags overlap them until the ticket has waited `lane_dispatch.cluster.avoid_grace_s` (default 120; set it with `UPDATE lane_dispatch.cluster SET avoid_grace_s = <seconds>`). Other agents take it at once; after the grace period any agent may, so a lone avoided runner never starves a lane. The wait counts from the first enqueue, not from a requeue, and an avoided agent notices the end of the grace period on its next poll (at most 15 s). `ld_placeable` still counts avoided agents, so placement never refuses a ticket because every eligible agent is avoided. Ordering and `requiresTags` matching are unchanged.
+
+### Placement constraints (`--class`, `--avoid-host`, PKG-439)
+
+A ticket can name where it may run, and the pull queue enforces it at claim time (migration 015, `lane_dispatch.placeable_on`): the candidate query of `ld_claim`, its head-reserve query, `ld_needed_tools` and the scarcity order key all call that one predicate, so a runner neither takes a ticket it may not run nor holds capacity back for one. Both are hard; the soft `avoidTags` above is unchanged and keeps its grace period. Pinning to one runner (`--runner`, or its alias `--target-host`) is not a placement column: it is the `host:<runner>` tag of "Pinning a run to a runner" above, which `eligible()` already tests.
+
+- **Platform is admin-set**, never reported by the runner: `lane-runner-admin set-platform <host> darwin|linux|win32|none [--apply]` (a dry run prints the principal's tags, repos, max_claims and platform and the one call that changes the platform; `--apply` re-reads and fails if tags, repos or max_claims differ afterwards) and `add --platform <p>` for a new runner. `ld_set_principal` is untouched, so setting a platform can never widen a runner's repos or re-enable a disabled one. Every runner version gets the platform at once because all filtering is in the queue.
+- **Class grammar**: `<platform>[+tag[+tag...]]`, platform one of `darwin`, `linux`, `win32`. The class's tags are added to the ticket's `requires_tags` (a hard filter the queue already enforces), so `linux+browser` needs a linux runner that also declares the `browser` capability tag. Tools (`requires`) stay separate.
+- **Host ids** are canonical runner ids, lower-case. The config key `hostAliases` (`{"WinTop-WSL": "wintop"}`; keys lower-case, values runner ids, no key may also be a value) maps other spellings before the queue sees them. The queue then refuses (`76`, "unknown host <id>") an id it has never known, so a missing alias can never silently bypass an avoidance: `--avoid-host` takes a current runner or a host that appears on a retained ticket or attempt (so the failed host of a runner since removed can still be avoided). A runner pin is answered by the pre-enqueue check of the pinning section (exit `76`). When an alias is applied the queue is asked for its known hosts and an alias key that is itself a known host is refused (`64`): an alias must never map one real runner to another.
+- **Pull only.** A class, an avoided host or a runner pin forces the ticket onto the pull queue, decided before a nested lease, local-first or speed-aware policy, push runner selection, rebind or rebalance can move it: a placed ticket never runs locally, never on a push runner, never falls back to local when the queue is unreachable (`localFallbackWhenUnreachable` and a lane's `pullLocalFallback` are ignored for it), and is never rebalanced. A run that would not be dispatched at all (`--local`, an exclusive lane, a nested run, pull dispatch off) is refused `76`.
+- **Exit codes.** `64`: a malformed class or host, a runner both pinned and avoided, an alias that shadows a runner, an `--id` reused with another placement. `76`: the queue decided it cannot be placed (no runner satisfies it, an unknown host, a queue below migration 015, a dispatch key held by a ticket with other placement); nothing was enqueued. `75`: the queue was not reached before anything was sent, so nothing was enqueued and submitting again is safe; once the enqueue was sent, an ambiguous failure follows the ordinary recovery (the same ticket id or dispatch key) and is not claimed safe to retry as a new submission.
+- **Cache.** A run whose only placement is a host pin (`--runner`, `--target-host`, `--tag`) follows the pinning section: its result cache is keyed by the tags. A run with `--class` or `--avoid-host` is never answered from history: it skips the result cache, the known-red refusal and every history verdict, as an explicit `--id` does, so a confirm-elsewhere run is not stopped by the original red.
+- **Dispatch keys.** The queue stores the canonical placement on the ticket. A placed request for a key (or an id) held by a ticket with another placement is refused `76` ("dispatch key held by a ticket with different placement"), never adopted: a confirm-elsewhere attempt must use a fresh dispatch key. An unconstrained request adopts any holder, placed or not (the holder ran under a placement at least as strict). A placed submission cannot be combined with `--id` (exit `64`, "placement constraints cannot be combined with --id; use --dispatch-key for idempotent resubmission", before any network call or file write): `--dispatch-key` is the idempotency handle for a placed run. A host alias that is itself a known runner is refused (`64`) before any adoption; if the queue cannot be reached to check it, nothing is submitted and the run exits `75`; a queue too old for the check adopts nothing and the supervisor publishes the `76`. `--timeout` is one deadline over that check, the key lookup and the wait: each queue call gets what is left of it, and a budget spent before the wait ends the run `75`. 
+- **Unplaceable after enqueue.** A ticket stays queued if its only runner is removed or re-platformed. The owner view the poller reads carries `unplaceable` (`no-runner`, `tags`, `class` or `avoid`, the first failing test across the agent principals with `max_claims > 0`), the poller copies it into the local attempt, and `lane status` shows `queued (unplaceable: <reason>)` beside the pull stage, ahead of the `tags=[...]` of a pinned run. A ticket with no `lanePull.queuedTimeoutMs` waits indefinitely: nothing expires it except that timeout.
+- **Detached.** `--detach` with a placement (or a key) waits for the durable supervisor acknowledgment, so a refusal is the exit, not an id. If it has not arrived within `--timeout`, an unkeyed submission prints its id (a bare line, or `{"id": ..., "pending": true}` with `--json`), says `lane wait <id>` and exits `75`; it never says to retry.
+- **Mixed versions.** The placement arguments are never trimmed off against an older queue: it answers 42883 and the run is refused (`76`, "queue too old for placement constraints"). A placed envelope is version 3, which the PKG-438 reader (versions 1 and 2) refuses, so an older recovery process cannot enqueue the run without its placement. An older client against this queue sends no placement and is unaffected; older agents are safe because the filtering is in `ld_claim`, whose signature is unchanged.
+- **Follow-up outside this repo.** The zirkbot collector `ops/monitoring/collectors/lane-pull.sql` reimplements `eligible`; it does not know placement yet.
 
 ### Prewarming a runner (`prewarm`, `lane runner prewarm`, BRAIN-649)
 
@@ -1131,7 +1225,7 @@ thing reused between runs), user and global npmrc (`<root>/npmrc`,
 applies. Lifecycle scripts run, as they would locally.
 
 Eligibility is checked on both ends: every deps dir must have a
-`package-lock.json`, no `npm-shrinkwrap.json` (npm would prefer it), no
+lockfile, `package-lock.json` or `npm-shrinkwrap.json` but not both (npm would prefer the shrinkwrap), no
 tracked files under its `node_modules`, and no two dirs may overlap. On
 the client a violation keeps the run local; on the runner (which also
 rejects a deps dir that is missing or reached through a symlink) it is a
@@ -1409,7 +1503,8 @@ tmp owner are then named `<uuid>.e<N>` and the result carries `epoch`; without t
 `remote-artifacts` encodes with the logical uuid so the receiver's binding check passes. `--runner-name` and `--runner-speed-factor`
 override the header's `runnerName` / `runnerSpeedFactor` under the same validation. A result also carries `neverStarted: true` when
 the command provably never ran (a pre-spawn exit, a refusal at start, a preflight refusal with no `remote-id`, or a queued ticket the
-local supervisor finalized with no lease) and `stopProven: true` when the supervisor confirmed the stop; both only when true.
+local supervisor finalized with no lease) and `stopProven: true` when the supervisor confirmed the stop (a cancel, or a no-progress/silence
+watchdog kill that found the leader still running, with the reap confirming every tracked process gone); both only when true.
 
 **A remote supervisor stops within `lane cancel`'s wait (BRAIN-850).** The deadlines nest, all derived in `src/attempts.js`:
 remote cancel 15 s (cancel grace + 5 s), then the post-abort joins (1.5 s) and the terminal lock write (3 s), so a supervisor
@@ -1558,11 +1653,31 @@ work-stealing restricted to tasks that have not started; a started task is never
 |---|---|
 | `LANE_BROKER_EXECUTOR` | `remote` when the command (and `remoteDeps` / `remoteSetup`) runs on a runner; `local` otherwise. |
 | `LANE_BROKER_RUNNER` | On a runner: the runner's name as the submitter's `runners[]` config names it, carried in the dispatch header (`runnerName`). Never set for a local run; absent when the submitter is older than 0.45.0, in which case only `LANE_BROKER_EXECUTOR` is exported. |
+| `LANE_BROKER_CPU_CORES` | The CPU grant the command was spawned with, local, push or pull alike: the declared `cpuCores`, an elastic or pull claim's smaller grant, or the `maxExecutionCpuCores` ceiling, whichever applies. Unset when the lane declares no CPU. Size worker pools from it (below). |
+| `LANE_BROKER_MEMORY_BYTES` | The lane's memory claim in bytes: its `memoryBytes`, else `defaultMemoryBytesPerWeight` times its weight. |
 | `LANE_BROKER_RUNNER_SPEED_FACTOR` | On a runner: that runner's `speedFactor` from the submitter's `runners[]` config (carried as `runnerSpeedFactor`, a number in (0, 4]), so a repo can scale test time budgets on slow runners. Never set for a local run; absent when the runner has no `speedFactor` or the submitter is older than this feature. |
 | `TMPDIR`, `TMP`, `TEMP` (BRAIN-937) | A per-lease `lb-*` directory (mode 0700) under `/var/tmp` (`LANE_BROKER_TMP_BASE` overrides it, for tests), as a runner already provides. It is renamed away and removed in a detached `rm` before the result is published, so a suite that skips its own cleanup cannot fill the shared temp volume, and a file the command left there is gone once `lane run` returns. Tool caches kept under `os.tmpdir()` go cold on every run, as they already do on runners. A nested `lane run` inherits its parent's directory, which outlives the nested run. If the directory cannot be created the run proceeds with the inherited `TMPDIR` and a line in the admission log. |
 
-Both are set by the broker, so a value exported in the caller's shell is replaced. `LANE_BROKER_LOCAL_REASON` is unchanged. The two
-variables reach the `remoteDeps` install and so are part of its deps-cache key.
+All of these are set by the broker, so a value exported in the caller's shell is replaced. `LANE_BROKER_LOCAL_REASON` is unchanged.
+`LANE_BROKER_EXECUTOR`, `LANE_BROKER_RUNNER` and `LANE_BROKER_RUNNER_SPEED_FACTOR` reach the `remoteDeps` install and so are part of its deps-cache key.
+
+**Sizing a test runner to the grant (PKG-403).** Nothing stops a command from using more cores than it claimed: macOS has
+no cgroups, and `cpuLimit` is off by default. A test runner sizes its pool from the host's core count, so a 1-core lane
+runs several files at once beside whatever else the host is doing, and a fixed time budget fails under it. Read the grant
+instead, keeping the runner's own default when the variable is unset (outside a lane):
+
+```sh
+# node --test (this repo's scripts/test-run.sh, which test-shard.sh and the train gate run through, also caps it at 4)
+node --test --test-concurrency="${LANE_BROKER_CPU_CORES:-2}" ...
+# vitest / jest
+vitest run --maxWorkers="${LANE_BROKER_CPU_CORES:-50%}"
+jest --maxWorkers="${LANE_BROKER_CPU_CORES:-50%}"
+# playwright
+playwright test --workers="${LANE_BROKER_CPU_CORES:-50%}"
+```
+
+A fractional grant (an elastic `1.5`) needs rounding down to a whole worker count, at least 1, before a runner that
+takes only integers sees it. Declare the lane's `cpuCores` as what its runner really uses at that count.
 
 ### Keeping client credentials from a local command (TPWR-674)
 
@@ -1623,11 +1738,12 @@ Nothing dispatches this way until `lanePull.enabled` is true; this section is th
   (`prewarm --runner <pull runner>` is refused). Cancel, wait, reconcile and status route a pull attempt (`transport: 'pull'`, `runner: null`) to the pull step machine; none of them looks a runner up by name for it.
 - `laneQueueUrl` must be one direct `postgres://` endpoint of the lane queue database, named `lane_queue_db` or, after the BRAIN-1098 rename, `lane_queue_db`. The config is refused, naming the key, for
   a `svc:` host, a `pg-primary` first DNS label, a multi-host URL, any connection-routing query key (`host`, `hostaddr`, `port`, `dbname`, `database`, `service`, `target_session_attrs`), or any other database. It is checked as `pg-connection-string` parses it, which is what `pg` connects to.
-- `lanePull` defaults: `enabled false`, `pollMs 15000`, `unprovenCancelLostAfterMs 600000` (10 minutes: how long a cancel without proof that the run stopped stays unresolved before it settles lost 75), `queueUnreachableAfterMs 900000` (15 minutes: below), `prepareBudgetMs 600000`, `blobGc true`, `blobRefreshAfterDays 7`, `rowRetentionMs 604800000` (the queue's row retention, matching `ld_prune`), `rustfs.region us-east-1`, buckets `lane-snap` and
+- `lanePull` defaults: `enabled false`, `pollMs 15000`, `unprovenCancelLostAfterMs 600000` (10 minutes: how long a cancel without proof that the run stopped stays unresolved before it settles lost 75), `queueUnreachableAfterMs 900000` (15 minutes: below), `prepareBudgetMs 600000`, `localFallbackWhenUnreachable false` and `localFallbackAfterMs 600000` (10 minutes; **Local fallback while the queue is unreachable**, below), `blobGc true`, `blobRefreshAfterDays 7`, `rowRetentionMs 604800000` (the queue's row retention, matching `ld_prune`), `rustfs.region us-east-1`, buckets `lane-snap` and
   `lane-out`. `enabled: true` needs `laneQueueUrl`, `passwordFile`, `caFile`, `rustfs.endpoint` and `rustfs.credentialsEnvFile`. A `laneQueueUrl` (or `lane pull gc --queue-url`) whose host is a Unix socket directory (`postgres://lane_submit_train@%2Fvar%2Frun%2Fpostgresql/lane_queue_db`) connects by peer auth with no TLS and no password, so it needs no `passwordFile` or `caFile`, and the config is refused if either is set with it.
   `pullConfigured(cfg)` answers from the config alone and does no I/O. The credentials file holds `AWS_ACCESS_KEY_ID` and
   `AWS_SECRET_ACCESS_KEY`, mode 0600, owned by the user.
 - **Placement.** The hook runs only when the push loop (`selectRunner(pushRunners(cfg))`) placed nothing, so a ticket a push runner takes reads no pull config, file, store or queue and its flow is unchanged. With no push runner chosen: if `pullConfigured` is false (pull off, no pull runner, or a missing key) today's flow runs untouched, with no I/O. Otherwise readiness (credential files readable, no lifecycle rule on either bucket, the queue login answering) and `ld_placeable(repo, requiresTags)` decide. The readiness verdict is kept in `<state>/pull/readiness.json` for 5 minutes, a failure included, so every `lane run` shares it (a changed queue URL, endpoint or bucket name discards it); the lifecycle reads carry a few seconds' deadline, and the queue login and `ld_placeable` use `QUEUE_PROBE` (BRAIN-1275: 4 attempts, 6s connect and 3s query deadline, sized for a DERP-relayed tailnet where a TLS login takes 1.5s and an occasional attempt times out; a connect timeout is retried because nothing was sent), so one transient timeout does not refuse a lane, a dead queue still fails in about 25s and a queue that logs in but answers slowly in about 37s; a TLS certificate failure is not retried. The ticket's requested priority tier is written to the queue's `priority` column (low 0, medium 4, high 7, the start of the band the queue's `eff_score` reads for each tier; unrequested is medium). Not ready, or `ld_placeable` fails: today's flow, with one `lane: pull-dispatch:` line saying why; when no push runner is configured (every runner is `transport: pull`) there is no flow to fall to, so the ticket is refused with `fallbackOrRefuse(null, 'pull dispatch unavailable: ...', {rebindable, noRunner, retryable: true})` (exit **76**) naming the pull reason, never "no runners configured". `ld_placeable = 0`: `fallbackOrRefuse(null, ..., {rebindable, noRunner, retryable: true})`, so a dispatch-only host exits **76** (a locally runnable ticket falls back locally as before). A ticket this machine can never run (`localIneligibility()` or dispatch-only) is enqueued; one it can admit or bypass right now runs locally; any other is enqueued. An enqueued ticket's attempt is `transport: 'pull'`, and `lane run`'s supervisor steps it with `runPullTicket`, publishing through `publishAttemptTerminal`. The envelope carries a `publication` block (log path, result path, the ticket fields `historyRow` and `settledContentKey` read, `createdAt`, `placement`, `attemptStartedAt`, the refusal exit), and `src/pull-publication.js` builds the result writer (`recordSettledResult`, the same `historyRow` builder) and the finished result from it, so the live supervisor, the reconcile sweep, `lane cancel` and `lane wait` all publish the same record: one history row (a result rebuilt from the ledger never adds a second), the same result fields, and the log tail in the ticket's own `--log`. The exec header's `runnerName` and `runnerSpeedFactor` come from the first configured pull runner, not from the agent that claims the ticket; R8 must show the real agent there (`runner` in the result is already the claiming host).
+- **Local fallback while the queue is unreachable (PKG-401).** Off unless the host sets `lanePull.localFallbackWhenUnreachable: true`; a lane opts out with `pullLocalFallback: false`; a dispatch-only host never falls back. On a host that sets the key (nothing below happens on any other host: no health file, no readiness change, no status line), every queue call (supervisor, reconcile sweep, `lane cancel`, `lane wait`) records its result in `<state>/pull/queue-health.json`, under `queue-health.lock` so concurrent processes cannot erase each other's failure: a failed call (connect or query, the same transport failures `queueUnreachableAfterMs` counts) records `downSince`, and the host is marked up again only after two answered calls at least 30 seconds apart with no failure between (a server error is an answer). A store (S3) failure never marks the queue down. While the host is marked down, `lane status` prints `pull queue: unreachable since <time>, local fallback active`, and for an opted-in lane: a failed call since the probe started drops the cached positive readiness verdict (a verdict is stamped when its probe starts), a negative verdict is reused for 30 seconds instead of 5 minutes, the preparation budget is 60 seconds instead of `prepareBudgetMs`, and a ticket that is actually taking the pull-unreachable path (the never-enqueued fallback, once no push runner can take it) runs locally, including a `localRefused` lane and an e2e or train lane outside `localWindow`. The marker alone lifts nothing: local-first, speed-aware and ordinary push placement still refuse a `localRefused` lane while a push runner is usable. The refusals that need no queue (dispatch-only, the resource budget) still apply, the lane's `requires` tools are checked on this host's PATH, and nothing changes while the queue answers. A ticket already enqueued falls back only when the host has been down for `lanePull.localFallbackAfterMs` (10 minutes), the last row state seen was `queued` (a `claimed`, `running`, finished-and-downloading or withdrawn row keeps waiting and ends as `queue-unreachable` as before) and this host could admit the lane now. Under one ticket lock the cancel the row is owed is written to `cancel-owed.json` (the reconcile sweep sends it once the queue answers), the same ticket id moves to a local attempt one generation up, and the pull attempt is ledgered lost `queue-unreachable-local` (in that order, so a death between the steps leaves a local attempt the existing recovery settles, never a published `queue-unreachable-local`), so `lane run` and `lane wait` keep following one id; nothing is published for the pull attempt. The run is not a `--local` run: no `--local-reason` is asked for, and the history row records `transport: local`, `fallbackReason: pull-unreachable` and `localReason: fallback:pull-unreachable`. **A double run is accepted:** if a runner claimed the row while this host could not see the queue, the command can run twice, once there and once here; the owed cancel only stops the pull side after the queue returns. **The fallback runs in the live worktree** (the same trap as every local fallback: there is no snapshot, so edits made while it runs are what it runs).
 - **Exit codes.** A finished ticket exits with the job's own code (the push confirmed-result fields, `transport: "pull"`, `runner` the claiming host); a proven cancel 130; lost 75; unresolved 1 (the attempt is kept for `lane status` and `lane cancel`); a queue-committed withdraw takes the never-started path with `retryable: true`, so a dispatch-only host exits **76** and any other host falls back locally. `fallbackOrRefuse` and `abandonRebind` throw for a pull attempt unless a committed `ld_withdraw` recorded `pull.withdrawProof` or the ticket lock proved no enqueue attempt was ever recorded (`pull.neverEnqueued`); a push attempt reads nothing extra, because the supervisor only checks once it has queued the ticket for pull. `tryRebind` never moves a pull attempt. A snapshot that cannot be prepared (a worktree file changing during the upload, an S3 4xx) takes that never-started path with `retryable: true`; a transport failure or S3 5xx is waited out and the preparation resumed from the envelope. A supervisor that dies after either proof and before its fallback leaves a ticket nothing ran: the reconcile sweep, `lane cancel` and `lane wait` settle it ledgered as lost with the retryable refusal's exit (76 where the host is dispatch-only, else 75), never as `withdrawn` forever. A cancel never makes the supervisor poll faster: the abort cuts short only the wait it interrupts. **Queue unreachable.** When every queue call fails (a transport failure, a timeout, 53300, 57P01 or 08xxx; a store outage never counts) for `lanePull.queueUnreachableAfterMs` with no answered call in between, the ticket settles lost **75** `queue-unreachable` at once, ledgered and published like any decision, so `lane run` exits 75 and no later answer can replace it. The `ld_cancel` the row is owed goes into `<state>/pull/<id>/cancel-owed.json`; the next reconcile sweep sends it (a queued row is cancelled, a held one told to stop) and removes the marker only once the queue answered. **Preparation** retries a store outage for `lanePull.prepareBudgetMs` (10 minutes, checked between attempts: one upload already in flight is bounded by the store's own PUT deadline, 10 minutes, because abandoning it midway could leave a half-written envelope) and stops on a cancel (`PrepareAbandoned`), also one that arrives while the upload was succeeding, before anything is enqueued; with nothing enqueued, a cancel publishes 130 and a spent budget takes the never-started refusal or fallback (76/75). `lane run` reads a missing result from how the supervisor really ended: only a clean exit (0 or 130, no signal) of a caller that was interrupted is "cancelled before the lane started" (130); the watchdog's 74, a signal and any other exit with no result are 1, whatever the attempt record holds. A cancel that is in force when `enqueueOnce` is about to record its intent (nothing sent) settles the ticket cancelled 130 (`source: never-enqueued`) with no row, ledgered inside the same lock that proved nothing was sent. A retried `--id` submission's supervisor exits 78 (never 0); the detach path does not wait on it. A pull step keeps its own budget (the sweep's deadline only bounds how long it waits and whether a step starts); an object an earlier pass staged and verified is not fetched again, the first object a pass has to fetch is always attempted whatever its budget (so a pass makes progress), an object that failed for good (hash or size mismatch, over the limit) is recorded in the attempt (`pull.objectWarnings`), so no later pass downloads it again and its warning reaches the result, and one a step never reached costs no retry but never raises the 5-pass cap either: at the cap the ticket settles with a warning for each object missing. The owed-cancel phase tries the markers tried longest ago first (`lastTriedAt`), so undeliverable ones cannot starve the rest, and the sweep bounds a pull step by its own deadline. gc keeps a ticket directory while its `cancel-owed.json` is undelivered, and one marker that cannot be delivered is reported by the sweep and never stops the push recovery that follows it. `lane run` never turns an unresolved attempt into 130: a SIGINT whose cancel the queue did not prove exits 1.
 - **Queued timeout.** A pull ticket waits as long as it takes (BRAIN-509: no queue timeout on train/pr lanes). Set `lanePull.queuedTimeoutMs` (positive integer) to withdraw a ticket nobody claimed within that long, or `lanePull.queuedTimeoutMsByLane` (`{"<lane>": ms}`, wins over the global value) for chosen lanes; both are absent by default. The effective timeout is stored in the envelope and checked in the shared step, only while the row is `queued` and measured from the enqueue answer, so reconcile and `lane wait` enforce it after the supervisor has died; a live supervisor takes the committed withdraw to its fallback, a recoverer settles it as above, and nothing leaves the queue without a committed withdraw.
 - `lane pull check [--json]` exits 1 unless **neither** bucket has an enabled lifecycle rule and both lifecycle configurations are
@@ -1675,20 +1791,21 @@ Pull recovery surfaces (BRAIN-1036 R6). All act only on pull attempts that alrea
 
 `src/agent/` is the library a runner's `lane agent` is built from and `lane agent [--check] [--root <remoteRoot>]` runs it. It runs as a bosun child on Linux/WSL (wintop, skybox) and as a root LaunchDaemon on the Macs (below).
 
-- **Config** is read from `~/.config/lane-agent/` by `loadAgentConfig`: `config.json`, the password file (default `password`) and the CA (default `ca.pem`) must each be a regular file, not a symlink, mode 0600 and owned by the running uid. Keys: `laneQueueUrl` (the same single-endpoint rules as the broker's, with no password and no query: TLS is always verify-full), `passwordFile`, `caFile`, `schedule`, `stopClaimingBeforeCloseMs` (30 min), `pollMs` (15000), `speedFactor` (1; at most 4), `runnerName` (required: the host name the queue registers this login as, checked after `ld_register`), `fetchBudgetMs` (10 min), `maxRunMs` (2 h; see *Pull-lane guard in the agent*), `rustfs` (`endpoint`, `region`, `snapBucket`, `outBucket`) and `rustfsEnvFile` (default `rustfs.env`, `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`, read under the same private-file rule), and the optional absolute paths `brokerHome`, `stateDir` and `metricsTextfileDir` (see *Textfile metrics*; the first two default to the broker's own defaults; the agent never reads `LANE_BROKER_HOME` or `LANE_BROKER_STATE`, because under bosun it gets a minimal environment). `lane drain` and `lane status` aimed at an agent must use the same `stateDir`, or they act on a different broker. `pollMs` may not exceed 15000. Every pg connection carries `keepAlive`, `connectionTimeoutMillis` 10000 and `query_timeout` 20000, so a dead server surfaces as a retryable error instead of a hung call. It refuses to load unless the broker config has `remoteBlobCache: true`. Device limits (thermal, power) are the broker config's `deviceGates`, which the agent reads from that same config; `requireAcPower`, a key that was accepted but never enforced, is refused with a pointer to `deviceGates.power.requireAc`.
+- **Config** is read from `~/.config/lane-agent/` by `loadAgentConfig`: `config.json`, the password file (default `password`) and the CA (default `ca.pem`) must each be a regular file, not a symlink, mode 0600 and owned by the running uid. Keys: `laneQueueUrl` (the same single-endpoint rules as the broker's, with no password and no query: TLS is always verify-full), `passwordFile`, `caFile`, `schedule`, `stopClaimingBeforeCloseMs` (30 min), `pollMs` (15000), `speedFactor` (1; at most 4), `runnerName` (required: the host name the queue registers this login as, checked after `ld_register`), `fetchBudgetMs` (10 min), `maxRunMs` (6 h; see *Pull-lane guard in the agent*), `rustfs` (`endpoint`, `region`, `snapBucket`, `outBucket`) and `rustfsEnvFile` (default `rustfs.env`, `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`, read under the same private-file rule), and the optional absolute paths `brokerHome`, `stateDir` and `metricsTextfileDir` (see *Textfile metrics*; the first two default to the broker's own defaults; the agent never reads `LANE_BROKER_HOME` or `LANE_BROKER_STATE`, because under bosun it gets a minimal environment). `lane drain` and `lane status` aimed at an agent must use the same `stateDir`, or they act on a different broker. `pollMs` may not exceed 15000. Every pg connection carries `keepAlive`, `connectionTimeoutMillis` 10000 and `query_timeout` 20000, so a dead server surfaces as a retryable error instead of a hung call. It refuses to load unless the broker config has `remoteBlobCache: true`. Device limits (thermal, power, memory) are the broker config's `deviceGates`, which the agent reads from that same config; `requireAcPower`, a key that was accepted but never enforced, is refused with a pointer to `deviceGates.power.requireAc`.
+- **Registering a runner.** `ops/runner/lane-runner-admin.js add|remove|status <host>` creates or removes a pull runner's role, `pg_hba` entry, RustFS user and train-config entry (dry run unless `--apply`; `add --platform <p>` records its platform, and `set-platform <host> darwin|linux|win32|none` changes only that for an existing one, PKG-439): `docs/lane-dispatch-db-runbook.md`, *Adding and removing a pull runner*.
 - **One owner per remote root.** `<remoteRoot>/agent/owner.json` is `{pid, start, kernelBootId}`, written under a lock file in `<remoteRoot>/agent/` (not the state home, so two state homes over one root still serialise); a second agent refuses while that process is alive (pid and start time) and takes over a dead owner. The owner writes `agent/status.json` on each tick; `readAgentStatus` reports `no-owner` when nothing live owns the root.
 - **Records.** `agent/executions/<execId>.json` holds one execution (`subphase`, the claim, the outbox). Subphases are `FETCHING`, `STARTING`, `SPAWNING`, `RUNNING`, `SETTLING`, `OUTBOX`, `KILLING`, `DONE`. A write is fsynced with its directory before memory sees it, and a record that cannot be read or does not match its name stops the agent rather than being skipped. Startup fsyncs every directory up to the remote root's parent before the first database call.
 - **One queue (`LdClient`).** Every `ld_*` call runs through one FIFO on one connection (a second connection only LISTENs on `ld_work` and `ld_host_<host>`; reconnecting it does not re-register). Each new call connection starts with `ld_register(version, protocol, schedule)`, before any queued call. A job is the call plus its `persist` callback. Retries are verbatim after connection errors, client-side timeouts (`Query read timeout`, `timeout exceeded when trying to connect`), `57P01`, `57014`, `57P02`, `57P03`, `55P03`, `53300` and class `08`; `42501`, `22023` and anything else fail loud. A FIFO turn makes at most two attempts. A call that fails retryably twice goes to the tail with the same request and the same req id, and the next job runs, so a heartbeat waits behind at most one turn of any other call. The caller's promise stays pending until the call's real answer, and `persist` runs once, on that answer. The LISTEN loop keeps backing off on any error until `close()` (reporting `listen-failed`); `close()` during a pending connect ends that connection and sends nothing.
 - **No reassert.** A restore settles every non-terminal ticket `lost` in the queue itself (`docs/lane-dispatch-db-runbook.md`), so a runner has nothing to re-adopt: its next heartbeat answers `fenced: true` and it kills. A call can carry `live()`: it is asked before the first send, so `{skipped: 'not-live'}` (`NOT_LIVE`) means "never sent", and once an attempt has gone out the call retries to a real answer whatever `live()` says now (an `ld_claim` whose reply was lost must still be adopted, then released by the drain handling if intake is blocked). Only a caller that declares its call dispensable with `dropWhenNotLive: true` (the execution heartbeat) has `live()` asked again before every retry and the call dropped as `NOT_LIVE` when it turns false.
 
-- **Claims.** `pending-claim.json` (a `randomUUID` req, no age window) is fsynced before `ld_claim` and cleared only after the claimed record is persisted, so a lost answer is replayed and adopts exactly one ticket. `none` clears it; `upgrade` clears it, stops claiming for good and logs `UPGRADE REQUIRED` on every poll tick while running executions carry on. A tick is skipped when drain, the schedule window (or `stopClaimingBeforeCloseMs`) or a null headroom measurement says so. The loop runs on NOTIFY plus a poll of at most 15 s, which is also a liveness call; heartbeats are the liveness at `max_claims` and while settling.
+- **Claims.** `pending-claim.json` (a `randomUUID` req, no age window) is fsynced before `ld_claim` and cleared only after the claimed record is persisted, so a lost answer is replayed and adopts exactly one ticket. `none` clears it; `upgrade` clears it, stops claiming for good and logs `UPGRADE REQUIRED` on every poll tick while running executions carry on. A tick is skipped when drain, the schedule window (or `stopClaimingBeforeCloseMs`) or a null headroom measurement says so. In active mode the memory a claim offers is `admissibleMemoryBytes` (the largest candidate this host's own memory admission accepts, over its held leases' reservations and growth reserve) less the memory of lanes waiting in its local queue and of executions it has claimed whose lanes are not yet queued or leased, so it does not claim a ticket its admission would refuse at that moment (PKG-470). With `lanePull.budgetEnforce: true` (default false, read live) and a current bosun grant, the claim also offers no more CPU or memory than the grant's `free` and caps its CPU budget at the grant's `ceiling`; without a grant (no bosun, or one past its `expiresAt`) the claim is what admission alone computed, so enforcement never fails closed (BRAIN-1328 M6b). Each lease's supervisor also asks bosun's `overBudgetVerdict` on every heartbeat, its tree's observed CPU and memory against its own reservation with `maxGapMs` at twice `sampleMs`. This is shadow only (BRAIN-1372): the streak is stamped on the lease as `overBudget`, a streak that reaches `kill` (memory over twice, or CPU over three times, the reservation for 60 s) sets `overBudgetWouldKill` and logs `lane: over-budget (shadow): would kill <id>: <reason>` once, and nothing is signalled. The loop runs on NOTIFY plus a poll of at most 15 s, which is also a liveness call; heartbeats are the liveness at `max_claims` and while settling.
 - **Fetch (no URL wait).** A claim goes straight to FETCHING: signed GETs through `src/s3-client.js` with the runner's own RustFS key, `lane-snap/<snapshot.key>` and `lane-snap/blobs/<ns>/<sha256>`. A 404 (or a 403 while `lane-snap/.probe` still reads, since the key has no List) and a hash or binding mismatch finish the ticket `rejected` (`stream-missing`, `stream-corrupt`, `binding-mismatch`, `cache-miss: 1`, `cache-corrupt: 1`); an unreachable store is retried with backoff and heartbeats for `fetchBudgetMs` after the claim, then released `never-started`. A blob failure never releases.
 - **Start.** STARTING re-hashes the spool, checks the drain marker, then calls `ld_start`; `true` goes SPAWNING (with the kernel boot id) and a detached `lane remote-exec --epoch N --runner-name <host> --runner-speed-factor <f>`, then RUNNING. A STARTING record found on restart means "start attempted, outcome unknown": `ld_start` is called again, `true` finishes `rejected` `start-uncertain` and nothing is ever spawned after a restart, `false` releases. A release answered `{refused: 'started'}` is converted to that finish; a release answered `fenced` is an acknowledgement.
 - **Running and settling.** Heartbeats every 15 s; `fenced` goes to KILLING with no finish, `cancel` goes to `cancelRemoteExecution` (`cancelConfirmed` only when the runner proved the stop). Every exit after `ld_start` finishes, except a run whose local supervisor died before the broker admitted it: the queue requeues that finish (see Weight-aware claims). Logs go up at finish only: a signed PUT of the full log and the artifacts (spooled to a temp file first) to `lane-out/<host>/<ticketId>/e<epoch>/{log,artifacts}`, retried for 10 min, then `uploadError`; `ld_finish` carries `logSha256`, `artifactsSha256` and sizes. KILLING retries the local cancel every 5 s until stop evidence, a boot-id change or 24 h, sends the queue nothing, then DONE.
 - **Under bosun (S2g).** The agent is a bosun child (`restart: always`, `stopSignal: SIGTERM`, `stopDeadlineSeconds: 60`) with a minimal environment, and running lanes must survive an agent or bosun restart.
   - **Supervisor scope.** On Linux the agent starts `remote-exec` as `systemd-run --user --scope --collect --quiet --unit=lane-exec-<execId> -- …` (`supervisorLaunch` in `src/cpu-limit.js`, built by `cpuLimitArgv(null, …)`: lifetime only, no quota). The scope lives under `user@UID.service`, outside bosun's system cgroup, so `KillMode=mixed` cannot reach it; this needs linger for the runner user. `systemd-run --scope` execs in place, so the recorded `pid` and `pidStart` are the supervisor's. The lane command inside keeps whatever CPU-quota scope `remote-exec` already gives it.
   - **Scope probe and claim gate.** `probeLifetimeScope` runs `systemd-run --user --scope … -- sh -c 'cat /proc/self/cgroup'` asynchronously at agent start, never inside a call's persist path, and passes only when the scope's cgroup is under `user@<uid>.service`. Only a success is kept; a failure is re-probed every 60 s. **On Linux, while no scope is available the agent claims nothing** (`no-scope`: a supervisor started bare would die with the agent's cgroup; an adopted record that reaches its start is released `never-started` for the same reason), logs each change of state once, reports `lane_agent_scope_available`, and shows `claims: paused:no-scope` in `agent/status.json`. On macOS the detached setsid spawn plus bosun's `AbandonProcessGroup=true` suffice and claiming is unaffected. `systemd-run --user` reaches the user manager through `XDG_RUNTIME_DIR`, which bosun's environment lacks, so on Linux the agent sets `XDG_RUNTIME_DIR=/run/user/<uid>` whenever none is set (the directory may not exist yet at boot), in its own environment and its children's.
-  - **Textfile metrics.** The agent itself writes `lane-agent.prom` atomically (temp file and rename), once per poll tick and at most once per `pollMs`, into one directory: `metricsTextfileDir` in the agent config, else `BOSUN_TEXTFILE_DIR` (which bosun sets for the agent it supervises); neither set writes nothing. This is the only export path: bosun does not scrape the agent, it only supplies the directory, so a host with no bosun (the Macs, whose agents run as root LaunchDaemons) sets `metricsTextfileDir` to a directory its node_exporter textfile collector reads. The file must be readable by node_exporter (the writer's umask must allow 0644). Series: `lane_agent_last_tick_timestamp_seconds`, `lane_agent_executions{subphase}` (every subphase, 0 when empty), `lane_agent_claims_total` (executions this process claimed; use this for claim volume), `lane_agent_claim_attempts_total{answer}` (every `ld_claim` answer: `claimed`, `none`, `upgrade`, `error`; a `skipped` tick is not an answer, and an idle agent adds a `none` per poll), `lane_agent_listen_up`, `lane_agent_registered` (the call connection exists and has registered, so it reads 0 after a drop until the next call reconnects), `lane_agent_scope_available`, `lane_agent_device_gate_closed{gate}` (only when device gates are configured) and `lane_agent_info{version}`. Both counters are monotonic within a process and restart at 0 with it, which `increase()` and `rate()` handle. A write failure is logged and never stops the agent.
+  - **Textfile metrics.** The agent itself writes `lane-agent.prom` atomically (temp file and rename), once per poll tick and at most once per `pollMs`, into one directory: `metricsTextfileDir` in the agent config, else `BOSUN_TEXTFILE_DIR` (which bosun sets for the agent it supervises); neither set writes nothing. This is the only export path: bosun does not scrape the agent, it only supplies the directory, so a host with no bosun (the Macs, whose agents run as root LaunchDaemons) sets `metricsTextfileDir` to a directory its node_exporter textfile collector reads. The file must be readable by node_exporter (the writer's umask must allow 0644). Series: `lane_agent_last_tick_timestamp_seconds`, `lane_agent_executions{subphase}` (every subphase, 0 when empty), `lane_agent_claims_total` (executions this process claimed; use this for claim volume), `lane_agent_claim_attempts_total{answer}` (every `ld_claim` answer: `claimed`, `none`, `upgrade`, `error`; a `skipped` tick is not an answer, and an idle agent adds a `none` per poll), `lane_agent_listen_up`, `lane_agent_registered` (the call connection exists and has registered, so it reads 0 after a drop until the next call reconnects), `lane_agent_scope_available`, `lane_agent_device_gate_closed{gate}` (each active gate; `memory` is on by default), `lane_agent_memory_pressure{signal}` (the memory gate's readings this platform has), `lane_agent_budget_shadow{figure,source}` (BRAIN-1328 M6a, shadow only: `cpu_free`, `cpu_ceiling`, `mem_free`, `mem_ceiling`, `items`; `source=bosun` is the grant read through `budgetClient` from `@andrewpopov/bosun`, `source=standalone` is the agent's own cpu budget cores and memory budget, which a silent bosun leaves in force once its grant's `expiresAt` passes; `claimFigures` decides every claim unless `lanePull.budgetEnforce` is set) and `lane_agent_info{version}`. The agent also sends bosun a usage heartbeat every 20 s: what the live lanes hold, their `{pid,start}` roots, and as demand its standalone budget (never less than it holds). bosun sets the ceiling from demand, so declaring only what is held shrank an idle agent's ceiling to 0, and under `budgetEnforce` a 0 ceiling never let it claim the work that would raise it (seen on mac-grandy, BRAIN-1328). `@andrewpopov/bosun` lives on the fleet registry: the tracked `.npmrc` names it for this checkout, and a global install must pass `--@andrewpopov:registry=https://npm.tail615381.ts.net/` (agent_brain's `install.sh` does). Both counters are monotonic within a process and restart at 0 with it, which `increase()` and `rate()` handle. A write failure is logged and never stops the agent.
   - **SIGTERM.** Claiming stops at once (an `ld_claim` not yet sent is not sent). In-flight fetches and uploads are aborted. A STARTING record whose `ld_start` is not yet sent is released as `never-started`, so a start that never landed requeues cleanly. A record in `OUTBOX` (a finish, or that release) keeps retrying until acknowledged or `STOP_SETTLE_MS` (45 s) passes; a call already in flight when it began (an `ld_start`, a claim) is cut when the queue closes, and a start whose outcome is unknown is recovered by the next agent. Closing a queue connection waits at most 3 s before destroying its socket, and `lane agent` ends the process with exit 0 by 55 s after the signal whatever handles are left, inside bosun's 60 s. Running lanes are left running; the next agent adopts their records.
 - **`lane agent --check`** loads the config, connects to pg, GETs `lane-snap/.probe`, and PUTs then HEADs `lane-out/<runnerName>/.probe`; it registers nothing.
 
@@ -1756,7 +1873,7 @@ Each stopped ticket ends with `kind: "unfinished"` and a reason. `runner-shutdow
 it elsewhere; only a stop the runner can prove gets it, and the record's `shutdownProof` names the evidence: `refused-at-start`,
 `dequeued` (the sweep itself dequeued it), `never-started` (the local result carries an explicit `neverStarted` flag, set only by
 the writers that finalize a ticket that was queued and never leased), or `stop-proven` (a cancel that ended the command with every
-process confirmed gone: the local result's `stopProven`). A ticket with no lease proves nothing by itself. Anything weaker (a supervisor that died
+process confirmed gone: the local result's `stopProven`, which a no-progress or silence watchdog kill also sets while the leader was still running). A ticket with no lease proves nothing by itself. Anything weaker (a supervisor that died
 with no result, an incomplete reap, a command that had already exited and was draining output) is `runner-shutdown-unproven`:
 possibly still running, never re-run. Such a record carries `shutdownBootId`; once the runner has rebooted, `remote-result`
 serves it as `runner-shutdown` with `provenBy: "reboot"` and `shutdownProof: "reboot"` (both boot ids must be non-empty and differ), since nothing from that boot survived. A job that completed on its
@@ -2043,10 +2160,10 @@ ending in strict FIFO for that head once spent:
   while its latest verdict is fresh, and each futile verdict resets its count.
   With leases held that verdict is a *projection*, and on macOS (vm_stat
   available memory, RSS that under-counts what a lane tree frees) it can be
-  wrong for hours. **An aged head is judged futile only on a drained broker**
+  wrong for hours. **An aged head is judged memory-futile only on a drained broker**
   (BRAIN-805): once a head has waited the starvation horizon (3 x
   `priorityAgeMaxMs`, default 60 min, the same bound as "Priority" below), a
-  denial while lanes are held is recorded as an ordinary resource denial, so it
+  memory denial while lanes are held is recorded as an ordinary resource denial, so it
   earns its reservation after `resourceSkipLimit` overtakes and the host drains
   for it. With nothing held the verdict is a direct observation: if the head
   still does not fit, it is futile again and backfill reopens until its next
@@ -2057,6 +2174,10 @@ ending in strict FIFO for that head once spent:
   that fits nowhere on this host is the submitter's rebalance, not this rule.
   Seen on zirkbot 2026-11-03: a 6 GiB train lane was memory-futile on every poll
   for 399 minutes while smaller lanes backfilled one after another.
+  A CPU verdict stays exact with lanes held, because every held lease's CPU must be
+  observed before futility is judged, so an aged head that external CPU alone rules
+  out is still futile (BRAIN-1266): on 2026-11-22 a 6-core head kept its reservation
+  for about 6 hours with only a 0.5-core lane held and blocked everything behind it.
 
 **Express admission** (BRAIN-551). A ticket expected to run under `expressMaxMs`
 (default 30000) starts past a waiting head as soon as it fits *now*, so a
@@ -2337,6 +2458,7 @@ additive: readers must ignore unknown keys and tolerate absent ones.
 | Field | Meaning |
 |---|---|
 | `id`, `key`, `repo`, `lane`, `configLane`, `weight`, `resources`, `command`, `headTree` | identity and the declaration (`configLane` only for an ad-hoc lane inheriting a template) |
+| `configLocal`, `configLocalReason`, `configLocalAccepted` | BRAIN-752: a local run of a non-push-gate lane that is not `remote: true`; the lane's declared `localReason` (when any) and whether it names an accepted need for this machine (same categories as `--local-reason`). Unaccepted prints a warning at run start (never a refusal): set `remote: true` with `remoteSetup`/`remoteDeps`, or declare a `localReason` in the lane config. Distinct from `localReason` below, which is a forced `--local` |
 | `executor`, `runner`, `localReason`, `remoteKind`, `remotePhase` | where it ran (`local`/`remote`), which runner, why local, and the runner's result kind/last phase |
 | `exit`, `signal` | present on **every** finished row: `exit` is the code (130 for a cancel, `null` when killed by a signal or never run), `signal` the terminating signal or `null` |
 | `cancelled`, `reason`, `error` | cancel flag; refusal/reap reason; supervisor-level error text |
@@ -2421,7 +2543,13 @@ Resource backfill events are explicit `lane-broker-head-block` lines in
 `resource-backfill-start skipPast=<head> count=<n>`, `resource-reserved`, and
 `resource-idle-exempt`. `current=start:ok` is not an admission signal for them.
 `lane status` shows a `resource-blocked:` line (count/limit, reserved,
-projected vs budget) while the head has a record.
+projected vs budget) while the head has a record. A futile head's parenthetical
+names the real cause (BRAIN-1510): `external load alone exceeds budget` only
+when external CPU is over the budget; otherwise the head-of-line ticket is
+larger than the capacity external load leaves (`head-of-line ticket (N cores)
+larger than remaining capacity (M cores)`), and a memory-futile head names
+memory. Backfill stays open either way — a ticket that fits the remaining
+capacity is admitted past the futile head.
 
 Assumptions and limits. Backfill selection looks at CPU claims only; it does not
 pre-check memory, so a small-CPU, large-memory ticket can be selected and then
@@ -2467,7 +2595,7 @@ exit `64`; v1 has no general lane hierarchy.
 
 **Reading a finished job's result (`lane result <id> [--json]`, BRAIN-1198).** Prints the stored result record
 (`<state>/results/<id>.json`: `{ exit }` or `{ signal }`, plus whatever the settling path added, such as `reused`,
-`reconciled`, `reason`) verbatim as one JSON object line on stdout with `--json`, or one summary line without. It only
+`reconciled`, `reason`, and `ranOn` once the command started, see "Where a lane ran") verbatim as one JSON object line on stdout with `--json`, or one summary line without. It only
 reads state and takes no lock, and creates nothing (the pull-ledger lookup does not fsync or create directories). Because the supervisor writes the result before it removes the lease, and admission moves a ticket between queue, pending and lease, a single pass can see neither: the lookup re-reads result then live state up to 3 passes, 5 ms apart, before answering `83`. Callers detect support through the `result/1` capability (`lane capabilities --json`). Exit `0` found (the job's own exit is in the record, not the exit code), `82` known but not
 finished (same notion of "known" as `lane wait`), `83` unknown id (confirmed absent from the result, lease, attempt, pending, queue and pull ledger), `84` state unreadable (a result file or live record that is malformed or cannot be read, named on stderr; never reported as 83), `2` a malformed id or arguments (rejected before any
 file is read). Use it instead of reading `results/` directly.
@@ -2791,7 +2919,10 @@ factor is 1.0 (no calibration) and is printed.
 
 `lane run` answers from history when the same command already **passed** on byte-identical worktree content: it prints
 `lane: cached pass from <id> at <time> (pass --no-cache to re-run)` to stderr, exits `0` without running anything, and
-appends a history row with `cachedFrom: <id>` and `runMs: 0` (so `lane report cost` counts no work for it). The lookup
+appends a history row with `cachedFrom: <id>` and `runMs: 0` (so `lane report cost` counts no work for it).
+With `--log <path>` (BRAIN-1204) the cached-pass line and then the source run's recorded output (its `--log` file, else its
+state-dir log) are written to that path, so a gate that looks for a completion line there finds it. A pass whose log no longer
+exists is not served to a `--log` caller: the command runs. The lookup
 happens before admission: no ticket, no queue, no lease.
 
 The content key is a sha256 over: the lane key (repo + lane), the command fingerprint (argv and cwd), HEAD's tree, the
@@ -2944,7 +3075,7 @@ released and cancel markers are removed with their ticket and nothing sweeps one
 | `2` | Bad CLI usage (missing command / argument). |
 | `64` | Nested `lane run` would widen the inherited lease — refused; or an invalid `--priority` / `LANE_BROKER_PRIORITY` / lane `priority`; or an invalid tier given to `lane priority`; or an `--exclusive` lane nested under another lane; or `exclusiveHooks` in host or repo config (not supported yet); or a remote-eligible command naming a path that exists only on this machine (BRAIN-721). |
 | `69` | Local-sim lane refused (fleet-offload message); use `--allow-local-sim`. |
-| `76` | A remote-only (`localRefused` + `remote`) lane found no runner able to take it right now (BRAIN-455). Retryable, unlike `69`; `--allow-local-sim` runs it here. |
+| `76` | A remote-only (`localRefused` + `remote`) lane found no runner able to take it right now (BRAIN-455). Also `lane run --tag/--runner/--target-host` when no online runner carries the tags (PKG-468), and a run with `--dispatch-key` or a placement (`--class`, `--avoid-host`) that the pull queue cannot take as asked (PKG-438, PKG-439). Retryable, unlike `69`; `--allow-local-sim` runs it here. |
 | `74` | `lane wait`: the attempt's supervisor is gone (ORPHANED post-fallback, or MOVE-INTERRUPTED) and no result will ever be produced; `lane cancel` it. |
 | `75` | `--timeout` elapsed while still queued/running — **"waited, not failed."** Not a test failure; report it as such. Also `lane run` / `remote-exec` refused with "scheduler migration in progress" while `lane migrate-scheduler` runs, or "scheduler migration pending (draining)" while `--when-idle` waits. `lane priority` also exits `75` (nothing changed, retry) on a lock timeout, a migration in progress, or a ticket mid-rebind to a runner. `lane wait` also exits `75` for an ORPHANED-REMOTE attempt its runner could not settle (unreachable, unreadable global config): it may still settle. |
 | `77` | BRAIN-769: a ticket that fell back from a remote attempt to a local run failed to prepare the tree (`remoteDeps` install or `remoteSetup`); the command never ran, or the tree stayed held by another run past `localTreeLockWaitMs` (global config, positive integer ms, default 6 h). Prints `lane: local-setup failed (<phase>) — infrastructure, not the command`. |
@@ -3016,6 +3147,31 @@ the watchdog cannot tell. Pick `noProgressTimeoutMs` for a hang that goes idle (
 `silenceTimeoutMs` for a streaming lane (e2e, verify) that can hang while still burning CPU, with a window well above its
 longest legitimate quiet stretch. A lane may set both.
 
+#### Spawn deadline (PKG-495)
+
+A pull-lane lease is admitted before its command is spawned. A supervisor that hangs or is stopped in between (the CPU-scope spawn, a dispatch-only config reload, a blocked or `SIGSTOP`ped supervisor process) holds its lease with no `childPgid` and a live PID, so neither the silence window (which starts at spawn) nor the supervisor's own watchdog reaps it, and its capacity stays held until the 6 h run limit. The agent's guard kills such a run once its lease's `admittedAt` is older than `spawnDeadlineMs` and `childPgid` is still unset; once the command is spawned the deadline never fires. Dependency install and `remoteSetup` run inside the spawned pipeline, after `childPgid`, so a slow setup is never cut by it.
+
+| Setting | Where | Default | Meaning |
+|---|---|---|---|
+| `spawnDeadlineMs` | global `config.json` (the runner's broker config) | `300000` (5 min) | Time from admission to spawn that triggers the kill; `0` disables. A non-negative integer. |
+
+No command process group was recorded within the window, so this is an infra outcome, not a command failure: the agent finishes the ticket as `unfinished` with `reason: "spawn-deadline"` and `spawnDeadlineMs`, and the submitter's `lane run` settles it as lost, exit `75` with `reason: "spawn-deadline"` (never exit `124`, which train would read as a red test). The runner's lane log, which the submitter receives with the lost result, ends with `lane run: command not spawned 5m after admission — killed (spawn deadline)`. The stop is the guard's usual one: graceful cancel, then SIGKILL of the supervisor and a reap of the lease, which releases the lease and its capacity. A cancel the queue recorded first still wins.
+
+#### Run deadline (BRAIN-940)
+
+Every run has a wall-clock deadline. In this release (R1) it is carried and validated but **nothing enforces it**: no timer starts and no run is killed by it; the kill arrives in a later release.
+
+| Setting | Where | Default | Meaning |
+|---|---|---|---|
+| `deadlineMs` | global `config.json` | `21600000` (6 h) | The deadline of a run whose lane and command line name none. An integer from `60000` to `86400000` (24 h); anything else, `0` and `null` included, fails the config load. |
+| `deadlineMs` | a lane in `.lane-broker.json` | absent: the global value | Per-lane value in the same range (an undeclared lane inherits its `as` template's). An explicit `null` or `0` is refused: a lane cannot turn the deadline off, it can only omit the key. |
+| `deadlineEnforcement` | global `config.json` | `audit` | `audit` or `enforce`. Read only on the host that executes the run and never sent to a runner. In this release it changes nothing; the kill arrives in R2. |
+| `--deadline <dur>` | `lane run` | none | See the flags table; refused (exit `64`) inside an inherited lease. |
+
+The effective deadline is the first of `--deadline`, the lane's `deadlineMs`, the global `deadlineMs`. The ticket records it as `deadlineMs` with `deadlineSource` (`cli`, `lane` or `global`). It is not yet sent in the dispatch header.
+
+The agent's wall-clock kill (`maxRunMs`, below) settles as `exit: 124`, `reason: "run-limit"` with `runLimitMs`, and that reason now survives every hop, push and pull: the runner's result, the submitter's result, adoption by `lane reconcile` and the history row all carry it, so `lane result --json` shows `reason: "run-limit"` instead of a bare exit 124. The shared relay is `relayedSettlement` in `src/reasons.js`, which forwards `reason` with its window (`noProgressTimeoutMs`, `silenceTimeoutMs`, `runLimitMs` or `deadlineMs`) plus `deadline`, `guard` and `stopProven`; the reserved reason `deadline_exceeded` travels the same way.
+
 #### Pull-lane guard in the agent (PKG-397)
 
 A pull lane runs under a runner-side supervisor whose watchdog uses the submitter's header values, `0` by default, and a hung
@@ -3025,14 +3181,16 @@ supervisor never runs it. So `lane agent` carries its own guard (`src/agent/run-
 the command leader plus every descendant or `LANE_BROKER_LEASE`-marked process recorded by identity (a worker that daemonised
 and reparented to PID 1 stays in; the supervisor and broker housekeeping are not). CPU comes from one `readProcCpuRows` scan
 per tick (`ps` on macOS) shared by all running lanes, and is not taken at all when no lane has a no-progress window.
+The silence window counts from the first tick that sees the command spawned (the runner's lease names its process group), not
+from the agent recording the run: a runner slow to start the supervisor, or holding the lane in its own queue, never spends the window.
 
 | Setting | Where | Default | Meaning |
 |---|---|---|---|
 | `noProgressTimeoutMs`, `silenceTimeoutMs` | the runner's global broker `config.json` | `0` | Used only when the dispatch header carries no value. An explicit `0` in the header is the lane's own "off" and is kept. `0` never kills. |
-| `maxRunMs` | agent `config.json` | `7200000` (2 h) | Wall-clock cap on a run, whatever its CPU and output do. Anchored on `runningSince`, which is persisted when the run starts, on spawn recovery, and at the first guard observation of an older record, so an agent restart never resets it. |
+| `maxRunMs` | agent `config.json` | `21600000` (6 h) | Wall-clock backstop on a run, whatever its CPU and output do. It is not the stuck-run kill: silence is (a lane's `silenceTimeoutMs` resets on any log growth), so a run that stops writing dies at its silence window, and this limit only catches a run that keeps producing output forever. A long but live run (a full test suite printing results) is not cut off at a fixed 2 h. Anchored on `runningSince`, which is persisted when the run starts, on spawn recovery, and at the first guard observation of an older record, so an agent restart never resets it. |
 
 A kill appends the usual message to the lane log (`lane run: no progress for ...`, `... no output for ...`, or `lane run: still
-running after 2h — killed (run limit)`) and records `guardKill` (with `guardKillAt`, stamped at first sight on an older record). The
+running after 6h — killed (run limit)`) and records `guardKill` (with `guardKillAt`, stamped at first sight on an older record). The
 agent then cancels through the same path as `ld_cancel`, retrying. If the run is still alive `guardEscalateMs` (60 s) later (a
 stopped or wedged supervisor, which `lane cancel` will not take over), it escalates under one rule: **no destructive signal and no
 stop proof without positive evidence; unknown means unproven.**
@@ -3054,10 +3212,12 @@ stop proof without positive evidence; unknown means unproven.**
   never dies (uninterruptible I/O) persists `guardStop.unproven`; the escalation retries every `guardEscalateMs`.
 - An unproven stop stops heartbeating on both paths: RUNNING checks it (and an escalation in flight) before it heartbeats, and the
   upload's background heartbeat skips it too. A heartbeat already submitted or retrying is dropped as well: its `live()` also checks the
-  unproven flag and an escalation in flight, and because the heartbeat declares `dropWhenNotLive` the client asks it before every retry. So the queue's lease expiry settles the ticket (`ld_reap`: 120 s lease TTL, lost after 2 h).
+  unproven flag and an escalation in flight, and because the heartbeat declares `dropWhenNotLive` the client asks it before every retry. So the queue's lease expiry settles the ticket (`ld_reap`: 120 s lease TTL, lost 30 min after the last heartbeat as the reap timer calls it).
 - The stop is proven only when the supervisor, the command group and every recorded or marked member are positively gone. A proven
   stop finishes the ticket `completed` with `exit: 124`, `stopProven`, `guard: "<reason>"` and `reason` `no-progress`, `silence` or
   `run-limit` (with the window), so the merge train sees a red verdict.
+  A run the supervisor's own silence or no-progress watchdog killed carries the same `stopProven` when the leader was alive at the kill
+  and the reap confirmed everything gone, so the pull agent's record settles `DONE` instead of waiting in `KILLING` (a drain waits on it).
 
 `ld_finish` settles the race with a user cancel: a guard result finished for a ticket whose `cancel_requested` is set is recorded
 `cancelled`. `run-limit` is not yet relayed into the history row's `reason`.
@@ -3112,7 +3272,10 @@ A command can start processes in their own session or process group (Playwright'
 does), which a group kill never reaches. While a lease runs, each heartbeat reads the process table once and records
 every member of the lease's tree, with a start token, on the lease (`descendants`). A process is a member when it
 descends from the leader or from a recorded member (ppid walk), or when its environment carries
-`LANE_BROKER_LEASE=<lease id>`, which the leader's descendants inherit even after being reparented to init (read from
+`LANE_BROKER_LEASE=<lease id>` or `LANE_BROKER_REAP_TAG=<lease id>`, which the leader's descendants inherit even after
+being reparented to init. The reap tag only marks membership, so it survives a suite that deletes `LANE_BROKER_LEASE`
+to stay out of the reentrancy path (BRAIN-1197: lane-broker's own tests do, and `pg_ctl` detaches the test Postgres;
+both were needed to strand it) (read from
 `/proc/<pid>/environ` on Linux; on macOS a second `ps -E` listing with each pid's plain command stripped as a
 prefix, so an argument that merely spells the marker never matches). macOS hides the environment of SIP-protected
 binaries, so one of those, detached by a short-lived leader and reparented before any scan saw it, cannot be found;
@@ -3248,7 +3411,10 @@ What a run leaves behind is collected; what a live one owns never is. Everything
   `tmp-dir` file) are removed once it has a terminal `result.json`; the whole ticket directory is removed once it is older
   than the retention. Either way only if all of these hold, checked under the broker lock: its `publisher.json` pid is
   dead, its broker ticket (`remote-id`) has no lease and no queue entry, no cancel/withdraw/expiry marker is pending for
-  it, and its id has no tombstone. A directory is first renamed into `<remoteRoot>/gc-trash` inside the lock and deleted
+  it, and its id has no tombstone. A marker stops holding a ticket once it is finished (`result.json` published) and past the
+  retention (PKG-424: a supervisor that died never clears its markers); GC then removes the ticket's markers with the directory.
+  A marker on a past-retention ticket with no result still holds it and is counted as `skippedMarker` (`skippedLive` counts
+  publisher, lease, queue and within-retention marker holds). A directory is first renamed into `<remoteRoot>/gc-trash` inside the lock and deleted
   afterwards (detached from `remote-exec`, so the submitter's ssh session never waits on it). `tickets/` and `gc-trash/` must
   be real directories inside the runner root (a symlink is refused, and only real directories inside `gc-trash` are ever
   deleted). At most `remoteGcMaxTicketsPerRun` directories are acted on and `remoteGcMaxExaminedPerRun` (default 50) even
@@ -3294,10 +3460,19 @@ What a run leaves behind is collected; what a live one owns never is. Everything
 - `LANE_BROKER_LOADAVG_FILE` — if set, `lane` reads the 1-minute load from the
   first line of this file instead of `os.loadavg()`, for deterministic gate
   tests.
+- `LANE_BROKER_CPU_BUSY_FILE` — `hostBusy,cores[,preemptibleBusy]` replaces every host CPU reading (PKG-498): admission's
+  sample, the `cpuSample` sidecar it persists (which the supervisor's `localBlocked` and the runner probe's stored headroom
+  read), and the probe's read-only measure. The read-only measure ignores `preemptibleBusy`. Unset, nothing changes.
 - `LANE_BROKER_TEST_HOST_CORES` — the CPU core count `detectResourceCapacity()` reports instead of
   `os.availableParallelism()` and the cgroup's `cpu.max`/`cpuset` (BRAIN-860); a caller's explicit
   `parallelism` (a sampler's fixture CPU list) still wins. `npm test` sets it to
   the machine's core count, so the suite behaves the same inside a 1-core runner lane as on a bare host.
+- `LANE_BROKER_TEST_HOST_MEMORY` — `<totalBytes>,<availableBytes>`: the memory `detectResourceCapacity()`
+  reports instead of `os`, `vm_stat` and the cgroup's `memory.max` (PKG-471; source tag `test-memory`); a
+  malformed value is ignored. `npm test` sets it to 64 GiB total / 48 GiB available, so admission
+  tests do not depend on how much memory the runner has free.
+- `LANE_BROKER_TEST_MEMORY_PRESSURE` — `vmPressureLevel,psiSomeAvg10,swapBytes` (a blank field is unknown; `swapBytes` is the since-boot counter) replaces
+  the memory gate's reading (PKG-404). `npm test` sets it to `,,`, so a busy test host's real paging never closes the gate mid-suite.
 - `LANE_BROKER_BOOT_ID` — override the detected boot id, to simulate a reboot.
 - `LANE_BROKER_BOOT_TIME_MS` — override the host boot time (epoch ms; non-numeric means unknown). BRAIN-1013: a lock whose
   `owner.json` is empty or unparsable and was last written before this boot (a power cut; the file is now fsynced at acquire, but older
@@ -3363,7 +3538,8 @@ What a run leaves behind is collected; what a live one owns never is. Everything
   `LANE_BROKER_TEST_HOLD_GO`) — a local supervisor pauses after its child has ended and its
   output is drained, before writing the result, so a test can land a `lane cancel` in that
   window (BRAIN-364: it must not change the child's own outcome). `local-admitted` pauses after admission,
-  before the spawn, to land a cancel there instead.
+  before the spawn, to land a cancel there instead. `spawned` pauses right after the lease write that names the
+  command's group, before the tree scan writes the lease again, so a test reads exactly that write (PKG-500).
 
 ## `lane-store` (BRAIN-407, unified queue P0b)
 
@@ -3467,16 +3643,28 @@ The 8×200 mutex hammer is in `tests/heavy/`.
 The scale, perf and soak tests live in `tests/heavy/` and run with `npm run test:heavy`, not
 `npm test`: claim latency at 60,000 queued jobs, the Postgres lock-order soak and the 8×200 mutex
 hammer. They measure the host as much as the code, so PR CI leaves them out, and the merge train's
-master verify runs them on every master tip (`.train.json` `masterCommand`, `scripts/train-gate.sh
+master verify runs them on every master tip (`.train.json` top-level `command`, `scripts/train-gate.sh
 heavy`). A red there opens the train's master-red incident, as any master verify does.
 
-PR CI splits `npm test` across 4 lanes (`.train.json` `prCi.shards: 4`, one PR at a time). The suite waits far more than it computes (one full run used 1,793 CPU-seconds in 2,428 s of wall time), so each `pr` lane claims 2 cores with a 1-core floor. When the merge train sets `TRAIN_SHARD=i/N`, `scripts/train-gate.sh`
+PR CI splits `npm test` across 4 lanes (`.train.json` `prCi.shards: 4`), and so do the train's batches and master verify (`shards: 4`; the `train` lane allows 4 at once). Run whole, the suite is about 100 minutes of serial test time, too long to ride on one lane (PKG-405). The master verify's `heavy` tier gives each shard its share of `tests/heavy` (`node scripts/test-files.js tests/heavy`), and a shard with none passes at once. The suite waits far more than it computes (one full run used 1,793 CPU-seconds in 2,428 s of wall time), so each `pr` lane claims a fixed 2 cores (`minCpuCores` 2 and `rightSize: false`, PKG-472: an equal floor is dropped from the request, so history right-sizing would otherwise still shrink it to 1; a 1-core grant ran each shard's files serially, which stretched the wall-clock-sensitive tests past their windows). When the merge train sets `TRAIN_SHARD=i/N`, `scripts/train-gate.sh`
 runs `scripts/test-shard.sh`, which lints and runs only the files `scripts/test-files.js` deals to shard `i`.
+A shard re-runs its failed files once when there are at most 3 of them (`LANE_BROKER_RETRY_FAILED=1` in `scripts/test-run.sh`,
+the same once-only retry a release candidate gets), and passes if they go green, printing `test-run: FLAKY` with the
+files. PR CI has no flake retry of its own, so before this one timing flake in about 1,300 tests failed the whole check.
+`npm test` never retries.
+PR CI is batched (`prCi.batch: true`, `batchMaxSize: 4`, PKG-501): the train squashes up to 4 enrolled PRs onto the
+current main tip, tests that tree, and pushes exactly what it tested. A verdict on a PR's own stale base never lands:
+#339 went green on a base without the `@requires pg` gate and broke two canaries on main that nothing re-ran, because
+the master tier runs only `tests/heavy`. No PR bumps the version: it adds a release-note fragment under `changes/` (see `changes/README.md`), and the train cuts the version, the CHANGELOG section and the `v<version>` tag when it lands the batch (`.train.json` `release`, merge-train 0.57.0, PKG-502). A PR
+that edits a `gatePaths` file (`scripts/train-gate.sh`, `.lane-broker.json`) is not landable by the train and lands on
+the operator path; every other PR runs under main's copy of them.
 Given the train's re-run hint (`TRAIN_RERUN_FAILED=1`, `TRAIN_FAILED_FILES`) whose every line is an existing
 top-level `tests/*.test.js`, it lints and runs only those files instead; any other list runs as without it (PKG-298).
 Files go longest first to the shard with the least time so far, weighted by `tests/durations.json` (seconds
 per file, measured on a runner); a file missing from it counts as the median. Each shard runs its files through
 `scripts/test-run.sh` as `npm test` does: several at a time, then `zz-tmp-leak-guard` alone.
+
+A test file that needs a capability declares it in a leading `// @requires pg` comment (`requirementsOf` in `scripts/test-files.js` is the only reader; `tests/test-requirements-guard.test.js` holds the tag to the file's use: tagged if and only if the file reaches `tests/lane-db-harness.js` or `tests/helpers/pg-bin.js` through its imports, or starts `initdb`/`pg_ctl` itself, PKG-494; it also fails a requirement name with no probe). Names today: `pg`, and `openssl` (`tests/runner-admin.test.js` needs both). The `train` and `pr` lanes carry `requiresTags: ["pg"]` in `.lane-broker.json`. Pull dispatch sends such a ticket only to a runner whose queue principal carries the `pg` tag (`lane_dispatch.principals.tags`, matched by `ld_placeable`/`eligible()`); `runnerTags` in the runner's config is only the readiness probe of push dispatch. Routing applies when the submitter dispatches remotely: merge-train's controller is dispatch-only, so train runs always route, but a developer's local `lane run --lane pr` runs on the developer's machine and still skips the Postgres tests when it has none, since only `scripts/train-gate.sh` exports `LANE_TEST_REQUIRE_PG=1`. That script exports it on every tier, so a missing Postgres fails the test instead of skipping it, and first runs `scripts/check-requirements.js` on the shard's files: when one needs `pg` and `tests/helpers/pg-bin.js` finds no binaries it prints `train-gate.sh: INFRA missing requirement pg on <host>` and exits 78, with no `gate FAILED` line, which the train reads as infra, not red. Any other preflight exit (a crash, an unknown requirement name) prints `gate FAILED` and is red. `findBin` looks for `initdb`, `pg_ctl`, `postgres` and `psql` together in the Homebrew kegs (`/opt/homebrew/opt/postgresql@{17,16}/bin`, then `/usr/local/opt/...`), `/usr/lib/postgresql/{18,17,16}/bin`, then `/opt/homebrew/bin` and `/usr/local/bin`; `LANE_TEST_PG_BIN` pins one directory and nothing else is tried.
 
 ### Gate-cost scorecard: `lane report cost` (BRAIN-529)
 

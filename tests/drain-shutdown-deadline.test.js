@@ -6,6 +6,7 @@ import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { waitFor, BIN } from './helpers.js';
 import { makeTmpDir } from './helpers/tmp.js';
+import { withLock } from '../src/state.js';
 import { reapSpawned, setupRunner, makeHeader, execRemote, ticketPath, leaseOf, whenRunning, SLEEP } from './helpers/remote-exec-fixture.js';
 
 /**
@@ -15,6 +16,8 @@ import { reapSpawned, setupRunner, makeHeader, execRemote, ticketPath, leaseOf, 
 
 const W = 3000;
 const SLACK = 1500;
+// Written the moment the child's node is up, so `elapsedMs` excludes process boot, which a loaded runner can stretch past the slack.
+const WRITE_UP_TIME = "--import=data:text/javascript,import fs from 'node:fs'; fs.writeFileSync(process.env.LANE_TEST_UP_AT_FILE, String(Date.now()));";
 const stateModule = fileURLToPath(new URL('../src/state.js', import.meta.url));
 const stopped = [];
 const helpers = [];
@@ -34,16 +37,18 @@ afterEach(() => {
 /** `lane drain --shutdown` whose stdout nobody reads. Resolves `{code, elapsedMs}`, or `{timedOut: true}` after `limitMs`. */
 function drainSubprocess(ctx, { env = {}, limitMs }) {
   const startedAt = Date.now();
-  const child = spawn(process.execPath, [BIN, 'drain', '--shutdown', 'test shutdown', '--root', ctx.root, '--wait-ms', String(W)], { env: { ...ctx.env, ...env }, stdio: ['ignore', 'pipe', 'pipe'] });
+  const upAtFile = path.join(makeTmpDir('drain-up-'), 'up-at');
+  const child = spawn(process.execPath, [WRITE_UP_TIME, BIN, 'drain', '--shutdown', 'test shutdown', '--root', ctx.root, '--wait-ms', String(W)], { env: { ...ctx.env, ...env, LANE_TEST_UP_AT_FILE: upAtFile }, stdio: ['ignore', 'pipe', 'pipe'] });
   child.stderr.on('data', () => {});
-  return new Promise((resolve) => {
+  return new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
       child.kill('SIGKILL');
       resolve({ timedOut: true, elapsedMs: Date.now() - startedAt });
     }, limitMs);
     child.on('exit', (code) => {
       clearTimeout(timer);
-      resolve({ code, elapsedMs: Date.now() - startedAt });
+      if (!fs.existsSync(upAtFile)) return reject(new Error(`the drain child exited with ${code} before writing its up-time file ${upAtFile}`));
+      resolve({ code, elapsedMs: Date.now() - Number(fs.readFileSync(upAtFile, 'utf8')) });
     });
   });
 }
@@ -54,8 +59,11 @@ test('a supervisor that is SIGSTOPped does not hold the drain past W: it exits, 
   execRemote(ctx, h);
   await whenRunning(ctx, h.ticketId);
   const { supervisorPid } = leaseOf(ctx);
-  process.kill(supervisorPid, 'SIGSTOP');
-  stopped.push(supervisorPid);
+  // stopped while this process holds the broker lock, so the supervisor cannot be frozen inside it: the drain would never get the lock (exit 75)
+  await withLock(ctx.state, () => {
+    process.kill(supervisorPid, 'SIGSTOP');
+    stopped.push(supervisorPid);
+  });
   const out = await drainSubprocess(ctx, { limitMs: W + 8000 });
   assert.equal(out.timedOut, undefined, `the drain outlived its deadline (${out.elapsedMs} ms)`);
   assert.ok(out.elapsedMs < W + SLACK, `exited after ${out.elapsedMs} ms, deadline ${W} ms`);

@@ -1,3 +1,4 @@
+// @requires pg
 // BRAIN-1106 claims fit the weight the runner's broker can admit, the aged head follows claim order with credited age, and a ticket whose supervisor died unstarted requeues.
 import { describe, test, before, after, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
@@ -201,7 +202,7 @@ const GUARDS = {
 
 };
 
-const HEAD_ORDER = "AND NOT (t.lane_key = ANY (coalesce(p_held_keys, '{}')))\n     AND t.requires <@ coalesce(p_has_tools, '{}')\n   ORDER BY lane_dispatch.eff_score(t.priority, t.ages, extract(epoch FROM v_now - t.created_at)) DESC,\n            CASE WHEN lane_dispatch.eff_score(t.priority, t.ages, extract(epoch FROM v_now - t.created_at)) >= 2.0\n                  AND extract(epoch FROM v_now - t.created_at) >= lane_dispatch.age_horizon_s() THEN t.created_at END NULLS LAST,\n            lane_dispatch.scarcity(t.requires_tags, t.repo_key), t.created_at, t.id LIMIT 1;";
+const HEAD_ORDER = "AND NOT (t.lane_key = ANY (coalesce(p_held_keys, '{}')))\n     AND t.requires <@ coalesce(p_has_tools, '{}')\n   ORDER BY lane_dispatch.eff_score(t.priority, t.ages, extract(epoch FROM v_now - t.created_at)) DESC,\n            CASE WHEN lane_dispatch.eff_score(t.priority, t.ages, extract(epoch FROM v_now - t.created_at)) >= 2.0\n                  AND extract(epoch FROM v_now - t.created_at) >= lane_dispatch.age_horizon_s() THEN t.created_at END NULLS LAST,\n            lane_dispatch.scarcity(t.requires_tags, lane_dispatch.ticket_repo(t.header), t.class_platform, t.avoid_hosts), t.created_at, t.id LIMIT 1;";
 const WEIGHT_FIT = "AND lane_dispatch.ticket_weight(t.header, p_weight_limit) <= coalesce(p_free_weight::numeric, 'Infinity'::numeric)";
 const HEAD_WEIGHT_FIT = " AND v_head.weight <= coalesce(p_free_weight::numeric, 'Infinity'::numeric)";
 const HEAD_FITS = 'a head whose weight does not fit now is reserved even though its cores and memory fit, and is claimed once the weight is free';
@@ -222,8 +223,8 @@ const CANARIES = [
   [ELASTIC, WEIGHT_FIT, ''],
   ['an elastic head too heavy to fit now is reserved at its floor: the weight it needs is the clamped weight', "coalesce(p_weight_limit::numeric, 'Infinity'::numeric)", "'Infinity'::numeric"],
   ['ld_register tells an agent the queue takes weight figures', "'claim_weight', true", "'claim_weight', false"],
-  ['an unstarted ticket whose supervisor died goes back to the queue instead of finishing unfinished, and a replayed finish is fenced', 'IF v_t.requeues < 3 THEN\n        v_state := lane_dispatch.return_to_queue(p_id, lane_dispatch.now());', "IF false THEN\n        v_state := lane_dispatch.return_to_queue(p_id, lane_dispatch.now());"],
-  ['an unstarted ticket whose supervisor died goes back to the queue instead of finishing unfinished, and a replayed finish is fenced', 'v_state := lane_dispatch.return_to_queue(p_id, lane_dispatch.now());\n        PERFORM pg_notify', "v_state := 'queued';\n        PERFORM pg_notify"],
+  ['an unstarted ticket whose supervisor died goes back to the queue instead of finishing unfinished, and a replayed finish is fenced', 'IF v_t.requeues < 3 THEN\n        v_state := lane_dispatch.return_to_queue(p_id, lane_dispatch.now(), \'supervisor-died-while-queued\');', "IF false THEN\n        v_state := lane_dispatch.return_to_queue(p_id, lane_dispatch.now(), 'supervisor-died-while-queued');"],
+  ['an unstarted ticket whose supervisor died goes back to the queue instead of finishing unfinished, and a replayed finish is fenced', 'v_state := lane_dispatch.return_to_queue(p_id, lane_dispatch.now(), \'supervisor-died-while-queued\');\n        PERFORM pg_notify', "v_state := 'queued';\n        PERFORM pg_notify"],
   ['the third requeue is the last: a fourth dead supervisor finishes the ticket unfinished', 'IF v_t.requeues < 3 THEN\n        v_state', 'IF v_t.requeues < 300 THEN\n        v_state'],
   ['the third requeue is the last: a fourth dead supervisor finishes the ticket unfinished', "p_result := p_result || jsonb_build_object('requeuesExhausted', true, 'requeues', v_t.requeues);", ''],
   ['only a dead supervisor that proves nothing ran is requeued: every other result finishes the ticket', " AND p_result->>'neverStarted' = 'true', false)", ', false)'],

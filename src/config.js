@@ -12,11 +12,27 @@ import { PRIORITY_TIERS, DEFAULT_PRIORITY, isPriorityTier } from './priority.js'
 import { DEFAULT_DEPS_CACHE_MAX_BYTES, DEFAULT_DEPS_CACHE_REGISTRIES, registriesProblem } from './deps-cache.js';
 import { isValidRequiresShape, VERSION_FLOOR_RE } from './runner-readiness.js';
 import { deviceGatesProblem } from './device-gates.js';
+import { HOST_ID_RE } from './placement.js';
 import { CPU_LIMIT_MODES, MEMORY_LIMIT_MODES, MIN_CPU_GRANT_CORES } from './cpu-limit.js';
 import { readOfflineMarks, applyOfflineMarks } from './runner-offline.js';
 
 /** The largest delay Node's setTimeout honours; above it the timer fires after 1 ms. */
 const MAX_TIMER_MS = 2_147_483_647;
+export const DEADLINE_MIN_MS = 60_000;
+export const DEADLINE_MAX_MS = 86_400_000;
+export const DEADLINE_ENFORCEMENT_MODES = Object.freeze(['audit', 'enforce']);
+
+/** The shape problem with a run deadline in ms, or null. */
+export function deadlineProblem(ms) {
+  return Number.isInteger(ms) && ms >= DEADLINE_MIN_MS && ms <= DEADLINE_MAX_MS ? null : `must be an integer number of milliseconds from ${DEADLINE_MIN_MS} to ${DEADLINE_MAX_MS}`;
+}
+
+/** CLI beats lane beats global; each is ms or null/undefined when absent. */
+export function resolveDeadline({ cli, lane, global }) {
+  if (cli != null) return { deadlineMs: cli, deadlineSource: 'cli' };
+  if (lane != null) return { deadlineMs: lane, deadlineSource: 'lane' };
+  return { deadlineMs: global, deadlineSource: 'global' };
+}
 
 export const DEFAULT_GLOBAL_CONFIG = {
   version: 1,
@@ -190,6 +206,8 @@ export const DEFAULT_GLOBAL_CONFIG = {
   // niceing (spawns the bare command). A `.lane-broker.json` lane's own
   // `nice` overrides this per-lane.
   laneNice: 10,
+  // PKG-439: spellings of a runner that `--avoid-host`, `--runner` and `--target-host` accept, mapped to its one canonical id (the runner's `principals.host`); keys are lower-case.
+  hostAliases: {},
   // BRAIN-634: `refused` makes this host dispatch-only: no lane payload ever executes here, whatever a repo config says.
   localExecution: 'allowed',
   // BRAIN-627: the nice a lane runs at, by the tier it was ADMITTED at; a tier not named uses laneNice, and a lane's own
@@ -200,10 +218,16 @@ export const DEFAULT_GLOBAL_CONFIG = {
   // 0 (the default) never kills: quiet work is legitimate, so the kill is opted into per lane (`noProgressTimeoutMs`).
   // The stall is recorded either way.
   noProgressTimeoutMs: 0,
+  // BRAIN-940: every run's wall-clock limit, from spawn; a lane (`deadlineMs`) or `--deadline` overrides it. 'audit' only records an overrun;
+  // 'enforce' (read on the executing host, never transported) kills it.
+  deadlineMs: 21_600_000,
+  deadlineEnforcement: 'audit',
   // BRAIN-576: a run that wrote NO output for this long is killed whatever its CPU does (exit 124, reason 'silence').
   // 0 (the default) never kills; opt a lane in per lane (`silenceTimeoutMs`). Catches a spinning-but-wedged process the
   // no-progress watchdog (which needs CPU idle too) never fires on.
   silenceTimeoutMs: 0,
+  // PKG-495: a pull-lane lease admitted but with no command spawned after this long is killed (reason 'spawn-deadline'); 0 disables.
+  spawnDeadlineMs: 300_000,
   // BRAIN-532: a run silent AND under `hungCpuCores` for `hungAfterMs` is flagged `HUNG?` in `lane status` (warning only, never a kill);
   // silence alone is flagged `SILENT`. `idleCreditBelowFraction` x grant is the CPU-idle line the idle detector uses.
   // `idleCreditAfterMs` is how long a lease must stay CPU-idle before `lane status` notes `idle` and the credit counts it.
@@ -267,7 +291,11 @@ export const DEFAULT_GLOBAL_CONFIG = {
     unprovenCancelLostAfterMs: 600_000,
     queueUnreachableAfterMs: 900_000,
     prepareBudgetMs: 600_000,
+    // PKG-401: while the queue is marked unreachable this host runs its own pull tickets locally (opt-in); the mark needs `localFallbackAfterMs` of unreachability before a ticket already in the queue is moved
+    localFallbackWhenUnreachable: false,
+    localFallbackAfterMs: 600_000,
     blobGc: true,
+    budgetEnforce: false,
     blobRefreshAfterDays: 7,
     rowRetentionMs: 7 * 24 * 3_600_000,
     ledgerRetentionMs: 45 * 24 * 3_600_000,
@@ -349,6 +377,16 @@ export function validateClasses(classes, sourcePath) {
 
 // A retention below a day could expire a tombstone while its submitter's dispatch is still in flight (see src/gc.js).
 const MIN_RETENTION_MS = 86_400_000;
+
+export function validateHostAliases(aliases, sourcePath) {
+  assert(isPlainObject(aliases), `${sourcePath}: "hostAliases" must be an object of alias to runner id`);
+  const targets = new Set(Object.values(aliases));
+  for (const [alias, id] of Object.entries(aliases)) {
+    assert(alias === alias.toLowerCase() && alias.trim() === alias && alias !== '', `${sourcePath}: "hostAliases" key "${alias}" must be lower-case`);
+    assert(typeof id === 'string' && HOST_ID_RE.test(id), `${sourcePath}: "hostAliases.${alias}" must be a runner id matching ${HOST_ID_RE}`);
+    assert(!targets.has(alias), `${sourcePath}: "hostAliases" key "${alias}" is also a mapped runner id; an alias must never rewrite a canonical id`);
+  }
+}
 
 function validateGlobalConfig(cfg, sourcePath) {
   assert(cfg && typeof cfg === 'object', `${sourcePath}: config must be an object`);
@@ -488,6 +526,7 @@ function validateGlobalConfig(cfg, sourcePath) {
     Number.isInteger(cfg.laneNice) && cfg.laneNice >= 0 && cfg.laneNice <= 19,
     `${sourcePath}: "laneNice" must be an integer in [0, 19]`,
   );
+  validateHostAliases(cfg.hostAliases, sourcePath);
   assert(cfg.priorityNice && typeof cfg.priorityNice === 'object' && !Array.isArray(cfg.priorityNice), `${sourcePath}: "priorityNice" must be an object`);
   for (const [tier, value] of Object.entries(cfg.priorityNice)) {
     assert(isPriorityTier(tier), `${sourcePath}: "priorityNice.${tier}" is not a tier (one of ${PRIORITY_TIERS.join(', ')})`);
@@ -495,6 +534,9 @@ function validateGlobalConfig(cfg, sourcePath) {
   }
   assert(Number.isInteger(cfg.noProgressTimeoutMs) && cfg.noProgressTimeoutMs >= 0, `${sourcePath}: "noProgressTimeoutMs" must be a non-negative integer`);
   assert(Number.isInteger(cfg.silenceTimeoutMs) && cfg.silenceTimeoutMs >= 0, `${sourcePath}: "silenceTimeoutMs" must be a non-negative integer`);
+  assert(Number.isInteger(cfg.spawnDeadlineMs) && cfg.spawnDeadlineMs >= 0, `${sourcePath}: "spawnDeadlineMs" must be a non-negative integer`);
+  assert(deadlineProblem(cfg.deadlineMs) === null, `${sourcePath}: "deadlineMs" ${deadlineProblem(cfg.deadlineMs)}`);
+  assert(DEADLINE_ENFORCEMENT_MODES.includes(cfg.deadlineEnforcement), `${sourcePath}: "deadlineEnforcement" must be ${DEADLINE_ENFORCEMENT_MODES.map((m) => `"${m}"`).join(' or ')}`);
   assert(Number.isInteger(cfg.hungAfterMs) && cfg.hungAfterMs > 0, `${sourcePath}: "hungAfterMs" must be a positive integer`);
   assert(Number.isFinite(cfg.hungCpuCores) && cfg.hungCpuCores >= 0, `${sourcePath}: "hungCpuCores" must be a non-negative number`);
   assert(
@@ -610,7 +652,7 @@ export function isSocketQueueUrl(raw) {
   return laneQueueUrlProblem(raw) === null && parsePgConnectionString(raw).host.startsWith('/');
 }
 
-const LANE_PULL_NUMBERS = ['pollMs', 'unprovenCancelLostAfterMs', 'queueUnreachableAfterMs', 'prepareBudgetMs', 'blobRefreshAfterDays', 'rowRetentionMs', 'ledgerRetentionMs'];
+const LANE_PULL_NUMBERS = ['pollMs', 'unprovenCancelLostAfterMs', 'queueUnreachableAfterMs', 'prepareBudgetMs', 'localFallbackAfterMs', 'blobRefreshAfterDays', 'rowRetentionMs', 'ledgerRetentionMs'];
 // the queue's backup retention: a ledger entry must outlive every backup a restore could return
 export const LEDGER_RETENTION_FLOOR_MS = 35 * 24 * 3_600_000;
 const LANE_PULL_PATHS = ['passwordFile', 'caFile', 'ledgerDir'];
@@ -625,6 +667,8 @@ function validateLanePull(cfg, sourcePath) {
   assert(isPlainObject(pull), `${sourcePath}: "lanePull" must be an object`);
   assert(typeof pull.enabled === 'boolean', `${sourcePath}: "lanePull.enabled" must be a boolean`);
   assert(typeof pull.blobGc === 'boolean', `${sourcePath}: "lanePull.blobGc" must be a boolean`);
+  assert(typeof pull.budgetEnforce === 'boolean', `${sourcePath}: "lanePull.budgetEnforce" must be a boolean`);
+  assert(typeof pull.localFallbackWhenUnreachable === 'boolean', `${sourcePath}: "lanePull.localFallbackWhenUnreachable" must be a boolean`);
   for (const field of LANE_PULL_NUMBERS) assert(Number.isInteger(pull[field]) && pull[field] > 0, `${sourcePath}: "lanePull.${field}" must be a positive integer`);
   assert(pull.ledgerRetentionMs >= LEDGER_RETENTION_FLOOR_MS, `${sourcePath}: "lanePull.ledgerRetentionMs" must be at least ${LEDGER_RETENTION_FLOOR_MS} (35 days, the queue's backup retention)`);
   assert(pull.queuedTimeoutMs === undefined || (Number.isInteger(pull.queuedTimeoutMs) && pull.queuedTimeoutMs > 0), `${sourcePath}: "lanePull.queuedTimeoutMs" must be a positive integer`);
@@ -687,8 +731,16 @@ const RUNNER_TRANSPORTS = ['push', 'pull'];
 /** BRAIN-1036: the runners a dispatcher reaches over ssh. Every placement, rebind, ping and status path that dials a runner reads this list, never `cfg.runners`. */
 export const pushRunners = (cfg) => (cfg?.runners ?? []).filter((r) => r.transport !== 'pull');
 export const pullRunners = (cfg) => (cfg?.runners ?? []).filter((r) => r.transport === 'pull');
+/** Why no push runner was tried. A pull-only fleet is not an empty one: its runners claim from the lane queue (BRAIN-1301). */
+export function noPushRunnersReason(cfg) {
+  const pull = pullRunners(cfg).map((r) => (r.offline ? `${r.name} (offline)` : r.name));
+  return pull.length ? `no push runners; pull runners claim from the lane queue: ${pull.join(', ')}` : 'no runners configured';
+}
 
 /** How long a pull ticket may sit unclaimed before the supervisor withdraws it, per lane then globally; undefined is unbounded. */
+/** Whether this host may run `ticket` itself while the pull queue is unreachable: opted in per host, not opted out per lane, and never a dispatch-only host. */
+export const pullLocalFallbackEnabled = (cfg, ticket) => cfg?.lanePull?.localFallbackWhenUnreachable === true && ticket?.pullLocalFallback !== false && !isDispatchOnly(cfg);
+
 export const pullQueuedTimeoutMs = (cfg, lane) => cfg?.lanePull?.queuedTimeoutMsByLane?.[lane] ?? cfg?.lanePull?.queuedTimeoutMs;
 
 /** Whether the config alone says pull dispatch is usable: enabled, a pull runner, and every connection key present. Reads nothing from disk or the network. */
@@ -883,6 +935,12 @@ function validateRepoConfig(cfg, sourcePath) {
     if (lane.localRefused !== undefined) {
       assert(typeof lane.localRefused === 'boolean', `${sourcePath}: lane "${name}".localRefused must be a boolean`);
     }
+    if (lane.localReason !== undefined) {
+      assert(typeof lane.localReason === 'string', `${sourcePath}: lane "${name}".localReason must be a string`);
+    }
+    if (lane.pullLocalFallback !== undefined) {
+      assert(typeof lane.pullLocalFallback === 'boolean', `${sourcePath}: lane "${name}".pullLocalFallback must be a boolean`);
+    }
     if (lane.nice !== undefined) {
       assert(
         Number.isInteger(lane.nice) && lane.nice >= 0 && lane.nice <= 19,
@@ -894,6 +952,9 @@ function validateRepoConfig(cfg, sourcePath) {
         Number.isInteger(lane.noProgressTimeoutMs) && lane.noProgressTimeoutMs >= 0,
         `${sourcePath}: lane "${name}".noProgressTimeoutMs must be a non-negative integer (0 disables)`,
       );
+    }
+    if (lane.deadlineMs !== undefined) {
+      assert(deadlineProblem(lane.deadlineMs) === null, `${sourcePath}: lane "${name}".deadlineMs ${deadlineProblem(lane.deadlineMs)} (omit it to use the global value)`);
     }
     if (lane.silenceTimeoutMs !== undefined) {
       assert(
@@ -1570,7 +1631,7 @@ export function resolveTicketConfig({ cwd, repo, lane, configRoot, repoIdentityO
   if (isDeclaredLane) {
     laneCfg = repoConfig.lanes[laneName];
   } else if (undeclaredTemplateName) {
-    // Inherit weight/cpuCores/minCpuCores/maxExecutionCpuCores/memoryBytes/nice/noProgressTimeoutMs/silenceTimeoutMs/remote/remoteDeps/remoteSetup/remoteDepsCache/remoteDepsCacheRootScriptsSafe/remoteDepsCacheKeyFiles/remoteDepsCacheKeyFilesCoverInstallScripts/remoteOmitEscapingSymlinks/remoteExclude/remoteArtifacts/remoteArtifactsOn/class/priority/aging/cache/rightSize
+    // Inherit weight/cpuCores/minCpuCores/maxExecutionCpuCores/memoryBytes/nice/noProgressTimeoutMs/silenceTimeoutMs/deadlineMs/remote/remoteDeps/remoteSetup/remoteDepsCache/remoteDepsCacheRootScriptsSafe/remoteDepsCacheKeyFiles/remoteDepsCacheKeyFilesCoverInstallScripts/remoteOmitEscapingSymlinks/remoteExclude/remoteArtifacts/remoteArtifactsOn/class/priority/aging/cache/rightSize
     // from the named declared lane, keeping this lane's OWN key/name. Not
     // inherited: `localRefused` (stays default false), the template's named
     // conflicts (only the `*` wildcard universe below reaches this lane, same
@@ -1586,7 +1647,9 @@ export function resolveTicketConfig({ cwd, repo, lane, configRoot, repoIdentityO
       nice: templateCfg.nice,
       noProgressTimeoutMs: templateCfg.noProgressTimeoutMs,
       silenceTimeoutMs: templateCfg.silenceTimeoutMs,
+      deadlineMs: templateCfg.deadlineMs,
       remote: templateCfg.remote,
+      localReason: templateCfg.localReason,
       requires: templateCfg.requires,
       requiresTags: templateCfg.requiresTags,
       avoidTags: templateCfg.avoidTags,
@@ -1638,6 +1701,10 @@ export function resolveTicketConfig({ cwd, repo, lane, configRoot, repoIdentityO
     ...(laneCfg.maxExecutionCpuCores !== undefined ? { maxExecutionCpuCores: laneCfg.maxExecutionCpuCores } : {}),
     memoryBytes: Number.isFinite(laneCfg.memoryBytes) ? laneCfg.memoryBytes : null,
     localRefused: Boolean(laneCfg.localRefused),
+    // BRAIN-752: why a lane that runs here by config needs this machine
+    localReason: typeof laneCfg.localReason === 'string' && laneCfg.localReason.trim() !== '' ? laneCfg.localReason.trim() : null,
+    // PKG-401: false opts this lane out of the local fallback while the pull queue is unreachable
+    pullLocalFallback: laneCfg.pullLocalFallback !== false,
     // null (not defaulted here) when the lane doesn't declare its own nice:
     // the caller (run.js) applies the global `laneNice` fallback, the same
     // "per-lane overrides global" shape as everything else in this file.
@@ -1646,6 +1713,8 @@ export function resolveTicketConfig({ cwd, repo, lane, configRoot, repoIdentityO
     noProgressTimeoutMs: Number.isInteger(laneCfg.noProgressTimeoutMs) ? laneCfg.noProgressTimeoutMs : null,
     // BRAIN-576: same shape for the silence watchdog
     silenceTimeoutMs: Number.isInteger(laneCfg.silenceTimeoutMs) ? laneCfg.silenceTimeoutMs : null,
+    // BRAIN-940: null falls through to the global `deadlineMs`; a lane may never turn the deadline off
+    deadlineMs: Number.isInteger(laneCfg.deadlineMs) ? laneCfg.deadlineMs : null,
     // BRAIN-255: how many same-key holders may run at once. Defaulted HERE
     // (not left null for a caller fallback like `nice` above) because 1 is
     // the load-bearing compatibility default for every lane that predates

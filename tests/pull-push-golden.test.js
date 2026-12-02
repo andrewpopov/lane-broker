@@ -37,6 +37,8 @@ const normalize = (text) => text
   .replace(/\b\d+(\.\d+)?\s?(ms|s)\b/g, '<duration>')
   .replace(/\/(?:private\/)?(?:var|tmp)\/[^\s"',;)]+/g, '<path>');
 
+const isRanOnLine = (line) => line.startsWith('lane: executing on ');
+
 const jsonLines = (file) => (fs.existsSync(file) ? fs.readFileSync(file, 'utf8').split('\n').filter(Boolean).map((line) => JSON.parse(line)) : []);
 
 export async function observeFixture(spec, laneBin) {
@@ -49,7 +51,7 @@ export async function observeFixture(spec, laneBin) {
   const recorded = jsonLines(log);
   return JSON.parse(normalize(JSON.stringify({
     exit: res.code,
-    laneLines: res.stderr.split('\n').filter((line) => line.startsWith('lane')),
+    laneLines: res.stderr.split('\n').filter((line) => line.startsWith('lane') && !isRanOnLine(line)),
     patches: recorded.filter((r) => 'patch' in r).map((r) => r.patch),
     fallbackOrRefuse: recorded.filter((r) => 'fallbackOrRefuse' in r).map((r) => r.fallbackOrRefuse),
     header: header === null ? null : JSON.parse(header),
@@ -73,5 +75,11 @@ if (process.env.T14_GOLDEN_RECORD) {
     const mutation = ["  if (!pullConfigured(cfg)) return { route: 'legacy' };\n", ''];
     const failure = await assertCanaryFails('pull-placement.js', mutation, scenario(dispatchOnlyDown));
     assert.match(failure.message, new RegExp(dispatchOnlyDown));
+  });
+  const noRunnerLocal = 'the only runner down and the ticket locally eligible';
+  test('canary: with an option added to the fallbackOrRefuse signature the recorder cannot wrap it, and the push no-runner fixture fails by name', { timeout: 180_000 }, async () => {
+    const mutation = ['retryable = noRunner, failureKind } = {}) {', 'retryable = noRunner, failureKind, extra = false } = {}) {'];
+    const failure = await assertCanaryFails('supervisor.js', mutation, scenario(noRunnerLocal));
+    assert.match(failure.message, new RegExp(noRunnerLocal));
   });
 }

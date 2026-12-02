@@ -3,7 +3,6 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { probeLifetimeScope, supervisorLaunch } from '../cpu-limit.js';
 import { ensureStateDirs, kernelBootId, processStartTime, readJsonSafe } from '../state.js';
-import { NO_PROGRESS_EXIT } from '../no-progress.js';
 import { readProcCpuRows } from '../preemptible.js';
 import { isProcessAlive } from '../process-liveness.js';
 import { childExitSafeFlags } from '../node-exit-safe.js';
@@ -16,7 +15,7 @@ import { artifactsDirOf, uploadOutputs } from './upload.js';
 import { stopEvidence } from './stop-proof.js';
 import { isDraining, readLaneId, toolsOnPath } from './claims.js';
 import { Waker } from './waker.js';
-import { RunGuard, WorkloadTree, windowOf } from './run-guard.js';
+import { RunGuard, WorkloadTree, guardKillSettlement, windowOf } from './run-guard.js';
 import { forceStopRun } from './guard-stop.js';
 import { readProcessTable } from '../descendants.js';
 
@@ -38,8 +37,8 @@ export const claimCpuArgs = (claim) => (Number.isFinite(claim.cpuCores) ? ['--cl
 const headerOf = ({ id, claim: { binding, header } }) => ({ ...header, ticketId: id, generation: binding.generation, protocol: binding.protocol, manifest: { manifestHash: binding.manifestHash } });
 
 /** After the queue accepts this finish, may the local execution still be running? Then the record waits in KILLING for proof. */
-const mayStillRun = (result) => result.reason === 'publisher-gone' || (result.kind === 'cancelled' && result.stopProven !== true && result.neverStarted !== true)
-  || (result.kind === 'unfinished' && result.neverStarted !== true && !result.shutdownProof);
+export const mayStillRun = (result) => result.reason === 'publisher-gone' || (result.kind === 'cancelled' && result.stopProven !== true && result.neverStarted !== true)
+  || (result.kind === 'unfinished' && result.neverStarted !== true && result.stopProven !== true && !result.shutdownProof);
 
 /**
  * The per-execution state machines of a `lane agent`: one loop per record, advancing it through FETCHING, STARTING, SPAWNING, RUNNING,
@@ -429,6 +428,7 @@ export class ExecutionDriver {
     context.guard = new RunGuard({
       startedAt, now: this.now, logFile: logPath(this.remoteRoot, record.execId), maxRunMs: this.config.maxRunMs,
       noProgressTimeoutMs: windowOf(header.noProgressTimeoutMs, this.config.noProgressTimeoutMs), silenceTimeoutMs: windowOf(header.silenceTimeoutMs, this.config.silenceTimeoutMs),
+      spawnDeadlineMs: this.config.spawnDeadlineMs,
       tree: new WorkloadTree({ root: ensureStateDirs().root, readLeaseId: () => readLaneId(this.remoteRoot, record.execId) }),
     });
     return context.guard;
@@ -526,7 +526,7 @@ export class ExecutionDriver {
       const { guardKill, guardStop, cancel } = this.table.get(execId) ?? {};
       const guardKilled = guardKill !== undefined && result.kind === 'cancelled' && (result.stopProven === true || guardStop?.proven === true);
       const cancelled = !guardKilled && (cancel?.requested === true || result.kind === 'cancelled');
-      const payload = { ...result, ...(guardKilled ? { kind: 'completed', exit: NO_PROGRESS_EXIT, signal: null, stopProven: true, guard: guardKill.reason, ...guardKill } : {}), ...outputs, ...(uploadError === undefined ? {} : { uploadError }), ...(cancelled ? { cancelConfirmed: result.stopProven === true } : {}) };
+      const payload = { ...result, ...(guardKilled ? guardKillSettlement(guardKill) : {}), ...outputs, ...(uploadError === undefined ? {} : { uploadError }), ...(cancelled ? { cancelConfirmed: result.stopProven === true } : {}) };
       this.#finishing(record, ['SETTLING'], payload);
     } finally {
       await stopBeating();

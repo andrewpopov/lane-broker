@@ -3,11 +3,15 @@ import path from 'node:path';
 import { pullConfigured } from './config.js';
 import { lifecycleVerdict } from './pull-check.js';
 import { pullServices } from './pull-services.js';
+import { PLACEMENT_USAGE_EXIT, placementRefusal } from './placement.js';
 import { QUEUE_PROBE } from './queue-client.js';
+import { isPinnedToHost } from './runner-readiness.js';
+import { readQueueHealth } from './queue-health.js';
 import { atomicWriteJson, paths, readJsonSafe } from './state.js';
 
 export const PULL_READY_TTL_MS = 5 * 60_000;
 export const PULL_PROBE_DEADLINE_MS = 3_000;
+export const PULL_DOWN_NEGATIVE_TTL_MS = 30_000;
 
 const readinessFile = (root) => path.join(paths(root).pull, 'readiness.json');
 function fileStamp(file) {
@@ -40,30 +44,57 @@ export function createPullReadiness({ root, ttlMs = PULL_READY_TTL_MS, now = Dat
     const key = connectionKey(cfg);
     const stored = readJsonSafe(readinessFile(root));
     const age = now() - (stored?.at ?? -Infinity);
-    if (stored?.key === key && age >= 0 && age < ttlMs) return stored.verdict;
+    const health = cfg.lanePull?.localFallbackWhenUnreachable === true ? readQueueHealth(root) : null;
+    const failedSince = health !== null && stored?.verdict?.ready === true && health.lastFailureAt !== null && health.lastFailureAt > stored.at;
+    const ttl = health !== null && stored?.verdict?.ready === false && health.downSince !== null ? Math.min(ttlMs, PULL_DOWN_NEGATIVE_TTL_MS) : ttlMs;
+    if (stored?.key === key && age >= 0 && age < ttl && !failedSince) return stored.verdict;
+    const probedAt = now();
     const verdict = await readinessOf(cfg, services);
     fs.mkdirSync(paths(root).pull, { recursive: true });
-    atomicWriteJson(readinessFile(root), { key, at: now(), verdict });
+    atomicWriteJson(readinessFile(root), { key, at: probedAt, verdict });
     return verdict;
   };
 }
 
 // a chosen push runner returns before any pull config, file or network is read; an unreachable pull side is `legacy`, never a half-placed enqueue
+// a placed ticket (`placement.constrained`, or pinned to a runner by a `host:` tag) is never routed local or push: the queue refuses it (`refuse`, with the exit its answer calls for) or it is queued
 export async function placeForPull({
-  root, pushChosen, cfg, repoKey, requiresTags = [], locallyIneligible, couldRunLocally, servicesFor = pullServices, readiness = createPullReadiness({ root }),
+  root, pushChosen, cfg, repoKey, repoName, requiresTags = [], placement, aliasesApplied = [], locallyIneligible, couldRunLocally, servicesFor = pullServices, readiness = createPullReadiness({ root }),
 }) {
   if (pushChosen) return { route: 'push' };
   if (!pullConfigured(cfg)) return { route: 'legacy' };
-  const services = servicesFor(cfg);
+  const services = servicesFor(cfg, root);
   const verdict = await readiness(cfg, services);
   if (!verdict.ready) return { route: 'legacy', reason: `pull dispatch unavailable: ${verdict.reason}` };
+  const placed = placement?.constrained === true;
+  const constrained = placed || isPinnedToHost(requiresTags);
+  if (constrained && aliasesApplied.length > 0) {
+    const shadowed = await shadowedAlias(services, aliasesApplied);
+    if (shadowed !== null) return shadowed;
+  }
   let placeable;
   try {
-    placeable = await services.queue.placeable(repoKey, requiresTags, QUEUE_PROBE);
+    placeable = await services.queue.placeable(repoKey, placed ? placement.requiresTags : requiresTags, repoName, QUEUE_PROBE, placement);
   } catch (err) {
+    const refusal = constrained ? placementRefusal(err) : null;
+    if (refusal !== null) return { route: 'refuse', ...refusal };
     return { route: 'legacy', reason: `pull dispatch unavailable: ld_placeable failed: ${err.message}` };
   }
-  if (placeable === 0) return { route: 'refuse', reason: 'no queue principal is eligible for this ticket' };
+  if (placeable === 0) return { route: 'refuse', reason: constrained ? 'no queue principal satisfies the requested placement' : 'no queue principal is eligible for this ticket' };
+  if (constrained) return { route: 'pull', services };
   if (locallyIneligible()) return { route: 'pull', services };
   return (await couldRunLocally()) ? { route: 'local' } : { route: 'pull', services };
+}
+
+// an alias that is itself a runner id would silently send a request for one real host to another
+export async function shadowedAlias(services, aliasesApplied, options = QUEUE_PROBE) {
+  let known;
+  try {
+    known = await services.queue.knownHosts(options);
+  } catch (err) {
+    const refusal = placementRefusal(err);
+    return refusal === null ? { route: 'legacy', reason: `pull dispatch unavailable: ld_known_hosts failed: ${err.message}` } : { route: 'refuse', ...refusal };
+  }
+  const shadow = aliasesApplied.find((alias) => known.includes(alias));
+  return shadow === undefined ? null : { route: 'refuse', exitCode: PLACEMENT_USAGE_EXIT, reason: `hostAliases key "${shadow}" is itself a runner id the queue knows; an alias must never map one real runner to another` };
 }

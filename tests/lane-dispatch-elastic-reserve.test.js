@@ -1,3 +1,4 @@
+// @requires pg
 // BRAIN-1099: elastic pull claims (a ticket's floor, after elastic_floor_after_s) and the aged-head reservation in ld_claim.
 import { describe, test, before, after, afterEach } from 'node:test';
 import assert from 'node:assert/strict';

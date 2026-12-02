@@ -1,24 +1,28 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { readAttempt, remoteCancelledResult, supervisorAlive, updateAttempt } from './attempts.js';
+import { fallbackToLocal, readAttempt, remoteCancelledResult, supervisorAlive, updateAttempt } from './attempts.js';
 import { DEFAULT_GLOBAL_CONFIG } from './config.js';
-import { CANCELLED_BEFORE_ENQUEUE, enqueueOnce } from './pull-enqueue.js';
+import { CANCELLED_BEFORE_ENQUEUE, DISPATCH_KEY_REFUSED, DISPATCH_KEY_REFUSED_REASON, enqueueOnce } from './pull-enqueue.js';
 import { createEnvelope, pullTicketDir, readEnvelope, recordSnapshot, withTicketLock, writeOwedCancel } from './pull-envelope.js';
 import { ledgerAccept, readLedger } from './pull-ledger.js';
+import { queueDownSince as hostQueueDownSince } from './queue-health.js';
 import { blobKey, mapBounded, uploadSnapshot } from './pull-snapshot.js';
-import { tlsFailure } from './queue-client.js';
 import { artifactLimitsOf, installArtifactsDurable, receiveArtifacts } from './remote-artifacts.js';
-import { CACHE_REJECT_RE, classifyRemoteResult, provesNeverStarted } from './remote-client.js';
+import { isQueueUnreachable, tlsFailure } from './queue-client.js';
+import { CACHE_REJECT_RE, classifyRemoteResult, isSpawnDeadlineRecord, provesNeverStarted } from './remote-client.js';
 import { lostResult } from './remote-reconcile.js';
 import { makeReader } from './remote-stream.js';
 import { sha256AndSize } from './s3-client.js';
 import { sha256Hex } from './s3-presign.js';
+import { relayedRanOn } from './ran-on.js';
+import { relayedSettlement, SPAWN_DEADLINE_REASON } from './reasons.js';
 import { atomicWriteJson, ensureDurableDir, fsyncDirectory, fsyncFile, isCancelled, LockTimeoutError, readJsonSafe } from './state.js';
 import { CappedLogWriter, LOG_CAP_BYTES, publishAttemptTerminal } from './supervisor.js';
 
 export const OBJECT_RETRY_PASSES = 5;
 export const DEFAULT_OBJECT_DEADLINE_MS = 20_000;
 export const DEFAULT_STEP_BUDGET_MS = 60_000;
+export const FALLBACK_PREPARE_BUDGET_MS = 60_000;
 const OBJECT_RETRY_POLL_MS = 5_000;
 const MIN_DEFERRED_POLL_MS = 1_000;
 export const STREAM_CHUNK_BYTES = 1024 * 1024;
@@ -26,7 +30,6 @@ export const STREAM_CHUNK_BYTES = 1024 * 1024;
 export const OUTPUT_MARGIN_BYTES = 1024 * 1024;
 const BLOB_HEAD_CONCURRENCY = 8;
 const DIVERGENCE_DEADLINE_MS = 2_000;
-const TRANSIENT_SQLSTATES = new Set(['53300', '57P01', '57P02', '57P03', '57014', '55P03', '40P01', '40001']);
 const SERVER_CANCEL_SOURCES = new Set(['queued', 'operator']);
 const QUEUE_LOST_REASONS = new Set(['queue-restored', 'release-cap', 'runner-lost']);
 const OUTPUTS = [['log', 'logSha256', 'logBytes'], ['artifacts', 'artifactsSha256', 'artifactsBytes']];
@@ -39,10 +42,13 @@ const dropStaged = (run) => fs.rmSync(path.join(pullTicketDir(run.root, run.id),
 const installedMarkerOf = (root, id) => path.join(pullTicketDir(root, id), 'installed.json');
 const hook = (run, name) => run.hooks?.[name]?.();
 
+/** A settled decision whose runner log the submitter still gets: the log is the only diagnostic of a guard kill that ran no command. */
+const keepsLog = (decision) => decision.kind === 'finished' || decision.kind === 'cancelled' || (decision.kind === 'lost' && decision.reason === SPAWN_DEADLINE_REASON);
+
 const lost = (reason, detail) => ({ kind: 'lost', exit: 75, reason, ...(detail ? { detail } : {}) });
 const provenNeverStarted = (pull) => pull?.withdrawProof === true || pull?.neverEnqueued === true;
 // a supervisor that died after the proof and before the fallback leaves a ticket nothing ran: the retryable refusal its host would have answered (76 where dispatch-only)
-const neverStartedDecision = (run, pull) => ({ ...lost(pull.withdrawProof === true ? 'withdrawn-never-started' : 'never-enqueued'), exit: run.envelope?.publication?.refusalExit ?? LOST_EXIT });
+const neverStartedDecision = (run, pull) => (pull.neverEnqueuedCause === 'cancelled' || isCancelled(run.root, run.id) ? { kind: 'cancelled', exit: 130, source: 'never-enqueued' } : { ...lost(pull.withdrawProof === true ? 'withdrawn-never-started' : 'never-enqueued'), exit: pull.neverEnqueuedExit ?? run.envelope?.publication?.refusalExit ?? LOST_EXIT });
 const isQueueAuthored = (row) => row?.result?.author === 'queue' && (row.state === 'lost' || (row.state === 'cancelled' && SERVER_CANCEL_SOURCES.has(row.result.source)));
 const lostReasonOf = (row) => (QUEUE_LOST_REASONS.has(row.result?.reason) ? row.result.reason : 'runner-lost');
 
@@ -60,6 +66,7 @@ export function classifyPullTerminal(row, expected) {
   }
   if (result == null) return lost('result-unbound', 'a finished row carries no result');
   if (result.kind === 'rejected' && provesNeverStarted(result, expected)) return lost(CACHE_REJECT_RE.test(result.reason ?? '') ? 'snapshot-blob-missing' : 'runner-rejected', result.reason);
+  if (isSpawnDeadlineRecord(result, expected)) return lost(SPAWN_DEADLINE_REASON, `no command process group was recorded within ${result.spawnDeadlineMs}ms of admission`);
   const classified = classifyRemoteResult(result, expected);
   if (classified.outcome !== 'confirmed') return lost('result-unbound', classified.reason);
   if (result.kind === 'cancelled') return result.cancelConfirmed === true ? { kind: 'cancelled', exit: 130, source: 'runner' } : { kind: 'unproven', source: 'runner' };
@@ -308,13 +315,15 @@ const resultWriterOf = (run) => run.writeResult ?? ((result, { fsync }) => atomi
 
 const defaultFinishedResult = (run, entry, attempt, extra) => ({
   id: run.id, exit: entry.decision.exit, signal: null, executor: 'remote', transport: 'pull', runner: entry.host, startedAt: attempt.startedAt, endedAt: Date.now(),
-  ...(entry.decision.phase ? { phase: entry.decision.phase } : {}), ...extra,
+  ...(entry.decision.phase ? { phase: entry.decision.phase } : {}), ...relayedSettlement(entry.result), ...extra,
 });
+
+export const pullCancelledResult = (id, startedAt, runnerResult) => ({ ...remoteCancelledResult(id, startedAt), transport: 'pull', ...relayedRanOn(runnerResult) });
 
 function resultFor(run, attempt, entry, extra) {
   const { decision } = entry;
-  if (decision.kind === 'cancelled') return { ...remoteCancelledResult(run.id, attempt.startedAt), transport: 'pull', remoteCancelConfirmed: true, ...extra };
-  if (decision.kind === 'lost') return { ...lostResult(run.id, attempt, decision.reason, decision.detail ?? decision.reason), exit: decision.exit, transport: 'pull' };
+  if (decision.kind === 'cancelled') return { ...pullCancelledResult(run.id, attempt.startedAt, entry.result), remoteCancelConfirmed: true, ...extra };
+  if (decision.kind === 'lost') return { ...lostResult(run.id, attempt, decision.reason, decision.detail ?? decision.reason), exit: decision.exit, transport: 'pull', ...extra };
   return (run.buildFinishedResult ?? ((...args) => defaultFinishedResult(run, ...args)))(entry, attempt, extra);
 }
 
@@ -322,7 +331,7 @@ async function publish(run, attempt, entry, extra) {
   const { published, finalResult } = await publishAttemptTerminal(run.root, run.id, run.generation, {
     drain: async () => {},
     buildConfirmedResult: () => resultFor(run, attempt, entry, extra),
-    buildCancelledResult: () => ({ ...remoteCancelledResult(run.id, attempt.startedAt), transport: 'pull' }),
+    buildCancelledResult: () => pullCancelledResult(run.id, attempt.startedAt, entry.result),
     writeResult: resultWriterOf(run),
     durable: true,
     cancelPrecedence: 'decision',
@@ -348,7 +357,7 @@ async function applyEntry(run, entry) {
   if (attempt && (attempt.generation !== run.generation || entry.generation !== attempt.generation)) return { state: 'stale', decision: entry.decision };
   const warnings = { ...entry.warnings };
   const extra = {};
-  if (entry.decision.kind === 'finished' || entry.decision.kind === 'cancelled') await writeFullLog(run, entry, warnings);
+  if (keepsLog(entry.decision)) await writeFullLog(run, entry, warnings);
   if (entry.decision.kind === 'finished') {
     Object.assign(extra, await installStaged(run, entry, warnings));
     if (isCancelled(run.root, run.id)) extra.cancelRaced = true;
@@ -391,7 +400,7 @@ async function unprovenPass(run, row) {
 async function terminalPass(run, row) {
   const decision = classifyPullTerminal(row, run.envelope.binding);
   if (decision.kind === 'unproven') return unprovenPass(run, row);
-  if (decision.kind !== 'finished' && decision.kind !== 'cancelled') return settle(run, entryFor(run, row, decision));
+  if (!keepsLog(decision)) return settle(run, entryFor(run, row, decision));
   const entry = entryFor(run, row, decision);
   const names = decision.kind === 'finished' ? OUTPUTS.map(([name]) => name) : ['log'];
   const { parts, warnings, transient, deferred } = await stageObjects(run, row, entry.resultSha256?.slice(0, 16) ?? 'queue', names);
@@ -441,6 +450,9 @@ async function observe(run) {
   const row = await run.queue.get(run.id);
   if (row === null) return settle(run, entryFor(run, null, lost('queue-row-missing')));
   if (row.host && row.host !== attempt.pull.host) await persistPull(run, { host: row.host });
+  // PKG-439: why no runner can take the ticket now (class, avoid, target, tags, no-runner), which `lane status` shows beside the stage
+  const unplaceable = row.state === 'queued' ? row.unplaceable ?? null : null;
+  if (unplaceable !== (attempt.pull.unplaceable ?? null)) await persistPull(run, { unplaceable });
   switch (row.state) {
     case 'queued':
       return queuedTooLong(run, attempt) ? expireQueued(run, attempt) : { state: 'queued', next: run.cfg.pollMs };
@@ -508,6 +520,8 @@ export async function stepPullTicket(ctx) {
     await hook(run, 'afterEnqueueStage');
     if (sent.outcome === 'lost') return await afterStep(run, await guarded(run, () => settle(run, entryFor(run, null, lost(sent.reason)))));
     if (sent.outcome === CANCELLED_BEFORE_ENQUEUE) return await afterStep(run, sent.settled);
+    // a decision like any other, so it is ledgered and published, and a recovery after a crash publishes it instead of sending the enqueue again
+    if (sent.outcome === DISPATCH_KEY_REFUSED) return await afterStep(run, await guarded(run, () => settle(run, entryFor(run, null, { ...lost(DISPATCH_KEY_REFUSED_REASON, sent.reason), exit: sent.exitCode }))));
     if (sent.outcome === 'queued') await persistPull(run, { stage: 'QUEUED' }, { phase: 'running' });
     return { state: 'waiting', next: 0 };
   } catch (err) {
@@ -516,12 +530,16 @@ export async function stepPullTicket(ctx) {
   }
 }
 
+const OBSERVED_ROW_STATES = new Set(['queued', 'claimed', 'running', 'fetching', 'withdrawn', 'unresolved']);
+const rowStateAfter = (step, previous) => (step.state === 'waiting' ? 'queued' : OBSERVED_ROW_STATES.has(step.state) ? step.state : previous);
+
 const OUTCOME_OF = { finished: 'confirmed', cancelled: 'cancelled', lost: 'lost' };
 
 const settledOutcome = (step) => ({ outcome: OUTCOME_OF[step.decision.kind], decision: step.decision, exitCode: step.decision.exit, result: step.result, already: step.already === true });
 
 const CANCELLED_EXIT = 130;
 const LOST_EXIT = 75;
+export const PULL_UNREACHABLE_REASON = 'pull-unreachable';
 
 /** The process exit a `runPullTicket` outcome ends the supervisor with; undefined for an outcome that is not an exit (a committed withdraw goes to the never-started path). */
 export function pullExitCode(outcome) {
@@ -546,10 +564,7 @@ export function isTransientError(err) {
   if (isNamed(err, 'LockTimeoutError')) return true;
   if (tlsFailure(err)) return false;
   if (isNamed(err, 'S3Error')) return err.status === null || err.status >= 500 || err.status === 408 || err.status === 429;
-  if (!isNamed(err, 'QueueError')) return false;
-  const code = String(err.code ?? '');
-  if (TRANSIENT_SQLSTATES.has(code) || code.startsWith('08')) return true;
-  return err.cause !== undefined && typeof err.cause.severity !== 'string';
+  return isQueueUnreachable(err);
 }
 
 const isPullServiceError = (err) => isNamed(err, 'QueueError') || isNamed(err, 'S3Error');
@@ -598,6 +613,7 @@ export async function preparePullTicketWithRetry(ctx) {
   const sleep = ctx.sleep ?? sleepMs;
   const now = ctx.now ?? Date.now;
   const { pollMs, prepareBudgetMs } = settingsOf(ctx);
+  const budgetMs = () => (ctx.localFallback?.enabled === true && hostQueueDownSince(ctx.root) !== null ? Math.min(prepareBudgetMs, FALLBACK_PREPARE_BUDGET_MS) : prepareBudgetMs);
   const startedAt = now();
   for (;;) {
     if (ctx.cancelRequested?.()) throw new PrepareAbandoned('cancelled');
@@ -606,7 +622,7 @@ export async function preparePullTicketWithRetry(ctx) {
     } catch (err) {
       if (!isTransientError(err)) throw err;
       if (ctx.cancelRequested?.()) throw new PrepareAbandoned('cancelled', err);
-      if (now() - startedAt >= prepareBudgetMs) throw new PrepareAbandoned('budget', err);
+      if (now() - startedAt >= budgetMs()) throw new PrepareAbandoned('budget', err);
       await sleep(pollMs);
     }
   }
@@ -629,21 +645,54 @@ async function abandonUnreachableQueue(ctx) {
   return settled.decision === undefined ? { outcome: settled.state } : settledOutcome(settled);
 }
 
+/**
+ * The host has lost the queue for `localFallbackAfterMs` and the last row state seen was `queued`: attempt A settles lost
+ * `queue-unreachable-local` (ledgered), the cancel its row is owed is written, and the same ticket moves to local generation +1, all
+ * under one ticket lock. The move comes before the ledger entry, so a death between them leaves a local attempt whose owed cancel is
+ * written, which the local-attempt recovery already settles; the reverse order would let recovery publish the lost entry instead.
+ * Null when something else decided first (a ledgered decision, a cancel), so the loop carries on.
+ */
+async function fallBackToLocalRun(ctx) {
+  const run = runOf(ctx);
+  return withTicketLock(run.root, run.id, async () => {
+    if (readLedger(run.root, run.id) !== null || isCancelled(run.root, run.id)) return null;
+    const attempt = readAttempt(run.root, run.id);
+    if (!attempt || attempt.generation !== run.generation || attempt.executor === 'local') return null;
+    run.envelope = readEnvelope(run.root, run.id);
+    writeOwedCancel(run.root, run.id, { generation: run.generation, at: run.now() });
+    const moved = await fallbackToLocal(run.root, run.id, PULL_UNREACHABLE_REASON);
+    if (!moved.ok) return null;
+    await hook(run, 'afterLocalMove');
+    await updateAttempt(run.root, run.id, moved.attempt.generation, (current) => ({ pull: { ...current.pull, localFallback: { at: run.now(), fromGeneration: run.generation } } }), { fsync: true });
+    accept(run, entryFor(run, null, lost('queue-unreachable-local')));
+    return { outcome: 'local-fallback', reason: PULL_UNREACHABLE_REASON };
+  }, { lockTimeoutMs: run.lockTimeoutMs });
+}
+
+const fallbackDue = async (ctx, lastRowState, afterMs, downFor) => ctx.localFallback?.enabled === true && lastRowState === 'queued' && downFor >= afterMs && (await ctx.localFallback.couldAdmitNow());
+
 /** Prepares (when `ctx.prepare` is given), then steps until the ticket settles; a queue, store or lock failure is waited out, never a state change. */
 export async function runPullTicket(ctx) {
   const sleep = ctx.sleep ?? sleepMs;
   const now = ctx.now ?? Date.now;
-  const { pollMs, queueUnreachableAfterMs } = settingsOf(ctx);
+  const { pollMs, queueUnreachableAfterMs, localFallbackAfterMs } = settingsOf(ctx);
   let queueDownSince = null;
+  let lastRowState = null;
   if (ctx.prepare) await preparePullTicketWithRetry(ctx);
   for (;;) {
     let step;
     try {
       step = await stepPullTicket(ctx);
       queueDownSince = null;
+      lastRowState = rowStateAfter(step, lastRowState);
     } catch (err) {
       if (isTransientError(err)) {
         if (isNamed(err, 'QueueError')) queueDownSince ??= now();
+        const hostDownSince = hostQueueDownSince(ctx.root);
+        if (isNamed(err, 'QueueError') && hostDownSince !== null && (await fallbackDue(ctx, lastRowState, localFallbackAfterMs, now() - hostDownSince))) {
+          const moved = await fallBackToLocalRun(ctx);
+          if (moved !== null) return moved;
+        }
         if (queueDownSince !== null && now() - queueDownSince >= queueUnreachableAfterMs) return abandonUnreachableQueue(ctx);
         await sleep(pollMs);
         continue;
@@ -686,12 +735,12 @@ export async function proveNeverEnqueued(ctx) {
   return withTicketLock(run.root, run.id, async () => {
     if (readLedger(run.root, run.id) !== null) return { proof: false, ledgered: true };
     if ((readAttempt(run.root, run.id)?.pull?.enqueue?.attempts ?? []).length > 0) return { proof: false };
-    await persistPull(run, { neverEnqueued: true });
+    await persistPull(run, { neverEnqueued: true, ...(ctx.neverEnqueuedExit === undefined ? {} : { neverEnqueuedExit: ctx.neverEnqueuedExit }), ...(ctx.neverEnqueuedCause === undefined ? {} : { neverEnqueuedCause: ctx.neverEnqueuedCause }) });
     return { proof: true };
   }, { lockTimeoutMs: run.lockTimeoutMs });
 }
 
 export function assertWithdrawCommitted(root, id) {
   const attempt = readAttempt(root, id);
-  if (attempt?.transport === 'pull' && !provenNeverStarted(attempt.pull)) throw new Error(`pull attempt ${id} may not fall back to local before the queue has committed a withdraw or no enqueue was ever recorded`);
+  if (attempt?.transport === 'pull' && !provenNeverStarted(attempt.pull) && attempt.pull?.localFallback === undefined) throw new Error(`pull attempt ${id} may not fall back to local before the queue has committed a withdraw or no enqueue was ever recorded`);
 }

@@ -60,7 +60,7 @@ function holdLease(state, id, weight, extra = {}) {
   writeLease(state, { ...extra, id, key: `held:${id}`, bootId: bootId(), supervisorPid: process.pid, supervisorStart: null, childPgid: null, heartbeatAt: Date.now(), weight, state: LEASE_STATE.RUNNING });
 }
 
-test('futile: external load alone rules the head out, so a ticket behind it is admitted without spending the skip budget', async () => {
+test('futile: the head cannot fit even on a drained broker, so a ticket behind it is admitted without spending the skip budget', async () => {
   const { home, state } = freshEnv();
   const head = ticket('head', { weight: 4 });
   await enqueue(state, head);
@@ -81,8 +81,49 @@ test('futile: external load alone rules the head out, so a ticket behind it is a
   assert.match(readLog(state), /candidate=s0 .*reservation=futile futileCause=cpu headCpu=4\.00/);
 
   const status = await statusText(home, state);
-  assert.match(status, /resource-blocked: head head .*\(futile: external load alone exceeds budget; backfilling\)/);
+  assert.match(status, /resource-blocked: head head .*\(futile: head-of-line ticket \(4\.00 cores\) larger than remaining capacity \(2\.00 cores\); backfilling\)/);
   assert.doesNotMatch(status, /RESERVED/);
+});
+
+test('BRAIN-1510: 7 external of 9 budget with a blocked 8-core head admits a 1-core ticket and names the head-of-line cause', async () => {
+  const { home, state } = freshEnv();
+  const head = ticket('head', { weight: 1, resources: { cpuCores: 8 } });
+  await enqueue(state, head);
+  const denied = await poll(state, head, { ext: 7 }); // 7 + 8 > 9 even drained, but 7 alone is under the 9 budget
+  assert.equal(denied.reason, 'cpu-admission');
+  const record = readResourceSkipState(state);
+  assert.equal(record.futile, 'cpu');
+  assert.equal(record.headCpu, 8);
+
+  const small = ticket('small');
+  await enqueue(state, small);
+  const result = await poll(state, small, { ext: 7 }); // 7 + 1 = 8 <= 9
+  assert.equal(result.started, true, `a ticket that fits backfills past the futile head, got ${result.reason}`);
+  removeLease(state, small.id);
+
+  const status = await statusText(home, state);
+  assert.match(status, /\(futile: head-of-line ticket \(8\.00 cores\) larger than remaining capacity \(2\.00 cores\); backfilling\)/);
+  assert.doesNotMatch(status, /external load alone exceeds budget/);
+});
+
+test('BRAIN-1510: external load over the budget is named as such, and nothing fits behind it', async () => {
+  const { home, state } = freshEnv();
+  const openGate = { ...cfg, cpuClosePercent: 100, cpuOpenPercent: 99 }; // default 90% close would shut the gate at 9.5/10 cores before the projection is judged
+  const head = ticket('head', { weight: 4 });
+  await enqueue(state, head);
+  const denied = await poll(state, head, { ext: 9.5, cfg: openGate }); // 9.5 > 9 with nothing running
+  assert.equal(denied.reason, 'cpu-admission');
+  assert.equal(denied.cpuReason, 'projected-over-budget');
+  assert.equal(readResourceSkipState(state).futile, 'cpu');
+
+  const small = ticket('small');
+  await enqueue(state, small);
+  const refused = await poll(state, small, { ext: 9.5, cfg: openGate }); // 9.5 + 1 > 9: nothing fits behind the futile head, so no candidate is selected
+  assert.equal(refused.started, false);
+  assert.equal(refused.reason, 'not-head');
+
+  const status = await statusText(home, state);
+  assert.match(status, /\(futile: external load alone exceeds budget; backfilling\)/);
 });
 
 test('not futile: lane load is what blocks the head, so the reservation holds once the skip budget is exhausted', async () => {
@@ -104,7 +145,7 @@ test('not futile: lane load is what blocks the head, so the reservation holds on
 });
 
 test('memory-futile: CPU fits but memory cannot fit even with zero lane reservations', async () => {
-  const { state } = freshEnv();
+  const { home, state } = freshEnv();
   const head = ticket('head', { weight: 1, resources: { cpuCores: 1, memoryBytes: 8 * GIB } });
   const small = ticket('small');
   await enqueue(state, head);
@@ -115,6 +156,7 @@ test('memory-futile: CPU fits but memory cannot fit even with zero lane reservat
   assert.equal(readResourceSkipState(state).futile, 'memory');
   assert.equal((await poll(state, small, { ext: 1, mem })).started, true, 'a 1 GiB ticket fits and backfills');
   assert.match(readLog(state), /reservation=futile futileCause=memory/);
+  assert.match(await statusText(home, state), /\(futile: memory alone rules the head out even with every lane drained; backfilling\)/);
 });
 
 test('when external load drops the head starts, ahead of tickets that queued after it', async () => {
@@ -369,4 +411,98 @@ test('BRAIN-805 transition: the head poll that crosses the horizon does not log 
   const headLine = readLog(state).split('\n').find((l) => l.includes('candidate=head '));
   assert.ok(headLine, 'the crossing poll writes a decision line');
   assert.doesNotMatch(headLine, /reservation=futile/);
+});
+
+// BRAIN-1266: an aged head that external CPU load alone rules out stops holding its reservation; held lanes do not change that.
+const agedCpuHead = (overrides = {}) => ticket('head', { weight: 4, prioOriginAt: agedOrigin(), ...overrides });
+
+async function backfillAt(state, head, host, count) {
+  const results = [];
+  for (let i = 0; i < count; i += 1) {
+    const small = ticket(`b${i}`);
+    await enqueue(state, small);
+    await poll(state, head, { ext: host });
+    results.push(await poll(state, small, { ext: host }));
+    removeLease(state, small.id);
+  }
+  return results;
+}
+
+test('BRAIN-1266 aged cpu-futile head with an observed lane held releases the reservation, so backfill proceeds past it', async () => {
+  const { state } = freshEnv();
+  const head = agedCpuHead();
+  await enqueue(state, head);
+  holdLease(state, 'lane-a', 1, observed(0.5));
+  const denied = await poll(state, head, { ext: 7.5 }); // 7 external + 4 > 9 even with lane-a drained
+  assert.equal(denied.reason, 'cpu-admission');
+  assert.equal(readResourceSkipState(state).futile, 'cpu');
+  const started = await backfillAt(state, head, 7.5, cfg.resourceSkipLimit + 3);
+  assert.ok(started.every((r) => r.started === true), JSON.stringify(started.map((r) => r.reason)));
+  const record = readResourceSkipState(state);
+  assert.deepEqual({ count: record.count, reserved: record.reserved, futile: record.futile }, { count: 0, reserved: false, futile: 'cpu' });
+});
+
+test('BRAIN-1266 aged head with an unobserved lane held keeps its reservation', async () => {
+  const { state } = freshEnv();
+  const head = agedCpuHead();
+  await enqueue(state, head);
+  holdLease(state, 'unobserved', 1);
+  await poll(state, head, { ext: 6.5 });
+  assert.equal(readResourceSkipState(state).futile, undefined);
+  const started = await backfillAt(state, head, 6.5, cfg.resourceSkipLimit);
+  assert.ok(started.every((r) => r.started === true), JSON.stringify(started.map((r) => r.reason)));
+  assert.equal(readResourceSkipState(state).reserved, true);
+  const extra = ticket('extra');
+  await enqueue(state, extra);
+  assert.equal((await poll(state, extra, { ext: 6.5 })).reason, 'not-head');
+});
+
+test('BRAIN-1266 idle overshoot: an aged head within resourceIdleOvershootCores on a drained host is not futile and keeps its reservation', async () => {
+  const { state } = freshEnv();
+  const idle = { ...cfg, resourceIdleOvershootCores: 1 };
+  const head = agedCpuHead({ weight: 5 });
+  await enqueue(state, head);
+  holdLease(state, 'lane-a', 1, observed(0.1));
+  const denied = await poll(state, head, { ext: 5.1, cfg: idle }); // 5 external + 5 = 10 > 9, inside the 1-core overshoot
+  assert.equal(denied.cpuReason, 'projected-over-budget');
+  assert.equal(readResourceSkipState(state).futile, undefined);
+  for (let i = 0; i < cfg.resourceSkipLimit; i += 1) {
+    const small = ticket(`i${i}`);
+    await enqueue(state, small);
+    await poll(state, head, { ext: 5.1, cfg: idle });
+    assert.equal((await poll(state, small, { ext: 5.1, cfg: idle })).started, true);
+    removeLease(state, small.id);
+  }
+  assert.equal(readResourceSkipState(state).reserved, true);
+});
+
+test('BRAIN-1266 an existing reservation is cleared once the aged head becomes cpu-futile', async () => {
+  const { state } = freshEnv();
+  const head = agedCpuHead();
+  await enqueue(state, head);
+  holdLease(state, 'lane-a', 1, observed(0.5));
+  atomicWriteJson(paths(state).resourceSkipState, { headId: 'head', count: 3, reserved: true, inScope: true, deniedAt: Date.now(), budget: 9, externalBusy: 2 });
+  const small = ticket('small');
+  await enqueue(state, small);
+  assert.equal((await poll(state, small, { ext: 2.5 })).reason, 'not-head', 'reserved while the head only waits on lanes');
+  await poll(state, head, { ext: 7.5 });
+  const record = readResourceSkipState(state);
+  assert.deepEqual({ count: record.count, reserved: record.reserved, futile: record.futile }, { count: 0, reserved: false, futile: 'cpu' });
+  assert.equal((await poll(state, small, { ext: 7.5 })).started, true);
+});
+
+test('BRAIN-1266 when external load drops the aged head is no longer futile and earns its reservation again', async () => {
+  const { state } = freshEnv();
+  const head = agedCpuHead();
+  await enqueue(state, head);
+  holdLease(state, 'light', 2, observed(0.5));
+  await poll(state, head, { ext: 7.5 }); // 7 external + 4 > 9 + overshoot
+  assert.equal(readResourceSkipState(state).futile, 'cpu');
+  removeLease(state, 'light');
+  holdLease(state, 'busy', 2, { ...observed(5), resources: { cpuCores: 5 } });
+  await poll(state, head, { ext: 5.5 }); // 0.5 external: fits once busy drains, denied while it runs
+  assert.equal(readResourceSkipState(state).futile, undefined);
+  const started = await backfillAt(state, head, 5.5, cfg.resourceSkipLimit);
+  assert.ok(started.every((r) => r.started === true), JSON.stringify(started.map((r) => r.reason)));
+  assert.equal(readResourceSkipState(state).reserved, true);
 });

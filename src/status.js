@@ -14,13 +14,15 @@ import { queuedClaimsByClass } from './allocation-shadow.js';
 import { readLastSimDemandAt } from './sim-arm.js';
 import { listAttempts, supervisorAlive, moveInterruptedLabel, isStrandedWithdrawingMove } from './attempts.js';
 import { readGateState } from './load.js';
-import { liveDeviceGates, renderDeviceGatesLine, sampleDevice } from './device-gates.js';
+import { liveDeviceGates, readMemoryGate, renderDeviceGatesLine, sampleDevice } from './device-gates.js';
 import { readMemorySample, classifyMemorySample } from './memory.js';
-import { loadGlobalConfigOrError, isDispatchOnly } from './config.js';
+import { loadGlobalConfigOrError, isDispatchOnly, pullLocalFallbackEnabled } from './config.js';
+import { queueDownSince } from './queue-health.js';
 import { resolveCpuLimit, enforcementOf } from './cpu-limit.js';
 import { collectRunnerStates, renderRunnersLines } from './runner-unreachable.js';
 import { remoteOwnerMap } from './retier.js';
 import { defaultRemoteRoot } from './remote-runner.js';
+import { readAgentStatus, readCurrentAgentGates } from './agent/store.js';
 import { effectiveNow } from './priority-clock.js';
 import { resolveScheduler, legacyStore, fairnessStore, effectiveView } from './fairness.js';
 import { readTicketWait, waitLabel } from './ticket-wait.js';
@@ -31,6 +33,7 @@ import { leaseOverrun, leaseSilence } from './observed.js';
 import { idleCreditCores } from './idle-credit.js';
 import { topExternalCpu, externalBusyCores, windowExternalCores, scanProcWindow, starvedStaleMs, starvedForMs } from './external-cpu.js';
 import { detectResourceCapacity, effectiveWeightCapacity, leaseResources, leaseCpuCores, cpuBudgetCores } from './resources.js';
+import { fmtMB } from './memory.js';
 
 const LANE_BIN = fileURLToPath(new URL('../bin/lane.js', import.meta.url));
 
@@ -118,12 +121,14 @@ function computeResourceBlock(root, store, cfg, head, held, now) {
   if (!head || !(cfg.resourceSkipLimit > 0)) return null;
   const record = readResourceSkipState(root, store, head.id);
   if (!record || record.headId !== head.id) return null;
+  const futile = futileFresh(record, cfg, now);
   return {
     headId: head.id,
     count: record.count,
     limit: cfg.resourceSkipLimit,
-    reserved: record.reserved && !futileFresh(record, cfg, now),
-    futile: futileFresh(record, cfg, now),
+    reserved: record.reserved && !futile,
+    futile,
+    ...(futile ? { futileCause: record.futile, headCpu: record.headCpu, externalBusy: record.externalBusy } : {}),
     projectedBusy: projectBusy(record.externalBusy, held, ticketCpuEstimate(head, cfg, now, held.length > 0 ? record.budget : undefined), now, cfg, record.budget),
     budget: record.budget,
     deniedAgeMs: now - record.deniedAt,
@@ -180,7 +185,23 @@ export function renderRemoteDrainLine(remoteDrain, { running, queued }) {
   return `drain: draining (${remoteDrain.reason}) since ${since}; remaining here: ${running} running, ${queued} queued`;
 }
 
-export async function collectStatus({ lockTimeoutMs = 5000, scanExternal = false, scan = scanProcWindow, remoteRoot = defaultRemoteRoot(), sampleDeviceGates = false } = {}) {
+const pullQueueDownSince = (root, cfg) => (pullLocalFallbackEnabled(cfg) ? queueDownSince(root) : null);
+
+const countJsonFiles = (dir) => {
+  try {
+    return fs.readdirSync(dir).filter((n) => n.endsWith('.json')).length;
+  } catch {
+    return 0;
+  }
+};
+
+async function liveStatusGates(deviceGates, root, remoteRoot, sampleGates) {
+  const recorded = readCurrentAgentGates(remoteRoot);
+  const cpuLoad = async () => recorded?.load?.reading ?? null;
+  return { deviceGates: liveDeviceGates(deviceGates, await sampleGates(deviceGates, { cpuLoad }), { memory: readMemoryGate(root, deviceGates).reading }, { load: recorded?.load }) };
+}
+
+export async function collectStatus({ lockTimeoutMs = 5000, scanExternal = false, scan = scanProcWindow, remoteRoot = defaultRemoteRoot(), sampleDeviceGates = false, sampleGates = sampleDevice } = {}) {
   const root = ensureStateDirs().root;
   const { config: cfg, error: configError } = loadGlobalConfigOrError();
   refreshCpuEstimates(cfg);
@@ -276,7 +297,11 @@ export async function collectStatus({ lockTimeoutMs = 5000, scanExternal = false
   const { queue: fullQueue, ownerId: reservationOwnerId } = sched.v2
     ? effectiveView(rawQueue, nowEff, cfg, store, classPolicy.eligible, { simsAfterTests: classPolicy.simsAfterTests })
     : { queue: rawQueue, ownerId: null };
-  const queue = [...fullQueue.filter((t) => t === null || classPolicy.eligible(t)), ...fullQueue.filter((t) => t !== null && !classPolicy.eligible(t))];
+  // BRAIN-1217: an unreadable record (a zero-byte file left by an unclean reboot) is counted, never listed: it has no id or key to show.
+  // The next admission poll quarantines it; until then it still blocks the head, so no ticket behind it is reported as the head.
+  const unreadableQueue = rawQueue.filter((t) => t === null).length;
+  const headReadable = fullQueue[0] !== null;
+  const queue = [...fullQueue.filter((t) => t !== null && classPolicy.eligible(t)), ...fullQueue.filter((t) => t !== null && !classPolicy.eligible(t))];
   // BRAIN-551: built only for a non-empty queue, in memory (status never writes).
   const expressTable = queue.some(Boolean) ? loadExpressTable(root, now, { write: false, bypassMaxMs: cfg.queueBypassMaxMs }) : null;
   const queued = queue.map((t, i) => {
@@ -319,7 +344,7 @@ export async function collectStatus({ lockTimeoutMs = 5000, scanExternal = false
     .map((a) => ({
       id: a.id,
       runner: a.runner,
-      ...(a.transport === 'pull' ? { transport: 'pull', pullHost: a.pull?.host ?? null, pullStage: a.pull?.stage ?? null } : {}),
+      ...(a.transport === 'pull' ? { transport: 'pull', pullHost: a.pull?.host ?? null, pullStage: a.pull?.stage ?? null, pullUnplaceable: a.pull?.unplaceable ?? null, ...(a.requiredTags?.length > 0 ? { requiredTags: a.requiredTags } : {}) } : {}),
       phase: a.phase,
       elapsedMs: a.startedAt ? now - a.startedAt : null,
       key: a.key ?? null,
@@ -334,10 +359,12 @@ export async function collectStatus({ lockTimeoutMs = 5000, scanExternal = false
       awaitingProof: supervisorAlive(a) ? (a.awaitingProof ?? null) : null,
     }));
 
-  const resourceBlock = computeResourceBlock(root, store, cfg, queue[0], held, now);
+  const resourceBlock = computeResourceBlock(root, store, cfg, headReadable ? queue[0] : undefined, held, now);
   return {
     capacity: effectiveWeightCapacity(cfg, resourceCapacity.cpuCores),
     used: runningWeight,
+    unreadableQueue,
+    quarantinedQueue: countJsonFiles(paths(root).queueQuarantine),
     resources: {
       source: resourceCapacity.source,
       cpuCores: resourceCapacity.cpuCores,
@@ -361,6 +388,7 @@ export async function collectStatus({ lockTimeoutMs = 5000, scanExternal = false
     externalCpu,
     paused,
     ...(isDispatchOnly(cfg) ? { localExecution: 'refused' } : {}),
+    ...(pullQueueDownSince(root, cfg) === null ? {} : { pullQueue: { downSince: pullQueueDownSince(root, cfg) } }),
     // BRAIN-651 L1: whether lane CPU grants can be enforced with a systemd quota here (never probes while mode is "off")
     cpuLimit,
     enforcement: enforcementOf(cpuLimit),
@@ -373,7 +401,7 @@ export async function collectStatus({ lockTimeoutMs = 5000, scanExternal = false
     ...(cfg.allocationShadow ? { allocation: computeAllocation(root, cfg, queue.filter(Boolean), held, resourceCapacity.cpuCores, now) } : {}),
     // BRAIN-249: null unless the queue is genuinely stalled (a conflict-
     // blocked head whose skip allowance is exhausted) — see computeHeadBlock.
-    headBlock: computeHeadBlock(root, store, cfg, queue, leases, now, effectiveWeightCapacity(cfg, resourceCapacity.cpuCores)),
+    headBlock: computeHeadBlock(root, store, cfg, headReadable ? queue : [], leases, now, effectiveWeightCapacity(cfg, resourceCapacity.cpuCores)),
     // BRAIN-346: the projected-over-budget head's backfill allowance / reservation, if any.
     resourceBlock,
     ...(cfg.idleCreditMode === 'off' ? {} : { idleCredit: computeIdleCredit(cfg, held, queue[0], lastCpuSample, resourceCapacity.cpuCores, now) }),
@@ -397,7 +425,9 @@ export async function collectStatus({ lockTimeoutMs = 5000, scanExternal = false
     // null whenever the sample itself is unavailable (non-macOS host, or a
     // failed probe), never a fabricated reading.
     memory: classifyMemorySample(readMemorySample()),
-    ...(sampleDeviceGates && cfg.deviceGates ? { deviceGates: liveDeviceGates(cfg.deviceGates, await sampleDevice(cfg.deviceGates)) } : {}),
+    // PKG-440: status never opens a CPU sampling window (a 250 ms sleep on every call); the load gate shows the running agent's own recorded reading.
+    ...(sampleDeviceGates ? await liveStatusGates(cfg.deviceGates, root, remoteRoot, sampleGates) : {}),
+    memoryGate: readMemoryGate(root, cfg.deviceGates),
     running,
     queued,
     remote,
@@ -502,11 +532,6 @@ function fmtMs(ms) {
   return `${m}m${s % 60}s`;
 }
 
-function fmtMB(bytes) {
-  if (bytes == null || !Number.isFinite(bytes)) return '?';
-  return `${(bytes / (1024 * 1024)).toFixed(0)}MB`;
-}
-
 /** BRAIN-211/BRAIN-273: the memory line is informational-only, always —
  *  there is no admission flag to gate it on like loadGate.admission, since
  *  nothing ever reads this reading back for a start decision. The verdict
@@ -528,6 +553,16 @@ function renderMemoryLine(memory) {
     `memory: ${memory.level.toUpperCase()} (available ${fmtMB(memory.availableBytes)}/${fmtMB(memory.totalMemoryBytes)}` +
     ` ${memory.availablePct.toFixed(1)}%${context ? `; ${context}` : ''}) [informational]`
   );
+}
+
+export const renderMemoryGateLine = ({ consecutiveOk = 0, openSamples }) =>
+  `memory gate: CLOSED (memory-pressure) — no new local lane starts beside a running one; reopens after ${openSamples ?? '?'} clean samples (${consecutiveOk} so far)`;
+
+/** BRAIN-1510: external load under the budget still rules out a head larger than what it leaves, so name that, not the load. */
+function futileReason(rb) {
+  if (rb.futileCause === 'memory') return 'memory alone rules the head out even with every lane drained';
+  if (rb.externalBusy > rb.budget) return 'external load alone exceeds budget';
+  return `head-of-line ticket (${rb.headCpu.toFixed(2)} cores) larger than remaining capacity (${(rb.budget - rb.externalBusy).toFixed(2)} cores)`;
 }
 
 export function renderStatusText(status) {
@@ -602,7 +637,7 @@ export function renderStatusText(status) {
     lines.push(
       `resource-blocked: head ${rb.headId} projects ${rb.projectedBusy.toFixed(2)} > budget ${rb.budget.toFixed(2)} cores ` +
         `(denied ${fmtMs(rb.deniedAgeMs)} ago); backfill ${rb.count}/${rb.limit}` +
-        (rb.futile ? ' (futile: external load alone exceeds budget; backfilling)' : '') +
+        (rb.futile ? ` (futile: ${futileReason(rb)}; backfilling)` : '') +
         (rb.reserved ? ', RESERVED — nothing else is admitted past it' : ''),
     );
   }
@@ -634,7 +669,9 @@ export function renderStatusText(status) {
     );
   }
   lines.push(renderMemoryLine(status.memory));
-  if (status.deviceGates) lines.push(renderDeviceGatesLine(status.deviceGates));
+  const gatesLine = status.deviceGates ? renderDeviceGatesLine(status.deviceGates) : null;
+  if (gatesLine) lines.push(gatesLine);
+  if (status.memoryGate?.closed) lines.push(renderMemoryGateLine(status.memoryGate));
   if (status.priority && !status.priority.active) {
     lines.push('priority: inactive (legacy scheduler; run lane migrate-scheduler)');
   } else if (status.priority) {
@@ -652,6 +689,7 @@ export function renderStatusText(status) {
     lines.push(`HOLD (exclusive) ${h.id} (${h.key}) waiting for ${h.waitingFor} running lane(s)`);
   }
   if (status.localExecution === 'refused') lines.push('local execution: refused (dispatch-only host)');
+  if (status.pullQueue) lines.push(`pull queue: unreachable since ${new Date(status.pullQueue.downSince).toTimeString().slice(0, 8)}, local fallback active`);
   lines.push(`pause: ${status.paused ? `PAUSED — ${status.paused}` : 'not paused'}`);
   lines.push(renderRemoteDrainLine(status.remoteDrain, { running: status.running.length, queued: status.queued.length }));
   if (status.drainMarkers?.length) lines.push(renderDrainMarkerLines(status.drainMarkers));
@@ -682,6 +720,8 @@ export function renderStatusText(status) {
   }
   lines.push('');
   lines.push(status.priority?.active ? 'QUEUE (priority order):' : 'QUEUE (FIFO):');
+  if (status.unreadableQueue > 0) lines.push(`  ${status.unreadableQueue} unreadable queue record(s) blocking the head until the next admission poll quarantines them`);
+  if (status.quarantinedQueue > 0) lines.push(`  ${status.quarantinedQueue} queue record(s) in quarantine (queue-quarantine/: unreadable or legacy files removed from the queue)`);
   if (status.queued.length === 0) {
     lines.push('  (none)');
   } else {
@@ -698,7 +738,7 @@ export function renderStatusText(status) {
     } else {
       for (const r of status.remote) {
         const flag = r.moveInterrupted ? `  [${r.moveInterrupted}] — ${r.reconcilable ? `reconciles automatically once ${r.runner} and the destination answer (or: lane cancel ${r.id})` : `reconcile with: lane cancel ${r.id}`}` : r.awaitingProof ? `  awaiting proof from ${r.awaitingProof.runner} since ${new Date(r.awaitingProof.since).toTimeString().slice(0, 5)} (dropped)` : r.orphaned && r.transport === 'pull' ? `  [ORPHANED-PULL] — recovered by the next reconcile sweep (or: lane cancel ${r.id})` : r.orphaned ? `  [ORPHANED-REMOTE] — ${r.runner ? `reconciles automatically when ${r.runner} answers` : 'no runner recorded; settles on the next reconcile if it never dispatched'} (or: lane cancel ${r.id})` : '';
-        const pullWhere = r.transport === 'pull' ? `pull${r.pullHost ? `@${r.pullHost}` : ''}  stage=${r.pullStage ?? '-'}  phase=${r.phase}  elapsed=${fmtMs(r.elapsedMs)}` : null;
+        const pullWhere = r.transport === 'pull' ? `pull${r.pullHost ? `@${r.pullHost}` : ''}  stage=${r.pullStage ?? '-'}${r.pullUnplaceable ? ` queued (unplaceable: ${r.pullUnplaceable})` : ''}  phase=${r.phase}  elapsed=${fmtMs(r.elapsedMs)}${r.requiredTags?.length > 0 ? `  tags=[${r.requiredTags.join(', ')}]` : ''}` : null;
         const where = pullWhere ?? (r.runnerPhase ? (r.commandStartedAt ? `running@${r.runner}  run=${fmtMs(r.runMs)}  waited=${fmtMs(r.waitedMs)}` : `queued@${r.runner}  waited=${fmtMs(r.waitedMs)}`) : `runner=${r.runner ?? '-'}  phase=${r.phase}  elapsed=${fmtMs(r.elapsedMs)}`);
         lines.push(`  ${r.id}${r.key ? `  ${r.key}` : ''}  ${where}${flag}`);
       }

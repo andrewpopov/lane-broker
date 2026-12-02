@@ -83,6 +83,14 @@ function cgroupV2Dirs(readFile) {
   return [...new Set(dirs)];
 }
 
+/** `<totalBytes>,<availableBytes>` or null: anything else is no override. */
+export function parseTestHostMemory(raw) {
+  const match = /^(\d+),(\d+)$/.exec(String(raw ?? ''));
+  if (!match) return null;
+  const [totalBytes, availableBytes] = [Number(match[1]), Number(match[2])];
+  return totalBytes > 0 && Number.isSafeInteger(totalBytes) && Number.isSafeInteger(availableBytes) ? { totalBytes, availableBytes } : null;
+}
+
 /** Resources available to this execution environment. WSL is intentionally
  * treated as Linux: cgroup limits win over host-level values when present. */
 export function detectResourceCapacity({
@@ -94,14 +102,15 @@ export function detectResourceCapacity({
   vmStatText = null,
   exec = execFileSync,
   testHostCores = Number(process.env.LANE_BROKER_TEST_HOST_CORES) || null,
+  testHostMemory = parseTestHostMemory(process.env.LANE_BROKER_TEST_HOST_MEMORY),
 } = {}) {
   const machineCores = typeof os.availableParallelism === 'function' ? os.availableParallelism() : os.cpus().length;
   let cpuCores = Math.max(1, Number(parallelism ?? testHostCores ?? machineCores) || 1);
-  let memoryBytes = Math.max(1, Number(totalMemory) || 1);
-  let availableMemoryBytes = Math.max(0, Number(freeMemory) || 0);
-  const sources = ['os'];
+  let memoryBytes = Math.max(1, Number(testHostMemory?.totalBytes ?? totalMemory) || 1);
+  let availableMemoryBytes = Math.max(0, Number(testHostMemory?.availableBytes ?? freeMemory) || 0);
+  const sources = [testHostMemory ? 'test-memory' : 'os'];
 
-  if (platform === 'darwin') {
+  if (platform === 'darwin' && !testHostMemory) {
     // os.freemem() on macOS counts only free pages, excluding
     // inactive/speculative pages that are just as reclaimable (BRAIN-252) —
     // it reads ~1.8GB "free" on a box that's actually ~80% idle. vm_stat's
@@ -157,7 +166,7 @@ export function detectResourceCapacity({
       const memoryMax = finiteCgroupBytes(readText(`${dir}/memory.max`, readFile));
       // BRAIN-385: reclaimable page cache is available, not used (the kubelet's working set is current - inactive_file)
       const memoryCurrent = (finiteCgroupBytes(readText(`${dir}/memory.current`, readFile)) ?? 0) - cgroupInactiveFileBytes(dir, readFile);
-      if (memoryMax !== null) {
+      if (memoryMax !== null && !testHostMemory) {
         memoryBytes = Math.min(memoryBytes, memoryMax);
         availableMemoryBytes = Math.min(availableMemoryBytes, Math.max(0, memoryMax - Math.max(0, memoryCurrent)));
         foundMemory = true;
@@ -423,26 +432,46 @@ export function dispatchOnlyRefusal(lane, { retryable = false, reason, failureKi
   };
 }
 
-export function evaluateMemoryAdmission({ memoryInfo, heldLeases, candidateResources, cfg, now = Date.now() }) {
-  if (!memoryInfo || !Number.isFinite(memoryInfo.availableBytes)) {
-    return { admit: false, reason: 'memory-unavailable', projectedAvailableBytes: null, memoryBudgetBytes: null };
-  }
-  const growthReserve = heldLeases.reduce((sum, lease) => {
+/** The memory the held leases have requested but not yet shown in use: admission holds it back from what the OS reports available. */
+function growthReserveBytes(heldLeases, cfg, now) {
+  return heldLeases.reduce((sum, lease) => {
     const requested = leaseResources(lease, cfg).memoryBytes;
     const fresh = Number.isFinite(lease.observedAt) && now - lease.observedAt <= 30_000;
     const observed = fresh && Number.isFinite(lease.observedMemoryBytes) ? lease.observedMemoryBytes : 0;
     return sum + Math.max(0, requested - observed);
   }, 0);
-  const projectedAvailableBytes = memoryInfo.availableBytes - growthReserve - candidateResources.memoryBytes;
-  const reserveBytes = Number.isFinite(cfg.memoryReserveBytes) ? cfg.memoryReserveBytes : 0;
-  const memoryBudgetBytes = Number.isFinite(memoryInfo.totalBytes)
-    ? Math.max(0, memoryInfo.totalBytes - reserveBytes)
-    : Infinity;
-  const reservedBytes = heldLeases.reduce((sum, lease) => sum + leaseResources(lease, cfg).memoryBytes, 0);
-  if (reservedBytes + candidateResources.memoryBytes > memoryBudgetBytes) {
+}
+
+const reserveBytesOf = (cfg) => (Number.isFinite(cfg.memoryReserveBytes) ? cfg.memoryReserveBytes : 0);
+
+const memoryBudgetBytesOf = (memoryInfo, cfg) => (Number.isFinite(memoryInfo.totalBytes)
+  ? Math.max(0, memoryInfo.totalBytes - reserveBytesOf(cfg))
+  : Infinity);
+
+const reservedBytesOf = (heldLeases, cfg) => heldLeases.reduce((sum, lease) => sum + leaseResources(lease, cfg).memoryBytes, 0);
+
+/**
+ * The largest candidate memory `evaluateMemoryAdmission` would admit now (admit exactly when candidate <= this), floored at 0; null when the
+ * host's available memory is unknown. A runner claiming from a queue offers this, so the claim and its own admission cannot disagree.
+ */
+export function admissibleMemoryBytes({ memoryInfo, heldLeases, cfg, now = Date.now() }) {
+  if (!memoryInfo || !Number.isFinite(memoryInfo.availableBytes)) return null;
+  const byHeadroom = memoryInfo.availableBytes - growthReserveBytes(heldLeases, cfg, now) - reserveBytesOf(cfg);
+  const byReservations = memoryBudgetBytesOf(memoryInfo, cfg) - reservedBytesOf(heldLeases, cfg);
+  return Math.max(0, Math.min(byHeadroom, byReservations));
+}
+
+export function evaluateMemoryAdmission({ memoryInfo, heldLeases, candidateResources, cfg, now = Date.now() }) {
+  const admissible = admissibleMemoryBytes({ memoryInfo, heldLeases, cfg, now });
+  if (admissible === null) {
+    return { admit: false, reason: 'memory-unavailable', projectedAvailableBytes: null, memoryBudgetBytes: null };
+  }
+  const projectedAvailableBytes = memoryInfo.availableBytes - growthReserveBytes(heldLeases, cfg, now) - candidateResources.memoryBytes;
+  const memoryBudgetBytes = memoryBudgetBytesOf(memoryInfo, cfg);
+  if (reservedBytesOf(heldLeases, cfg) + candidateResources.memoryBytes > memoryBudgetBytes) {
     return { admit: false, reason: 'memory-reservations', projectedAvailableBytes, memoryBudgetBytes };
   }
-  if (projectedAvailableBytes < reserveBytes) {
+  if (projectedAvailableBytes < reserveBytesOf(cfg)) {
     return { admit: false, reason: 'memory-headroom', projectedAvailableBytes, memoryBudgetBytes };
   }
   return { admit: true, reason: 'ok', projectedAvailableBytes, memoryBudgetBytes };

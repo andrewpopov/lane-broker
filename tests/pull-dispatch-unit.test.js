@@ -24,13 +24,13 @@ const CFG = {
 /** Services and callbacks that record every touch, so a test can say "nothing was called". */
 function spies({ placeable = 2, ready = { ready: true }, lifecycleRules = [], queueRef = 'ref' } = {}) {
   const calls = [];
-  const probes = { lifecycleDeadlines: [], queueRef: [], placeable: [] };
+  const probes = { lifecycleDeadlines: [], queueRef: [], placeable: [], placeableArgs: [] };
   const services = {
     available: true,
     s3: { getBucketLifecycle: async (bucket, options) => { calls.push(`lifecycle ${bucket}`); probes.lifecycleDeadlines.push(options?.deadlineMs); return { rules: lifecycleRules }; } },
     queue: {
       queueRef: async (options) => { calls.push('queueRef'); probes.queueRef.push(options); if (queueRef instanceof Error) throw queueRef; return queueRef; },
-      placeable: async (_repoKey, _tags, options) => { calls.push('placeable'); probes.placeable.push(options); if (placeable instanceof Error) throw placeable; return placeable; },
+      placeable: async (repoKey, tags, repoName, options) => { calls.push('placeable'); probes.placeable.push(options); probes.placeableArgs.push([repoKey, tags, repoName]); if (placeable instanceof Error) throw placeable; return placeable; },
     },
   };
   return {
@@ -66,6 +66,17 @@ const PLACEMENT = {
     }
   },
 
+  'PKG-468: a ticket pinned to host:<name> is enqueued even when this machine could run it now, and a pin nobody can claim is refused': async (load) => {
+    const { placeForPull } = await load('pull-placement.js');
+    const runnableHere = spies();
+    runnableHere.input.couldRunLocally = async () => true;
+    assert.equal((await placeForPull({ ...runnableHere.input, requiresTags: ['host:evo-x2'], pushChosen: false })).route, 'pull', 'a pin never runs here');
+    assert.equal((await placeForPull({ ...runnableHere.input, requiresTags: ['browser'], pushChosen: false })).route, 'local', 'an unpinned tag keeps today\'s local-first flow');
+    const nobody = spies({ placeable: 0 });
+    const refused = await placeForPull({ ...nobody.input, requiresTags: ['host:evo-x2'], pushChosen: false });
+    assert.equal(refused.route, 'refuse');
+  },
+
   'an unready or unreachable pull side is today\'s flow with the reason, never an enqueue': async (load) => {
     const { placeForPull } = await load('pull-placement.js');
     const unready = spies({ ready: { ready: false, reason: 'lifecycle rule' } });
@@ -92,6 +103,13 @@ const PLACEMENT = {
     const placed = await placeForPull({ ...s.input, pushChosen: false });
     assert.deepEqual([placed.route, placed.services === s.services], ['pull', true]);
     assert.deepEqual(s.probes.placeable, [QUEUE_PROBE], 'ld_placeable decides placement, so it uses the bounded QUEUE_PROBE budget too');
+  },
+
+  'the placement probe carries the repo name the submitter stamped, beside the repo key and the tags': async (load) => {
+    const { placeForPull } = await load('pull-placement.js');
+    const s = spies();
+    await placeForPull({ ...s.input, pushChosen: false, repoKey: '/repos/towerpower/.git', repoName: 'popovlabs/towerpower', requiresTags: ['fast'] });
+    assert.deepEqual(s.probes.placeableArgs, [['/repos/towerpower/.git', ['fast'], 'popovlabs/towerpower']]);
   },
 
   'a ticket this machine can admit or bypass now runs locally; otherwise it is enqueued': async (load) => {
@@ -383,21 +401,59 @@ const PUBLICATION = {
   },
 };
 
-const ALL = { ...PLACEMENT, ...EXIT_MAPPING, ...GUARD, ...HISTORY, ...TIMEOUT, ...PRIORITY, ...PUBLICATION };
+const RELAY = 'a run-limit or deadline kill in the runner\'s result is relayed into the finished result with its reason and window; an ordinary result relays none';
+
+const SETTLEMENT = {
+  [RELAY]: async (load) => {
+    const { publicationOf, pullFinishedResult } = await load('pull-publication.js');
+    const publication = publicationOf({ id: '00000000-0000-4000-8000-0000000000c2', key: 'r:default', repoId: 'r', lane: 'default', createdAt: 1_000 }, { placement: null, attemptStartedAt: 900, refusalExit: 76 });
+    const settle = (result) => pullFinishedResult(publication, { decision: { kind: 'finished', exit: 124 }, host: 'agentbox', acceptedAt: 5_000, result: { kind: 'completed', runMs: 2_000, ...result } }, null, {});
+    const runLimit = settle({ reason: 'run-limit', runLimitMs: 21_600_000, guard: 'run-limit', stopProven: true });
+    assert.deepEqual([runLimit.reason, runLimit.runLimitMs, runLimit.guard, runLimit.stopProven], ['run-limit', 21_600_000, 'run-limit', true]);
+    const deadline = settle({ reason: 'deadline_exceeded', deadlineMs: 60_000, deadline: { ms: 60_000, source: 'cli', mode: 'enforce' }, stopProven: false });
+    assert.deepEqual([deadline.reason, deadline.deadlineMs, deadline.deadline, deadline.stopProven], ['deadline_exceeded', 60_000, { ms: 60_000, source: 'cli', mode: 'enforce' }, false]);
+    const ordinary = settle({ reason: 'publisher-gone', runLimitMs: 5 });
+    assert.deepEqual(['reason', 'runLimitMs', 'guard', 'stopProven'].filter((key) => key in ordinary), []);
+  },
+};
+
+const SPAWN_DEADLINE = 'a spawn-deadline kill (an unfinished result with no phase, on protocol 2) reaches the submitter as exit 75 with its own reason, not result-unbound; a bare unfinished one is still result-unbound';
+
+const SPAWN_DEADLINE_SETTLEMENT = {
+  [SPAWN_DEADLINE]: async (load) => {
+    const { classifyPullTerminal } = await load('pull-ticket.js');
+    const { guardKillSettlement } = await load('agent/run-guard.js');
+    const binding = { protocol: 2, ticketId: 't1', generation: 0, manifestHash: 'h' };
+    const guardKill = { reason: 'spawn-deadline', spawnDeadlineMs: 300_000 };
+    const settled = { ...binding, ...guardKillSettlement(guardKill) };
+    assert.deepEqual([settled.kind, settled.exit], ['unfinished', null], 'a spawn-deadline kill is not a completed command exit');
+    const decision = classifyPullTerminal({ state: 'finished', result: settled }, binding);
+    assert.deepEqual([decision.kind, decision.exit, decision.reason], ['lost', 75, 'spawn-deadline']);
+    assert.equal(classifyPullTerminal({ state: 'finished', result: { ...settled, reason: 'other' } }, binding).reason, 'result-unbound');
+    assert.equal(classifyPullTerminal({ state: 'finished', result: { ...settled, ticketId: 'other' } }, binding).reason, 'result-unbound', 'an unbound record is not trusted');
+    const silence = guardKillSettlement({ reason: 'silence', silenceTimeoutMs: 1 });
+    assert.deepEqual([silence.kind, silence.exit], ['completed', 124]);
+  },
+};
+
+const ALL = { ...SPAWN_DEADLINE_SETTLEMENT, ...PLACEMENT, ...EXIT_MAPPING, ...GUARD, ...HISTORY, ...TIMEOUT, ...PRIORITY, ...PUBLICATION, ...SETTLEMENT };
 
 const CANARIES = [
   ['a TLS certificate failure on connect is attempted exactly once, since waiting never fixes an expired or mismatched certificate (BRAIN-1275)', 'queue-client.js', ['!(err instanceof QueueError) && !tlsFailure(err);', '!(err instanceof QueueError);']],
+  [SPAWN_DEADLINE, 'pull-ticket.js', ['if (isSpawnDeadlineRecord(result, expected)) return', 'if (false) return']],
+  [SPAWN_DEADLINE, 'agent/run-guard.js', ["guardKill.reason === SPAWN_DEADLINE_REASON ? { kind: 'unfinished', exit: null }", "false ? { kind: 'unfinished', exit: null }"]],
   ['D6: a chosen push runner returns before any pull config, file, store or queue is touched', 'pull-placement.js', ["  if (pushChosen) return { route: 'push' };\n", '']],
   ['T14: pull off, no pull runner, or an incomplete pull config leaves today\'s flow untouched with no call', 'pull-placement.js', ["  if (!pullConfigured(cfg)) return { route: 'legacy' };\n", '']],
   ['an unready or unreachable pull side is today\'s flow with the reason, never an enqueue', 'pull-placement.js', ["  if (!verdict.ready) return { route: 'legacy', reason: `pull dispatch unavailable: ${verdict.reason}` };\n", '']],
-  ['N9: no eligible principal refuses before the enqueue decision, even for a ticket this machine could run', 'pull-placement.js', ["  if (placeable === 0) return { route: 'refuse', reason: 'no queue principal is eligible for this ticket' };\n", '']],
+  ['N9: no eligible principal refuses before the enqueue decision, even for a ticket this machine could run', 'pull-placement.js', ["  if (placeable === 0) return { route: 'refuse', reason: constrained ? 'no queue principal satisfies the requested placement' : 'no queue principal is eligible for this ticket' };\n", '']],
   ['a ticket this machine could never run is enqueued without asking whether it could run now', 'pull-placement.js', ["  if (locallyIneligible()) return { route: 'pull', services };\n", '']],
   ['a ticket this machine can admit or bypass now runs locally; otherwise it is enqueued', 'pull-placement.js', ["return (await couldRunLocally()) ? { route: 'local' } : { route: 'pull', services };", "return { route: 'pull', services };"]],
-  ['readiness is kept under the state root: another process within five minutes reuses the verdict, a failure included, and does no I/O', 'pull-placement.js', ['if (stored?.key === key && age >= 0 && age < ttlMs) return stored.verdict;', '']],
+  ['readiness is kept under the state root: another process within five minutes reuses the verdict, a failure included, and does no I/O', 'pull-placement.js', ['if (stored?.key === key && age >= 0 && age < ttl && !failedSince) return stored.verdict;', '']],
   ['readiness is kept under the state root: another process within five minutes reuses the verdict, a failure included, and does no I/O', 'pull-placement.js', ['stored?.key === key && ', '']],
   ['the readiness probes are bounded: lifecycle reads carry a deadline and the queue login uses the bounded QUEUE_PROBE budget', 'pull-placement.js', ['deadlineMs: PULL_PROBE_DEADLINE_MS', 'deadlineMs: undefined']],
   ['the readiness probes are bounded: lifecycle reads carry a deadline and the queue login uses the bounded QUEUE_PROBE budget', 'pull-placement.js', ['services.queue.queueRef(QUEUE_PROBE)', 'services.queue.queueRef()']],
-  ['a ticket this machine could never run is enqueued without asking whether it could run now', 'pull-placement.js', ['services.queue.placeable(repoKey, requiresTags, QUEUE_PROBE)', 'services.queue.placeable(repoKey, requiresTags)']],
+  ['a ticket this machine could never run is enqueued without asking whether it could run now', 'pull-placement.js', ['services.queue.placeable(repoKey, placed ? placement.requiresTags : requiresTags, repoName, QUEUE_PROBE, placement)', 'services.queue.placeable(repoKey, requiresTags, repoName)']],
+  ['the placement probe carries the repo name the submitter stamped, beside the repo key and the tags', 'pull-placement.js', ['services.queue.placeable(repoKey, placed ? placement.requiresTags : requiresTags, repoName, QUEUE_PROBE, placement)', 'services.queue.placeable(repoKey, placed ? placement.requiresTags : requiresTags, undefined, QUEUE_PROBE, placement)']],
   ['a probe option of one attempt makes the queue client send once; without it a transient failure is retried', 'queue-client.js', ['if (attempt < attempts && retryable', 'if (attempt < MAX_ATTEMPTS && retryable']],
   ['a probe survives one transient connect or query timeout on a relayed link and answers from the next attempt (BRAIN-1275)', 'queue-client.js', ["  if (phase === 'connect') return !isServerError(err) && !(err instanceof QueueError) && !tlsFailure(err);\n", '']],
   ['a probe that keeps timing out stops after its attempt budget, and a probe that cannot be sent twice (a bad password file) is not retried', 'queue-client.js', ['&& !(err instanceof QueueError)', '']],
@@ -405,6 +461,7 @@ const CANARIES = [
   ['a ticket\'s requested tier maps onto the queue\'s 0-9 priority column, higher claimed first, unrequested as medium', 'priority.js', ['PULL_QUEUE_BAND_START[tierRank(tier)]', '0']],
   ['the finished result is a pure function of the publication block and the ledger entry, and the writer records one history row', 'pull-publication.js', ['const endedAt = acceptedAt ?? Date.now();', 'const endedAt = Date.now();']],
   ['the finished result is a pure function of the publication block and the ledger entry, and the writer records one history row', 'pull-publication.js', ['rebuilt, placement: publication.placement', 'placement: publication.placement']],
+  [RELAY, 'pull-publication.js', ['    ...relayedSettlement(result),\n', '']],
   ['readiness refuses a missing credential file, an enabled lifecycle rule and a queue login that fails', 'pull-placement.js', ["  if (refusals.length > 0) return { ready: false, reason: refusals[0] };\n", '']],
   ['every settled outcome ends the supervisor with its own exit and an unresolved one with 1; a withdraw is not an exit', 'pull-ticket.js', ['outcome.exitCode : LOST_EXIT;', 'outcome.exitCode : 1;']],
   ['every settled outcome ends the supervisor with its own exit and an unresolved one with 1; a withdraw is not an exit', 'pull-ticket.js', ['return Number.isInteger(outcome.exitCode) ? outcome.exitCode : LOST_EXIT;', 'return LOST_EXIT;']],

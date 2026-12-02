@@ -3,30 +3,16 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { connect, claimNext, applyMigrations } from '../src/lane-db.js';
+import { findBin, PG_REQUIRED } from './helpers/pg-bin.js';
 
 /**
  * Disposable Postgres for the lane-db tests. initdb into a temp dir, listen on a Unix socket only, in a SHORT
  * /tmp path (sun_path is ~104 bytes on macOS; os.tmpdir() overflows it, see BRAIN-376), tear down on exit.
  * autovacuum is OFF so no table ever gets background statistics: the claim must hold its plan without them (BRAIN-400).
  */
-// LANE_TEST_PG_BIN pins the Postgres under test (e.g. /usr/lib/postgresql/17/bin); when set, nothing else is tried,
-// so a run meant for PG17 can never silently test whatever else is installed.
-const BIN_DIRS = process.env.LANE_TEST_PG_BIN
-  ? [process.env.LANE_TEST_PG_BIN]
-  : ['/opt/homebrew/bin', '/opt/homebrew/opt/postgresql@16/bin', '/usr/lib/postgresql/16/bin', '/usr/lib/postgresql/17/bin', '/usr/lib/postgresql/18/bin'];
-
-function findBin() {
-  for (const dir of BIN_DIRS) {
-    if (['initdb', 'pg_ctl', 'postgres'].every((b) => fs.existsSync(path.join(dir, b)))) return dir;
-  }
-  return null;
-}
-
 /** Why the Postgres tests cannot run here, or null when they can. Tests skip with this message. */
-export const PG_SKIP_REASON = findBin() ? null : 'postgres binaries (initdb, pg_ctl, postgres) not found; set LANE_TEST_PG_BIN or install PostgreSQL';
+export const PG_SKIP_REASON = findBin() ? null : 'postgres binaries (initdb, pg_ctl, postgres, psql) not found; set LANE_TEST_PG_BIN or install PostgreSQL';
 
-/** LANE_TEST_REQUIRE_PG=1 turns "no postgres found" from a skip into a failure, for a lane that must really exercise it. */
-export const PG_REQUIRED = process.env.LANE_TEST_REQUIRE_PG === '1';
 export const pgSkipOption = PG_REQUIRED ? false : PG_SKIP_REASON ?? false;
 
 /** The environment for every child: git's exported repo-local vars must never reach a test process. */
@@ -61,6 +47,32 @@ INSERT INTO lane.command_templates (template_id, version) VALUES ('t', 1);
 UPDATE lane.cluster SET claims_enabled = true;
 UPDATE lane.config SET wsjf_enabled = true, deadlines_enabled = true;`;
 
+const CLUSTER_PREFIX = 'lbpg-';
+const OWNER_FILE = 'owner.pid';
+const STOP_SIGNALS = ['SIGTERM', 'SIGINT', 'SIGHUP'];
+
+function pidAlive(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err.code !== 'ESRCH';
+  }
+}
+
+/** Stale only on positive evidence: an owner file naming a dead process. No owner file may be a live pre-owner-file worker or a sibling mid-initdb. */
+function isStale(dir) {
+  let owner;
+  try {
+    owner = fs.readFileSync(path.join(dir, OWNER_FILE), 'utf8').trim();
+  } catch (err) {
+    if (err.code === 'ENOENT') return false;
+    throw err;
+  }
+  const pid = Number(owner);
+  return Number.isInteger(pid) && pid > 0 && !pidAlive(pid);
+}
+
 export class PgCluster {
   constructor(dir, port) {
     this.dir = dir;
@@ -69,9 +81,22 @@ export class PgCluster {
     this.templateReady = false;
   }
 
+  /** Stop and remove clusters whose test process died without running its exit hook (SIGKILL, lane cancel). Dirs this user cannot read are skipped. */
+  static reapStale() {
+    for (const name of fs.readdirSync('/tmp')) {
+      if (!name.startsWith(CLUSTER_PREFIX)) continue;
+      const dir = path.join('/tmp', name);
+      try {
+        if (isStale(dir)) new PgCluster(dir, 0).stop();
+      } catch { /* another user's dir, or one that vanished mid-reap */ }
+    }
+  }
+
   static start() {
     if (PG_SKIP_REASON) throw new Error(PG_SKIP_REASON);
+    PgCluster.reapStale();
     const dir = fs.mkdtempSync('/tmp/lbpg-');
+    fs.writeFileSync(path.join(dir, OWNER_FILE), String(process.pid));
     const port = 20000 + Math.floor(Math.random() * 40000);
     const cluster = new PgCluster(dir, port);
     const data = path.join(dir, 'data');
@@ -85,6 +110,15 @@ export class PgCluster {
     }
     cluster.exitHook = () => cluster.stop();
     process.on('exit', cluster.exitHook);
+    // 'exit' does not fire when a signal kills the process, so stop first and then die from the same signal.
+    cluster.signalHooks = STOP_SIGNALS.map((sig) => {
+      const hook = () => {
+        cluster.stop();
+        process.kill(process.pid, sig);
+      };
+      process.on(sig, hook);
+      return [sig, hook];
+    });
     return cluster;
   }
 
@@ -165,9 +199,12 @@ export class PgCluster {
 
   stop() {
     if (this.exitHook) process.removeListener('exit', this.exitHook);
+    for (const [sig, hook] of this.signalHooks ?? []) process.removeListener(sig, hook);
     const data = path.join(this.dir, 'data');
-    if (fs.existsSync(path.join(data, 'postmaster.pid'))) {
-      spawnSync(path.join(findBin(), 'pg_ctl'), ['-D', data, '-m', 'immediate', '-w', 'stop'], { env: cleanEnv() });
+    const pidFile = path.join(data, 'postmaster.pid');
+    if (fs.existsSync(pidFile)) {
+      const stopped = spawnSync(path.join(findBin(), 'pg_ctl'), ['-D', data, '-m', 'immediate', '-w', 'stop'], { env: cleanEnv() });
+      if (stopped.status !== 0 && fs.existsSync(pidFile)) return; // still running: keep the dir so the next reap retries
     }
     fs.rmSync(this.dir, { recursive: true, force: true });
   }

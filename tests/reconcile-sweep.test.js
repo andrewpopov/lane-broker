@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { laneRun, writeGlobalConfig, waitFor, sleep, freshEnv, GENEROUS_PROBE_DEADLINE_MS } from './helpers.js';
+import { laneRun, writeGlobalConfig, waitFor, sleep, freshEnv, scaledMs, GENEROUS_PROBE_DEADLINE_MS } from './helpers.js';
 import { tmpDir, setup, resultOf } from './remote-harness.js';
 import { readAttempt } from '../src/attempts.js';
 import { paths, atomicWriteJson, ensureStateDirs, bootId, kernelBootId, tombstonePath } from '../src/state.js';
@@ -258,19 +258,22 @@ test('lane reconcile --json prints the results; a second run within 5 min prints
 
 test('lane status with an orphan spawns a detached sweep that settles it, and returns without waiting for the runner', async () => {
   const ctx = context();
-  ctx.globalCfg = { ...ctx.globalCfg, runners: ctx.globalCfg.runners.map((r) => ({ ...r, ssh: 'slow-result' })) }; // a result answer lands ~6 s late
+  ctx.globalCfg = { ...ctx.globalCfg, runners: ctx.globalCfg.runners.map((r) => ({ ...r, ssh: 'held-result' })) }; // the runner answers only once the gate exists
   writeGlobalConfig(ctx.home, ctx.globalCfg);
   const id = seedOrphan(ctx, { record: completed(3) });
+  const gate = path.join(ctx.home, 'result-gate');
+  const env = { ...ctx.env, LANE_FAKE_RESULT_GATE: gate };
 
-  const started = Date.now();
-  const out = await laneRun(['status'], { env: ctx.env, cwd: ctx.repoDir });
-  const tookMs = Date.now() - started;
+  const running = laneRun(['status'], { env, cwd: ctx.repoDir });
+  const out = await Promise.race([running, sleep(scaledMs(60_000)).then(() => null)]);
+  if (out === null) fs.writeFileSync(gate, 'go');
+  assert.ok(out, 'status returned while the runner had not answered: it must not wait for the sweep');
   assert.equal(out.code, 0, out.stderr);
-  assert.ok(tookMs < 2000, `status took ${tookMs} ms; it must not wait for the sweep`);
   assert.match(out.stdout, new RegExp(`${id}.*\\[ORPHANED-REMOTE\\] — reconciles automatically when skybox answers \\(or: lane cancel ${id}\\)`));
   assert.equal(resultOf(ctx.state, id), null, 'status itself settled nothing');
 
-  await waitFor(() => resultOf(ctx.state, id) !== null, { timeoutMs: 25_000, intervalMs: 100 });
+  fs.writeFileSync(gate, 'go');
+  await waitFor(() => resultOf(ctx.state, id) !== null, { timeoutMs: 25_000, intervalMs: 100 }).catch(() => assert.fail('the sweep status started never settled the orphan once the runner answered, so status waited for it (until it gave up)'));
   assert.equal(resultOf(ctx.state, id).exit, 3);
   assert.equal(resultOf(ctx.state, id).reconciled, true);
 });

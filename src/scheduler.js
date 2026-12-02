@@ -3,11 +3,12 @@ import os from 'node:os';
 import path from 'node:path';
 import { paths, atomicWriteJson, readJsonSafe, withLock, bootId, isCancelled, isExpired, writeExpireMarkerFile, writeCancelMarkerFile, writeSupersededMarkerFile, readSupersededBy, withSupersession, removeSupersededMarker, removeReleasedMarker, isWithdrawn, DEAD_QUEUED_SUPERVISOR_REASON, appendHistory, assertNotMigrating, listJsonRecordsStrict, MigrationInProgressError } from './state.js';
 import { sampleAndUpdateGate, readGateState } from './load.js';
+import { readMemoryGate, sampleMemoryGate } from './device-gates.js';
 import { patchAttemptLocked, readAttempt } from './attempts.js';
 import { listLeases, readLease, reapAll, writeLease, isSupervisorAlive, LEASE_STATE } from './lease.js';
 import { refreshCpuEstimates } from './cpu-estimates.js';
 import { recordTicketWait, pruneTicketWaits } from './ticket-wait.js';
-import { evaluateCpuAdmission, freshObservedCores, evaluateNewAdmission, decideAdmission, evaluateElasticAdmission, cooldownActive, sampleCpuSafe, logAdmissionDecision, logHeadBlock, logCapacityBlock, logResourceEvent, writeBrokerLog, projectBusy, ticketCpuEstimate, headClearWithoutBypass } from './admission.js';
+import { evaluateCpuAdmission, freshObservedCores, evaluateNewAdmission, decideAdmission, evaluateElasticAdmission, cooldownActive, sampleCpuSafe, logAdmissionDecision, appendRotatingLog, logHeadBlock, logCapacityBlock, logResourceEvent, writeBrokerLog, projectBusy, ticketCpuEstimate, headClearWithoutBypass } from './admission.js';
 import { readMemoryInfo } from './cpu.js';
 import { idleCreditCores, wouldAdmitWithCredit, recordIdleCreditShadow } from './idle-credit.js';
 import { recordExternalDenial, clearExternalStarved } from './external-cpu.js';
@@ -34,7 +35,7 @@ function nextSeq(root) {
   const cur = readJsonSafe(file);
   if (cur && Number.isFinite(cur.n)) n = cur.n;
   n += 1;
-  atomicWriteJson(file, { n });
+  atomicWriteJson(file, { n }, { fsync: true });
   return n;
 }
 
@@ -117,16 +118,25 @@ function quarantineLegacyRecords(root) {
   } catch {
     return;
   }
-  for (const name of names.filter((n) => n.endsWith('.json'))) {
-    const record = readJsonSafe(path.join(dir, name));
-    if (record === null || typeof record !== 'object' || record.schedVersion === 2) continue;
+  const quarantine = (name, event, fields) => {
     try {
       fs.mkdirSync(paths(root).queueQuarantine, { recursive: true });
       fs.renameSync(path.join(dir, name), path.join(paths(root).queueQuarantine, name));
-      logResourceEvent(root, 'legacy-record-after-fence', { ticket: record.id ?? 'unknown', file: name, action: 'quarantined' });
+      logResourceEvent(root, event, { ...fields, file: name, action: 'quarantined' });
     } catch (err) {
-      logResourceEvent(root, 'legacy-record-after-fence', { ticket: record.id ?? 'unknown', file: name, action: 'quarantine-failed', error: err.code ?? 'error' });
+      logResourceEvent(root, event, { ...fields, file: name, action: 'quarantine-failed', error: err.code ?? 'error' });
     }
+  };
+  for (const name of names.filter((n) => n.endsWith('.json'))) {
+    const file = path.join(dir, name);
+    const record = readJsonSafe(file);
+    // BRAIN-1217: a zero-byte or corrupt record (an unclean reboot) is a barrier admission can never get past, so it is contained too.
+    if (record === null || typeof record !== 'object' || Array.isArray(record)) {
+      if (fs.existsSync(file)) quarantine(name, 'unreadable-queue-record', {});
+      continue;
+    }
+    if (record.schedVersion === 2) continue;
+    quarantine(name, 'legacy-record-after-fence', { ticket: record.id ?? 'unknown' });
   }
 }
 
@@ -232,7 +242,7 @@ export async function enqueue(root, ticket, cfg = DEFAULT_GLOBAL_CONFIG, { owner
       prioOriginAt: originOrNow(ticket.prioOriginAt, nowEff),
       schedVersion: 2,
     };
-    atomicWriteJson(queueFile(root, seq, ticket.id), record);
+    atomicWriteJson(queueFile(root, seq, ticket.id), record, { fsync: true });
     touchSimArmFor(root, record);
     return record.pushGate ? { ...record, supersededTargets: supersedeRepeatedPushes(root, record) } : record;
   });
@@ -326,7 +336,7 @@ export async function withdrawQueued(root, id) {
       return null;
     }
     try {
-      if (legacyFairness) atomicWriteJson(parked, { ...record, legacyFairness });
+      if (legacyFairness) atomicWriteJson(parked, { ...record, legacyFairness }, { fsync: true });
     } catch {
       // The snapshot is written atomically, so the parked file still holds the original record: put it back in the queue.
       fs.renameSync(parked, file);
@@ -370,9 +380,9 @@ function restoreLocked(root, record) {
     if (parked) {
       const { legacyFairness: snapshot, ...parkedRecord } = readJsonSafe(parked) ?? record;
       legacyFairness = snapshot ?? null;
-      atomicWriteJson(parked.slice(0, -'.rebinding'.length), { ...parkedRecord, localSince: Date.now() });
+      atomicWriteJson(parked.slice(0, -'.rebinding'.length), { ...parkedRecord, localSince: Date.now() }, { fsync: true });
       fs.unlinkSync(parked);
-    } else atomicWriteJson(queueFile(root, record.seq, record.id), { ...record, localSince: Date.now() });
+    } else atomicWriteJson(queueFile(root, record.seq, record.id), { ...record, localSince: Date.now() }, { fsync: true });
   }
   patchAttemptLocked(root, record.id, { rebinding: undefined });
   // it keeps its original seq, so it is the head again; what another head wrote meanwhile was only valid while it was away
@@ -531,7 +541,7 @@ export async function retierQueued(root, id, tier, cfg, { reloadConfig = (c) => 
     if (beforeWrite) await beforeWrite();
     // A1: the file may have been removed (a cancel) while we classified; writing the record back would resurrect it.
     if (findQueueFile(root, id) !== file || readJsonSafe(file)?.id !== id) return readLease(root, id) ? refuse('running') : refuse('finished', 'gone');
-    atomicWriteJson(file, { ...record, ...after, priorityRetiered: true, priorityRetieredAt: Date.now() });
+    atomicWriteJson(file, { ...record, ...after, priorityRetiered: true, priorityRetieredAt: Date.now() }, { fsync: true });
     writeBrokerLog(
       root,
       `lane-broker-priority event=retier ticket=${id} repo=${record.repoId} seq=${record.seq} from=${before.priorityRequested}/${before.priorityAdmitted} requested=${after.priorityRequested} admitted=${after.priorityAdmitted} demoted=${after.priorityDemoted} pid=${process.pid}\n`,
@@ -643,6 +653,7 @@ function localGates(root, cfg, ticket, held, memoryReader, { cooldown }) {
     memInfo = null;
   }
   if (memInfo && memInfo.macPressure === 'critical') return { admit: false, reason: 'memory-critical' };
+  if (cfg.schedulerMode === 'active' && held.length > 0 && readMemoryGate(root, cfg.deviceGates).closed) return { admit: false, reason: 'memory-pressure' };
   if (cfg.schedulerMode === 'active') {
     if (cooldown && cooldownActive(held, cfg)) return { admit: false, reason: 'cooldown' };
     if (memInfo) {
@@ -1650,6 +1661,7 @@ export async function tryStart(root, submitted, globalCfg, loadSampler, cpuSampl
     } catch {
       memInfo = null;
     }
+    const memoryGate = sampleMemoryGate(root, cfg.deviceGates);
     // BRAIN-355: a safe backfill must leave room for the blocked head once its conflict clears, so
     // the head's claim joins the held leases for the CPU projection and memory admission.
     const headReservation = { id: headTicket.id, key: headTicket.key, configLane: headTicket.configLane, cmdFingerprint: headTicket.cmdFingerprint, weight: headTicket.weight, resources: headTicket.resources };
@@ -1693,10 +1705,12 @@ export async function tryStart(root, submitted, globalCfg, loadSampler, cpuSampl
     // head's own arithmetic, so those keep today's handling.
     // BRAIN-805: past the starvation horizon a projected verdict stops excusing backfill, or the head never earns its reservation.
     const agedProjection = held.length > 0 && waitedMs(headTicket, nowEff) >= starvationHorizonMs(cfg);
-    const headFutile =
-      cfg.schedulerMode === 'active' && ticket.id === headTicket.id && !headConflicted && !agedProjection && !cpuDecision.admit && (cpuDecision.cpuReason === 'projected-over-budget' || cpuDecision.cpuReason === 'ok')
+    // BRAIN-1266: external CPU load is no lane's to drain, so an aged head it alone rules out stops holding its reservation; an aged memory projection still does not.
+    const futility =
+      cfg.schedulerMode === 'active' && ticket.id === headTicket.id && !headConflicted && !cpuDecision.admit && (cpuDecision.cpuReason === 'projected-over-budget' || cpuDecision.cpuReason === 'ok')
         ? headFutility(cfg, headTicket, held, cpuSample, cpuDecision, memInfo, now)
         : null;
+    const headFutile = agedProjection && futility?.cause !== 'cpu' ? null : futility;
     const ownAgedPoll = agedProjection && ticket.id === headTicket.id;
     const futileView = headFutile ?? (!ownAgedPoll && resourceFutile(resourceRecord, cfg, now) ? { cause: resourceRecord.futile, headCpu: resourceRecord.headCpu } : null);
     if (shadow.inputs) {
@@ -1814,6 +1828,16 @@ export async function tryStart(root, submitted, globalCfg, loadSampler, cpuSampl
       return {
         result: { started: false, reason: 'memory-critical', macPressure: memInfo.macPressure },
         logFields: { ...logBase, currentDecision: 'deny', currentReason: 'memory-critical' },
+      };
+    }
+    // PKG-404: like the load gate, a host that is paging runs one lane at a time rather than none, so a lone host still drains its queue.
+    if (cfg.schedulerMode === 'active' && memoryGate.closed && !brokerIdle && !exclusiveHolder) {
+      if (bypassTrial) refuseBypass('memory');
+      if (ticket.id === headTicket.id) markResourceOutOfScope(root, store, headTicket.id, now, writeResourceState);
+      dropPickRecord();
+      return {
+        result: { started: false, reason: 'memory-pressure' },
+        logFields: { ...logBase, currentDecision: 'deny', currentReason: 'memory-pressure' },
       };
     }
     // Phase 1's predicate is an ADDITIONAL constraint, never a replacement
@@ -2030,7 +2054,12 @@ export async function tryStart(root, submitted, globalCfg, loadSampler, cpuSampl
     return changed ? { ...outcome, bypassRefusedChange: { reason, previous } } : outcome;
   };
   refreshCpuEstimates(globalCfg);
-  const { result: decided, logFields, events, bypassRefusedChange } = await withLock(root, decide);
+  const lockRequestedAt = Date.now();
+  const { result: decided, logFields, events, bypassRefusedChange, lockWaitMs, lockHeldMs } = await withLock(root, () => {
+    const acquiredAt = Date.now();
+    const outcome = decide();
+    return { ...outcome, lockWaitMs: acquiredAt - lockRequestedAt, lockHeldMs: Date.now() - acquiredAt };
+  });
   // BRAIN-839: every non-start verdict (head or not-head) carries the same-key holder the locked snapshot saw
   const result = decided.started !== true && ownKeyTrace.holder ? { ...decided, localHeldByKey: ownKeyTrace.holder } : decided;
 
@@ -2045,6 +2074,8 @@ export async function tryStart(root, submitted, globalCfg, loadSampler, cpuSampl
   // needs to be atomic with anything above — write it after the lock has
   // already been released, on both the admit and deny paths.
   if (logFields) logAdmissionDecision(root, logFields);
+  // PKG-462: its own log, so the admission trace stays byte-identical for the golden-trace tests
+  appendRotatingLog(path.join(root, 'lock-timing.log'), `lane-broker-lock-timing ticket=${submitted.id} lockWaitMs=${lockWaitMs} lockHeldMs=${lockHeldMs}\n`);
   recordTicketWait(root, submitted.id, result);
   for (const [event, fields] of events || []) logResourceEvent(root, event, fields);
   if (bypassRefusedChange) writeBrokerLog(root, `lane-broker-bypass-refused candidate=${submitted.id} reason=${bypassRefusedChange.reason} previous=${bypassRefusedChange.previous ?? 'none'}\n`);

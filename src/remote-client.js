@@ -10,6 +10,7 @@ import { DEFAULT_GLOBAL_CONFIG, repoIdentity } from './config.js';
 import { isCacheable, isBlobHash } from './remote-blobs.js';
 import { ELASTIC_CLAIMS_CAPABILITY, TRANSPORT_FAILURE } from './resources.js';
 import { isPriorityTier, isValidGroupId } from './priority.js';
+import { SPAWN_DEADLINE_REASON } from './reasons.js';
 import { runnerAvailability } from './runner-schedule.js';
 import { runnerWaitMs, probeQueued, RANKED_WAIT_RESIDUAL, DEFAULT_REMOTE_OVERHEAD_MS } from './speed-placement.js';
 import { sanitizeDrainReason, RUNNER_SHUTDOWN_REASON, DEAD_QUEUED_SUPERVISOR_REASON } from './state.js';
@@ -944,6 +945,11 @@ export async function remoteWithdraw(runner, ticketId, { sshBin = 'ssh', deadlin
 /** True iff `record` binds to `expected` AND is the runner's own proof that nothing ran: the ticket was withdrawn while queued. */
 function isWithdrawnRecord(record, expected) {
   return matchesTicket(record, expected) && record.kind === 'unfinished' && record.reason === 'withdrawn';
+}
+
+/** True iff `record` binds to `expected` and is the agent's own statement that its guard killed a lease whose command never spawned. */
+export function isSpawnDeadlineRecord(record, expected) {
+  return matchesTicket(record, expected) && record.kind === 'unfinished' && record.reason === SPAWN_DEADLINE_REASON;
 }
 
 /** The shape runners before 0.89 published for a queued ticket whose inner supervisor died: a completed exit 75 with no phase.

@@ -5,7 +5,9 @@ import { createAttempt, readAttempt, updateAttempt } from '../../src/attempts.js
 import { atomicWriteJson, paths, ensureStateDirs, readJsonSafe } from '../../src/state.js';
 import { buildExecHeader } from '../../src/remote-client.js';
 import { buildManifest } from '../../src/remote-manifest.js';
-import { createS3Client } from '../../src/s3-client.js';
+import assert from 'node:assert/strict';
+import { QueueError } from '../../src/queue-client.js';
+import { createS3Client, S3Error } from '../../src/s3-client.js';
 import { makeTmpDir } from './tmp.js';
 import { sha256Hex } from '../../src/s3-presign.js';
 import { freshEnv, scaledMs } from '../helpers.js';
@@ -100,14 +102,16 @@ export async function pullFixture(t, w, { load = realSrc, id = ID, stub = null, 
 
 /** A describe block over one disposable cluster: every scenario once against the real tree, and each canary against a tree with one guard removed. */
 export function definePullSuite(title, scenarios, canaries) {
-  describe(title, { skip: pgSkipOption, timeout: scaledMs(300_000) }, () => {
+  // Each test is bounded on its own: one budget over 60 Postgres-backed tests timed out whole files on slow runners.
+  const each = { timeout: scaledMs(120_000) };
+  describe(title, { skip: pgSkipOption }, () => {
     let cluster;
     before(async () => { cluster = await startDispatchCluster(); });
     afterAll(async () => { await cluster?.closeClients(); cluster?.stop(); });
     afterEach(() => cluster.closeClients());
-    for (const [name, scenario] of Object.entries(scenarios)) test(name, async (t) => scenario(realSrc, await World.create(cluster), t));
+    for (const [name, scenario] of Object.entries(scenarios)) test(name, each, async (t) => scenario(realSrc, await World.create(cluster), t));
     for (const [name, file, mutation, expected, assertionPattern] of canaries) {
-      test(`canary: with "${(Array.isArray(mutation[0]) ? mutation[0][0] : mutation[0]).trim().slice(0, 70)}" removed, "${name}" fails`, async (t) => {
+      test(`canary: with "${(Array.isArray(mutation[0]) ? mutation[0][0] : mutation[0]).trim().slice(0, 70)}" removed, "${name}" fails`, each, async (t) => {
         const world = await World.create(cluster);
         const failure = await assertCanaryFails(file, mutation, (load) => scenarios[name](load, world, t), expected, assertionPattern);
         t.diagnostic(`failed as expected: ${String(failure.message).split('\n')[0].slice(0, 160)}`);
@@ -115,3 +119,11 @@ export function definePullSuite(title, scenarios, canaries) {
     }
   });
 }
+
+export const transportError = new QueueError('ld_get failed: connection reset', { code: 'ECONNRESET', cause: new Error('reset') });
+export const deadQueue = (fx) => ({ ...fx.queue, ...Object.fromEntries(['get', 'cancel', 'withdraw', 'queueRef', 'enqueueFenced'].map((name) => [name, async () => { throw transportError; }])) });
+export const advancing = (fx, limit = 20) => {
+  const sleeps = [];
+  return { sleeps, sleep: async (ms) => { assert.ok(sleeps.push(ms) <= limit, 'the run never gave up on the dead queue'); fx.clock.now += ms; } };
+};
+export const prepareOver = (fx, over) => fx.prepareRetrying({ s3: { ...fx.s3, putObjectFromFile: async () => { throw new S3Error('s3 PUT answered 503', { status: 503 }); } }, ...over });

@@ -1,11 +1,15 @@
-import { NO_PROGRESS_REASON, SILENCE_REASON } from './no-progress.js';
+import { relayedSettlement } from './reasons.js';
 import { readEnvelope } from './pull-envelope.js';
 import { remoteCpuAllocation } from './remote-client.js';
 import { relayedDeps, relayedTransfer, relayedUsage } from './remote-relay.js';
+import { relayedRanOn } from './ran-on.js';
 import { recordSettledResult, relayedPhases } from './supervisor.js';
 
 // exactly what `historyRow` and `settledContentKey` read from the ticket, so a result published by anyone lands as the supervisor's would
-const ENRICHED_FIELDS = ['id', 'key', 'repoId', 'lane', 'configLane', 'configFrom', 'configBlob', 'localFirst', 'exclusive', 'weight', 'resources', 'declaredCpuCores', 'command', 'cmdFingerprint', 'headTree', 'contentKey', 'retryReason', 'pushGate', 'localReason', 'localReasonText', 'cwd'];
+const ENRICHED_FIELDS = ['id', 'key', 'repoId', 'lane', 'configLane', 'configFrom', 'configBlob', 'localFirst', 'exclusive', 'weight', 'resources', 'declaredCpuCores', 'command', 'cmdFingerprint', 'headTree', 'contentKey', 'contentKeyTags', 'retryReason', 'pushGate', 'localReason', 'localReasonText', 'cwd'];
+
+/** The exit a proven never-started ticket is refused with, whoever publishes it: 76 where the host only dispatches or the submission is pull-only (keyed, PKG-438, or placed, PKG-439: the key or the same placement finds the run again, so retrying is right), else the lost exit. */
+export const refusalExitOf = ({ dispatchOnly, dispatchKey, pullOnly }, noRunnerExit) => (dispatchOnly || dispatchKey || pullOnly ? noRunnerExit : undefined);
 
 export function publicationOf(enriched, { placement, attemptStartedAt, refusalExit }) {
   return {
@@ -23,8 +27,6 @@ export function pullFinishedResult(publication, { result, decision, host, accept
   const endedAt = acceptedAt ?? Date.now();
   const runMs = Number.isFinite(result.runMs) && result.runMs >= 0 ? result.runMs : null;
   const waited = runMs === null ? null : Math.max(0, endedAt - publication.createdAt - runMs);
-  const noProgress = result.reason === NO_PROGRESS_REASON && Number.isFinite(result.noProgressTimeoutMs);
-  const silence = result.reason === SILENCE_REASON && Number.isFinite(result.silenceTimeoutMs);
   return {
     id: publication.enriched.id,
     exit: decision.exit,
@@ -34,12 +36,12 @@ export function pullFinishedResult(publication, { result, decision, host, accept
     runner: host,
     ...remoteCpuAllocation(result),
     ...relayedUsage(result),
+    ...relayedRanOn(result),
     ...relayedDeps(result),
     ...relayedTransfer(null, result),
     ...relayedPhases({ result }),
     ...extra,
-    ...(noProgress ? { reason: NO_PROGRESS_REASON, noProgressTimeoutMs: result.noProgressTimeoutMs } : {}),
-    ...(silence ? { reason: SILENCE_REASON, silenceTimeoutMs: result.silenceTimeoutMs } : {}),
+    ...relayedSettlement(result),
     remoteKind: result.kind,
     remotePhase: decision.phase ?? null,
     ...(result.signal ? { remoteSignal: result.signal } : {}),
