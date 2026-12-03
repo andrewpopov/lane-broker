@@ -1,2 +1,72 @@
-numpy
-pillow
+# PyPI wheels the lane runners need (numpy, Pillow), installed by runner-prereqs.sh with pip --require-hashes --only-binary=:all:.
+# Every pin carries the sha256 of each wheel for CPython 3.12-3.15 on macOS arm64, macOS x86_64 and manylinux x86_64
+# (Homebrew python on the Macs, Ubuntu 24.04's 3.12 and 26.04's on WSL). A host outside that matrix finds no wheel and fails setup.
+# Bump: take the new version's wheel names and sha256 from https://pypi.org/pypi/<name>/<version>/json for the same matrix.
+# numpy 2.5.5: one --hash per wheel below, same order (PyPI sha256).
+#   numpy-2.5.5-cp312-cp312-macosx_10_13_x86_64.whl
+#   numpy-2.5.5-cp312-cp312-macosx_11_0_arm64.whl
+#   numpy-2.5.5-cp312-cp312-macosx_14_0_arm64.whl
+#   numpy-2.5.5-cp312-cp312-macosx_14_0_x86_64.whl
+#   numpy-2.5.5-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl
+#   numpy-2.5.5-cp313-cp313-macosx_10_13_x86_64.whl
+#   numpy-2.5.5-cp313-cp313-macosx_11_0_arm64.whl
+#   numpy-2.5.5-cp313-cp313-macosx_14_0_arm64.whl
+#   numpy-2.5.5-cp313-cp313-macosx_14_0_x86_64.whl
+#   numpy-2.5.5-cp313-cp313-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl
+#   numpy-2.5.5-cp314-cp314-macosx_10_15_x86_64.whl
+#   numpy-2.5.5-cp314-cp314-macosx_11_0_arm64.whl
+#   numpy-2.5.5-cp314-cp314-macosx_14_0_arm64.whl
+#   numpy-2.5.5-cp314-cp314-macosx_14_0_x86_64.whl
+#   numpy-2.5.5-cp314-cp314-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl
+#   numpy-2.5.5-cp315-cp315-macosx_10_15_x86_64.whl
+#   numpy-2.5.5-cp315-cp315-macosx_11_0_arm64.whl
+#   numpy-2.5.5-cp315-cp315-macosx_14_0_arm64.whl
+#   numpy-2.5.5-cp315-cp315-macosx_14_0_x86_64.whl
+#   numpy-2.5.5-cp315-cp315-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl
+numpy==2.5.5 \
+    --hash=sha256:7da9a248f149cfbb220c6da964a59c8d051d516704f7758acfb81eb382a05d97 \
+    --hash=sha256:b96e9ee49ccbdb5676359f852a4497f7a9c5df6c377d8877f5330d6fd3ff42e4 \
+    --hash=sha256:a3856a97e48ed8371c680fb04120b99fbcc29f2076ebe6dc3deb34f77947c5ca \
+    --hash=sha256:f5e8603f0892d1b848e12124863b5b29af72383ee9b25ddc6fe4967d4c1ee6ef \
+    --hash=sha256:704d819265e5d1064d932968e9ee85fff2103ccc78c05b878c06943ba27b8507 \
+    --hash=sha256:228e3d90e967495d61ddc79dd64e95267aae3bcf1b1c516a6186429106a0b444 \
+    --hash=sha256:7e71ac4284c700afa654e2d15b1b174166710dca932f24045e5dc92001b5bda0 \
+    --hash=sha256:e0cf407a83118faf0463ade48a4533982f1737c7c58aac29e08855f7d9ad2977 \
+    --hash=sha256:ac910558645a4b006f70596b450712b8564730c1b2ac10291fcedd656d321ec0 \
+    --hash=sha256:824025655df929268bfe6b47ed91a00d14209a6f760847cf150be446829e1ce4 \
+    --hash=sha256:ab3ff087826c49d07953d0219eb00663ce5b1a0ef0a6b757e1ac041b09387428 \
+    --hash=sha256:7ca51125c76817de53473dae31ddc17213776472761bea9cca68a1a0037a4827 \
+    --hash=sha256:229743571f901a082f031f511dc4f926b4b4a714075d98b1ff2af62d836365ac \
+    --hash=sha256:1c24be6a82f5f257afc4dbefde4c3b56dee02146dfed2be2811940e79576b237 \
+    --hash=sha256:c48960d420e90cf305cb1fde0d4e6082cc90512cda87a9acf0b6e04e91cf4abe \
+    --hash=sha256:ad0c8b963f9281f2eb118e283eb61964c716c8e344ed8e8c309b49c586d41ed1 \
+    --hash=sha256:d7d9be35d50366fe5ac28188364154c9e1e22ad1b977a06c9465c0680c8eeefe \
+    --hash=sha256:d0c7c0dfabdcb7cde080b7c9ef301c7533e90110198b39965141a903c7dddcf8 \
+    --hash=sha256:b7dd0287b6cdd35a27d5678a56b1bc508ff206c2b78b30b4821dd5c3197b393a \
+    --hash=sha256:9c3e1ac3cd5d3329f4d38709ff4c21f0621bbe8779c094d6de8ec8347246fcdc
+# pillow 13.0.0: one --hash per wheel below, same order (PyPI sha256).
+#   pillow-13.0.0-cp312-cp312-macosx_10_13_x86_64.whl
+#   pillow-13.0.0-cp312-cp312-macosx_11_0_arm64.whl
+#   pillow-13.0.0-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl
+#   pillow-13.0.0-cp313-cp313-macosx_10_13_x86_64.whl
+#   pillow-13.0.0-cp313-cp313-macosx_11_0_arm64.whl
+#   pillow-13.0.0-cp313-cp313-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl
+#   pillow-13.0.0-cp314-cp314-macosx_10_15_x86_64.whl
+#   pillow-13.0.0-cp314-cp314-macosx_11_0_arm64.whl
+#   pillow-13.0.0-cp314-cp314-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl
+#   pillow-13.0.0-cp315-cp315-macosx_10_15_x86_64.whl
+#   pillow-13.0.0-cp315-cp315-macosx_11_0_arm64.whl
+#   pillow-13.0.0-cp315-cp315-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl
+pillow==13.0.0 \
+    --hash=sha256:67c8d44ad89fa7eb88de5d6ef6199b1e03dd24974f85a67639fc8badb801fe79 \
+    --hash=sha256:fc481f742ccda20e9ed760b8f978dff50f2a4e9bc253ac167fb0a05b0783ef52 \
+    --hash=sha256:42d63be3af4f9b951b199b0a9d23365d37ab14687e6d77b74940432c8515c4ca \
+    --hash=sha256:ef5fe6b7db3f501c56000ba8fe7c7e1a35ca1d45824fbeb95a67daa85cff4dbe \
+    --hash=sha256:f11a3c1358bb3c68012a7b1f41b223c3db9f7bfde90b481df028cfe1c3363313 \
+    --hash=sha256:5f56499c1a74d2b862beb0c33b8016f99d095858455df9d21583bbbc1c15b582 \
+    --hash=sha256:49c12af515073e9bf511e4ef736743bf70d531a643668722279314b937742ba4 \
+    --hash=sha256:d9b0a2bee3f3e03e9f29057aedb807dbf1e1d96ee1b9d0f422d9db6c8583271d \
+    --hash=sha256:e91c2b1cbeae768c98752e67e717e283d68dae45717b41f2d91eaee648e37b7d \
+    --hash=sha256:20722cd5375533ad754053363a80b8fb30c79d37930a6f7228030e237ce3bd5d \
+    --hash=sha256:04a63720f79e22fd54d897c233a68314c50ca0603360f54ce2bd5db8f0f43782 \
+    --hash=sha256:8f36aa77f74b14a2103622b196402c71330e4e7cf4122ee45c854e9a01e0eecf
