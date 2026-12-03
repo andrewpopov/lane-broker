@@ -2,7 +2,7 @@
 # BRAIN-1150/BRAIN-1157/BRAIN-1145, bosun README "Installing"; also the lane child's bosun setup (--dry-run/--apply). Keep /bin/bash 3.2 compatible: it runs before brew bash exists.
 # Darwin installs system tools with Homebrew; Linux never uses root and only reports a missing system tool with its apt fix.
 # --wheels-only (PKG-464) covers only python3 and the PyPI wheels, for a dispatch host that is no runner but runs lanes locally on fallback.
-# --browsers false (the manifest's default) skips the Playwright browsers; without the flag they are installed, as installed configs expect.
+# --browsers false (the manifest's default) skips the Playwright browsers; true installs them and prunes old builds; without the flag they are installed and nothing is pruned, as installed configs expect.
 # RUNNER_PREREQS_UNAME overrides `uname -s`; tests use it to force a platform branch.
 set -u
 
@@ -15,7 +15,7 @@ here=$(cd "$(dirname "$0")" && pwd)
 brewfile="$here/Brewfile.lane-runner"
 wheels="$here/requirements.lane-runner.txt"
 playwrights="$here/playwright.lane-runner.txt"
-want_browsers=true
+want_browsers=
 mode=""
 scope=all
 os=${RUNNER_PREREQS_UNAME:-$(uname -s)}
@@ -81,12 +81,16 @@ sys.exit(v != sys.argv[2])'
 playwright_versions() { grep -Ev '^[[:space:]]*(#|$)' "$playwrights" | awk '{ print $1 }'; }
 browsers_for() { grep -Ev '^[[:space:]]*(#|$)' "$playwrights" | awk -v version="$1" '$1 == version { $1 = ""; sub(/^ +/, ""); print }'; }
 
-# The browser directories one Playwright version installs, as its own `install --dry-run` names them.
-browser_locations() { (cd /tmp && on_path npx -y "playwright@$1" install --dry-run $(browsers_for "$1") 2> /dev/null) | sed -n 's/^ *Install location: *//p'; }
+# The browser directories one Playwright version installs, as its own `install --dry-run` names them; fails when that dry run does.
+browser_locations() {
+  local listing
+  listing=$(cd /tmp && on_path npx -y "playwright@$1" install --dry-run $(browsers_for "$1") 2> /dev/null) || return 1
+  printf '%s\n' "$listing" | sed -n 's/^ *Install location: *//p'
+}
 
 has_browsers() {
   local locations dir
-  locations=$(browser_locations "$1")
+  locations=$(browser_locations "$1") || return 1
   [ -n "$locations" ] || return 1
   while IFS= read -r dir; do [ -d "$dir" ] || return 1; done <<< "$locations"
 }
@@ -107,29 +111,38 @@ browser_cache() {
   case "$dir" in /?*) echo "$dir" ;; *) return 1 ;; esac
 }
 
-# Build directories in the cache that no pinned version installs. Nothing, and why, unless every pinned version named its builds inside that cache.
+playwright_build='^(chromium|chromium_headless_shell|chromium_tip_of_tree|firefox|firefox_beta|webkit|ffmpeg|winldd|android)-[0-9]+$'
+
+# The build families one pin line's browsers must each show in the dry run: a browser's own, and ffmpeg for chromium and webkit.
+families_for() {
+  local browser
+  for browser in $(browsers_for "$1"); do
+    echo "$browser" | tr - _
+    case "$browser" in chromium | webkit) echo ffmpeg ;; esac
+  done | sort -u
+}
+
+# Completed Playwright builds in the cache that no pinned version installs. Nothing, and why, unless every pinned version listed a build for each browser it pins, inside that cache.
 stale_browsers() {
-  local cache needed=/ version locations dir entry
-  if ! cache=$(browser_cache); then
-    echo "not pruning Playwright browsers: no absolute cache directory (PLAYWRIGHT_BROWSERS_PATH, HOME)" >&2
-    return 0
-  fi
-  for version in $(playwright_versions); do
-    locations=$(browser_locations "$version")
-    if [ -z "$locations" ]; then
-      echo "not pruning Playwright browsers: playwright $version named no builds" >&2
-      return 0
-    fi
+  local cache versions needed=/ version locations dir family entry
+  refuse() { echo "not pruning Playwright browsers: $1" >&2; }
+  cache=$(browser_cache) || { refuse "no absolute cache directory (PLAYWRIGHT_BROWSERS_PATH, HOME)"; return 0; }
+  versions=$(playwright_versions)
+  [ -n "$versions" ] || { refuse "no Playwright version pinned in ${playwrights##*/}"; return 0; }
+  for version in $versions; do
+    [ -n "$(browsers_for "$version")" ] || { refuse "playwright $version pins no browsers"; return 0; }
+    locations=$(browser_locations "$version") || { refuse "playwright $version install --dry-run failed"; return 0; }
+    [ -n "$locations" ] || { refuse "playwright $version named no builds"; return 0; }
     while IFS= read -r dir; do
-      if [ "${dir%/*}" != "$cache" ]; then
-        echo "not pruning Playwright browsers: playwright $version installs into ${dir%/*}, not $cache" >&2
-        return 0
-      fi
+      [ "${dir%/*}" = "$cache" ] || { refuse "playwright $version installs into ${dir%/*}, not $cache"; return 0; }
       needed="$needed${dir##*/}/"
     done <<< "$locations"
+    for family in $(families_for "$version"); do
+      case "$needed" in */"$family"-[0-9]*) ;; *) refuse "playwright $version listed no $family build"; return 0 ;; esac
+    done
   done
   for entry in "$cache"/*; do
-    [ -d "$entry" ] && [ ! -L "$entry" ] && [[ ${entry##*/} =~ ^[a-z][a-z0-9_]*-[0-9]+$ ]] || continue
+    [ -d "$entry" ] && [ ! -L "$entry" ] && [ -f "$entry/INSTALLATION_COMPLETE" ] && [[ ${entry##*/} =~ $playwright_build ]] || continue
     case "$needed" in */"${entry##*/}"/*) continue ;; esac
     echo "$entry"
   done
@@ -186,6 +199,8 @@ check() {
   done < <(wheel_pins)
   if [ "$scope" = wheels ] || [ "$want_browsers" = false ]; then
     :
+  elif [ -z "$(playwright_versions)" ]; then
+    miss "a pinned Playwright version (${playwrights##*/})"
   elif is_on_path npx; then
     for version in $(playwright_versions); do
       has_browsers "$version" || miss "playwright $version browsers ($(browsers_for "$version"))"
@@ -237,7 +252,7 @@ if [ "$mode" = install ]; then
   else
     echo "skipping the PyPI wheels: no python3 >= 3.12 yet" >&2
   fi
-  if [ "$scope" = all ] && [ "$want_browsers" = true ]; then
+  if [ "$scope" = all ] && [ "$want_browsers" != false ]; then
     for version in $(playwright_versions); do
       (cd /tmp && on_path npx -y "playwright@$version" install $(browsers_for "$version")) || failed=1
     done

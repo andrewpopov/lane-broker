@@ -178,23 +178,39 @@ test('--browsers takes only true or false', () => {
   assert.equal(spawnSync('/bin/bash', [script, '--dry-run', '--browsers'], { encoding: 'utf8', env: { PATH: '/usr/bin:/bin' } }).status, 2);
 });
 
-const NEEDED = ['chromium-1255', 'chromium_headless_shell-1255', 'ffmpeg-1013', 'firefox-1572'];
+const NEEDED = ['chromium-1255', 'chromium_headless_shell-1255', 'ffmpeg-1013', 'firefox-1572', 'webkit-2388'];
 const STALE = ['chromium-1200', 'webkit-2000', 'firefox-1532'];
+// Kept whatever the pins say: not a Playwright family, not a completed install, not a directory, or a link.
+const UNRELATED = ['backup-2026', 'node-22'];
+const INCOMPLETE = ['chromium-1100'];
 
-// A browser cache with the pinned builds, older builds, and entries that are not builds; npx names the pinned builds in `namedIn`.
-const browserFixture = ({ uname = 'Linux', namedIn, names = NEEDED, env = {} } = {}) => {
+// A browser cache with the pinned builds, older builds and entries that are not builds. npx lists `names` in `namedIn` (firefox's only when
+// asked for firefox, as Playwright does) and exits `npxExit`; `pins` replaces playwright.lane-runner.txt.
+const browserFixture = ({ uname = 'Linux', namedIn, names = NEEDED, npxExit = 0, pins, env = {} } = {}) => {
   const home = makeTmpDir('runner-prereqs-home-');
   const override = env.PLAYWRIGHT_BROWSERS_PATH ?? '';
   const cache = path.isAbsolute(override) ? override : uname === 'Darwin' ? path.join(home, 'Library', 'Caches', 'ms-playwright') : path.join(home, '.cache', 'ms-playwright');
-  for (const name of [...NEEDED, ...STALE, '.links', 'b']) fs.mkdirSync(path.join(cache, name), { recursive: true });
+  for (const name of [...NEEDED, ...STALE, ...UNRELATED]) {
+    fs.mkdirSync(path.join(cache, name), { recursive: true });
+    fs.writeFileSync(path.join(cache, name, 'INSTALLATION_COMPLETE'), '');
+  }
+  for (const name of [...INCOMPLETE, '.links', 'b']) fs.mkdirSync(path.join(cache, name), { recursive: true });
   fs.writeFileSync(path.join(cache, 'chromium-999'), 'a file, not a build directory');
   const outside = makeTmpDir('runner-prereqs-outside-');
+  fs.writeFileSync(path.join(outside, 'INSTALLATION_COMPLETE'), '');
   fs.symlinkSync(outside, path.join(cache, 'webkit-1'));
+  let scriptPath = script;
+  if (pins !== undefined) {
+    const copy = makeTmpDir('runner-prereqs-bosun-');
+    fs.cpSync(bosunDir, copy, { recursive: true });
+    fs.writeFileSync(path.join(copy, 'playwright.lane-runner.txt'), pins);
+    scriptPath = path.join(copy, 'runner-prereqs.sh');
+  }
   const named = namedIn ?? cache;
   const locate = (name) => `echo "  Install location: ${path.join(named, name)}"`;
-  const npx = names.map((name) => (name.startsWith('firefox-') ? `case " $* " in *" firefox "*) ${locate(name)} ;; esac` : locate(name))).join('\n') || 'exit 0';
+  const npx = [...names.map((name) => (name.startsWith('firefox-') ? `case " $* " in *" firefox "*) ${locate(name)} ;; esac` : locate(name))), `exit ${npxExit}`].join('\n');
   const stubDir = makeStubDir([], { npx });
-  const run = (args) => spawnSync('/bin/bash', [script, ...args, '--path', stubDir], {
+  const run = (args) => spawnSync('/bin/bash', [scriptPath, ...args, '--path', stubDir], {
     encoding: 'utf8',
     env: { PATH: '/usr/bin:/bin', RUNNER_PREREQS_UNAME: uname, TMPDIR: makeTmpDir('runner-prereqs-tmp-'), HOME: home, ...env },
   });
@@ -202,12 +218,14 @@ const browserFixture = ({ uname = 'Linux', namedIn, names = NEEDED, env = {} } =
   return { cache, outside, run, left };
 };
 
-const everything = [...NEEDED, ...STALE, '.links', 'b', 'chromium-999', 'webkit-1'].sort();
+const everything = [...NEEDED, ...STALE, ...UNRELATED, ...INCOMPLETE, '.links', 'b', 'chromium-999', 'webkit-1'].sort();
+const afterPrune = everything.filter((name) => !STALE.includes(name));
+const ON = ['--browsers', 'true'];
 
 for (const uname of ['Linux', 'Darwin']) {
-  test(`${uname}: --dry-run reports the builds it would prune and deletes nothing`, () => {
+  test(`${uname}: --dry-run --browsers true reports the builds it would prune and deletes nothing`, () => {
     const fixture = browserFixture({ uname });
-    const result = fixture.run(['--dry-run']);
+    const result = fixture.run(['--dry-run', ...ON]);
     assert.equal(result.status, 0, result.stderr);
     for (const name of STALE) assert.match(result.stdout, new RegExp(`^would prune: ${path.join(fixture.cache, name)}$`, 'm'));
     assert.equal(result.stdout.match(/^would prune: /gm).length, STALE.length);
@@ -215,25 +233,72 @@ for (const uname of ['Linux', 'Darwin']) {
   });
 }
 
-test('--apply prunes only the build directories no pinned version installs', () => {
+test('--apply --browsers true prunes only completed Playwright builds no pinned version installs, firefox included', () => {
+  const fixture = browserFixture();
+  const result = fixture.run(['--apply', ...ON]);
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(fixture.left(), afterPrune);
+  for (const name of NEEDED) assert.ok(fs.statSync(path.join(fixture.cache, name)).isDirectory(), `${name} kept`);
+  assert.ok(fs.existsSync(path.join(fixture.outside, 'INSTALLATION_COMPLETE')), 'a link target outside the cache is never followed');
+  for (const name of STALE) assert.match(result.stdout, new RegExp(`^pruned: ${path.join(fixture.cache, name)}$`, 'm'));
+});
+
+test('unrelated <name>-<digits> directories and incomplete builds survive --apply in a broad PLAYWRIGHT_BROWSERS_PATH', () => {
+  const fixture = browserFixture({ env: { PLAYWRIGHT_BROWSERS_PATH: makeTmpDir('runner-prereqs-broad-') } });
+  assert.equal(fixture.run(['--apply', ...ON]).status, 0);
+  for (const name of [...UNRELATED, ...INCOMPLETE]) assert.ok(fs.existsSync(path.join(fixture.cache, name)), `${name} kept`);
+  assert.deepEqual(fixture.left(), afterPrune);
+});
+
+test('without --browsers the browsers are installed (firefox too) and nothing is pruned', () => {
   const fixture = browserFixture();
   const result = fixture.run(['--apply']);
   assert.equal(result.status, 0, result.stderr);
-  assert.deepEqual(fixture.left(), everything.filter((name) => !STALE.includes(name)));
-  for (const name of NEEDED) assert.ok(fs.statSync(path.join(fixture.cache, name)).isDirectory(), `${name} kept`);
-  assert.ok(fs.existsSync(fixture.outside), 'a link target outside the cache is never followed');
-  for (const name of STALE) assert.match(result.stdout, new RegExp(`^pruned: ${path.join(fixture.cache, name)}$`, 'm'));
+  assert.deepEqual(fixture.left(), everything);
+  assert.doesNotMatch(result.stdout, /pruned/);
+  const check = fixture.run(['--dry-run']);
+  assert.equal(check.status, 0, check.stderr);
+  assert.doesNotMatch(check.stdout, /would prune/);
+});
+
+test('a pin file with no version: --apply deletes nothing and fails, and the check names the missing pin', () => {
+  const fixture = browserFixture({ pins: '# no version pinned\n\n' });
+  const result = fixture.run(['--apply', ...ON]);
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /missing: a pinned Playwright version \(playwright\.lane-runner\.txt\)/);
+  assert.deepEqual(fixture.left(), everything);
+  const check = fixture.run(['--dry-run', ...ON]);
+  assert.equal(check.status, 1);
+  assert.match(check.stderr, /not pruning Playwright browsers: no Playwright version pinned/);
+  assert.doesNotMatch(check.stdout, /would prune/);
+});
+
+test('nothing is pruned when the dry run lists no build for a pinned browser (the ffmpeg block missing)', () => {
+  const fixture = browserFixture({ names: NEEDED.filter((name) => !name.startsWith('ffmpeg-')) });
+  const result = fixture.run(['--apply', ...ON]);
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stderr, /not pruning Playwright browsers: playwright \S+ listed no ffmpeg build/);
+  assert.deepEqual(fixture.left(), everything);
+});
+
+test('nothing is pruned when Playwright\'s dry run fails, even if it printed locations', () => {
+  const fixture = browserFixture({ npxExit: 1 });
+  const result = fixture.run(['--dry-run', ...ON]);
+  assert.doesNotMatch(result.stdout, /would prune/);
+  assert.match(result.stderr, /not pruning Playwright browsers: playwright \S+ install --dry-run failed/);
+  assert.equal(fixture.run(['--apply', ...ON]).status, 1);
+  assert.deepEqual(fixture.left(), everything);
 });
 
 test('PLAYWRIGHT_BROWSERS_PATH is the cache, as it is for Playwright', () => {
   const fixture = browserFixture({ env: { PLAYWRIGHT_BROWSERS_PATH: path.join(makeTmpDir('runner-prereqs-pwpath-'), 'browsers') } });
-  assert.equal(fixture.run(['--apply']).status, 0);
-  assert.deepEqual(fixture.left(), everything.filter((name) => !STALE.includes(name)));
+  assert.equal(fixture.run(['--apply', ...ON]).status, 0);
+  assert.deepEqual(fixture.left(), afterPrune);
 });
 
 test('nothing is pruned when Playwright installs somewhere other than the cache the script resolved', () => {
   const fixture = browserFixture({ namedIn: makeTmpDir('runner-prereqs-elsewhere-') });
-  const result = fixture.run(['--dry-run']);
+  const result = fixture.run(['--dry-run', ...ON]);
   assert.doesNotMatch(result.stdout, /would prune/);
   assert.match(result.stderr, /not pruning Playwright browsers: playwright \S+ installs into .*, not /);
   assert.deepEqual(fixture.left(), everything);
@@ -241,17 +306,17 @@ test('nothing is pruned when Playwright installs somewhere other than the cache 
 
 test('nothing is pruned when Playwright names no builds, even on --apply', () => {
   const fixture = browserFixture({ names: [] });
-  const result = fixture.run(['--apply']);
+  const result = fixture.run(['--apply', ...ON]);
   assert.equal(result.status, 1);
   assert.deepEqual(fixture.left(), everything);
-  const check = fixture.run(['--dry-run']);
+  const check = fixture.run(['--dry-run', ...ON]);
   assert.match(check.stderr, /not pruning Playwright browsers: playwright \S+ named no builds/);
 });
 
 test('nothing is pruned when PLAYWRIGHT_BROWSERS_PATH is 0 (package-local browsers) or relative', () => {
   for (const value of ['0', 'relative/browsers']) {
     const fixture = browserFixture({ env: { PLAYWRIGHT_BROWSERS_PATH: value } });
-    fixture.run(['--apply']);
+    fixture.run(['--apply', ...ON]);
     assert.ok(fs.existsSync(path.join(fixture.cache, STALE[0])), value);
   }
 });
