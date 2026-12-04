@@ -2038,7 +2038,9 @@ from the queue like any other runner. `_fleet` never runs a lane payload and nev
 - **Checking it.** `lane doctor --dispatch-only` runs as `_fleet` and is read-only. Each check prints one `PASS` or `FAIL <name>: <why>`
   line; the command exits 1 when any fails, 2 on a usage error:
   - `local-execution-refused`: the config, `LANE_BROKER_LOCAL_EXECUTION` or the marker refuses local execution (`isDispatchOnly`), naming which;
-  - `submit-principal-reaches-queue`: the configured login answers `ld_known_hosts`, which only a submit principal may call;
+  - `submit-principal-reaches-queue`: pull dispatch is configured (`pullConfigured`: `lanePull.enabled` true, a `runners` entry
+    with `transport: "pull"` and every connection key), the `laneQueueUrl` user is this node's own `lane_submit_<node>` (the node
+    resolved as below, `-` as `_`), and that login answers `ld_known_hosts`, which only a submit principal may call;
   - `own-runner-placeable`: `ld_placeable_detail` for `host:<node>` lists this node's runner as online (polled within 120 s) and
     allowed the repo. The node is `--node`, else `BOSUN_NODE` (bosun sets it for a module), mapped through `hostAliases`; the repo is
     `--repo`, else the origin of the current directory (`adhoc` outside a repo);

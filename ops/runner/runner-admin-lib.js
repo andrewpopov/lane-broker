@@ -122,7 +122,17 @@ export const heldTicketsSql = (host, { role, kind = 'agent' } = {}) => `SELECT i
 export const reloadSql = () => 'SELECT pg_reload_conf();\n';
 
 export const disableLoginSql = (role) => `DO $lra$ BEGIN IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = ${sqlLit(role)}) THEN ALTER ROLE ${sqlIdent(role)} NOLOGIN; END IF; END $lra$;\n`;
-export const restoreLoginSql = (role) => `ALTER ROLE ${sqlIdent(role)} LOGIN;\n`;
+// A submitter's removal records on the role, in the same transaction as NOLOGIN, whether it could log in, so a resumed run restores what was there.
+const loginRecord = (node, wasLogin) => `${submitOwnerMark(node)}; login-before-remove=${wasLogin ? 't' : 'f'}`;
+export const recordAndDisableSql = (role, node, wasLogin) => ['BEGIN;', `COMMENT ON ROLE ${sqlIdent(role)} IS ${sqlLit(loginRecord(node, wasLogin))};`, disableLoginSql(role).trimEnd(), 'COMMIT;', ''].join('\n');
+export const restoreLoginSql = (role, node, wasLogin) => ['BEGIN;', ...(wasLogin ? [`ALTER ROLE ${sqlIdent(role)} LOGIN;`] : []), `COMMENT ON ROLE ${sqlIdent(role)} IS ${sqlLit(submitOwnerMark(node))};`, 'COMMIT;', ''].join('\n');
+const LOGIN_RECORD_RE = /^; login-before-remove=(t|f)$/;
+/** null when `comment` is not this tool's mark for `node`; else the login recorded by an unfinished removal ('t' or 'f'), or '' when none. */
+export function ownedLoginRecord(comment, node) {
+  const mark = submitOwnerMark(node);
+  if (comment === mark) return '';
+  return comment.startsWith(mark) ? LOGIN_RECORD_RE.exec(comment.slice(mark.length))?.[1] ?? null : null;
+}
 // The pids are selected first and terminated in a loop: pg_terminate_backend in a WHERE clause can run before the usename filter and kill other sessions.
 export const terminateSessionsSql = (role) => `DO $lra$ DECLARE target int; BEGIN FOR target IN SELECT pid FROM pg_stat_activity WHERE usename = ${sqlLit(role)} AND pid <> pg_backend_pid() LOOP IF NOT pg_terminate_backend(target, 10000) THEN RAISE EXCEPTION 'sessions of ${role} did not end within 10 s; re-run remove'; END IF; END LOOP; END $lra$;\n`;
 
@@ -966,7 +976,7 @@ function buildRemovePlan(ctx) {
 // A login this tool did not make (lane_submit_train, a hand-made one) lacks its comment: a new password, or its removal, would cut off whoever uses it.
 const refuseUnmarked = (ctx, role, node, verb) => async () => {
   const [state] = await ctx.psqlRows(roleStateSql(role), 'read role');
-  if (state && state[1] !== submitOwnerMark(node)) throw new Error(`role ${role} exists without the comment "${submitOwnerMark(node)}": this tool did not make it, and ${verb}; leave it to whoever made it`);
+  if (state && ownedLoginRecord(state[1], node) === null) throw new Error(`role ${role} exists without the comment "${submitOwnerMark(node)}": this tool did not make it, and ${verb}; leave it to whoever made it`);
   return state ? `role ${role} carries the comment "${submitOwnerMark(node)}"` : `role ${role} absent`;
 };
 
@@ -1055,20 +1065,22 @@ function buildRemoveSubmitPlan(ctx) {
       },
     },
     {
-      title: `postgres: set NOLOGIN and terminate ${role}'s sessions, so it can enqueue nothing more; then in one transaction lock the principal, re-check live tickets and delete it (a refusal restores LOGIN); then drop the role (the node's runners row is its agent's and stays)`,
+      title: `postgres: record whether ${role} can log in, set NOLOGIN and terminate its sessions, so it can enqueue nothing more; then in one transaction lock the principal, re-check live tickets and delete it (any failure restores the recorded login); then drop the role (the node's runners row is its agent's and stays)`,
       kind: 'postgres',
-      preview: async () => `${disableLoginSql(role)}${terminateSessionsSql(role)}${removeTxSql({ role, host: node, force, kind: 'submit' })}on failure, if it could log in before: ${restoreLoginSql(role)}${dropRoleSql(role, null)}`,
+      preview: async () => `${recordAndDisableSql(role, node, true)}${terminateSessionsSql(role)}${removeTxSql({ role, host: node, force, kind: 'submit' })}on failure: ${restoreLoginSql(role, node, true)}${dropRoleSql(role, null)}`,
       async apply() {
         // ld_enqueue reads the principal without a row lock, so the check below only holds once no session of the login is left to enqueue
-        const wasLogin = (await ctx.psqlRows(roleStateSql(role), 'read role'))[0]?.[0] === 't';
-        await ctx.psql(disableLoginSql(role), { label: 'disable login' });
-        await ctx.psql(terminateSessionsSql(role), { label: 'terminate sessions' });
+        const [state] = await ctx.psqlRows(roleStateSql(role), 'read role');
+        const recorded = state ? ownedLoginRecord(state[1], node) : '';
+        const wasLogin = recorded === '' ? state?.[0] === 't' : recorded === 't';
         try {
+          await ctx.psql(state ? recordAndDisableSql(role, node, wasLogin) : disableLoginSql(role), { label: 'disable login' });
+          await ctx.psql(terminateSessionsSql(role), { label: 'terminate sessions' });
           await ctx.psql(removeTxSql({ role, host: node, force, kind: 'submit' }), { label: 'check live tickets and delete principal' });
         } catch (err) {
-          if (wasLogin) await ctx.psql(restoreLoginSql(role), { label: 'restore login' });
+          if (state) await ctx.psql(restoreLoginSql(role, node, wasLogin), { label: 'restore login' }).catch((restore) => { throw new Error(`${err.message}; restoring the login also failed (${restore.message}): re-run remove-submit, which restores it from the role's comment`); });
           const raced = /held tickets: (.*)/.exec(err.message)?.[1];
-          if (raced) throw new Error(`${role} enqueued ticket(s) before its sessions ended: ${raced.trim()}; its login is restored and nothing else changed. Re-run with --force to remove it anyway`);
+          if (raced) throw new Error(`${role} enqueued ticket(s) before its sessions ended: ${raced.trim()}; its login is back as it was and nothing else changed. Re-run with --force to remove it anyway`);
           throw err;
         }
         await ctx.psql(dropRoleSql(role, null), { label: 'drop role' });
