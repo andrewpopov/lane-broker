@@ -3,7 +3,7 @@ import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { isDispatchKey } from './dispatch-key.js';
 import { isPlacementRecord } from './placement.js';
-import { atomicWriteJson, ensureDurableDir, fsyncDirectory, paths, readJsonSafe, withLock } from './state.js';
+import { atomicWriteJson, ensureDurableDir, fsyncDirectory, isUuid, paths, readJsonSafe, withLock } from './state.js';
 
 export const ENVELOPE_VERSION = 1;
 /** An envelope that carries a dispatch key is version 2: a reader older than the key checks `v === 1` and refuses it, so it can never enqueue the run without its key. */
@@ -11,7 +11,6 @@ export const KEYED_ENVELOPE_VERSION = 2;
 /** PKG-439: an envelope that carries a placement, or `pinCompare` (a keyed run pinned to a runner, whose enqueue must carry the long form so the queue compares the pin), is version 3, which a PKG-438 reader (it accepts 1 and 2 only) refuses instead of enqueueing the run without its placement. */
 export const PLACED_ENVELOPE_VERSION = 3;
 const versionOf = (envelope) => (envelope.placementRequest !== undefined || envelope.pinCompare === true ? PLACED_ENVELOPE_VERSION : envelope.dispatchKey === undefined ? ENVELOPE_VERSION : KEYED_ENVELOPE_VERSION);
-const TICKET_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const REQUIRED_FIELDS = ['logicalId', 'binding', 'header', 'repoKey', 'lane', 'laneKey', 'cpuCores', 'memoryBytes', 'requiresTags', 'priority'];
 // optional, so an envelope written before PKG-438 or PKG-439 still reads: dispatchKey (the caller's idempotency key), placement
 const REQUIRED_BINDING_FIELDS = ['protocol', 'generation', 'manifestHash'];
@@ -19,14 +18,13 @@ const REQUIRED_BINDING_FIELDS = ['protocol', 'generation', 'manifestHash'];
 export const pullTicketDir = (root, id) => path.join(paths(root).pull, id);
 const LOCK_TIMEOUT_MS = 500;
 
-const TICKET_DIR_NAME = /^[0-9a-f-]{36}$/;
 export const owedCancelFile = (root, id) => path.join(pullTicketDir(root, id), 'cancel-owed.json');
 
 export const envelopeFile = (root, id) => path.join(pullTicketDir(root, id), 'envelope.json');
 
 // group 'broker' so updateAttempt/publishTerminal nest inside; never take it from a global-lock section (assertLockOrder can't see that order)
 export function withTicketLock(root, id, fn, { lockTimeoutMs = LOCK_TIMEOUT_MS } = {}) {
-  if (!TICKET_ID_RE.test(id)) throw new Error('pull ticket id must be a ticket uuid');
+  if (!isUuid(id)) throw new Error('pull ticket id must be a ticket uuid');
   ensureDurableDir(pullTicketDir(root, id), { boundary: root });
   return withLock(root, fn, { lockPath: path.join(pullTicketDir(root, id), 'recover.lock'), group: 'broker', timeoutMs: lockTimeoutMs });
 }
@@ -34,7 +32,7 @@ export function withTicketLock(root, id, fn, { lockTimeoutMs = LOCK_TIMEOUT_MS }
 function validate(envelope) {
   if (![ENVELOPE_VERSION, KEYED_ENVELOPE_VERSION, PLACED_ENVELOPE_VERSION].includes(envelope?.v)) throw new Error(`pull envelope version ${envelope?.v} is not ${ENVELOPE_VERSION}, ${KEYED_ENVELOPE_VERSION} or ${PLACED_ENVELOPE_VERSION}`);
   if (envelope.v !== versionOf(envelope)) throw new Error(`pull envelope version ${envelope.v} does not match its dispatch key or placement`);
-  if (!TICKET_ID_RE.test(envelope.logicalId ?? '')) throw new Error('pull envelope logicalId must be a ticket uuid');
+  if (!isUuid(envelope.logicalId)) throw new Error('pull envelope logicalId must be a ticket uuid');
   const missing = REQUIRED_FIELDS.filter((field) => envelope[field] === undefined);
   const missingBinding = REQUIRED_BINDING_FIELDS.filter((field) => envelope.binding?.[field] === undefined);
   if (envelope.dispatchKey !== undefined && !isDispatchKey(envelope.dispatchKey)) throw new Error('pull envelope dispatchKey is not a valid dispatch key');
@@ -91,7 +89,7 @@ export const writeOwedCancel = (root, id, owed) => atomicWriteJson(owedCancelFil
 
 export function owedCancelIds(root) {
   try {
-    return fs.readdirSync(paths(root).pull).filter((name) => TICKET_DIR_NAME.test(name) && fs.existsSync(owedCancelFile(root, name)));
+    return fs.readdirSync(paths(root).pull).filter((name) => isUuid(name) && fs.existsSync(owedCancelFile(root, name)));
   } catch {
     return [];
   }

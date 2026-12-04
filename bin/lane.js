@@ -13,7 +13,7 @@ import { pauseCommand, resumeCommand, drainCommand, drainShutdownCommand, undrai
 import { migrateSchedulerCommand } from '../src/migrate.js';
 import { parseByteSize } from '../src/resources.js';
 import { MIN_CPU_GRANT_CORES } from '../src/cpu-limit.js';
-import { isTicketId, stateHome, executionIdOf, HUMAN_DRAIN_OWNER, DRAIN_OWNER_RE } from '../src/state.js';
+import { isTicketId, canonicalTicketId, stateHome, executionIdOf, HUMAN_DRAIN_OWNER, DRAIN_OWNER_RE } from '../src/state.js';
 import { writeBrokerLog } from '../src/admission.js';
 import { leaseCheckCommand } from '../src/lease.js';
 import { resultCommand } from '../src/result.js';
@@ -210,7 +210,7 @@ function parseRunArgs(args) {
       case '--id': {
         const raw = flagArgs[++i];
         if (!isTicketId(raw)) throw new Error(`--id must be 1-128 characters of [A-Za-z0-9._-] (got "${raw}")`);
-        opts.ticketId = raw;
+        opts.ticketId = canonicalTicketId(raw);
         break;
       }
       default:
@@ -373,7 +373,7 @@ async function main() {
       return result.exitCode;
     }
     case 'cancel': {
-      const id = rest[0];
+      const id = canonicalTicketId(rest[0]);
       if (!id) {
         process.stderr.write('lane cancel: missing <id>\n');
         return 2;
@@ -393,11 +393,11 @@ async function main() {
         process.stderr.write('lane priority: usage: lane priority <id> high|medium|low (missing <id>|<tier>, or extra arguments)\n');
         return 2;
       }
-      const result = await priorityCommand(rest[0], rest[1]);
+      const result = await priorityCommand(canonicalTicketId(rest[0]), rest[1]);
       return result.exitCode;
     }
     case 'wait': {
-      const id = rest[0];
+      const id = canonicalTicketId(rest[0]);
       if (!id) {
         process.stderr.write('lane wait: missing <id>\n');
         return 2;

@@ -49,6 +49,8 @@ const counting = (fx, name) => {
   return { calls, ctx: (ticket, extra = {}) => fx.ctx({ generation: ticket.generation, queue, ...extra }) };
 };
 
+const UPPERCASE_ID = '08B62A0E-AF65-4B69-A9AE-3B7012F8A6ED';
+
 const SCENARIOS = {
   'T10a: a dead supervisor in PREPARING is left to pull recovery, which settles it prepare-interrupted, never never-dispatched': async (load, w, t) => {
     const { reconcileRemoteAttempt } = await load('remote-reconcile.js');
@@ -62,6 +64,24 @@ const SCENARIOS = {
     const outcome = await reconcileRemoteAttempt(fx.state, fx.id, { globalCfg: GLOBAL_CFG, pullContext: ctxFor(fx) });
     assert.deepEqual([outcome.settled, outcome.state, outcome.exit], [true, 'lost', 75]);
     assert.equal(fx.published().reason, 'prepare-interrupted');
+  },
+
+  'BRAIN-1951: a never-enqueued pull record left under an UPPERCASE id settles in the sweep exactly as its lowercase twin does': async (load, w, t) => {
+    const { sweepOrphans } = await load('reconcile-sweep.js');
+    const { updateAttempt } = await import('../src/attempts.js');
+    const lower = await pullFixture(t, w, { load, id: tid(5) });
+    const upper = await pullFixture(t, w, { load, id: UPPERCASE_ID, state: lower.state, stub: lower.stub });
+    for (const fx of [lower, upper]) {
+      await updateAttempt(fx.state, fx.id, fx.generation, { executor: 'remote', transport: 'pull', phase: 'probe', pull: { stage: 'PREPARING' } });
+      await fx.killSupervisor();
+    }
+    const swept = await sweepOrphans(lower.state, { globalCfg: GLOBAL_CFG, force: true, pullContext: (ticket) => (ticket.id === upper.id ? upper : lower).ctx({ generation: ticket.generation }) });
+    assert.equal(swept.ran, true, swept.reason);
+    const byId = Object.fromEntries(swept.results.map((r) => [r.id, r]));
+    assert.deepEqual({ ...byId[upper.id], id: null }, { ...byId[lower.id], id: null }, 'the uppercase record settles like the lowercase one');
+    assert.equal(byId[upper.id].state, 'lost');
+    assert.equal(upper.published().reason, 'prepare-interrupted');
+    assert.equal(fs.readdirSync(paths(lower.state).pull).filter((n) => n.toLowerCase() === upper.id.toLowerCase()).length, 1, 'exactly one ticket directory, under the on-disk name');
   },
 
   'a supervisor that died after the enqueue committed and before it was recorded is settled by ONE sweep pass, its finished result already in the queue': async (load, w, t) => {

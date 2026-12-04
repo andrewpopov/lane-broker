@@ -265,6 +265,17 @@ const SCENARIOS = {
     await assert.rejects(low.run(), /below the .*queue backup retention/);
   },
 
+  'BRAIN-1951: local retention collects the ledger entry and pull directory of a ticket left under an UPPERCASE id': async (load, w, t) => {
+    const fx = await gcFixture(t, w, load, { cfg: { blobGc: false } });
+    const day = 24 * 3_600_000;
+    const upper = '08B62A0E-AF65-4B69-A9AE-3B7012F8A6ED';
+    ledgerAccept(fx.state, { logicalId: upper, decision: { kind: 'lost', exit: 75, reason: 'x' }, epoch: null, generation: 0, acceptedAt: Date.now() - 50 * day });
+    const dir = pullTicketDir(fx.state, upper);
+    fs.mkdirSync(dir, { recursive: true });
+    assert.equal((await fx.run()).ledgersExpired, 1);
+    assert.deepEqual([readLedger(fx.state, upper), fs.existsSync(dir)], [null, false], 'the ledger entry and the directory are both gone');
+  },
+
   'a budget-cut run that resumed past a failed ticket never advances objectsDone past it: the retry still cleans its objects before its row goes': async (load, w, t) => {
     const fx = await gcFixture(t, w, load, { cfg: { blobGc: false } });
     const ids = [];
