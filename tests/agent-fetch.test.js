@@ -9,6 +9,8 @@ import { blobNamespace, hasBlob } from '../src/remote-blobs.js';
 const BIG = Buffer.alloc(20_000, 'b');
 const READS_BIG = `process.exit(require('fs').readFileSync('big.bin').length === ${BIG.length} ? 0 : 3)`;
 const oneOffer = () => { let given = false; return () => (given++ ? null : { freeCpu: 8, freeMem: 4e9 }); };
+// A hung store is cut at the fetch budget; the only other answer is the 5-minute GET deadline, so this margin only has to be far under that and far over a slow host's release round-trip.
+const HANG_MARGIN_MS = 15_000;
 const snap = (t) => `lane-snap/${t.streamKey}`;
 
 async function runToEnd(w, rw, load, { fetchImpl, tamper, ticketOptions, config } = {}) {
@@ -86,8 +88,8 @@ const scenarios = {
     const agent = await rw.agent({ load, config: { fetchBudgetMs: 1500 }, figures: oneOffer() });
     const row = await rw.claimed(ticket);
     const claimedAt = Date.now();
-    await happens('the claim was released within the budget plus a margin', () => agent.names().includes('ld_release'), 1500 + 2500);
-    assert.ok(Date.now() - claimedAt < 1500 + 2500);
+    await happens('the claim was released within the budget plus a margin', () => agent.names().includes('ld_release'), 1500 + HANG_MARGIN_MS);
+    assert.ok(Date.now() - claimedAt < 1500 + HANG_MARGIN_MS);
   },
 
   'a cancel answered to a heartbeat during FETCHING aborts the fetch and releases cancel-confirmed': async (w, rw, load) => {

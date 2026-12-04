@@ -6,6 +6,9 @@
 set -e
 LAST=tests/zz-tmp-leak-guard.test.js
 RETRY_MAX=3
+# A test still running after this fails by name (node's --test-timeout, the default for every test and suite with no timeout of its own),
+# so a hung test is one red test, not a silent file until the train's 20-minute watchdog. Over 3x the slowest suite without its own timeout (186 s on zirkbot).
+TEST_TIMEOUT_MS=${LANE_BROKER_TEST_TIMEOUT_MS:-600000}
 files=${*:-$(node scripts/test-files.js)}
 rest=$(printf '%s\n' $files | grep -vxF "$LAST" || true)
 conc=${LANE_BROKER_TEST_CONCURRENCY:-$(node -e 'const c = Number(process.argv[1]) || 2; console.log(Math.max(1, Math.min(4, Math.floor(c))))' "${LANE_BROKER_CPU_CORES:-}")}
@@ -14,7 +17,7 @@ failed_list=$(mktemp)
 trap 'rm -f "$failed_list"' EXIT
 
 run() {
-  node --test --test-concurrency="$conc" --import ./tests/helpers/hermetic-host.js \
+  node --test --test-timeout="$TEST_TIMEOUT_MS" --test-concurrency="$conc" --import ./tests/helpers/hermetic-host.js \
     --test-reporter=spec --test-reporter-destination=stdout \
     --test-reporter="$here/failed-files-reporter.js" --test-reporter-destination="$failed_list" "$@"
 }
@@ -23,7 +26,7 @@ run_all() {
   rc=0
   # shellcheck disable=SC2086 # one path per word; test file names never contain spaces
   [ -z "$rest" ] || run $rest || rc=1
-  case " $(echo $files) " in *" $LAST "*) node --test --import ./tests/helpers/hermetic-host.js "$LAST" || rc=1 ;; esac
+  case " $(echo $files) " in *" $LAST "*) node --test --test-timeout="$TEST_TIMEOUT_MS" --import ./tests/helpers/hermetic-host.js "$LAST" || rc=1 ;; esac
   return $rc
 }
 

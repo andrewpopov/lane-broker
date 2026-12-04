@@ -3688,6 +3688,14 @@ for "the other process got there") have been replaced by ordering signals and re
 tmp-leak guard runs alone, after every other file has finished, because it checks what they left behind.
 The 8×200 mutex hammer is in `tests/heavy/`.
 
+Every test file runs under `node --test --test-timeout` (`scripts/test-run.sh`, 600 s, `LANE_BROKER_TEST_TIMEOUT_MS` to
+override): a test or suite with no `timeout` of its own that is still running then fails by name, so a hang is one red
+test and not a silent file until the train's 20-minute watchdog. 600 s is over three times the slowest suite without its
+own timeout (186 s on the throttled zirkbot runner); a suite that needs longer sets its own `timeout`, as the scenario and
+pull-dispatch suites do. `npm run test:heavy` does not go through `test-run.sh` and keeps its own per-suite timeouts.
+Waits in tests are bounded by events (an idle agent, a sample taken) or by bounds far from the budget under test, never
+by a sleep that assumes the host got somewhere: PR CI shards run on runners 3x slower than a dev machine.
+
 The scale, perf and soak tests live in `tests/heavy/` and run with `npm run test:heavy`, not
 `npm test`: claim latency at 60,000 queued jobs, the Postgres lock-order soak and the 8×200 mutex
 hammer. They measure the host as much as the code, so PR CI leaves them out, and the merge train's
