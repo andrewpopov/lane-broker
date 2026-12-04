@@ -288,7 +288,7 @@ function fakeWorld({ hba = HBA, train = TRAIN, held = [], hbaErrors = 0, item = 
       if (!world.item) return bad(`"lane-agent evo-x2" isn't an item in vault ${FAKE_VAULT}`);
       return ok(JSON.stringify({ fields: world.item.fields }));
     }
-    if (cmd === 'op-bot' && args[1] === 'list') return ok(JSON.stringify([...(world.item ? [{ id: 'item-1', title: 'lane-agent evo-x2' }] : []), ...world.extraItems]));
+    if (cmd === 'op-bot' && args[1] === 'list') return ok(JSON.stringify([...(world.item ? [{ id: 'item-1', title: world.item.title ?? 'lane-agent evo-x2' }] : []), ...world.extraItems]));
     if (cmd === 'op-bot' && args[1] === 'create') {
       const template = JSON.parse(fs.readFileSync(args[args.indexOf('--template') + 1], 'utf8'));
       world.templates.push(template);
@@ -1359,4 +1359,198 @@ test('the edit script on a real shell: a quoted field in any file the view read 
   assert.equal(run.reloaded, '');
   const commented = await runScript({ current: HBA, content: NEW_HBA.replace('# header', '# header "quoted" in a comment') });
   assert.equal(commented.code, 0, commented.stderr);
+});
+
+const SUBMIT = ['add-submit', 'evo-x2', '--ip', '100.82.26.77'];
+const SUBMIT_ENTRY = { role: 'lane_submit_evo_x2', host: 'evo-x2', ip: '100.82.26.77', note: '' };
+const submitItem = () => ({ ...itemWith('pw-submit-1'), title: 'lane-submit evo-x2' });
+const roleCallOf = (world) => world.calls.find((c) => c.input?.includes('CREATE ROLE') || c.input?.includes('ALTER ROLE "lane_submit'));
+const outArgs = (dir) => ['--out', dir, '--broker-home', dir];
+
+test('submit: the role SQL joins lane_submit with CONNECTION LIMIT 24 and registers a submit principal with no host', () => {
+  assert.equal(lib.submitRole('mac-grandy'), 'lane_submit_mac_grandy');
+  assert.equal(lib.submitRustfsName('mac-grandy'), 'lane-submit-mac-grandy');
+  const create = lib.submitRoleSql({ role: 'lane_submit_evo_x2', password: "pw'x", roleExists: false });
+  assert.match(create, /^BEGIN;\nCREATE ROLE "lane_submit_evo_x2" LOGIN NOSUPERUSER NOREPLICATION NOBYPASSRLS NOCREATEDB NOCREATEROLE PASSWORD 'pw''x' IN ROLE lane_submit CONNECTION LIMIT 24;/);
+  assert.match(create, /SET statement_timeout = '2s';[\s\S]*SET idle_in_transaction_session_timeout = '5s';/);
+  assert.match(create, /rolsuper OR rolreplication OR rolbypassrls OR rolcreatedb OR rolcreaterole\)\) THEN RAISE EXCEPTION/);
+  assert.match(create, /SELECT lane_dispatch\.ld_set_principal\('lane_submit_evo_x2', 'submit', NULL, ARRAY\[\]::text\[\], ARRAY\[\]::text\[\], 1\);\nCOMMIT;\n$/);
+  assert.match(lib.submitRoleSql({ role: 'lane_submit_evo_x2', password: 'p', roleExists: true }), /^BEGIN;\nALTER ROLE "lane_submit_evo_x2" LOGIN .* CONNECTION LIMIT 24;/);
+  assert.match(lib.roleSql({ role: 'lane_agent_evo_x2', host: 'evo-x2', password: 'p', roleExists: false, tags: [], repos: ['*'], maxClaims: 1 }), /IN ROLE lane_agent CONNECTION LIMIT 3;/, 'an agent keeps its limit of 3');
+});
+
+function submitBesideAgentScenario(mod = lib) {
+  const both = mod.editHba(mod.editHba(HBA, ENTRY, 'add'), SUBMIT_ENTRY, 'add');
+  const lines = both.split('\n');
+  const at = lines.indexOf('# BEGIN lane-runner-admin submit evo-x2');
+  assert.deepEqual(lines.slice(at, at + 4), [
+    '# BEGIN lane-runner-admin submit evo-x2',
+    '# lane-submit-evo-x2: from its own source address only, never through the svc:pg-primary forward',
+    'hostssl lane_queue_db  lane_submit_evo_x2  100.82.26.77/32  scram-sha-256',
+    '# END lane-runner-admin submit evo-x2',
+  ]);
+  assert.ok(lines.includes('hostssl lane_queue_db  lane_agent_evo_x2  100.82.26.77/32  scram-sha-256'), 'the agent block of the same node stays');
+  assert.match(both, /lane_agent_evo_x2,lane_submit_evo_x2  reject\n/);
+  assert.match(both, /lane_agent_evo_x2,lane_submit_evo_x2  all  reject\n/);
+  assert.equal(mod.editHba(both, SUBMIT_ENTRY, 'remove'), mod.editHba(HBA, ENTRY, 'add'), 'removing the submitter leaves exactly the agent');
+  assert.deepEqual(mod.hbaState(both, SUBMIT_ENTRY), { block: true, line: 'hostssl lane_queue_db  lane_submit_evo_x2  100.82.26.77/32  scram-sha-256', localRejected: true, hostRejected: true });
+}
+
+test('submit: the pg_hba block is keyed "submit <node>", so it sits beside the same node\'s agent block and leaves it alone', () => submitBesideAgentScenario());
+
+test('canary: with the submit block keyed by the host alone, the beside-the-agent scenario fails', async () => {
+  const mutant = await importMutant(LIB_FILE, ["(isSubmitRole(role) ? `submit ${host}` : host)", '(host)']);
+  assert.throws(() => submitBesideAgentScenario(mutant), (err) => err.code === 'ERR_ASSERTION');
+});
+
+test('submit: a dry run prints the item, the redacted SQL with limit 24, the hba diff, the RustFS user on the shared policy and the config, and changes nothing', async () => {
+  const world = fakeWorld();
+  const dir = path.join(makeTmpDir('submit-dry-'), 'out');
+  const { code, text } = await cli(world, [...SUBMIT, ...outArgs(dir)]);
+  assert.equal(code, 0, text);
+  for (const kind of ['secrets', 'postgres', 'hba', 'rustfs', 'submit-files']) assert.match(text, new RegExp(`\\[${kind}\\]`));
+  assert.doesNotMatch(text, /\[train\]/, 'a submitter is no train runner entry');
+  assert.match(text, /1Password: item "lane-submit evo-x2"/);
+  assert.match(text, /CREATE ROLE "lane_submit_evo_x2" .* PASSWORD '<redacted>' IN ROLE lane_submit CONNECTION LIMIT 24;/);
+  assert.match(text, /ld_set_principal\('lane_submit_evo_x2', 'submit', NULL/);
+  assert.match(text, /\+# BEGIN lane-runner-admin submit evo-x2/);
+  assert.match(text, /rustfs: user lane-submit-evo-x2 with the shared submitter policy lane-train-rw/);
+  assert.match(text, /mc admin policy attach pl lane-train-rw --user <access key>/);
+  assert.doesNotMatch(text, /policy create/, 'the shared policy is never created');
+  assert.match(text, /"laneQueueUrl": "postgres:\/\/lane_submit_evo_x2@pitelite\.tail615381\.ts\.net:5432\/lane_queue_db"/);
+  assert.match(text, /nothing changed/);
+  assert.equal(world.hba, HBA);
+  assert.equal(world.templates.length, 0);
+  assert.ok(!world.calls.some(isEditCall));
+  assert.equal(world.calls.filter((c) => c.cmd === 'mc').length, 0);
+  assert.equal(fs.existsSync(dir), false);
+});
+
+test('submit: apply stores password and RustFS keys, creates the role, edits pg_hba, adds the RustFS user and writes a config the broker accepts as a dispatch-only pull submitter', async () => {
+  const world = fakeWorld();
+  const dir = path.join(makeTmpDir('submit-out-'), 'out');
+  const { code, text } = await cli(world, [...SUBMIT, ...outArgs(dir), '--apply']);
+  assert.equal(code, 0, text);
+  assert.deepEqual(world.templates.map((t) => [t.title, t.fields.map((f) => f.id)]), [['lane-submit evo-x2', ['password', 'rustfs_access_key', 'rustfs_secret_key']]]);
+  const password = passwordOf(world);
+  const accessKey = accessKeyOf(world);
+  const secretKey = secretKeyOf(world);
+  assert.ok(roleCallOf(world).input.includes(`PASSWORD '${password}' IN ROLE lane_submit CONNECTION LIMIT 24;`));
+  for (const secret of [password, secretKey]) assert.ok(!text.includes(secret), 'no secret reaches the output');
+  assert.deepEqual(mcOps(world), ['admin user add', 'admin policy attach']);
+  const attach = world.calls.find((c) => c.cmd === 'mc' && c.args[2] === 'attach').args;
+  assert.deepEqual(attach.slice(3), ['pl', 'lane-train-rw', '--user', accessKey]);
+  assert.deepEqual(world.scripts.map((s) => s.kind), ['hba'], 'pg_hba is the only file edited: no train config');
+  assert.match(world.hba, /# BEGIN lane-runner-admin submit evo-x2\n.*\nhostssl lane_queue_db {2}lane_submit_evo_x2 {2}100\.82\.26\.77\/32 {2}scram-sha-256\n/);
+  assert.equal(fs.statSync(dir).mode & 0o777, 0o700);
+  assert.deepEqual(fs.readdirSync(dir).sort(), [...lib.SUBMIT_FILES].sort());
+  for (const name of lib.SUBMIT_FILES) assert.equal(fs.statSync(path.join(dir, name)).mode & 0o777, 0o600, name);
+  assert.equal(fs.readFileSync(path.join(dir, 'password'), 'utf8'), password);
+  assert.equal(fs.readFileSync(path.join(dir, 'rustfs.env'), 'utf8'), `AWS_ACCESS_KEY_ID=${accessKey}\nAWS_SECRET_ACCESS_KEY=${secretKey}\n`);
+  assert.equal(fs.readFileSync(path.join(dir, 'ca.pem'), 'utf8'), 'CA-PEM\n');
+  fs.copyFileSync(path.join(dir, 'submit-config.json'), path.join(dir, 'config.json'));
+  const { loadGlobalConfig, pullConfigured, isDispatchOnly } = await import('../src/config.js');
+  const { pullServices } = await import('../src/pull-services.js');
+  const cfg = loadGlobalConfig({ home: dir });
+  assert.equal(cfg.overlayWarnings, undefined);
+  assert.equal(isDispatchOnly(cfg), true);
+  assert.equal(pullConfigured(cfg), true, 'the fragment alone turns pull dispatch on');
+  assert.deepEqual(cfg.runners, [{ name: 'evo-x2', transport: 'pull' }]);
+  const services = pullServices(cfg);
+  assert.equal(services.available, true, services.reason);
+});
+
+test('submit: a run that failed at pg_hba resumes: the item is reused, the role is altered with the same password, and the rest lands', async () => {
+  const world = fakeWorld();
+  world.fail.hba = 'validate';
+  const first = await cli(world, [...SUBMIT, '--apply']);
+  assert.equal(first.code, 1);
+  assert.match(first.text, /completed 2 of 4 steps/);
+  assert.match(first.text, /resume \(every step converges\): node ops\/runner\/lane-runner-admin\.js add-submit evo-x2 --ip 100\.82\.26\.77 --apply/);
+  assert.equal(world.hba, HBA);
+  assert.equal(mcOps(world).length, 0, 'no RustFS user before the hba step succeeded');
+  const password = passwordOf(world);
+  delete world.fail.hba;
+  world.calls = [];
+  const again = await cli(world, [...SUBMIT, '--apply']);
+  assert.equal(again.code, 0, again.text);
+  assert.match(again.text, /reused the values already in the item/);
+  assert.equal(world.templates.length, 1, 'no second item');
+  assert.ok(roleCallOf(world).input.includes(`ALTER ROLE "lane_submit_evo_x2" LOGIN NOSUPERUSER NOREPLICATION NOBYPASSRLS NOCREATEDB NOCREATEROLE PASSWORD '${password}' CONNECTION LIMIT 24;`));
+  assert.match(world.hba, /lane_submit_evo_x2 {2}100\.82\.26\.77\/32/);
+  assert.deepEqual(mcOps(world), ['admin user add', 'admin policy attach']);
+});
+
+async function handMadeSubmitScenario(mod = lib) {
+  const world = fakeWorld({ roleExists: true });
+  const dry = await cli(world, SUBMIT, mod);
+  assert.equal(dry.code, 1);
+  assert.match(dry.text, /role lane_submit_evo_x2 exists but the bot vault has no item "lane-submit evo-x2": this tool did not make it/);
+  const applied = await cli(world, [...SUBMIT, '--apply'], mod);
+  assert.equal(applied.code, 1);
+  assert.equal(world.templates.length, 0, 'no item was created');
+  assert.equal(roleCallOf(world), undefined, 'the existing password was never reset');
+}
+
+test('submit: a login this tool did not make (no item, role present) is refused before its password could be reset', () => handMadeSubmitScenario());
+
+async function handMadeRemoveScenario(mod = lib) {
+  const hba = lib.editHba(HBA, SUBMIT_ENTRY, 'add');
+  const world = fakeWorld({ roleExists: true, hba });
+  const { code, text } = await cli(world, ['remove-submit', 'train', '--force', '--apply'], mod);
+  assert.equal(code, 1);
+  assert.match(text, /role lane_submit_train exists but the bot vault has no item "lane-submit train": this tool did not make it, and remove-submit would take it from whoever uses it \(--force does not change that\)/);
+  assert.ok(!world.calls.some((c) => c.input?.includes('NOLOGIN') || c.input?.includes('DROP ROLE')), 'the login was never disabled or dropped');
+  assert.equal(world.scripts.length, 0, 'pg_hba was not edited');
+  assert.equal(mcOps(world).length, 0);
+}
+
+test('remove-submit: a login this tool did not make is refused even with --force (remove-submit train)', () => handMadeRemoveScenario());
+
+test('canary: with the made-by-this-tool refusal removed, add-submit resets and remove-submit --force drops a hand-made login', async () => {
+  const mutant = await importMutant(LIB_FILE, ['if (!item && await roleExistsOf(ctx, role)()) throw', 'if (false) throw']);
+  await assert.rejects(handMadeSubmitScenario(mutant), (err) => err.code === 'ERR_ASSERTION');
+  await assert.rejects(handMadeRemoveScenario(mutant), (err) => err.code === 'ERR_ASSERTION');
+});
+
+test('remove-submit: refuses while the login owns live tickets, --force proceeds, removes the RustFS user but never the shared policy or the runners row', async () => {
+  const held = [['11111111-1111-4111-8111-111111111111', 'train']];
+  const refused = fakeWorld({ held, roleExists: true, item: submitItem() });
+  const { code, text } = await cli(refused, ['remove-submit', 'evo-x2', '--apply']);
+  assert.equal(code, 1);
+  assert.match(text, /lane_submit_evo_x2 still owns 1 live ticket\(s\): 11111111-1111-4111-8111-111111111111 \(train\); re-run with --force/);
+  assert.ok(!refused.calls.some((c) => c.input?.includes('NOLOGIN')));
+  const listed = refused.calls.find((c) => c.input?.includes('lane_dispatch.tickets')).input;
+  assert.match(listed, /WHERE owner = 'lane_submit_evo_x2' AND state IN \('queued','claimed','running','quarantined'\)/);
+
+  const world = fakeWorld({ held, roleExists: true, item: submitItem(), hba: lib.editHba(lib.editHba(HBA, ENTRY, 'add'), SUBMIT_ENTRY, 'add') });
+  const forced = await cli(world, ['remove-submit', 'evo-x2', '--force', '--apply']);
+  assert.equal(forced.code, 0, forced.text);
+  const sql = world.calls.filter((c) => c.input?.includes('lane_submit_evo_x2')).map((c) => c.input).join('\n');
+  assert.match(sql, /DELETE FROM lane_dispatch\.principals WHERE login_role = 'lane_submit_evo_x2';/);
+  assert.match(sql, /DROP ROLE IF EXISTS "lane_submit_evo_x2";/);
+  assert.doesNotMatch(sql, /lane_dispatch\.runners/, 'the runners row belongs to the node\'s agent');
+  assert.equal(world.hba, lib.editHba(HBA, ENTRY, 'add'), 'only the submit block and reject entries are gone');
+  const mcCalls = world.calls.filter((c) => c.cmd === 'mc').map((c) => c.args.join(' '));
+  assert.deepEqual(mcCalls, ['admin policy detach pl lane-train-rw --user ACCESSKEY0123456789A', 'admin user remove pl ACCESSKEY0123456789A']);
+  assert.match(forced.text, /vault=\$\(op-bot --bot-vault\) && \[ -n "\$vault" \] && op-bot item delete "lane-submit evo-x2" --vault "\$vault" --archive/);
+});
+
+test('remove-submit: a ticket enqueued inside the locked transaction stops the removal with nothing changed', async () => {
+  const world = fakeWorld({ roleExists: true, item: submitItem() });
+  world.heldInTx = [['22222222-2222-4222-8222-222222222222', 'pr']];
+  const { code, text } = await cli(world, ['remove-submit', 'evo-x2', '--apply']);
+  assert.equal(code, 1);
+  assert.match(text, /lane_submit_evo_x2 enqueued ticket\(s\) while it was being removed: 22222222-2222-4222-8222-222222222222 \(pr\); nothing was changed/);
+  assert.ok(world.roleExists, 'the role was not dropped');
+});
+
+test('submit arguments: --ip is required, --out needs an absolute --broker-home, and runner-only flags are refused with exit 2 before anything runs', async () => {
+  const world = fakeWorld();
+  for (const argv of [['add-submit', 'evo-x2'], [...SUBMIT, '--tags', 'pg'], [...SUBMIT, '--max-claims', '2'], [...SUBMIT, '--platform', 'linux'], [...SUBMIT, '--force'], [...SUBMIT, '--out', '/tmp/x'], [...SUBMIT, '--broker-home', '/home/x'], [...SUBMIT, '--out', '/tmp/x', '--broker-home', 'rel/dir'], [...SUBMIT, '--out', '/tmp/x', '--broker-home', '/a b'], ['remove-submit', 'evo-x2', '--ip', '100.82.26.77'], ['remove-submit', 'evo-x2', '--out', '/tmp/x'], ['add', 'evo-x2', '--ip', '100.82.26.77', '--broker-home', '/x'], ['add-submit', 'Evo', '--ip', '100.82.26.77']]) {
+    const { code, errs } = await cli(world, argv);
+    assert.equal(code, 2, argv.join(' '));
+    assert.ok(errs.length > 0);
+  }
+  assert.equal(world.calls.length, 0);
 });

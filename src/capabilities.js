@@ -48,6 +48,9 @@ export const PRIORITY_GROUP_CAPABILITY = 'priority-group/1';
 // BRAIN-1198: `lane result <id> --json` reads a finished job's result; a caller probes this before relying on it.
 export const RESULT_READ_CAPABILITY = 'result/1';
 
+// BRAIN-1853: `lane doctor --dispatch-only` checks a node's submitter; a caller probes this before running it.
+export const DOCTOR_DISPATCH_ONLY_CAPABILITY = 'doctor-dispatch-only/1';
+
 /** The ONE list: `lane remote-probe` advertises it and `lane capabilities --json` prints it. */
 export const CAPABILITIES = [
   ELASTIC_CLAIMS_CAPABILITY,
@@ -71,6 +74,7 @@ export const CAPABILITIES = [
   DEPS_KEY_FILES_COVER_CAPABILITY,
   PRIORITY_GROUP_CAPABILITY,
   RESULT_READ_CAPABILITY,
+  DOCTOR_DISPATCH_ONLY_CAPABILITY,
 ];
 
 /** `CAPABILITIES` plus what depends on this host's config: `blob-cache/1` only while the runner blob store is enabled, `cpu-limit/1` only when `cpuLimit` is not "off" and its probe passed, `enforced-leases/1` on top of that unless `memoryLimit` is "off". */
