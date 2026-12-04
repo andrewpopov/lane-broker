@@ -46,6 +46,7 @@ import { placementReportCommand } from '../src/placement-report.js';
 import { pullCheckCommand } from '../src/pull-check.js';
 import { pullGcCommand } from '../src/pull-gc.js';
 import { ticketByKeyCommand } from '../src/ticket-by-key.js';
+import { doctorCommand } from '../src/doctor.js';
 
 function usage() {
   return `Usage:
@@ -72,6 +73,7 @@ function usage() {
   lane gc [--dry-run] [--max <n>] [--root <remoteRoot>]
   lane reconcile [--now] [--json]
   lane pull check [--json]
+  lane doctor --dispatch-only [--node <runner>] [--repo <owner/name>]
   lane agent [--check] [--root <remoteRoot>] [--config <dir>]
   lane drain-hook --apply|--lift|--status [--root <remoteRoot>] [--config <dir>]
   lane pull gc --queue-url <admin url> [--password-file <file>] [--ca-file <file>] [--rows-after <dur>] [--budget <dur>]
@@ -512,6 +514,8 @@ async function main() {
       process.stderr.write(`lane pull: ${rest[0] === undefined ? 'missing subcommand' : `unknown subcommand "${rest[0]}"`} (\`check\`, \`gc\`)\n`);
       return 2;
     }
+    case 'doctor':
+      return (await doctorCommand(rest)).exitCode;
     case 'drain-hook': {
       const { drainHookCommand } = await import('../src/agent/drain-hook.js');
       return (await drainHookCommand(rest, { remoteRoot: parseRootFlag(rest) || defaultRemoteRoot() })).exitCode;

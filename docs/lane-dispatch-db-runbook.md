@@ -38,23 +38,23 @@ It prints `{"version":N,"applied":[...]}`. A run with nothing new prints `"appli
 Cluster-level privileges need a superuser and stay out of those files, because the applier is not a superuser
 (`tests/lane-owner-apply.test.js`). Run this once per cluster as a superuser, after the first apply has created the group roles.
 Each runner or submitter login is one role per host, named `lane_agent_<host>` or `lane_submit_<name>` (the guard terminates by that prefix).
+Runner logins and a node's submit login are made by `lane-runner-admin` (below: *Adding and removing a pull runner*, *A node's submit login*), never by hand.
+Only the shared train submitter, `lane_submit_train`, is still created by hand, once per cluster:
 
 ```sql
 GRANT pg_signal_backend, pg_read_all_stats TO lane_admin;
 
-CREATE ROLE lane_agent_<host> LOGIN PASSWORD '<from the secret store>' IN ROLE lane_agent CONNECTION LIMIT 3;
-ALTER ROLE lane_agent_<host> SET statement_timeout = '2s';
-ALTER ROLE lane_agent_<host> SET idle_in_transaction_session_timeout = '5s';
--- the same three statements for each lane_submit_<name>, IN ROLE lane_submit
+CREATE ROLE lane_submit_train LOGIN PASSWORD '<from the secret store>' IN ROLE lane_submit CONNECTION LIMIT 24;
+ALTER ROLE lane_submit_train SET statement_timeout = '2s';
+ALTER ROLE lane_submit_train SET idle_in_transaction_session_timeout = '5s';
 ```
 
-A submit login that runs the pull client (`lane_submit_train`, the shared supervisor identity) is created with `CONNECTION LIMIT 24` instead of 3, because every concurrent `lane` supervisor on the host holds its own connection (approved 2026-11-12). The other submit logins keep 3.
+A submit login that runs the pull client (`lane_submit_train`, the shared supervisor identity, and every node's `lane_submit_<node>`) has `CONNECTION LIMIT 24`, because every concurrent `lane` supervisor on the host holds its own connection (approved 2026-11-12). A runner login keeps 3.
 
-Then, as a member of `lane_admin`, register each login; tags, repos and `max_claims` are admin-owned and never runner-asserted:
+Then, as a member of `lane_admin`, register it; tags, repos and `max_claims` are admin-owned and never runner-asserted (`lane-runner-admin` makes the same call for the logins it creates):
 
 ```sql
-SELECT lane_dispatch.ld_set_principal('lane_agent_<host>', 'agent', '<host>', '{linux}', '{repoA}', 2);
-SELECT lane_dispatch.ld_set_principal('lane_submit_<name>', 'submit', NULL, '{}', '{}', 1);
+SELECT lane_dispatch.ld_set_principal('lane_submit_train', 'submit', NULL, '{}', '{}', 1);
 ```
 
 `pg_hba` pins each login to its host: `hostssl lane_queue_db lane_agent_<host> <host tailnet IP>/32 scram-sha-256`. A login with no
@@ -71,7 +71,7 @@ node ops/runner/lane-runner-admin.js remove <host> [--force] [--apply]
 node ops/runner/lane-runner-admin.js status <host>
 ```
 
-`<host>` matches `^[a-z][a-z0-9-]{0,30}$` and `--ip` is inside 100.64.0.0/10. The Postgres role is `lane_agent_<host with - as _>`; the RustFS policy is `lane-runner-<host>`. Run the dry run first, read it, then add `--apply`. **Only one admin should run it at a time.** An `--apply` run holds a per-host lockfile `~/.cache/lane-runner-admin/<host>.lock` (pid and start time; reclaimed only when that pid is dead), which serializes runs on one machine but not across machines. So the `hba`, `rustfs` and `train` steps of `add` re-check that the role and principal row still exist ("the role was removed while this add ran"), and the 1Password step re-lists after creating and fails naming both ids if two items share the title. The resume command it prints is `node ops/runner/lane-runner-admin.js …`.
+`<host>` matches `^[a-z][a-z0-9-]{0,30}$` and `--ip` is inside 100.64.0.0/10. The Postgres role is `lane_agent_<host with - as _>`; the RustFS policy is `lane-runner-<host>`. Run the dry run first, read it, then add `--apply`. **Only one admin should run it at a time.** An `--apply` run re-runs itself under `flock -n` on `~/.cache/lane-runner-admin/<host>.lock` (the kernel holds it for the run's lifetime, so a dead run leaves no stale lock; a second holder exits 75), which serializes runs on one machine but not across machines. So the `hba`, `rustfs` and `train` steps of `add` re-check that the role and principal row still exist ("the role was removed while this add ran"), and the 1Password step re-lists after creating and fails naming both ids if two items share the title. The resume command it prints is `node ops/runner/lane-runner-admin.js …`.
 
 `add` changes, in order:
 
@@ -85,6 +85,27 @@ node ops/runner/lane-runner-admin.js status <host>
 `remove` first resolves the bot vault (`op-bot --bot-vault`) and stops there if that fails, before any database change. It then refuses while `lane_dispatch.tickets` has `claimed` or `running` rows for the host (it prints their ids and lanes; `--force` goes on). The guarantee is one transaction: it locks the principal row `FOR UPDATE` (the lock `ld_claim` takes, so no claim lands meanwhile), re-checks for held tickets, sets `NOLOGIN` and deletes the `principals` and `runners` rows (no foreign key links them). Then it terminates the role's sessions and drops the role; removes the `pg_hba` block and reject-list entries with the same backup, check and reload; detaches and removes the RustFS user and policy (the user is found through the access key in the 1Password item; "not found" is tolerated); and removes the train entry. The 1Password item stays: archive it with `vault=$(op-bot --bot-vault) && [ -n "$vault" ] && op-bot item delete "lane-agent <host>" --vault "$vault" --archive` (resolved first, so a failed lookup never reaches `item delete`).
 
 `status` is read-only and reports the role, principal row, runners row (version, `last_seen`), the `pg_hba` line and reject-list membership, the RustFS user and policy, the train entry, the 1Password item and the host's claimed and running tickets.
+
+## A node's submit login
+
+A fleet node's dispatcher (`_fleet` under a root bosun) submits dispatch-only as its own login, `lane_submit_<node>` (BRAIN-1853; README, *Dispatch-only node*). The same tool creates it from the admin's Mac, with the same dry run, per-host lock, quiet secret handling, `pg_hba` edit and invariant, and resume:
+
+```sh
+node ops/runner/lane-runner-admin.js add-submit <node> --ip <node tailnet IPv4> [--out <dir> --broker-home <absolute dir on the node>] [--note <text>] [--apply]
+node ops/runner/lane-runner-admin.js remove-submit <node> [--force] [--apply]
+```
+
+`add-submit` changes, in order:
+
+1. **1Password.** Item `lane-submit <node>` in the bot vault: the role password and the RustFS `rustfs_access_key` / `rustfs_secret_key`, as for a runner. An existing item is read back. A role that already exists without the comment `lane-runner-admin submit <node>` is refused before anything changes, whether or not an item exists: this tool did not make it (`lane_submit_train`, a hand-made login), and a new password would cut off whoever uses it.
+2. **Postgres.** `CREATE ROLE ... IN ROLE lane_submit CONNECTION LIMIT 24` (an existing role gets `ALTER ROLE ... LOGIN PASSWORD ... CONNECTION LIMIT 24`), the two per-role timeouts, `COMMENT ON ROLE ... IS 'lane-runner-admin submit <node>'` (the durable mark that this tool made it: it lives and dies with the role, whatever happens to the vault item), the elevated-attribute check, and `ld_set_principal('lane_submit_<node>', 'submit', NULL, '{}', '{}', 1)`, in one transaction on stdin.
+3. **`pg_hba.conf`.** A `# BEGIN/END lane-runner-admin submit <node>` block (keyed apart from the node's runner block, which stays) with `hostssl lane_queue_db lane_submit_<node> <ip>/32 scram-sha-256`, and the role joins both catch-all reject lists; the edit, backup, `pg_hba_file_rules` invariant and reload are the runner's (step 3 above). The block holds the node's own address, so the login works only from the node.
+4. **RustFS.** User `lane-submit-<node>` (`mc admin user add`) with the policy `lane-train-rw` attached. That policy is the one every submitter already holds (`lane-train`, the train's key, and `lane-submit-workbook-pro`), so the tool never creates or removes it. What a submitter touches, from the code: `HEAD` and `PUT` on `lane-snap` `blobs/<ns>/<sha>` and `streams/<id>-<gen>-<sha>.gz` (`src/pull-snapshot.js`, `src/pull-ticket.js` re-checks them), `GET` on `lane-out/<runner>/<id>/e<epoch>/<name>` (`src/pull-ticket.js`), and each bucket's lifecycle configuration for the readiness check (`src/pull-placement.js` through `lifecycleVerdict`); `lane pull check`, an activation check, also lists, puts and deletes `lane-snap/probes/`. `lane-train-rw` grants more than that (agent_brain `ops/pitelite-controller/README.md`, *S3 key*): ListBucket on both buckets, and GetObject (HEAD), PutObject and DeleteObject on `lane-snap/*` and `lane-out/*`. So a submitter can also write and delete under any runner's `lane-out/` prefix and delete snapshots; delete is there because `lane pull gc` runs on the train's key. That README lists no lifecycle read, which the readiness check makes; confirm it on the live policy (`mc admin policy info pl lane-train-rw`). Follow-up: a submit-only policy (HEAD/PUT on `lane-snap/blobs/*` and `lane-snap/streams/*`, GET on `lane-out/*`, the lifecycle read on both buckets).
+5. **Client files** (with `--out <dir> --broker-home <dir>`, mode 0600 in a 0700 dir): `submit-config.json`, `password`, `rustfs.env` and `ca.pem`. `submit-config.json` is a whole broker `config.json`: `"localExecution": "refused"`, `laneQueueUrl` `postgres://lane_submit_<node>@<tailnet db>:5432/lane_queue_db`, `lanePull` `enabled: true` with `passwordFile`, `caFile` and `rustfs.credentialsEnvFile` naming the other three files under `--broker-home`, and `runners: [{"name": "<node>", "transport": "pull"}]`. Install all four in that directory, owned by the dispatcher's user (`lane-broker` refuses a key file it does not own), with `submit-config.json` as `config.json`.
+
+`remove-submit` first refuses a login this tool did not make (the role exists and its whole comment is neither `lane-runner-admin submit <node>` nor that mark followed by `; login-before-remove=t` or `=f`; the comparison is made in SQL on the full value), whatever `--force` says and whether or not a vault item exists: `remove-submit train` never touches `lane_submit_train`. Ownership is checked again right before the role is touched, so a comment someone else wrote in between is never overwritten. It refuses while the login owns a `queued`, `claimed` or `running` ticket (`--force` goes on), because only that login can follow or cancel it. `ld_enqueue` reads the principal without a row lock, so a locked check alone cannot stop an enqueue that is already under way. The order is therefore: commit `ALTER ROLE ... NOLOGIN` together with a role comment recording whether the role could log in (`lane-runner-admin submit <node>; login-before-remove=t|f`), terminate the login's sessions (waiting up to 10 s for each), and only then, in one transaction, lock the principal row, re-check for live tickets and delete the principal. With no session left and no new login possible, that check sees every ticket the login will ever own. The role counts as able to log in when it can now or the comment records `t`. If any of these fails (the terminate, the ssh, the check refusing a ticket enqueued before the sessions ended), the login is put back and the comment returns to the bare mark in one transaction. `LOGIN` comes back only while the principal row exists, so a role whose principal an earlier, committed removal already deleted (its acknowledgement lost, or its drop failed) stays `NOLOGIN`. Beyond that restore, the failed run changed nothing. If the restore fails too, the recorded state stays on the role, and the next `remove-submit` reads it from the comment rather than from the role's current `NOLOGIN`. It restores the login if it stops again, including when it stops at the live-ticket check because a ticket is now visible. Then it drops the role; removes the `pg_hba` block and reject-list entries; detaches `lane-train-rw` from the RustFS user and removes the user (found through the item's access key); and archives the item (`op-bot item delete ... --archive`, recoverable from the archive). The shared policy and the node's `runners` row are never touched.
+
+On the node, `lane doctor --dispatch-only` as `_fleet` then checks the result: local execution refused, the login answers as a submit principal, the node's own runner online and placeable, and no pull-agent state in `_fleet`'s home.
 
 ## Reading the queue as lane_reader
 

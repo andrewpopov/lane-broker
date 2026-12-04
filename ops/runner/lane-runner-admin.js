@@ -8,7 +8,7 @@ let vaultError = null;
 try {
   const opts = parseCli(argv);
   if (opts.apply) {
-    const needsVault = (opts.command === 'add' || opts.command === 'remove') && process.env[LOCK_ENV] !== opts.host;
+    const needsVault = ['add', 'remove', 'add-submit', 'remove-submit'].includes(opts.command) && process.env[LOCK_ENV] !== opts.host;
     const vault = needsVault ? await lookupBotVault(spawnExec).catch((e) => { vaultError = e; }) : undefined;
     if (!vaultError) reexec = lockedReexec({ argv, host: opts.host, env: vault ? { ...process.env, [BOT_VAULT_ENV]: vault } : process.env });
   }

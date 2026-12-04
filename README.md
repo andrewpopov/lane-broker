@@ -58,6 +58,7 @@ lane migrate-scheduler [--dry-run | --when-idle [--timeout <duration>]]
 lane gc [--dry-run] [--max <n>]
 lane reconcile [--now] [--json]          # settle ORPHANED-REMOTE attempts from their runners (BRAIN-515)
 lane pull check [--json]                 # may pull dispatch be enabled against this storage (BRAIN-1036)
+lane doctor --dispatch-only [--node <runner>] [--repo <owner/name>]   # is this home a node's dispatch-only submitter (BRAIN-1853)
 lane runner [status] [--json]            # each runner's state, last-ok age and lost-settle time (BRAIN-597)
 lane runner watch                        # one heartbeat tick (ping every runner, then one reconcile sweep); schedule it every 60 s
 lane runner offline <name>               # mark a configured runner offline (state file, config untouched); `online <name>` clears it (BRAIN-1057)
@@ -1792,7 +1793,7 @@ Pull recovery surfaces (BRAIN-1036 R6). All act only on pull attempts that alrea
 `src/agent/` is the library a runner's `lane agent` is built from and `lane agent [--check] [--root <remoteRoot>]` runs it. It runs as a bosun child on Linux/WSL (wintop, skybox) and as a root LaunchDaemon on the Macs (below).
 
 - **Config** is read from `~/.config/lane-agent/` by `loadAgentConfig`: `config.json`, the password file (default `password`) and the CA (default `ca.pem`) must each be a regular file, not a symlink, mode 0600 and owned by the running uid. Keys: `laneQueueUrl` (the same single-endpoint rules as the broker's, with no password and no query: TLS is always verify-full), `passwordFile`, `caFile`, `schedule`, `stopClaimingBeforeCloseMs` (30 min), `pollMs` (15000), `speedFactor` (1; at most 4), `runnerName` (required: the host name the queue registers this login as, checked after `ld_register`), `fetchBudgetMs` (10 min), `maxRunMs` (6 h; see *Pull-lane guard in the agent*), `rustfs` (`endpoint`, `region`, `snapBucket`, `outBucket`) and `rustfsEnvFile` (default `rustfs.env`, `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`, read under the same private-file rule), and the optional absolute paths `brokerHome`, `stateDir` and `metricsTextfileDir` (see *Textfile metrics*; the first two default to the broker's own defaults; the agent never reads `LANE_BROKER_HOME` or `LANE_BROKER_STATE`, because under bosun it gets a minimal environment). `lane drain` and `lane status` aimed at an agent must use the same `stateDir`, or they act on a different broker. `pollMs` may not exceed 15000. Every pg connection carries `keepAlive`, `connectionTimeoutMillis` 10000 and `query_timeout` 20000, so a dead server surfaces as a retryable error instead of a hung call. It refuses to load unless the broker config has `remoteBlobCache: true`. Device limits (thermal, power, memory) are the broker config's `deviceGates`, which the agent reads from that same config; `requireAcPower`, a key that was accepted but never enforced, is refused with a pointer to `deviceGates.power.requireAc`.
-- **Registering a runner.** `ops/runner/lane-runner-admin.js add|remove|status <host>` creates or removes a pull runner's role, `pg_hba` entry, RustFS user and train-config entry (dry run unless `--apply`; `add --platform <p>` records its platform, and `set-platform <host> darwin|linux|win32|none` changes only that for an existing one, PKG-439): `docs/lane-dispatch-db-runbook.md`, *Adding and removing a pull runner*.
+- **Registering a runner.** `ops/runner/lane-runner-admin.js add|remove|status <host>` creates or removes a pull runner's role, `pg_hba` entry, RustFS user and train-config entry (dry run unless `--apply`; `add --platform <p>` records its platform, and `set-platform <host> darwin|linux|win32|none` changes only that for an existing one, PKG-439): `docs/lane-dispatch-db-runbook.md`, *Adding and removing a pull runner*. `add-submit|remove-submit <node>` does the same for a node's submit login (*Dispatch-only node*, below).
 - **One owner per remote root.** `<remoteRoot>/agent/owner.json` is `{pid, start, kernelBootId}`, written under a lock file in `<remoteRoot>/agent/` (not the state home, so two state homes over one root still serialise); a second agent refuses while that process is alive (pid and start time) and takes over a dead owner. The owner writes `agent/status.json` on each tick; `readAgentStatus` reports `no-owner` when nothing live owns the root.
 - **Records.** `agent/executions/<execId>.json` holds one execution (`subphase`, the claim, the outbox). Subphases are `FETCHING`, `STARTING`, `SPAWNING`, `RUNNING`, `SETTLING`, `OUTBOX`, `KILLING`, `DONE`. A write is fsynced with its directory before memory sees it, and a record that cannot be read or does not match its name stops the agent rather than being skipped. Startup fsyncs every directory up to the remote root's parent before the first database call.
 - **One queue (`LdClient`).** Every `ld_*` call runs through one FIFO on one connection (a second connection only LISTENs on `ld_work` and `ld_host_<host>`; reconnecting it does not re-register). Each new call connection starts with `ld_register(version, protocol, schedule)`, before any queued call. A job is the call plus its `persist` callback. Retries are verbatim after connection errors, client-side timeouts (`Query read timeout`, `timeout exceeded when trying to connect`), `57P01`, `57014`, `57P02`, `57P03`, `55P03`, `53300` and class `08`; `42501`, `22023` and anything else fail loud. A FIFO turn makes at most two attempts. A call that fails retryably twice goes to the tail with the same request and the same req id, and the next job runs, so a heartbeat waits behind at most one turn of any other call. The caller's promise stays pending until the call's real answer, and `persist` runs once, on that answer. The LISTEN loop keeps backing off on any error until `close()` (reporting `listen-failed`); `close()` during a pending connect ends that connection and sends nothing.
@@ -2016,6 +2017,36 @@ A permanent rejection by a runner, or runners that can never fit the ticket, exi
 A ticket already queued locally when the setting is turned on is refused on its next poll instead of started (`76`
 if it was remote-eligible, else `69`). `lane capabilities --json` then lists `dispatch-only/1`, and `lane status`
 prints `local execution: refused`.
+
+### Dispatch-only node (BRAIN-1853)
+
+On a fleet node under a root bosun the dispatcher runs as `_fleet` and the lane agent as `_lanerunner`. `_fleet` submits every
+lane to the shared pull queue dispatch-only, so the node has one admission controller: its own `_lanerunner` agent, which claims
+from the queue like any other runner. `_fleet` never runs a lane payload and never claims.
+
+- **Its login.** `_fleet` submits as `lane_submit_<node>` (`-` becomes `_`), a member of `lane_submit` with `CONNECTION LIMIT 24`
+  (it runs the pull client, so every concurrent `lane` supervisor holds a connection, as `lane_submit_train` does) and a `submit`
+  principal with no host, plus its own RustFS user `lane-submit-<node>` holding the policy every submitter already shares
+  (`lane-train-rw`). The lane admin creates both from the admin Mac with `lane-runner-admin add-submit <node> --ip <node tailnet IP>`;
+  nothing runs on the node (`docs/lane-dispatch-db-runbook.md`, *A node's submit login*).
+- **Its config.** `add-submit --out <dir> --broker-home <dir on the node>` writes `submit-config.json`, `password`, `rustfs.env` and
+  `ca.pem`. `submit-config.json` is a whole broker `config.json`: `localExecution: "refused"`, `laneQueueUrl` for the login,
+  `lanePull.enabled` with `passwordFile`, `caFile` and `rustfs.credentialsEnvFile` under `--broker-home`, and `runners: [{name: <node>,
+  transport: "pull"}]` (the one pull entry `pullConfigured` needs; it pins nothing, so any eligible runner claims). Install the four files
+  in `_fleet`'s broker home (`--broker-home`) through bosun credentials, `submit-config.json` as `config.json`, owned by `_fleet`, and
+  create the `local-execution-refused` marker there too, so a missing or broken `config.json` stays dispatch-only.
+- **Checking it.** `lane doctor --dispatch-only` runs as `_fleet` and is read-only. Each check prints one `PASS` or `FAIL <name>: <why>`
+  line; the command exits 1 when any fails, 2 on a usage error:
+  - `local-execution-refused`: the config, `LANE_BROKER_LOCAL_EXECUTION` or the marker refuses local execution (`isDispatchOnly`), naming which;
+  - `submit-principal-reaches-queue`: pull dispatch is configured (`pullConfigured`: `lanePull.enabled` true, a `runners` entry
+    with `transport: "pull"` and every connection key), the `laneQueueUrl` user is this node's own `lane_submit_<node>` (the node
+    resolved as below, `-` as `_`), and that login answers `ld_known_hosts`, which only a submit principal may call;
+  - `own-runner-placeable`: `ld_placeable_detail` for `host:<node>` lists this node's runner as online (polled within 120 s) and
+    allowed the repo. The node is `--node`, else `BOSUN_NODE` (bosun sets it for a module), mapped through `hostAliases`; the repo is
+    `--repo`, else the origin of the current directory (`adhoc` outside a repo);
+  - `no-pull-agent-state`: neither `~/.config/lane-agent` nor the agent store (`~/.cache/lane-broker/remote/agent`) exists in the home.
+
+  `lane capabilities --json` lists `doctor-dispatch-only/1`.
 
 ### Queue timeout
 

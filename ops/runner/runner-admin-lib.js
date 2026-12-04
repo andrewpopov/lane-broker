@@ -17,10 +17,22 @@ const MC_ALIAS = 'pl';
 const HOST_RE = /^[a-z][a-z0-9-]{0,30}$/;
 const NOTE_RE = /^[A-Za-z0-9 .,:;()~#+_/-]{0,120}$/;
 const LIST_ITEM_RE = /^[\w.*:/@+-]+$/;
+const BROKER_HOME_RE = /^\/[A-Za-z0-9._/-]*$/;
 
 export const pgRole = (host) => `lane_agent_${host.replaceAll('-', '_')}`;
+export const submitRole = (node) => `lane_submit_${node.replaceAll('-', '_')}`;
 export const rustfsName = (host) => `lane-runner-${host}`;
+export const submitRustfsName = (node) => `lane-submit-${node}`;
+// the policy every submitter's RustFS user already holds (lane-train, lane-submit-workbook-pro); shared, so never created or removed here
+export const SUBMIT_RUSTFS_POLICY = 'lane-train-rw';
+const RUSTFS_ENDPOINT = 'http://pitelite:9000';
 export const opItemTitle = (host) => `lane-agent ${host}`;
+export const submitItemTitle = (node) => `lane-submit ${node}`;
+// a node's submitter runs the pull client, and every concurrent `lane` supervisor on the node holds its own connection (as lane_submit_train)
+export const SUBMIT_CONNECTION_LIMIT = 24;
+const LANE_LOGIN_RE = /^lane_(agent|submit)_[a-z0-9_]+$/;
+const isLaneLogin = (role) => LANE_LOGIN_RE.test(role);
+const isSubmitRole = (role) => role.startsWith('lane_submit_');
 
 export function validateHost(host) {
   if (!HOST_RE.test(host ?? '')) throw new Error(`invalid host ${JSON.stringify(host)}: must match ${HOST_RE}`);
@@ -59,15 +71,20 @@ export function shellSplit(command) {
 
 const sqlTextArray = (items) => (items.length === 0 ? 'ARRAY[]::text[]' : `ARRAY[${items.map(sqlLit).join(',')}]::text[]`);
 
+const loginRoleSql = ({ role, password, roleExists, group, connectionLimit, mark = null }) => [
+  roleExists
+    ? `ALTER ROLE ${sqlIdent(role)} LOGIN NOSUPERUSER NOREPLICATION NOBYPASSRLS NOCREATEDB NOCREATEROLE PASSWORD ${sqlLit(password)} CONNECTION LIMIT ${connectionLimit};`
+    : `CREATE ROLE ${sqlIdent(role)} LOGIN NOSUPERUSER NOREPLICATION NOBYPASSRLS NOCREATEDB NOCREATEROLE PASSWORD ${sqlLit(password)} IN ROLE ${group} CONNECTION LIMIT ${connectionLimit};`,
+  `ALTER ROLE ${sqlIdent(role)} SET statement_timeout = '2s';`,
+  `ALTER ROLE ${sqlIdent(role)} SET idle_in_transaction_session_timeout = '5s';`,
+  ...(mark === null ? [] : [`COMMENT ON ROLE ${sqlIdent(role)} IS ${sqlLit(mark)};`]),
+  `DO $lra$ BEGIN IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = ${sqlLit(role)} AND (rolsuper OR rolreplication OR rolbypassrls OR rolcreatedb OR rolcreaterole)) THEN RAISE EXCEPTION 'role ${role} still holds an elevated attribute'; END IF; END $lra$;`,
+];
+
 export function roleSql({ role, host, password, roleExists, tags, repos, maxClaims, platform }) {
   return [
     'BEGIN;',
-    roleExists
-      ? `ALTER ROLE ${sqlIdent(role)} LOGIN NOSUPERUSER NOREPLICATION NOBYPASSRLS NOCREATEDB NOCREATEROLE PASSWORD ${sqlLit(password)} CONNECTION LIMIT 3;`
-      : `CREATE ROLE ${sqlIdent(role)} LOGIN NOSUPERUSER NOREPLICATION NOBYPASSRLS NOCREATEDB NOCREATEROLE PASSWORD ${sqlLit(password)} IN ROLE lane_agent CONNECTION LIMIT 3;`,
-    `ALTER ROLE ${sqlIdent(role)} SET statement_timeout = '2s';`,
-    `ALTER ROLE ${sqlIdent(role)} SET idle_in_transaction_session_timeout = '5s';`,
-    `DO $lra$ BEGIN IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = ${sqlLit(role)} AND (rolsuper OR rolreplication OR rolbypassrls OR rolcreatedb OR rolcreaterole)) THEN RAISE EXCEPTION 'role ${role} still holds an elevated attribute'; END IF; END $lra$;`,
+    ...loginRoleSql({ role, password, roleExists, group: 'lane_agent', connectionLimit: 3 }),
     ...(platform ? ['LOCK TABLE lane_dispatch.principals IN SHARE ROW EXCLUSIVE MODE;', `DO $lra$ BEGIN IF EXISTS (SELECT 1 FROM lane_dispatch.principals WHERE login_role = ${sqlLit(role)} AND NOT (host IS NOT DISTINCT FROM ${sqlLit(host)} AND kind = 'agent' AND array_remove(tags, 'host:' || host) = ${sqlTextArray(tags)} AND allowed_repos = ${sqlTextArray(repos)} AND max_claims = ${Number(maxClaims)} AND platform IS NOT DISTINCT FROM ${sqlLit(platform)})) THEN RAISE EXCEPTION 'principal ${role} exists with another policy; --platform is for a new runner, use set-platform'; END IF; END $lra$;`] : []),
     `SELECT lane_dispatch.ld_set_principal(${sqlLit(role)}, 'agent', ${sqlLit(host)}, ${sqlTextArray(tags)}, ${sqlTextArray(repos)}, ${Number(maxClaims)});`,
     ...(platform ? [`SELECT lane_dispatch.ld_set_platform(${sqlLit(host)}, ${sqlLit(platform)});`] : []),
@@ -75,6 +92,25 @@ export function roleSql({ role, host, password, roleExists, tags, repos, maxClai
     '',
   ].join('\n');
 }
+
+// The role's own comment is the durable proof this tool made it: it lives and dies with the role, whatever happens to the vault item.
+export const submitOwnerMark = (node) => `lane-runner-admin submit ${node}`;
+const loginRecord = (node, wasLogin) => `${submitOwnerMark(node)}; login-before-remove=${wasLogin ? 't' : 'f'}`;
+// One row while the role exists: can it log in, is its whole comment this tool's mark (bare or with a recorded login), and the recorded login ('t', 'f' or '').
+// Compared in SQL on the full value: a comment with a separator or a newline in it never reaches the client as a prefix that could match.
+export const roleStateSql = (role, node) => `SELECT rolcanlogin, coalesce(d IN (${[submitOwnerMark(node), loginRecord(node, true), loginRecord(node, false)].map(sqlLit).join(', ')}), false), CASE d WHEN ${sqlLit(loginRecord(node, true))} THEN 't' WHEN ${sqlLit(loginRecord(node, false))} THEN 'f' ELSE '' END FROM (SELECT rolcanlogin, shobj_description(oid, 'pg_authid') AS d FROM pg_roles WHERE rolname = ${sqlLit(role)}) r;\n`;
+const readRoleState = async (ctx, role, node) => {
+  const [row] = await ctx.psqlRows(roleStateSql(role, node), 'read role');
+  return row ? { canLogin: row[0] === 't', owned: row[1] === 't', recorded: row[2] ?? '' } : null;
+};
+
+export const submitRoleSql = ({ role, node, password, roleExists }) => [
+  'BEGIN;',
+  ...loginRoleSql({ role, password, roleExists, group: 'lane_submit', connectionLimit: SUBMIT_CONNECTION_LIMIT, mark: submitOwnerMark(node) }),
+  `SELECT lane_dispatch.ld_set_principal(${sqlLit(role)}, 'submit', NULL, ARRAY[]::text[], ARRAY[]::text[], 1);`,
+  'COMMIT;',
+  '',
+].join('\n');
 
 export const PLATFORMS = ['darwin', 'linux', 'win32'];
 // a queue below migration 015 has no platform column; to_jsonb reads it when it is there, so one query serves both
@@ -85,28 +121,46 @@ export const setPlatformSql = (host, platform) => ['BEGIN;', `SELECT lane_dispat
 
 export const roleAndPrincipalSql = (role) => `SELECT (SELECT count(*) FROM pg_roles WHERE rolname = ${sqlLit(role)}), (SELECT count(*) FROM lane_dispatch.principals WHERE login_role = ${sqlLit(role)});\n`;
 export const roleExistsSql = (role) => `SELECT count(*) FROM pg_roles WHERE rolname = ${sqlLit(role)};\n`;
-export const heldTicketsSql = (host) => `SELECT id, lane FROM lane_dispatch.tickets WHERE host = ${sqlLit(host)} AND state IN ('claimed','running') ORDER BY created_at;\n`;
+// a runner holds what it claimed; a submitter owns every ticket it enqueued that has not settled, and only its own login can follow one
+const heldFrom = ({ role, host, kind }) => (kind === 'submit'
+  ? `FROM lane_dispatch.tickets WHERE owner = ${sqlLit(role)} AND state IN ('queued','claimed','running')`
+  : `FROM lane_dispatch.tickets WHERE host = ${sqlLit(host)} AND state IN ('claimed','running')`);
+export const heldTicketsSql = (host, { role, kind = 'agent' } = {}) => `SELECT id, lane ${heldFrom({ role, host, kind })} ORDER BY created_at;\n`;
 export const reloadSql = () => 'SELECT pg_reload_conf();\n';
 
-export function removeTxSql({ role, host, force }) {
-  const held = `FROM lane_dispatch.tickets WHERE host = ${sqlLit(host)} AND state IN ('claimed','running')`;
+export const disableLoginSql = (role) => `DO $lra$ BEGIN IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = ${sqlLit(role)}) THEN ALTER ROLE ${sqlIdent(role)} NOLOGIN; END IF; END $lra$;\n`;
+// A submitter's removal records on the role, in the same transaction as NOLOGIN, whether it could log in, so a resumed run restores what was there.
+export const recordAndDisableSql = (role, node, wasLogin) => ['BEGIN;', `COMMENT ON ROLE ${sqlIdent(role)} IS ${sqlLit(loginRecord(node, wasLogin))};`, disableLoginSql(role).trimEnd(), 'COMMIT;', ''].join('\n');
+// LOGIN comes back only while the principal row exists: a role whose principal a committed removal already deleted stays NOLOGIN.
+export const restoreLoginSql = (role, node, wasLogin) => [
+  'BEGIN;',
+  ...(wasLogin ? [`DO $lra$ BEGIN IF EXISTS (SELECT 1 FROM lane_dispatch.principals WHERE login_role = ${sqlLit(role)}) THEN ALTER ROLE ${sqlIdent(role)} LOGIN; END IF; END $lra$;`] : []),
+  `COMMENT ON ROLE ${sqlIdent(role)} IS ${sqlLit(submitOwnerMark(node))};`,
+  'COMMIT;',
+  '',
+].join('\n');
+// The pids are selected first and terminated in a loop: pg_terminate_backend in a WHERE clause can run before the usename filter and kill other sessions.
+export const terminateSessionsSql = (role) => `DO $lra$ DECLARE target int; BEGIN FOR target IN SELECT pid FROM pg_stat_activity WHERE usename = ${sqlLit(role)} AND pid <> pg_backend_pid() LOOP IF NOT pg_terminate_backend(target, 10000) THEN RAISE EXCEPTION 'sessions of ${role} did not end within 10 s; re-run remove'; END IF; END LOOP; END $lra$;\n`;
+
+export function removeTxSql({ role, host, force, kind = 'agent' }) {
+  const held = heldFrom({ role, host, kind });
   return [
     'BEGIN;',
     `SELECT 1 FROM lane_dispatch.principals WHERE login_role = ${sqlLit(role)} FOR UPDATE;`,
     ...(force ? [] : [`DO $lra$ BEGIN IF EXISTS (SELECT 1 ${held}) THEN RAISE EXCEPTION 'held tickets: %', (SELECT string_agg(id::text || ' (' || lane || ')', ', ' ORDER BY created_at) ${held}); END IF; END $lra$;`]),
-    `DO $lra$ BEGIN IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = ${sqlLit(role)}) THEN ALTER ROLE ${sqlIdent(role)} NOLOGIN; END IF; END $lra$;`,
+    ...(kind === 'submit' ? [] : [disableLoginSql(role).trimEnd()]),
     `DELETE FROM lane_dispatch.principals WHERE login_role = ${sqlLit(role)};`,
-    `DELETE FROM lane_dispatch.runners WHERE host = ${sqlLit(host)};`,
+    ...(kind === 'submit' ? [] : [`DELETE FROM lane_dispatch.runners WHERE host = ${sqlLit(host)};`]),
     'COMMIT;',
     '',
   ].join('\n');
 }
 
 // The login is already NOLOGIN; once its sessions are confirmed gone (the timeout form waits), a registration that committed in that window is deleted again.
-// The pids are selected first and terminated in a loop: pg_terminate_backend in a WHERE clause can run before the usename filter and kill other sessions.
+// A submitter has no runners row: the node's runner is its agent's, so a null host deletes none.
 export const dropRoleSql = (role, host) => [
-  `DO $lra$ DECLARE target int; BEGIN FOR target IN SELECT pid FROM pg_stat_activity WHERE usename = ${sqlLit(role)} AND pid <> pg_backend_pid() LOOP IF NOT pg_terminate_backend(target, 10000) THEN RAISE EXCEPTION 'sessions of ${role} did not end within 10 s; re-run remove'; END IF; END LOOP; END $lra$;`,
-  `DELETE FROM lane_dispatch.runners WHERE host = ${sqlLit(host)};`,
+  terminateSessionsSql(role).trimEnd(),
+  ...(host === null ? [] : [`DELETE FROM lane_dispatch.runners WHERE host = ${sqlLit(host)};`]),
   `DROP ROLE IF EXISTS ${sqlIdent(role)};`,
   '',
 ].join('\n');
@@ -115,8 +169,10 @@ const MC_USER_MISSING = /The specified user does not exist|NoSuchUser|user .* no
 const MC_POLICY_MISSING = /The canned policy does not exist|NoSuchPolicy|policy .* (?:does not exist|not found)/i;
 const MC_EITHER_MISSING = new RegExp(`${MC_USER_MISSING.source}|${MC_POLICY_MISSING.source}`, 'i');
 
-const BEGIN_MARK = (host) => `# BEGIN lane-runner-admin ${host}`;
-const END_MARK = (host) => `# END lane-runner-admin ${host}`;
+// A node can carry both logins, so a submitter's block is keyed `submit <node>`: a space no host name can hold keeps it off the agent's.
+const blockKey = ({ role, host }) => (isSubmitRole(role) ? `submit ${host}` : host);
+const BEGIN_MARK = (entry) => `# BEGIN lane-runner-admin ${blockKey(entry)}`;
+const END_MARK = (entry) => `# END lane-runner-admin ${blockKey(entry)}`;
 const BLOCK_ANCHOR = /^local\s+lane_queue_db\s+all\s+reject/;
 const LOCAL_REJECT = /^(local\s+all\s+)(\S+)(\s+reject.*)$/;
 const HOST_REJECT = /^(host\s+all\s+)(\S+)(\s+all\s+reject.*)$/;
@@ -138,7 +194,7 @@ const rulesAllowing = (lines, role) => lines.filter((line) => {
 const opaque = (entry) => entry.startsWith('/') || entry.startsWith('@');
 
 // Only a reject line in the main file that editRejectList will extend (the lane-logins line) can protect a role that is added to it.
-const laneRejectAt = (entries, pattern) => entries.findIndex(({ text, main }) => main && pattern.exec(text)?.[2].split(',').some((r) => r.startsWith('lane_agent_')));
+const laneRejectAt = (entries, pattern) => entries.findIndex(({ text, main }) => main && pattern.exec(text)?.[2].split(',').some(isLaneLogin));
 
 const INCLUDE_RE = /^\s*(include|include_if_exists|include_dir)\s+(\S+)/;
 const includeTarget = (raw) => raw.replace(/^'(.*)'$/, '$1').replace(/^"(.*)"$/, '$1');
@@ -193,11 +249,11 @@ const rulesThatMayAdmit = (rawLines, role, included) => {
 
 function hbaBlock({ role, host, ip, note }) {
   if (note) validateNote(note);
-  const why = `# lane-agent-${host}: from its own source address only, never through the svc:pg-primary forward${note ? `; ${note}` : ''}`;
-  return [BEGIN_MARK(host), why, `hostssl ${DB_NAME}  ${role}  ${ip}/32  scram-sha-256`, END_MARK(host)];
+  const why = `# ${isSubmitRole(role) ? 'lane-submit' : 'lane-agent'}-${host}: from its own source address only, never through the svc:pg-primary forward${note ? `; ${note}` : ''}`;
+  return [BEGIN_MARK({ role, host }), why, `hostssl ${DB_NAME}  ${role}  ${ip}/32  scram-sha-256`, END_MARK({ role, host })];
 }
 
-const laneLoginsList = (roles, role) => roles.some((r) => r.startsWith('lane_agent_') && r !== role);
+const laneLoginsList = (roles, role) => roles.some((r) => isLaneLogin(r) && r !== role);
 
 function editRejectList(lines, pattern, label, role, mode) {
   const targets = lines.flatMap((line, i) => {
@@ -222,17 +278,17 @@ function editRejectList(lines, pattern, label, role, mode) {
 export function editHba(text, { role, host, ip, note }, mode, { included = {} } = {}) {
   if (mode !== 'add' && mode !== 'remove') throw new Error(`editHba mode must be add or remove, not ${mode}`);
   let lines = text.split('\n');
-  const begin = lines.indexOf(BEGIN_MARK(host));
+  const begin = lines.indexOf(BEGIN_MARK({ role, host }));
   let at = -1;
   if (begin >= 0) {
-    const end = lines.indexOf(END_MARK(host), begin);
-    if (end < 0) throw new Error(`pg_hba.conf has "${BEGIN_MARK(host)}" with no matching END line`);
+    const end = lines.indexOf(END_MARK({ role, host }), begin);
+    if (end < 0) throw new Error(`pg_hba.conf has "${BEGIN_MARK({ role, host })}" with no matching END line`);
     lines.splice(begin, end - begin + 1);
     at = begin;
   }
   if (mode === 'add') {
     const [clash] = rulesThatMayAdmit(lines, role, included);
-    if (clash) throw new Error(`pg_hba.conf already has a rule outside the ${BEGIN_MARK(host)} block that may let ${role} in: "${clash.trim()}"; narrow or remove it first`);
+    if (clash) throw new Error(`pg_hba.conf already has a rule outside the ${BEGIN_MARK({ role, host })} block that may let ${role} in: "${clash.trim()}"; narrow or remove it first`);
     if (at < 0) at = lines.findIndex((line) => BLOCK_ANCHOR.test(line));
     if (at < 0) throw new Error(`pg_hba.conf has no "local ${DB_NAME} all reject" line to anchor the block before`);
     lines.splice(at, 0, ...hbaBlock({ role, host, ip, note }));
@@ -246,7 +302,7 @@ export function hbaState(text, { role, host }) {
   const lines = text.split('\n');
   const listed = (pattern) => lines.some((line) => pattern.exec(line)?.[2].split(',').includes(role));
   return {
-    block: lines.includes(BEGIN_MARK(host)),
+    block: lines.includes(BEGIN_MARK({ role, host })),
     line: rulesAllowing(lines, role)[0] ?? null,
     localRejected: listed(LOCAL_REJECT),
     hostRejected: listed(HOST_REJECT),
@@ -308,10 +364,26 @@ export function workerConfig(host, role) {
     runnerName: host,
     laneQueueUrl: `postgres://${role}@${TAILNET_DB}:5432/${DB_NAME}`,
     speedFactor: 1,
-    rustfs: { endpoint: 'http://pitelite:9000' },
+    rustfs: { endpoint: RUSTFS_ENDPOINT },
     rustfsEnvFile: 'rustfs.env',
   }, null, 2)}\n`;
 }
+
+// A whole broker config.json: the node's own runner is the one pull entry pullConfigured needs; it names no pin, so any eligible runner claims.
+export const submitConfig = (node, home) => `${JSON.stringify({
+  version: 1,
+  localExecution: 'refused',
+  laneQueueUrl: `postgres://${submitRole(node)}@${TAILNET_DB}:5432/${DB_NAME}`,
+  lanePull: {
+    enabled: true,
+    passwordFile: path.posix.join(home, 'password'),
+    caFile: path.posix.join(home, 'ca.pem'),
+    rustfs: { endpoint: RUSTFS_ENDPOINT, credentialsEnvFile: path.posix.join(home, 'rustfs.env') },
+  },
+  runners: [{ name: node, transport: 'pull' }],
+}, null, 2)}\n`;
+
+const rustfsEnv = ({ accessKey, secretKey }) => `AWS_ACCESS_KEY_ID=${accessKey}\nAWS_SECRET_ACCESS_KEY=${secretKey}\n`;
 
 export function parseEnvFile(text) {
   const entries = {};
@@ -402,6 +474,7 @@ class Context {
   constructor({ exec, random = defaultRandom, fsImpl = fs, opts }) {
     Object.assign(this, { exec, random, fs: fsImpl, opts, secrets: null, rootCreds: null });
     this.known = new Set();
+    this.itemTitle = opts.kind === 'submit' ? submitItemTitle(opts.host) : opItemTitle(opts.host);
   }
 
   learn(...values) { for (const value of values) if (value) for (const form of secretForms(value)) this.known.add(form); }
@@ -470,7 +543,7 @@ class Context {
 
   async getItem() {
     const vault = await this.botVault();
-    const result = await this.run('op-bot', ['item', 'get', opItemTitle(this.opts.host), '--vault', vault, '--format', 'json'], { label: 'op-bot item get', allow: /isn't an item|not found|no item/i });
+    const result = await this.run('op-bot', ['item', 'get', this.itemTitle, '--vault', vault, '--format', 'json'], { label: 'op-bot item get', allow: /isn't an item|not found|no item/i });
     if (result.code !== 0) return null;
     const item = JSON.parse(result.stdout);
     const field = (match) => item.fields?.find(match)?.value;
@@ -479,7 +552,7 @@ class Context {
       accessKey: field((f) => f.label === 'rustfs_access_key'),
       secretKey: field((f) => f.label === 'rustfs_secret_key'),
     };
-    if (!found.password || !found.accessKey || !found.secretKey) throw new Error(`1Password item "${opItemTitle(this.opts.host)}" exists but lacks password, rustfs_access_key or rustfs_secret_key`);
+    if (!found.password || !found.accessKey || !found.secretKey) throw new Error(`1Password item "${this.itemTitle}" exists but lacks password, rustfs_access_key or rustfs_secret_key`);
     this.learn(found.password, found.secretKey);
     return found;
   }
@@ -490,7 +563,7 @@ class Context {
     this.learn(this.secrets.password, this.secrets.secretKey);
     if (existing) return 'reused the values already in the item';
     const template = {
-      title: opItemTitle(this.opts.host),
+      title: this.itemTitle,
       category: 'PASSWORD',
       fields: [
         { id: 'password', label: 'password', type: 'CONCEALED', purpose: 'PASSWORD', value: this.secrets.password },
@@ -504,7 +577,7 @@ class Context {
       this.fs.writeFileSync(file, JSON.stringify(template), { mode: 0o600 });
       await this.run('op-bot', ['item', 'create', '--vault', vault, '--template', file], { label: 'op-bot item create', quiet: true });
     });
-    const title = opItemTitle(this.opts.host);
+    const title = this.itemTitle;
     const same = JSON.parse((await this.run('op-bot', ['item', 'list', '--vault', vault, '--format', 'json'], { label: 'op-bot item list' })).stdout).filter((item) => item.title === title);
     if (same.length !== 1) throw new Error(`${same.length} 1Password items titled "${title}" exist (ids ${same.map((item) => item.id).join(', ')}): another admin run raced this one. Delete the extra by hand, then re-run`);
     this.secrets = await this.getItem();
@@ -675,7 +748,7 @@ async function readIncludes(ctx, text) {
 async function hbaEdit(ctx, mode) {
   let included = {};
   const { role, ip } = ctx.hbaEntry;
-  if (!/^lane_agent_[a-z0-9_]+$/.test(role)) throw new Error(`refusing to check pg_hba.conf for the unexpected role ${JSON.stringify(role)}`);
+  if (!isLaneLogin(role)) throw new Error(`refusing to check pg_hba.conf for the unexpected role ${JSON.stringify(role)}`);
   if (mode === 'add') validateTailnetIp(ip);
   const edit = editRemoteFile(ctx, { kind: 'hba', path: HBA_PATH, label: 'pg_hba.conf', scriptArgs: [mode, role, mode === 'add' ? ip : '-', DB_NAME], beforeEdit: async (text) => { included = await readIncludes(ctx, text); }, edit: (text) => editHba(text, ctx.hbaEntry, mode, { included }) });
   return edit;
@@ -725,6 +798,8 @@ function recheckRole(ctx, role) {
   };
 }
 
+const roleExistsOf = (ctx, role) => async () => Number((await ctx.psql(roleExistsSql(role), { query: true, label: 'check role' })).stdout.trim()) > 0;
+
 const guarded = (step, precondition) => ({ ...step, async apply() { await precondition(); return step.apply(); } });
 
 function buildAddPlan(ctx) {
@@ -733,7 +808,7 @@ function buildAddPlan(ctx) {
   const principal = { role, host, tags: ctx.opts.tags, repos: ctx.opts.repos, maxClaims: ctx.opts.maxClaims, platform: ctx.opts.platform };
   ctx.hbaEntry = { role, host, ip, note: ctx.opts.note };
   const stillThere = recheckRole(ctx, role);
-  const roleExists = async () => Number((await ctx.psql(roleExistsSql(role), { query: true, label: 'check role' })).stdout.trim()) > 0;
+  const roleExists = roleExistsOf(ctx, role);
   // `--platform` is for a new runner: ld_set_principal would rewrite an existing one's tags, repos and max_claims
   const refuseExistingForPlatform = async () => {
     const existing = ctx.opts.platform ? (await ctx.psqlRows(policyMatchSql(host, ctx.opts), 'compare principal policy'))[0] : undefined;
@@ -790,23 +865,27 @@ function workerFilesStep(ctx, out) {
     kind: 'worker-files',
     preview: async () => `config.json:\n${workerConfig(ctx.opts.host, role).trimEnd()}\npassword and rustfs.env: from the 1Password item (not shown)\nca.pem: ssh ${DB_HOST} sudo -n cat ${CA_PATH}`,
     async apply() {
-      const ca = (await ctx.remote(['sudo', '-n', 'cat', CA_PATH], { label: 'read ca.pem' })).stdout;
       const { password, accessKey, secretKey } = ctx.secrets;
-      ctx.fs.mkdirSync(out, { recursive: true, mode: 0o700 });
-      ctx.fs.chmodSync(out, 0o700);
-      const files = {
+      const written = await writePrivateFiles(ctx, out, {
         'config.json': workerConfig(ctx.opts.host, role),
         password,
-        'rustfs.env': `AWS_ACCESS_KEY_ID=${accessKey}\nAWS_SECRET_ACCESS_KEY=${secretKey}\n`,
-        'ca.pem': ca,
-      };
-      for (const [name, content] of Object.entries(files)) {
-        ctx.fs.writeFileSync(path.join(out, name), content, { mode: 0o600 });
-        ctx.fs.chmodSync(path.join(out, name), 0o600);
-      }
-      return `wrote ${Object.keys(files).join(', ')} to ${out}; copy them to ~/.config/lane-agent/ on ${ctx.opts.host}`;
+        'rustfs.env': rustfsEnv({ accessKey, secretKey }),
+      });
+      return `wrote ${written} to ${out}; copy them to ~/.config/lane-agent/ on ${ctx.opts.host}`;
     },
   };
+}
+
+// Every file 0600 in a 0700 dir; ca.pem, the queue's CA, is added to each set.
+async function writePrivateFiles(ctx, out, files) {
+  const all = { ...files, 'ca.pem': (await ctx.remote(['sudo', '-n', 'cat', CA_PATH], { label: 'read ca.pem' })).stdout };
+  ctx.fs.mkdirSync(out, { recursive: true, mode: 0o700 });
+  ctx.fs.chmodSync(out, 0o700);
+  for (const [name, content] of Object.entries(all)) {
+    ctx.fs.writeFileSync(path.join(out, name), content, { mode: 0o600 });
+    ctx.fs.chmodSync(path.join(out, name), 0o600);
+  }
+  return Object.keys(all).join(', ');
 }
 
 // Only the platform changes: ld_set_principal would rewrite tags, repos and max_claims too, so a runner restricted to some repos could be widened by using `add` for this.
@@ -899,6 +978,155 @@ function buildRemovePlan(ctx) {
   ];
 }
 
+// BRAIN-1853: a node's dispatcher submits as its own login, dispatch-only. Lane-admin authority stays here: nothing runs on the node.
+// A login this tool did not make (lane_submit_train, a hand-made one) lacks its comment: a new password, or its removal, would cut off whoever uses it.
+const unmarkedError = (role, node, verb) => new Error(`role ${role} exists without the comment "${submitOwnerMark(node)}": this tool did not make it, and ${verb}; leave it to whoever made it`);
+const REMOVE_VERB = 'remove-submit would take it from whoever uses it (--force does not change that)';
+const refuseUnmarked = (ctx, role, node, verb) => async () => {
+  const state = await readRoleState(ctx, role, node);
+  if (state && !state.owned) throw unmarkedError(role, node, verb);
+  return state ? `role ${role} carries the comment "${submitOwnerMark(node)}"` : `role ${role} absent`;
+};
+
+function buildAddSubmitPlan(ctx) {
+  const { host: node, ip, out } = ctx.opts;
+  const role = submitRole(node);
+  const user = submitRustfsName(node);
+  ctx.hbaEntry = { role, host: node, ip, note: ctx.opts.note };
+  const roleExists = roleExistsOf(ctx, role);
+  const ours = refuseUnmarked(ctx, role, node, 'add-submit would reset its password');
+  const stillThere = recheckRole(ctx, role);
+  const steps = [
+    {
+      title: `1Password: item "${ctx.itemTitle}" in the bot vault (password, rustfs_access_key, rustfs_secret_key)`,
+      kind: 'secrets',
+      async preview() { await ours(); return (await ctx.getItem()) ? 'item exists: its values will be reused' : 'item absent: would generate a 32-byte password, a 20-char access key and a 40-char secret and create it'; },
+      async apply() { await ours(); return ctx.ensureSecrets(); },
+    },
+    {
+      title: `postgres: role ${role} (IN ROLE lane_submit, CONNECTION LIMIT ${SUBMIT_CONNECTION_LIMIT}) and its submit principal row (via ssh ${DB_HOST}, sudo -u postgres psql, SQL on stdin)`,
+      kind: 'postgres',
+      preview: async () => submitRoleSql({ role, node, password: REDACTED, roleExists: await roleExists() }),
+      async apply() {
+        await ctx.psql(submitRoleSql({ role, node, password: ctx.secrets.password, roleExists: await roleExists() }), { label: 'create role and principal', quiet: true });
+        return `role ${role} and its submit principal row are in place`;
+      },
+    },
+    guarded(hbaStep(ctx, 'add'), stillThere),
+    guarded({
+      title: `rustfs: user ${user} with the shared submitter policy ${SUBMIT_RUSTFS_POLICY} (mc on this machine, root credentials only in the child's environment)`,
+      kind: 'rustfs',
+      preview: async () => [`mc admin user add ${MC_ALIAS} <access key> ${REDACTED}`, `mc admin policy attach ${MC_ALIAS} ${SUBMIT_RUSTFS_POLICY} --user <access key>`].join('\n'),
+      async apply() {
+        const { accessKey, secretKey } = ctx.secrets;
+        // mc has no stdin form for `user add`: the secret is briefly visible in this machine's process list.
+        await ctx.mc(['admin', 'user', 'add', MC_ALIAS, accessKey, secretKey], { quiet: true });
+        await ctx.mc(['admin', 'policy', 'attach', MC_ALIAS, SUBMIT_RUSTFS_POLICY, '--user', accessKey], { allow: /already/i });
+        return `user ${user} holds ${SUBMIT_RUSTFS_POLICY}`;
+      },
+    }, stillThere),
+  ];
+  if (out) steps.push(submitFilesStep(ctx, out));
+  return steps;
+}
+
+export const SUBMIT_FILES = ['submit-config.json', 'password', 'rustfs.env', 'ca.pem'];
+
+function submitFilesStep(ctx, out) {
+  const { host: node, brokerHome } = ctx.opts;
+  return {
+    title: `submitter files in ${out} (dir 0700, files 0600): ${SUBMIT_FILES.join(', ')}, for the broker home ${brokerHome}`,
+    kind: 'submit-files',
+    preview: async () => `submit-config.json:\n${submitConfig(node, brokerHome).trimEnd()}\npassword and rustfs.env: from the 1Password item (not shown)\nca.pem: ssh ${DB_HOST} sudo -n cat ${CA_PATH}`,
+    async apply() {
+      const written = await writePrivateFiles(ctx, out, { 'submit-config.json': submitConfig(node, brokerHome), password: ctx.secrets.password, 'rustfs.env': rustfsEnv(ctx.secrets) });
+      return `wrote ${written} to ${out}; install them in ${brokerHome} on ${node}, owned by the dispatcher's user, with submit-config.json as config.json`;
+    },
+  };
+}
+
+function buildRemoveSubmitPlan(ctx) {
+  const { host: node, force } = ctx.opts;
+  const role = submitRole(node);
+  const user = submitRustfsName(node);
+  ctx.hbaEntry = { role, host: node };
+  const ours = refuseUnmarked(ctx, role, node, REMOVE_VERB);
+  const live = () => ctx.psqlRows(heldTicketsSql(node, { role, kind: 'submit' }), 'list live tickets').then(parseTickets);
+  return [
+    {
+      title: `check ${role} was made by this tool (its comment "${submitOwnerMark(node)}") before anything is changed`,
+      kind: 'check',
+      preview: ours,
+      apply: ours,
+    },
+    {
+      title: `check ${role} owns no queued, claimed or running tickets${force ? ' (--force: proceed regardless)' : ''}`,
+      kind: 'check',
+      async preview() {
+        const tickets = await live();
+        return tickets.length ? `${tickets.length} live: ${tickets.join(', ')}${force ? '' : '\nremove-submit would refuse without --force'}` : 'none live';
+      },
+      async apply() {
+        const tickets = await live();
+        if (tickets.length && !force) {
+          // a run stranded after recording the login (both its step and its restore failed) is put back before refusing, as the record promises
+          const state = await readRoleState(ctx, role, node);
+          const back = state?.owned && state.recorded !== '';
+          if (back) await ctx.psql(restoreLoginSql(role, node, state.recorded === 't'), { label: 'restore login' });
+          throw new Error(`${role} still owns ${tickets.length} live ticket(s): ${tickets.join(', ')}; ${back ? 'its recorded login was put back (LOGIN only while its principal row exists); ' : ''}re-run with --force to remove it anyway`);
+        }
+        return tickets.length ? `forced past ${tickets.length} live ticket(s): ${tickets.join(', ')}` : 'none live';
+      },
+    },
+    {
+      title: `postgres: record whether ${role} can log in, set NOLOGIN and terminate its sessions, so it can enqueue nothing more; then in one transaction lock the principal, re-check live tickets and delete it (any failure restores the recorded login); then drop the role (the node's runners row is its agent's and stays)`,
+      kind: 'postgres',
+      preview: async () => `${recordAndDisableSql(role, node, true)}${terminateSessionsSql(role)}${removeTxSql({ role, host: node, force, kind: 'submit' })}on failure: ${restoreLoginSql(role, node, true)}${dropRoleSql(role, null)}`,
+      async apply() {
+        // ld_enqueue reads the principal without a row lock, so the check below only holds once no session of the login is left to enqueue
+        const state = await readRoleState(ctx, role, node);
+        if (state && !state.owned) throw unmarkedError(role, node, REMOVE_VERB);
+        const wasLogin = Boolean(state) && (state.canLogin || state.recorded === 't');
+        try {
+          await ctx.psql(state ? recordAndDisableSql(role, node, wasLogin) : disableLoginSql(role), { label: 'disable login' });
+          await ctx.psql(terminateSessionsSql(role), { label: 'terminate sessions' });
+          await ctx.psql(removeTxSql({ role, host: node, force, kind: 'submit' }), { label: 'check live tickets and delete principal' });
+        } catch (err) {
+          if (state) await ctx.psql(restoreLoginSql(role, node, wasLogin), { label: 'restore login' }).catch((restore) => { throw new Error(`${err.message}; restoring the login also failed (${restore.message}): re-run remove-submit, which restores it from the role's comment`); });
+          const raced = /held tickets: (.*)/.exec(err.message)?.[1];
+          if (raced) throw new Error(`${role} enqueued ticket(s) before its sessions ended: ${raced.trim()}; its recorded login was put back (LOGIN only while its principal row exists) and this run changed nothing else. Re-run with --force to remove it anyway`);
+          throw err;
+        }
+        await ctx.psql(dropRoleSql(role, null), { label: 'drop role' });
+        return `role ${role} disabled, its principal row deleted and the role dropped`;
+      },
+    },
+    hbaStep(ctx, 'remove'),
+    {
+      title: `rustfs: detach ${SUBMIT_RUSTFS_POLICY} from user ${user} and remove the user (the shared policy stays)`,
+      kind: 'rustfs',
+      preview: async () => [`mc admin policy detach ${MC_ALIAS} ${SUBMIT_RUSTFS_POLICY} --user <access key from 1Password>`, `mc admin user remove ${MC_ALIAS} <access key>`].join('\n'),
+      async apply() {
+        const accessKey = (await ctx.getItem())?.accessKey;
+        if (!accessKey) return `no 1Password item, so the user's access key is unknown: user ${user} not removed`;
+        await ctx.mc(['admin', 'policy', 'detach', MC_ALIAS, SUBMIT_RUSTFS_POLICY, '--user', accessKey], { allow: MC_EITHER_MISSING });
+        await ctx.mc(['admin', 'user', 'remove', MC_ALIAS, accessKey], { allow: MC_USER_MISSING });
+        return `detached ${SUBMIT_RUSTFS_POLICY}, removed user ${user}`;
+      },
+    },
+    {
+      title: `1Password: archive "${ctx.itemTitle}" (op-bot item delete --archive, so it stays recoverable)`,
+      kind: 'secrets',
+      preview: async () => ((await ctx.getItem()) ? `would run: op-bot item delete "${ctx.itemTitle}" --vault <bot vault> --archive` : 'no item: nothing to archive'),
+      async apply() {
+        if (!(await ctx.getItem())) return 'no item: nothing to archive';
+        await ctx.run('op-bot', ['item', 'delete', ctx.itemTitle, '--vault', await ctx.botVault(), '--archive'], { label: 'op-bot item delete' });
+        return `archived "${ctx.itemTitle}"`;
+      },
+    },
+  ];
+}
+
 export async function runPlan(steps, { apply, out, resume }) {
   const done = [];
   for (const step of steps) {
@@ -955,7 +1183,19 @@ const USAGE = `usage:
   lane-runner-admin set-platform <host> darwin|linux|win32|none [--apply]
   lane-runner-admin remove <host> [--force] [--apply]
   lane-runner-admin status <host>
+  lane-runner-admin add-submit <node> --ip <tailnet IPv4> [--out <dir> --broker-home <absolute dir on the node>] [--note <text>] [--apply]
+  lane-runner-admin remove-submit <node> [--force] [--apply]
 Dry run unless --apply is given.`;
+
+// The flags each command takes; any other is a usage error naming the commands it belongs to.
+const COMMAND_FLAGS = {
+  add: ['ip', 'tags', 'repos', 'max-claims', 'out', 'note', 'platform'],
+  'add-submit': ['ip', 'out', 'broker-home', 'note'],
+  remove: ['force'],
+  'remove-submit': ['force'],
+  status: [],
+  'set-platform': [],
+};
 
 const platformOf = (value) => {
   if (value === 'none') return null;
@@ -970,20 +1210,24 @@ export function parseCli(argv) {
     allowPositionals: true,
     options: {
       ip: { type: 'string' }, tags: { type: 'string' }, repos: { type: 'string' }, 'max-claims': { type: 'string' },
-      out: { type: 'string' }, note: { type: 'string' }, apply: { type: 'boolean' }, force: { type: 'boolean' }, platform: { type: 'string' },
+      out: { type: 'string' }, 'broker-home': { type: 'string' }, note: { type: 'string' }, apply: { type: 'boolean' }, force: { type: 'boolean' }, platform: { type: 'string' },
     },
   });
   const [command, host, ...rest] = positionals;
-  if (!['add', 'remove', 'status', 'set-platform'].includes(command) || rest.length !== (command === 'set-platform' ? 1 : 0)) throw new Error(USAGE);
+  if (!Object.hasOwn(COMMAND_FLAGS, command) || rest.length !== (command === 'set-platform' ? 1 : 0)) throw new Error(USAGE);
   validateHost(host);
-  const opts = { command, host, apply: values.apply === true, force: values.force === true };
-  if (command !== 'add') {
-    const stray = ['ip', 'tags', 'repos', 'max-claims', 'out', 'note', 'platform'].filter((name) => values[name] !== undefined);
-    if (stray.length) throw new Error(`--${stray[0]} only applies to add`);
-    if (command === 'set-platform') return { ...opts, platform: platformOf(rest[0]) };
-    return opts;
+  const opts = { command, host, kind: command.endsWith('-submit') ? 'submit' : 'agent', apply: values.apply === true, force: values.force === true };
+  const stray = Object.keys(values).find((name) => name !== 'apply' && values[name] !== undefined && !COMMAND_FLAGS[command].includes(name));
+  if (stray) throw new Error(`--${stray} only applies to ${Object.keys(COMMAND_FLAGS).filter((name) => COMMAND_FLAGS[name].includes(stray)).join(' and ')}`);
+  if (command === 'set-platform') return { ...opts, platform: platformOf(rest[0]) };
+  if (command === 'add-submit') {
+    validateTailnetIp(values.ip);
+    validateNote(values.note ?? '');
+    if ((values.out === undefined) !== (values['broker-home'] === undefined)) throw new Error('--out and --broker-home go together: the config written to --out names its files under --broker-home, the dispatcher\'s broker home on the node');
+    if (values['broker-home'] !== undefined && !BROKER_HOME_RE.test(values['broker-home'])) throw new Error(`invalid --broker-home ${JSON.stringify(values['broker-home'])}: an absolute path of [A-Za-z0-9._/-]`);
+    return { ...opts, ip: values.ip, out: values.out ? path.resolve(values.out) : null, brokerHome: values['broker-home'] ?? null, note: values.note ?? '' };
   }
-  if (values.force) throw new Error('--force only applies to remove');
+  if (command !== 'add') return opts;
   if (values.platform === 'none') throw new Error('--platform none is only for set-platform; add needs darwin, linux or win32');
   validateTailnetIp(values.ip);
   const tags = csv(values.tags, []);
@@ -1003,7 +1247,7 @@ export async function runCli(argv, { exec, out = (text) => process.stdout.write(
   try {
     if (opts.command === 'status') return (await statusReport(ctx, out)).length ? 1 : 0;
     if (opts.apply && env[LOCK_ENV] !== opts.host) throw new Error(`--apply must run under the per-host lock; run it as node ${scriptPath} …`);
-    const steps = { add: buildAddPlan, remove: buildRemovePlan, 'set-platform': buildSetPlatformPlan }[opts.command](ctx);
+    const steps = { add: buildAddPlan, remove: buildRemovePlan, 'set-platform': buildSetPlatformPlan, 'add-submit': buildAddSubmitPlan, 'remove-submit': buildRemoveSubmitPlan }[opts.command](ctx);
     const relative = path.relative(cwd, path.resolve(cwd, scriptPath));
     const script = relative.startsWith('..') || path.isAbsolute(relative) ? path.resolve(cwd, scriptPath) : relative;
     const resume = ['node', script, ...argv.filter((arg) => arg !== '--apply'), '--apply'].map(shellQuote).join(' ');
