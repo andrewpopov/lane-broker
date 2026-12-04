@@ -1,3 +1,4 @@
 # Playwright versions the train repos pin (package-lock.json); each needs its own browser build (BRAIN-1157).
 # Installed by runner-prereqs.sh --install. The fleet pins exactly one version (BRAIN-1346); move it here first.
-1.65.1
+# One line per version: the version, then the browsers to install for it (firefox: bewks, sano and admin-kit's Desktop Firefox projects).
+1.65.1 chromium chromium-headless-shell firefox webkit

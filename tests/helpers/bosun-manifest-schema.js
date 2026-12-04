@@ -79,3 +79,28 @@ export function validateBosunManifest(manifest, expectedName) {
 }
 
 export const expandSelf = (text, self, node, params = {}) => text.replace(/\$\{([^}]*)\}/g, (_, token) => (token === 'self' ? self : token === 'node' ? node : token.startsWith('param:') ? params[token.slice(6)] : _));
+
+const PINNED_KEYS = ['manifest', 'params', 'envFile', 'limits', 'enabled'];
+const PINNED_MANIFEST_KEYS = ['package', 'version', 'path'];
+
+/** A `modules.children.<name>` entry in bosun's pinned form (bosun docs/daemon.md, "Child modules"), judged against the manifest it pins. */
+export function validatePinnedChild(child, { name: packageName, manifest }) {
+  const problems = [];
+  const refuse = (message) => problems.push(message);
+  if (!isMapping(child)) return ['the child must be a mapping'];
+  for (const key of Object.keys(child)) if (!PINNED_KEYS.includes(key)) refuse(`child.${key} cannot be set beside child.manifest`);
+  const pin = isMapping(child.manifest) ? child.manifest : {};
+  if (!isMapping(child.manifest)) refuse('child.manifest must be a mapping');
+  for (const key of Object.keys(pin)) if (!PINNED_MANIFEST_KEYS.includes(key)) refuse(`unknown key child.manifest.${key}`);
+  if (pin.package !== packageName) refuse(`child.manifest.package is ${pin.package}, not ${packageName}`);
+  if (typeof pin.version !== 'string' || !/^\d+\.\d+\.\d+$/.test(pin.version)) refuse(`child.manifest.version is ${pin.version}: a pin is an exact x.y.z`);
+  if (typeof pin.path !== 'string' || isAbsolute(pin.path) || pin.path.split('/').includes('..')) refuse(`child.manifest.path is ${pin.path}: a relative path inside the package`);
+  const declared = isMapping(manifest?.params) ? manifest.params : {};
+  for (const [param, value] of Object.entries(isMapping(child.params) ? child.params : {})) {
+    if (declared[param]?.overridable !== true) refuse(`child.params.${param} is not an overridable param of the manifest`);
+    if (typeof value !== 'string') refuse(`child.params.${param} must be a string`);
+    else if (value.includes('${')) refuse(`child.params.${param} must not contain \${`);
+  }
+  if (child.envFile !== undefined && !(typeof child.envFile === 'string' && isAbsolute(child.envFile))) refuse('child.envFile must be an absolute path');
+  return problems;
+}

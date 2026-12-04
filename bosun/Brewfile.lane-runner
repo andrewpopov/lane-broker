@@ -3,5 +3,5 @@
 brew "bash"       # bash 5: test scripts use features /bin/bash 3.2 lacks
 brew "coreutils"  # GNU timeout (--kill-after) and the gnubin tools
 brew "flock"      # flock(1), which macOS does not ship
-brew "python"     # python3 >= 3.11 (tomllib); /usr/bin/python3 is Apple's 3.9
+brew "python"     # python3 >= 3.12 (tomllib, and the pinned numpy needs 3.12); /usr/bin/python3 is Apple's 3.9
 # numpy and pillow come from PyPI wheels (requirements.lane-runner.txt): Homebrew has no Intel bottles for them.
