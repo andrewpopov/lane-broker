@@ -3,12 +3,13 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { freshEnv, writeGlobalConfig, writeRepoConfig, laneRun, waitFor, sleep, scaledMs, GENEROUS_PROBE_DEADLINE_MS } from './helpers.js';
-import { tmpDir, makeFakeSshBin, makeRunner, clientEnv, makeGitWorktree, makeDispatchArgs, readCapturedHeader } from './remote-harness.js';
+import { tmpDir, makeFakeSshBin, installTwoRunnerSsh, makeRunner, clientEnv, makeGitWorktree, makeDispatchArgs, readCapturedHeader } from './remote-harness.js';
 import { remoteCpuAllocation, shellQuote, buildRemoteCommand, selectRunner, dispatchRemote, remoteWithdraw, isGreen, needsProtocol2, classifyRemoteResult, provesNeverStarted } from '../src/remote-client.js';
 import { MAX_HEADER_BYTES } from '../src/remote-stream.js';
 import { buildManifest } from '../src/remote-manifest.js';
+import { listQueue } from '../src/scheduler.js';
 
 const PROBE_DEADLINE_MS = GENEROUS_PROBE_DEADLINE_MS;
 
@@ -287,9 +288,9 @@ test('dispatchRemote: a ticket that starts just before its queueTimeoutMs deadli
   const queueTimeoutMs = scaledMs(4000);
 
   // BRAIN-320 1f: a ticket admitted before its queueTimeoutMs deadline runs to completion even when the deadline passes while it runs.
-  // The command holds on a gate the test opens only after the deadline, so the edge is reached on any runner, however slow.
-  const dispatchedAt = Date.now();
-  setTimeout(() => fs.rmSync(pauseFile, { force: true }), 100);
+  // The runner stamps the deadline when the ticket reaches its queue, so the test holds the runner until that ticket is queued and
+  // opens it only then: snapshot, transfer and runner startup on a slow host cannot spend the budget. The command holds on a gate
+  // the test opens only after the deadline, so the edge is reached on any runner, however slow.
   const holdingCommand = `require('fs').writeFileSync(${JSON.stringify(startedFile)}, 'x'); const t = setInterval(() => { if (require('fs').existsSync(${JSON.stringify(gate)})) { clearInterval(t); process.exit(0); } }, 20);`;
   const abort = new AbortController();
   const dispatched = dispatchRemote({
@@ -304,12 +305,20 @@ test('dispatchRemote: a ticket that starts just before its queueTimeoutMs deadli
   });
   let result;
   try {
-    await waitFor(() => fs.existsSync(startedFile), { timeoutMs: queueTimeoutMs, intervalMs: 20 });
-    await sleep(Math.max(0, dispatchedAt + queueTimeoutMs + 500 - Date.now()));
+    try {
+      const queued = await waitFor(() => listQueue(runnerState).find((t) => t && Number.isFinite(t.startDeadline)), { timeoutMs: 60_000, intervalMs: 20 });
+      fs.rmSync(pauseFile, { force: true });
+      await waitFor(() => fs.existsSync(startedFile), { timeoutMs: queueTimeoutMs, intervalMs: 20 });
+      await sleep(Math.max(0, queued.startDeadline + 500 - Date.now()));
+    } catch (err) {
+      const settled = await Promise.race([dispatched.catch((e) => ({ threw: String(e) })), sleep(2000).then(() => 'still running')]);
+      err.message += ` (dispatch: ${JSON.stringify(settled)})`;
+      throw err;
+    }
     fs.writeFileSync(gate, 'go');
     result = await dispatched;
   } finally {
-    // A start wait that threw must not leave the holding command alive: open the gate, cancel the dispatch, and settle it.
+    // A wait that threw must not leave the holding command alive: open the gate, cancel the dispatch, and settle it.
     fs.writeFileSync(gate, 'go');
     abort.abort();
     await dispatched.catch(() => {});
@@ -318,6 +327,20 @@ test('dispatchRemote: a ticket that starts just before its queueTimeoutMs deadli
   assert.equal(result.outcome, 'confirmed', JSON.stringify(result));
   assert.equal(result.exitCode, 0);
   assert.equal(result.result.kind, 'completed');
+});
+
+test('fake ssh transports exit 255 without running anything once their bin dir is closed', () => {
+  const single = makeFakeSshBin();
+  const twoRunnerBin = tmpDir('two-runner-bin');
+  installTwoRunnerSsh(twoRunnerBin, { a: { home: tmpDir('rb-home'), state: tmpDir('rb-state') } });
+  const marker = tmpDir('closed-ran');
+  const probeCmd = `node -e "require('fs').writeFileSync('${marker}/ran', '')" #remote-probe`;
+  for (const binDir of [single.binDir, twoRunnerBin]) {
+    fs.writeFileSync(path.join(binDir, 'closed'), '');
+    const closed = spawnSync(path.join(binDir, 'ssh'), ['a', probeCmd]);
+    assert.equal(closed.status, 255, binDir);
+  }
+  assert.equal(fs.existsSync(path.join(marker, 'ran')), false);
 });
 
 // ---- cancellation ----

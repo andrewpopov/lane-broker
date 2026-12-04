@@ -90,7 +90,11 @@ function killStragglers(pids) {
 }
 
 /** SIGKILL every process that inherited LANE_BROKER_STATE/HOME naming one of `dirs`: a test that fails mid-dispatch leaves its runner chain alive, and that chain holds the file's stdio open. */
-export const reapProcessesInheriting = (dirs) => killStragglers(inheritedEnvPids(dirs));
+export function reapProcessesInheriting(dirs) {
+  const pids = inheritedEnvPids(dirs);
+  killStragglers(pids);
+  return pids.length;
+}
 
 function removeAll() {
   const dirs = [...created];
