@@ -597,8 +597,10 @@ export const IDLE = { protocol: 1, protocols: [1, 2], paused: false, queued: 0, 
 export function installTwoRunnerSsh(binDir, runners) {
   const dir = tmpDir('rebalance-fake');
   const logPath = path.join(dir, 'calls.log');
+  const stampsPath = path.join(dir, 'call-stamps.log');
   const probesPath = path.join(dir, 'probes.json');
   fs.writeFileSync(logPath, '');
+  fs.writeFileSync(stampsPath, '');
   fs.writeFileSync(probesPath, JSON.stringify(Object.fromEntries(Object.keys(runners).map((n) => [n, IDLE]))));
   fs.writeFileSync(path.join(dir, 'runners.json'), JSON.stringify(runners));
   registerFakeTransport(binDir, Object.values(runners).flatMap((r) => [r.home, r.state]));
@@ -614,6 +616,7 @@ const [dest, cmd] = rest;
 ${closedGuard(binDir)}
 const sub = (/remote-(probe|exec|result|cancel|withdraw|artifacts-release|artifacts)/.exec(cmd) || [])[1];
 fs.appendFileSync(${JSON.stringify(logPath)}, sub + ' ' + dest + '\\n');
+fs.appendFileSync(${JSON.stringify(stampsPath)}, Date.now() + ' ' + sub + ' ' + dest + '\\n');
 const done = (code) => { fs.appendFileSync(${JSON.stringify(logPath)}, 'end-' + sub + ' ' + dest + ' ' + code + '\\n'); process.exitCode = code; process.exit(code); };
 // a test-only outage: every call to a runner marked down fails like an unreachable host, until the flag is removed
 if (fs.existsSync(${JSON.stringify(path.join(dir, 'down-'))} + dest)) {
@@ -668,6 +671,11 @@ if (sub === 'probe') {
   return {
     calls: () => fs.readFileSync(logPath, 'utf8').split('\n').filter(Boolean),
     count: (entry) => fs.readFileSync(logPath, 'utf8').split('\n').filter((l) => l === entry).length,
+    /** The fake ssh's own clock (ms) when it received the first `entry` call (e.g. 'withdraw a'), or null. */
+    firstAt: (entry) => {
+      const line = fs.readFileSync(stampsPath, 'utf8').split('\n').find((l) => l.slice(l.indexOf(' ') + 1) === entry);
+      return line ? Number(line.slice(0, line.indexOf(' '))) : null;
+    },
     probesPath,
     /** Mark runner `name` unreachable (every ssh call fails, probe included) or reachable again. */
     setDown: (name, down) => {

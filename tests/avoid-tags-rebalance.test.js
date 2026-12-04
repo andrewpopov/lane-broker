@@ -21,11 +21,11 @@ function avoidSetup({ rebalance = {}, lane = {} } = {}) {
 /** a holds the ticket in its queue and is otherwise up: the submitter's view of a busy preferred runner. */
 const holdWithQueue = (ctx) => ctx.fake.setProbe('a', { ...PREFERRED, queued: 1 });
 
-/** Samples of a's queued ticket the client has taken since now, once a's own clock has also passed `minQueuedMs`: what a "kept on a" check must wait for, however slowly this host schedules the client. */
-async function afterSamples(ctx, { minQueuedMs, samples = 2 }) {
-  const taken = ctx.fake.count('result a');
+/** Waits until the client has finished two whole target-selection rounds (b probed and answered) since now, after a's own clock has also passed `minQueuedMs`: the second began after a was set to hold the ticket, so a "kept on a" check has seen a real decision. */
+async function afterSelectionRounds(ctx, { minQueuedMs }) {
+  const finished = ctx.fake.count('end-probe b 0');
   await sleep(minQueuedMs + 200);
-  await waitFor(() => ctx.fake.count('result a') >= taken + samples, { timeoutMs: 30_000 });
+  await waitFor(() => ctx.fake.count('end-probe b 0') >= finished + 2, { timeoutMs: 30_000 });
 }
 
 test('avoidTags: a ticket queued on an up runner without the tag is never moved to an idle avoided runner', T, async () => {
@@ -33,7 +33,7 @@ test('avoidTags: a ticket queued on an up runner without the tag is never moved 
   const id = await ctx.start();
   await execArrived(ctx, 'a');
   holdWithQueue(ctx);
-  await afterSamples(ctx, { minQueuedMs: 400 });
+  await afterSelectionRounds(ctx, { minQueuedMs: 400 });
   assert.equal(ctx.fake.count('withdraw a'), 0, `queued past remoteRebalanceMinQueuedMs (400ms) yet kept on a: ${ctx.fake.calls().join(',')}`);
   assert.equal(ctx.fake.count('exec b'), 0);
   ctx.unpause('a');
@@ -56,17 +56,16 @@ test('avoidTags: a paused source runner is not up, so the ticket moves to the av
 
 test('avoidTags: at the refusal deadline an idle avoided runner takes the ticket instead of a 76', T, async () => {
   const REFUSED_MAX_QUEUED_MS = 8000;
-  const POLL_LAG_MS = 250;
   const ctx = avoidSetup({ rebalance: { remoteRebalanceMinQueuedMs: 300, remoteRefusedMaxQueuedMs: REFUSED_MAX_QUEUED_MS }, lane: { localRefused: true } });
   const id = await ctx.start();
-  // the cap counts from the first sample that finds the ticket queued, which no slow host can make earlier than the first sample's own call
-  await waitFor(() => ctx.fake.count('result a') >= 1, { timeoutMs: 60_000, intervalMs: 10 });
-  const firstSampleAt = Date.now();
   await execArrived(ctx, 'a');
   holdWithQueue(ctx);
   await waitFor(() => ctx.fake.count('exec b') === 1, { timeoutMs: 60_000, intervalMs: 10 });
-  const avoidedForMs = Date.now() - firstSampleAt;
-  assert.ok(avoidedForMs >= REFUSED_MAX_QUEUED_MS - POLL_LAG_MS, `b took the ticket ${avoidedForMs}ms after a's first sample, before the ${REFUSED_MAX_QUEUED_MS}ms refusal deadline: a was up, so b is avoided`);
+  // both stamps are the supervisor's and the fake ssh's own clock: the cap counts from the persisted first-queued time, and b only gets the ticket after a is withdrawn
+  const firstQueuedAt = readAttempt(ctx.state, id).firstQueuedAt;
+  const withdrawnAt = ctx.fake.firstAt('withdraw a');
+  assert.ok(Number.isFinite(firstQueuedAt) && withdrawnAt !== null, `first-queued ${firstQueuedAt}, withdraw a ${withdrawnAt}`);
+  assert.ok(withdrawnAt - firstQueuedAt >= REFUSED_MAX_QUEUED_MS, `a was withdrawn ${withdrawnAt - firstQueuedAt}ms after the ticket was first queued, before the ${REFUSED_MAX_QUEUED_MS}ms refusal deadline: a was up, so b is avoided`);
   const waited = await ctx.finish(id);
   assert.equal(waited.code, 0, waited.stderr);
   assert.deepEqual(ctx.runs(), ['b']);
