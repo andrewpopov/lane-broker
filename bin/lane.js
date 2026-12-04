@@ -79,6 +79,7 @@ function usage() {
   lane doctor --dispatch-only [--node <runner>] [--repo <owner/name>]
   lane agent [--check] [--root <remoteRoot>] [--config <dir>]
   lane drain-hook --apply|--lift|--status [--root <remoteRoot>] [--config <dir>]
+  lane node-setup (--check | --dry-run | --apply) [--queue-url <url>] [--runner-name <host>] [--rustfs-endpoint <url>] [--repos <a,b>] [--path <dirs>] [--browsers true|false]
   lane pull gc --queue-url <admin url> [--password-file <file>] [--ca-file <file>] [--rows-after <dur>] [--budget <dur>]
   lane runner [status] [--json]
   lane runner watch
@@ -528,6 +529,10 @@ async function main() {
     case 'drain-hook': {
       const { drainHookCommand } = await import('../src/agent/drain-hook.js');
       return (await drainHookCommand(rest, { remoteRoot: parseRootFlag(rest) || defaultRemoteRoot() })).exitCode;
+    }
+    case 'node-setup': {
+      const { nodeSetupCommand } = await import('../src/node-setup.js');
+      return nodeSetupCommand(rest).exitCode;
     }
     case 'agent': {
       const { agentCommand } = await import('../src/agent/cli.js');

@@ -43,10 +43,14 @@ test('every command resolves under ${self}, the store path, and names a file the
   fs.cpSync(path.join(root, 'bosun'), path.join(store, 'bosun'), { recursive: true });
   const params = Object.fromEntries(Object.entries(manifest.params).map(([name, param]) => [name, param.default]));
   const setup = manifest.setup.argv.map((arg) => expandSelf(arg, store, process.execPath, params));
-  assert.equal(setup[0], path.join(store, 'bosun', 'runner-prereqs.sh'));
-  assert.ok(fs.statSync(setup[0]).mode & 0o111, 'setup script is executable');
+  assert.deepEqual(setup.slice(0, 3), [process.execPath, path.join(store, 'bin', 'lane.js'), 'node-setup']);
+  const prereqs = path.join(store, 'bosun', 'runner-prereqs.sh');
+  assert.ok(fs.statSync(prereqs).mode & 0o111, 'the prerequisites script is executable');
   for (const argv of [manifest.run.argv, manifest.drain.argv]) assert.ok(fs.existsSync(expandSelf(argv[1], store, process.execPath)), `${argv[1]} exists`);
-  const usage = spawnSync('/bin/bash', [setup[0], '--bogus'], { encoding: 'utf8', env: { PATH: '/usr/bin:/bin' } });
+  const nodeUsage = spawnSync(setup[0], [path.join(root, 'bin', 'lane.js'), 'node-setup', '--bogus'], { encoding: 'utf8', env: { PATH: '/usr/bin:/bin' } });
+  assert.equal(nodeUsage.status, 2);
+  assert.match(nodeUsage.stderr, /usage: lane node-setup \(--check \| --dry-run \| --apply\)/);
+  const usage = spawnSync('/bin/bash', [prereqs, '--bogus'], { encoding: 'utf8', env: { PATH: '/usr/bin:/bin' } });
   assert.equal(usage.status, 2);
   assert.match(usage.stderr, /usage: .*runner-prereqs\.sh \(--check \| --install \| --dry-run \| --apply\) \[--wheels-only\] \[--path/);
 });
@@ -80,15 +84,23 @@ test('canary: a hook argv that does not name ${self} or ${node} fails the valida
     ['drain bare lane', (m) => { m.drain.argv = ['lane', 'drain-hook']; }, /drain\.argv\[0\] is lane/],
     ['drain bare node', (m) => { m.drain.argv = ['node', 'bin/lane.js', 'drain-hook']; }, /drain\.argv\[0\] is node/],
     ['setup from PATH', (m) => { m.setup.argv = ['runner-prereqs.sh']; }, /setup\.argv\[0\] is runner-prereqs\.sh/],
-    ['setup escapes the package', (m) => { m.setup.argv[0] = '${self}/../runner-prereqs.sh'; }, /setup\.argv\[0\] is \$\{self\}\/\.\.\//],
+    ['setup escapes the package', (m) => { m.setup.argv = ['${self}/../runner-prereqs.sh']; }, /setup\.argv\[0\] is \$\{self\}\/\.\.\//],
   ];
   for (const [label, edit, expected] of cases) assert.match(mutated(edit).join('\n'), expected, label);
 });
 
-test('browsers is an overridable param, off by default, that setup passes to the script', () => {
+test('browsers is an overridable param, off by default, that setup passes on to the prerequisites script', () => {
   const { params, setup } = loadManifest();
   assert.deepEqual(params.browsers, { type: 'string', default: 'false', overridable: true });
-  assert.deepEqual(setup.argv.slice(1), ['--path', '${param:runnerPath}', '--browsers', '${param:browsers}']);
+  assert.deepEqual(setup.argv.slice(3), ['--path', '${param:runnerPath}', '--browsers', '${param:browsers}', '--queue-url', '${param:laneQueueUrl}', '--runner-name', '${param:runnerName}', '--rustfs-endpoint', '${param:rustfsEndpoint}', '--repos', '${param:repos}']);
+});
+
+test('L-1/L-4: the agent config and the repo read keys are overridable string params, unset by default, all handed to setup', () => {
+  const { params, setup } = loadManifest();
+  for (const name of ['laneQueueUrl', 'runnerName', 'rustfsEndpoint', 'repos']) {
+    assert.deepEqual(params[name], { type: 'string', default: '-', overridable: true }, name);
+    assert.ok(setup.argv.includes(`\${param:${name}}`), `setup passes ${name}`);
+  }
 });
 
 // L-5: the README's pinned-package child for a root daemon is bosun's pinned form, and names no path into the package.
