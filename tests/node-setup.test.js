@@ -1,0 +1,262 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { makeTmpDir } from './helpers/tmp.js';
+import { loadAgentConfig } from '../src/agent/config.js';
+import { UNSET, parseNodeSetupArgs, runNodeSetup } from '../src/node-setup.js';
+import { GITHUB_KNOWN_HOST } from '../src/ssh-hosts.js';
+
+const QUEUE_URL = 'postgres://lane_agent_wintop@pitelite.example.ts.net:5432/lane_queue_db';
+const PARAMS = { laneQueueUrl: QUEUE_URL, runnerName: 'wintop', rustfsEndpoint: 'http://pitelite:9000' };
+const OTHER_KEY = 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOtherKeyOtherKeyOtherKeyOtherKeyOtherKeyOtherK';
+
+const newHome = () => {
+  const home = makeTmpDir('node-setup-home-');
+  fs.mkdirSync(path.join(home, '.config', 'lane-agent'), { recursive: true, mode: 0o700 });
+  fs.mkdirSync(path.join(home, '.ssh'), { recursive: true, mode: 0o700 });
+  const slots = { password: 'hunter2\n', 'ca.pem': 'CA PEM\n', 'rustfs.env': 'AWS_ACCESS_KEY_ID=AKIAX\nAWS_SECRET_ACCESS_KEY=s3cret\n' };
+  for (const [name, text] of Object.entries(slots)) fs.writeFileSync(path.join(home, '.config', 'lane-agent', name), text, { mode: 0o600 });
+  return home;
+};
+const addRepoKey = (home, repo) => fs.writeFileSync(path.join(home, '.ssh', `${repo}_ro`), 'PRIVATE KEY PLACEHOLDER\n', { mode: 0o600 });
+
+const setup = (home, { mode = 'apply', ...params } = {}, deps = {}) => {
+  const out = [];
+  const err = [];
+  const args = { mode, laneQueueUrl: UNSET, runnerName: UNSET, rustfsEndpoint: UNSET, repos: UNSET, path: null, browsers: null, ...params };
+  const code = runNodeSetup(args, { home, out: (line) => out.push(line), err: (line) => err.push(line), run: () => 0, uid: 1000, ...deps });
+  return { code, out: out.join('\n'), err: err.join('\n') };
+};
+const configFile = (home) => path.join(home, '.config', 'lane-agent', 'config.json');
+const stamp = (file) => { const { ino, mtimeMs } = fs.statSync(file); return `${ino}:${mtimeMs}`; };
+const sshConfig = (home) => fs.readFileSync(path.join(home, '.ssh', 'config'), 'utf8');
+
+test('L-1: the agent config is written from the params and the slot files, 0600, and the agent loads it', () => {
+  const home = newHome();
+  const { code, out, err } = setup(home, PARAMS);
+  assert.equal(code, 0, err);
+  assert.match(out, /wrote: agent config .*lane-agent\/config\.json/);
+  assert.equal(fs.statSync(configFile(home)).mode & 0o777, 0o600);
+  assert.deepEqual(JSON.parse(fs.readFileSync(configFile(home), 'utf8')), {
+    runnerName: 'wintop',
+    laneQueueUrl: QUEUE_URL,
+    passwordFile: path.join(home, '.config', 'lane-agent', 'password'),
+    caFile: path.join(home, '.config', 'lane-agent', 'ca.pem'),
+    rustfsEnvFile: path.join(home, '.config', 'lane-agent', 'rustfs.env'),
+    rustfs: { endpoint: 'http://pitelite:9000' },
+  });
+  const brokerConfig = JSON.parse(fs.readFileSync(path.join(home, '.config', 'lane-broker', 'config.json'), 'utf8'));
+  assert.deepEqual(brokerConfig, { version: 1, remoteBlobCache: true });
+  const loaded = loadAgentConfig({ file: configFile(home), uid: process.getuid() });
+  assert.equal(loaded.runnerName, 'wintop');
+  assert.equal(loaded.pg.password, 'hunter2');
+});
+
+test('L-1: a second apply rewrites nothing', () => {
+  const home = newHome();
+  setup(home, PARAMS);
+  const files = [configFile(home), path.join(home, '.config', 'lane-broker', 'config.json')];
+  const before = files.map(stamp);
+  const again = setup(home, PARAMS);
+  assert.equal(again.code, 0, again.err);
+  assert.doesNotMatch(again.out, /wrote:/);
+  assert.match(again.out, /ok: agent config/);
+  assert.deepEqual(files.map(stamp), before);
+});
+
+test('L-1: a hand-set key survives, a drifted managed key is corrected, and a loose mode is tightened', () => {
+  const home = newHome();
+  setup(home, PARAMS);
+  const edited = { ...JSON.parse(fs.readFileSync(configFile(home), 'utf8')), runnerName: 'stale', speedFactor: 2 };
+  fs.writeFileSync(configFile(home), JSON.stringify(edited), { mode: 0o600 });
+  assert.equal(setup(home, { ...PARAMS, mode: 'check' }).code, 1);
+  assert.equal(setup(home, PARAMS).code, 0);
+  const after = JSON.parse(fs.readFileSync(configFile(home), 'utf8'));
+  assert.equal(after.runnerName, 'wintop');
+  assert.equal(after.speedFactor, 2);
+  fs.chmodSync(configFile(home), 0o644);
+  assert.match(setup(home, { ...PARAMS, mode: 'check' }).err, /drift: agent config/);
+  setup(home, PARAMS);
+  assert.equal(fs.statSync(configFile(home)).mode & 0o777, 0o600);
+});
+
+test('L-1: a missing slot file is refused by slot name and nothing is written', () => {
+  for (const [slot, name] of [['agent-password', 'password'], ['ca', 'ca.pem'], ['rustfs-env', 'rustfs.env']]) {
+    const home = newHome();
+    fs.rmSync(path.join(home, '.config', 'lane-agent', name));
+    const { code, err } = setup(home, PARAMS);
+    assert.equal(code, 1, slot);
+    assert.match(err, new RegExp(`missing: ${slot} at .*${name.replace('.', '\\.')}`), slot);
+    assert.equal(fs.existsSync(configFile(home)), false, `${slot}: no config written`);
+  }
+});
+
+test('L-1: a partly given param set names each missing param, and none given leaves a hand-written config alone', () => {
+  const home = newHome();
+  const partial = setup(home, { laneQueueUrl: QUEUE_URL });
+  assert.equal(partial.code, 1);
+  assert.match(partial.err, /missing: param runnerName/);
+  assert.match(partial.err, /missing: param rustfsEndpoint/);
+  fs.writeFileSync(configFile(home), '{"hand":"written"}', { mode: 0o600 });
+  const none = setup(home);
+  assert.equal(none.code, 0, none.err);
+  assert.match(none.out, /skipped: agent config/);
+  assert.equal(fs.readFileSync(configFile(home), 'utf8'), '{"hand":"written"}');
+});
+
+test('L-1: a config the agent would refuse is refused before it is written', () => {
+  const home = newHome();
+  const { code, err } = setup(home, { ...PARAMS, runnerName: 'bad name' });
+  assert.equal(code, 1);
+  assert.match(err, /refused: agent config .*"runnerName" must be/);
+  assert.equal(fs.existsSync(configFile(home)), false);
+});
+
+test('L-1: --check reports drift without writing, and is clean after an apply', () => {
+  const home = newHome();
+  const drift = setup(home, { ...PARAMS, mode: 'check' });
+  assert.equal(drift.code, 1);
+  assert.match(drift.err, /drift: agent config .* is absent/);
+  assert.match(drift.err, /drift: broker config/);
+  assert.equal(fs.existsSync(configFile(home)), false);
+  assert.equal(fs.existsSync(path.join(home, '.config', 'lane-broker')), false);
+  setup(home, PARAMS);
+  assert.equal(setup(home, { ...PARAMS, mode: 'check' }).code, 0);
+});
+
+test('L-1: a hand-written broker config that is valid is kept, and one that disables the blob cache is refused', () => {
+  const home = newHome();
+  const brokerFile = path.join(home, '.config', 'lane-broker', 'config.json');
+  fs.mkdirSync(path.dirname(brokerFile), { recursive: true });
+  fs.writeFileSync(brokerFile, '{"version":1,"remoteBlobCache":true,"maxRunMs":1}');
+  assert.equal(setup(home, PARAMS).code, 0);
+  assert.equal(fs.readFileSync(brokerFile, 'utf8'), '{"version":1,"remoteBlobCache":true,"maxRunMs":1}');
+  fs.writeFileSync(brokerFile, '{"version":1,"remoteBlobCache":false}');
+  const refused = setup(home, PARAMS);
+  assert.equal(refused.code, 1);
+  assert.match(refused.err, /refused: broker config .*remoteBlobCache/);
+});
+
+test('L-4: each repo gets a Host github-<repo> block on its lane-ssh-ro key, and github.com is pinned', () => {
+  const home = newHome();
+  addRepoKey(home, 'agent_brain');
+  addRepoKey(home, 'lane-broker');
+  const { code, err } = setup(home, { repos: 'agent_brain,lane-broker' });
+  assert.equal(code, 0, err);
+  const text = sshConfig(home);
+  for (const repo of ['agent_brain', 'lane-broker']) {
+    const block = text.slice(text.indexOf(`# lane-broker repos: begin ${repo}`), text.indexOf(`# lane-broker repos: end ${repo}`));
+    for (const line of [`Host github-${repo}`, `IdentityFile ~/.ssh/${repo}_ro`, 'IdentitiesOnly yes', 'BatchMode yes', 'StrictHostKeyChecking yes', 'HostKeyAlias github.com', 'HostName ssh.github.com', 'Port 443', 'User git']) {
+      assert.ok(block.includes(line), `${repo}: ${line}`);
+    }
+  }
+  assert.equal(fs.statSync(path.join(home, '.ssh', 'config')).mode & 0o777, 0o600);
+  assert.equal(fs.readFileSync(path.join(home, '.ssh', 'known_hosts'), 'utf8'), `${GITHUB_KNOWN_HOST}\n`);
+});
+
+test('L-4: a second apply rewrites neither the ssh config nor known_hosts, and --check is clean', () => {
+  const home = newHome();
+  addRepoKey(home, 'agent_brain');
+  setup(home, { repos: 'agent_brain' });
+  const files = [path.join(home, '.ssh', 'config'), path.join(home, '.ssh', 'known_hosts')];
+  const before = files.map(stamp);
+  assert.equal(setup(home, { repos: 'agent_brain' }).code, 0);
+  assert.equal(setup(home, { repos: 'agent_brain', mode: 'check' }).code, 0);
+  assert.deepEqual(files.map(stamp), before);
+  assert.equal((sshConfig(home).match(/Host github-agent_brain/g) ?? []).length, 1);
+});
+
+test('L-4: --check reports a missing block and an unpinned key without writing', () => {
+  const home = newHome();
+  addRepoKey(home, 'agent_brain');
+  const { code, err } = setup(home, { repos: 'agent_brain', mode: 'check' });
+  assert.equal(code, 1);
+  assert.match(err, /drift: Host github-agent_brain is not in/);
+  assert.match(err, /drift: github\.com ed25519 host key is not in/);
+  assert.equal(fs.existsSync(path.join(home, '.ssh', 'config')), false);
+  assert.equal(fs.existsSync(path.join(home, '.ssh', 'known_hosts')), false);
+});
+
+test('L-4: a hand-written block for the alias that uses another key is refused and left as it is', () => {
+  const home = newHome();
+  addRepoKey(home, 'agent_brain');
+  const hand = 'Host github-agent_brain\n  HostName ssh.github.com\n  IdentityFile ~/.ssh/someone_else\n';
+  fs.writeFileSync(path.join(home, '.ssh', 'config'), hand, { mode: 0o600 });
+  const { code, err } = setup(home, { repos: 'agent_brain' });
+  assert.equal(code, 1);
+  assert.match(err, /refused: repo agent_brain: .* hand-written Host github-agent_brain block that does not use .*agent_brain_ro/);
+  assert.equal(sshConfig(home), hand);
+});
+
+test('L-4: a hand-written block on the slot key is kept, and a hand-written block for another host is untouched', () => {
+  const home = newHome();
+  addRepoKey(home, 'agent_brain');
+  addRepoKey(home, 'rouge');
+  const hand = 'Host github-agent_brain\n  IdentityFile ~/.ssh/agent_brain_ro\n\nHost other\n  User me\n';
+  fs.writeFileSync(path.join(home, '.ssh', 'config'), hand, { mode: 0o600 });
+  const { code, out, err } = setup(home, { repos: 'agent_brain,rouge' });
+  assert.equal(code, 0, err);
+  assert.match(out, /Host github-agent_brain .*hand-written/);
+  assert.ok(sshConfig(home).startsWith(hand), 'the hand-written text is kept byte for byte');
+  assert.match(sshConfig(home), /Host github-rouge/);
+  assert.doesNotMatch(sshConfig(home), /Host github-agent_brain[\s\S]*Host github-agent_brain/);
+});
+
+test('L-4: a repo whose lane-ssh-ro slot file is missing is refused by slot and repo name; the others still go ahead', () => {
+  const home = newHome();
+  addRepoKey(home, 'rouge');
+  const { code, err } = setup(home, { repos: 'agent_brain,rouge' });
+  assert.equal(code, 1);
+  assert.match(err, /missing: lane-ssh-ro --name agent_brain at .*agent_brain_ro/);
+  assert.match(sshConfig(home), /Host github-rouge/);
+  assert.doesNotMatch(sshConfig(home), /agent_brain/);
+});
+
+test('L-4: another ed25519 key for github.com is refused, an unrelated host line is kept when the pin is added', () => {
+  const home = newHome();
+  addRepoKey(home, 'agent_brain');
+  const known = path.join(home, '.ssh', 'known_hosts');
+  fs.writeFileSync(known, `${OTHER_KEY}\n`, { mode: 0o600 });
+  const refused = setup(home, { repos: 'agent_brain' });
+  assert.equal(refused.code, 1);
+  assert.match(refused.err, /refused: .*known_hosts holds another ed25519 key/);
+  assert.equal(fs.readFileSync(known, 'utf8'), `${OTHER_KEY}\n`);
+  fs.writeFileSync(known, 'example.org ssh-ed25519 AAAAexample', { mode: 0o600 });
+  assert.equal(setup(home, { repos: 'agent_brain' }).code, 0);
+  assert.equal(fs.readFileSync(known, 'utf8'), `example.org ssh-ed25519 AAAAexample\n${GITHUB_KNOWN_HOST}\n`);
+});
+
+test('L-4: a repo name that is no slot name is refused before anything is written', () => {
+  const home = newHome();
+  for (const repos of ['Agent_Brain', 'a,a', 'x/y', ',']) {
+    const { code, err } = setup(home, { repos });
+    assert.equal(code, 1, repos);
+    assert.match(err, /refused: repos/, repos);
+  }
+  assert.equal(fs.existsSync(path.join(home, '.ssh', 'config')), false);
+});
+
+test('node-setup runs the prerequisites script first with the mode, path and browsers, and a failure there fails the run', () => {
+  const home = newHome();
+  const calls = [];
+  const { code, err } = setup(home, { mode: 'check', path: '/usr/bin', browsers: 'true' }, { run: (file, argv) => { calls.push([file, ...argv.slice(1)]); return 1; } });
+  assert.deepEqual(calls, [['/bin/bash', '--check', '--path', '/usr/bin', '--browsers', 'true']]);
+  assert.equal(code, 1);
+  assert.match(err, /prerequisites: runner-prereqs\.sh --check exited 1/);
+});
+
+test('canary: node-setup refuses to run as root', () => {
+  const { code, err } = setup(newHome(), PARAMS, { uid: 0 });
+  assert.equal(code, 2);
+  assert.match(err, /refusing to run as root/);
+});
+
+test('arguments: both spellings of the dry run mean check, a flag without a value or an unknown flag is usage, and a mode is required', () => {
+  assert.equal(parseNodeSetupArgs(['--dry-run']).mode, 'check');
+  assert.equal(parseNodeSetupArgs(['--check', '--repos', 'a,b']).repos, 'a,b');
+  assert.equal(parseNodeSetupArgs(['--apply', '--repos', '-']).repos, UNSET);
+  assert.equal(parseNodeSetupArgs(['--apply', '--repos']), null);
+  assert.equal(parseNodeSetupArgs(['--apply', '--bogus']), null);
+  assert.equal(parseNodeSetupArgs([]), null);
+});
