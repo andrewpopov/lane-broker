@@ -65,9 +65,11 @@ const fakeRunnerDirs = new Set();
 const fakeSshBinDirs = new Set();
 const CLOSED_MARKER = 'closed';
 const MAX_REAP_SCANS = 5;
+const REAP_SETTLE_MS = 100;
 
 /** Registers a fake transport's dirs for the afterEach reap; every fake ssh script embeds `closedGuard(binDir)`. */
 function registerFakeTransport(binDir, runnerDirs) {
+  fakeSshBinDirs.add(binDir);
   for (const dir of runnerDirs) fakeRunnerDirs.add(dir);
 }
 
@@ -75,17 +77,18 @@ const closedGuard = (binDir) => `if (require('fs').existsSync(${JSON.stringify(p
 
 // A test that throws mid-dispatch leaves the fake runner's chain (sh, lane, the command) alive, and node --test waits on the file's stdio forever.
 // Closing the transport first stops a dispatch the test never awaited from starting a fresh chain after the reap; scanning again catches a fake ssh that read the marker just before it was written.
-afterEach(() => {
+afterEach(async () => {
   if (fakeSshBinDirs.size === 0 && fakeRunnerDirs.size === 0) return;
   for (const binDir of fakeSshBinDirs) fs.writeFileSync(path.join(binDir, CLOSED_MARKER), '');
-  for (let scans = 0; scans < MAX_REAP_SCANS && reapProcessesInheriting([...fakeRunnerDirs]) > 0; scans += 1);
+  reapProcessesInheriting([...fakeRunnerDirs]);
+  await sleep(REAP_SETTLE_MS);
+  for (let scans = 1; scans < MAX_REAP_SCANS && reapProcessesInheriting([...fakeRunnerDirs]) > 0; scans += 1);
   fakeRunnerDirs.clear();
   fakeSshBinDirs.clear();
 });
 
 export function makeFakeSshBin() {
   const binDir = tmpDir('fake-ssh-bin');
-  fakeSshBinDirs.add(binDir);
   // A real runner is a SEPARATE machine with its own `~/.cache/lane-broker`
   // -- its own internal `lane run` (inside `lane remote-exec`) never shares
   // queue/lease state with the client that dispatched to it. This same-
