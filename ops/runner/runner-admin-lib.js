@@ -95,7 +95,14 @@ export function roleSql({ role, host, password, roleExists, tags, repos, maxClai
 
 // The role's own comment is the durable proof this tool made it: it lives and dies with the role, whatever happens to the vault item.
 export const submitOwnerMark = (node) => `lane-runner-admin submit ${node}`;
-export const roleStateSql = (role) => `SELECT rolcanlogin, coalesce(shobj_description(oid, 'pg_authid'), '') FROM pg_roles WHERE rolname = ${sqlLit(role)};\n`;
+const loginRecord = (node, wasLogin) => `${submitOwnerMark(node)}; login-before-remove=${wasLogin ? 't' : 'f'}`;
+// One row while the role exists: can it log in, is its whole comment this tool's mark (bare or with a recorded login), and the recorded login ('t', 'f' or '').
+// Compared in SQL on the full value: a comment with a separator or a newline in it never reaches the client as a prefix that could match.
+export const roleStateSql = (role, node) => `SELECT rolcanlogin, coalesce(d IN (${[submitOwnerMark(node), loginRecord(node, true), loginRecord(node, false)].map(sqlLit).join(', ')}), false), CASE d WHEN ${sqlLit(loginRecord(node, true))} THEN 't' WHEN ${sqlLit(loginRecord(node, false))} THEN 'f' ELSE '' END FROM (SELECT rolcanlogin, shobj_description(oid, 'pg_authid') AS d FROM pg_roles WHERE rolname = ${sqlLit(role)}) r;\n`;
+const readRoleState = async (ctx, role, node) => {
+  const [row] = await ctx.psqlRows(roleStateSql(role, node), 'read role');
+  return row ? { canLogin: row[0] === 't', owned: row[1] === 't', recorded: row[2] ?? '' } : null;
+};
 
 export const submitRoleSql = ({ role, node, password, roleExists }) => [
   'BEGIN;',
@@ -123,16 +130,15 @@ export const reloadSql = () => 'SELECT pg_reload_conf();\n';
 
 export const disableLoginSql = (role) => `DO $lra$ BEGIN IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = ${sqlLit(role)}) THEN ALTER ROLE ${sqlIdent(role)} NOLOGIN; END IF; END $lra$;\n`;
 // A submitter's removal records on the role, in the same transaction as NOLOGIN, whether it could log in, so a resumed run restores what was there.
-const loginRecord = (node, wasLogin) => `${submitOwnerMark(node)}; login-before-remove=${wasLogin ? 't' : 'f'}`;
 export const recordAndDisableSql = (role, node, wasLogin) => ['BEGIN;', `COMMENT ON ROLE ${sqlIdent(role)} IS ${sqlLit(loginRecord(node, wasLogin))};`, disableLoginSql(role).trimEnd(), 'COMMIT;', ''].join('\n');
-export const restoreLoginSql = (role, node, wasLogin) => ['BEGIN;', ...(wasLogin ? [`ALTER ROLE ${sqlIdent(role)} LOGIN;`] : []), `COMMENT ON ROLE ${sqlIdent(role)} IS ${sqlLit(submitOwnerMark(node))};`, 'COMMIT;', ''].join('\n');
-const LOGIN_RECORD_RE = /^; login-before-remove=(t|f)$/;
-/** null when `comment` is not this tool's mark for `node`; else the login recorded by an unfinished removal ('t' or 'f'), or '' when none. */
-export function ownedLoginRecord(comment, node) {
-  const mark = submitOwnerMark(node);
-  if (comment === mark) return '';
-  return comment.startsWith(mark) ? LOGIN_RECORD_RE.exec(comment.slice(mark.length))?.[1] ?? null : null;
-}
+// LOGIN comes back only while the principal row exists: a role whose principal a committed removal already deleted stays NOLOGIN.
+export const restoreLoginSql = (role, node, wasLogin) => [
+  'BEGIN;',
+  ...(wasLogin ? [`DO $lra$ BEGIN IF EXISTS (SELECT 1 FROM lane_dispatch.principals WHERE login_role = ${sqlLit(role)}) THEN ALTER ROLE ${sqlIdent(role)} LOGIN; END IF; END $lra$;`] : []),
+  `COMMENT ON ROLE ${sqlIdent(role)} IS ${sqlLit(submitOwnerMark(node))};`,
+  'COMMIT;',
+  '',
+].join('\n');
 // The pids are selected first and terminated in a loop: pg_terminate_backend in a WHERE clause can run before the usename filter and kill other sessions.
 export const terminateSessionsSql = (role) => `DO $lra$ DECLARE target int; BEGIN FOR target IN SELECT pid FROM pg_stat_activity WHERE usename = ${sqlLit(role)} AND pid <> pg_backend_pid() LOOP IF NOT pg_terminate_backend(target, 10000) THEN RAISE EXCEPTION 'sessions of ${role} did not end within 10 s; re-run remove'; END IF; END LOOP; END $lra$;\n`;
 
@@ -974,9 +980,11 @@ function buildRemovePlan(ctx) {
 
 // BRAIN-1853: a node's dispatcher submits as its own login, dispatch-only. Lane-admin authority stays here: nothing runs on the node.
 // A login this tool did not make (lane_submit_train, a hand-made one) lacks its comment: a new password, or its removal, would cut off whoever uses it.
+const unmarkedError = (role, node, verb) => new Error(`role ${role} exists without the comment "${submitOwnerMark(node)}": this tool did not make it, and ${verb}; leave it to whoever made it`);
+const REMOVE_VERB = 'remove-submit would take it from whoever uses it (--force does not change that)';
 const refuseUnmarked = (ctx, role, node, verb) => async () => {
-  const [state] = await ctx.psqlRows(roleStateSql(role), 'read role');
-  if (state && ownedLoginRecord(state[1], node) === null) throw new Error(`role ${role} exists without the comment "${submitOwnerMark(node)}": this tool did not make it, and ${verb}; leave it to whoever made it`);
+  const state = await readRoleState(ctx, role, node);
+  if (state && !state.owned) throw unmarkedError(role, node, verb);
   return state ? `role ${role} carries the comment "${submitOwnerMark(node)}"` : `role ${role} absent`;
 };
 
@@ -1042,7 +1050,7 @@ function buildRemoveSubmitPlan(ctx) {
   const role = submitRole(node);
   const user = submitRustfsName(node);
   ctx.hbaEntry = { role, host: node };
-  const ours = refuseUnmarked(ctx, role, node, 'remove-submit would take it from whoever uses it (--force does not change that)');
+  const ours = refuseUnmarked(ctx, role, node, REMOVE_VERB);
   const live = () => ctx.psqlRows(heldTicketsSql(node, { role, kind: 'submit' }), 'list live tickets').then(parseTickets);
   return [
     {
@@ -1060,7 +1068,13 @@ function buildRemoveSubmitPlan(ctx) {
       },
       async apply() {
         const tickets = await live();
-        if (tickets.length && !force) throw new Error(`${role} still owns ${tickets.length} live ticket(s): ${tickets.join(', ')}; re-run with --force to remove it anyway`);
+        if (tickets.length && !force) {
+          // a run stranded after recording the login (both its step and its restore failed) is put back before refusing, as the record promises
+          const state = await readRoleState(ctx, role, node);
+          const back = state?.owned && state.recorded !== '';
+          if (back) await ctx.psql(restoreLoginSql(role, node, state.recorded === 't'), { label: 'restore login' });
+          throw new Error(`${role} still owns ${tickets.length} live ticket(s): ${tickets.join(', ')}; ${back ? 'its recorded login was put back (LOGIN only while its principal row exists); ' : ''}re-run with --force to remove it anyway`);
+        }
         return tickets.length ? `forced past ${tickets.length} live ticket(s): ${tickets.join(', ')}` : 'none live';
       },
     },
@@ -1070,9 +1084,9 @@ function buildRemoveSubmitPlan(ctx) {
       preview: async () => `${recordAndDisableSql(role, node, true)}${terminateSessionsSql(role)}${removeTxSql({ role, host: node, force, kind: 'submit' })}on failure: ${restoreLoginSql(role, node, true)}${dropRoleSql(role, null)}`,
       async apply() {
         // ld_enqueue reads the principal without a row lock, so the check below only holds once no session of the login is left to enqueue
-        const [state] = await ctx.psqlRows(roleStateSql(role), 'read role');
-        const recorded = state ? ownedLoginRecord(state[1], node) : '';
-        const wasLogin = recorded === '' ? state?.[0] === 't' : recorded === 't';
+        const state = await readRoleState(ctx, role, node);
+        if (state && !state.owned) throw unmarkedError(role, node, REMOVE_VERB);
+        const wasLogin = Boolean(state) && (state.canLogin || state.recorded === 't');
         try {
           await ctx.psql(state ? recordAndDisableSql(role, node, wasLogin) : disableLoginSql(role), { label: 'disable login' });
           await ctx.psql(terminateSessionsSql(role), { label: 'terminate sessions' });
@@ -1080,7 +1094,7 @@ function buildRemoveSubmitPlan(ctx) {
         } catch (err) {
           if (state) await ctx.psql(restoreLoginSql(role, node, wasLogin), { label: 'restore login' }).catch((restore) => { throw new Error(`${err.message}; restoring the login also failed (${restore.message}): re-run remove-submit, which restores it from the role's comment`); });
           const raced = /held tickets: (.*)/.exec(err.message)?.[1];
-          if (raced) throw new Error(`${role} enqueued ticket(s) before its sessions ended: ${raced.trim()}; its login is back as it was and nothing else changed. Re-run with --force to remove it anyway`);
+          if (raced) throw new Error(`${role} enqueued ticket(s) before its sessions ended: ${raced.trim()}; its recorded login was put back (LOGIN only while its principal row exists) and this run changed nothing else. Re-run with --force to remove it anyway`);
           throw err;
         }
         await ctx.psql(dropRoleSql(role, null), { label: 'drop role' });

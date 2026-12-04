@@ -312,7 +312,13 @@ function fakeWorld({ hba = HBA, train = TRAIN, held = [], hbaErrors = 0, item = 
     if (joined.endsWith('cat /home/admin/rustfs/rustfs.env')) return ok(`RUSTFS_ACCESS_KEY=${ROOT.accessKey}\nRUSTFS_SECRET_KEY="${ROOT.secretKey}"\n`);
     if (joined.endsWith('homelab-postgres-ca.pem')) return ok('CA-PEM\n');
     if (joined.includes('psql')) {
-      if (input.includes('shobj_description')) return ok(world.roleExists ? `${world.roleLogin ? 't' : 'f'}|${world.roleComment}\n` : '');
+      if (input.includes('shobj_description')) {
+        if (!world.roleExists) return ok('');
+        const mark = /IN \('([^']*)'/.exec(input)[1];
+        const recorded = { [`${mark}; login-before-remove=t`]: 't', [`${mark}; login-before-remove=f`]: 'f' }[world.roleComment] ?? '';
+        const owned = world.roleComment === mark || recorded !== '';
+        return ok(`${world.roleLogin ? 't' : 'f'}|${owned ? 't' : 'f'}|${recorded}\n`);
+      }
       const comment = /COMMENT ON ROLE "[^"]+" IS '([^']*)';/.exec(input)?.[1];
       if (input.includes('NOLOGIN') && !input.includes('DELETE FROM')) { world.pgOrder.push('nologin'); world.roleLogin = false; world.roleComment = comment ?? world.roleComment; return ok(); }
       if (input.includes('pg_terminate_backend') && !input.includes('DROP ROLE')) {
@@ -320,11 +326,11 @@ function fakeWorld({ hba = HBA, train = TRAIN, held = [], hbaErrors = 0, item = 
         world.pgOrder.push('terminate');
         return ok();
       }
-      if (/^BEGIN;\n(ALTER ROLE "[^"]+" LOGIN;\n)?COMMENT ON ROLE/.test(input)) {
+      if (/^BEGIN;\n(DO \$lra\$ BEGIN IF EXISTS \(SELECT 1 FROM lane_dispatch\.principals [^\n]* LOGIN; END IF; END \$lra\$;\n)?COMMENT ON ROLE/.test(input)) {
         if (world.fail.restore) { world.pgOrder.push('restore-failed'); return bad('ssh: connect to host pitelite port 22: Operation timed out', 255); }
-        const login = input.includes(' LOGIN;');
-        world.pgOrder.push(login ? 'login' : 'unmark');
-        if (login) world.roleLogin = true;
+        const asked = input.includes(' LOGIN;');
+        world.pgOrder.push(!asked ? 'unmark' : world.principalExists ? 'login' : 'login-skipped');
+        if (asked && world.principalExists) world.roleLogin = true;
         world.roleComment = comment;
         return ok();
       }
@@ -341,7 +347,12 @@ function fakeWorld({ hba = HBA, train = TRAIN, held = [], hbaErrors = 0, item = 
         world.principalExists = false;
         return ok();
       }
-      if (input.includes('DROP ROLE')) { world.pgOrder.push('drop'); world.roleExists = false; return ok(); }
+      if (input.includes('DROP ROLE')) {
+        if (world.fail.drop) { world.pgOrder.push('drop-failed'); return bad('ssh: connect to host pitelite port 22: Operation timed out', 255); }
+        world.pgOrder.push('drop');
+        world.roleExists = false;
+        return ok();
+      }
       if (input.includes('CREATE ROLE') || input.includes('ALTER ROLE')) {
         if (world.fail.psql) return bad(world.fail.psql, 3);
         world.roleComment = /COMMENT ON ROLE "[^"]+" IS '([^']*)';/.exec(input)?.[1] ?? world.roleComment;
@@ -367,7 +378,7 @@ function fakeWorld({ hba = HBA, train = TRAIN, held = [], hbaErrors = 0, item = 
       }
       if (input.includes('login_role') && input.includes('count(*) FROM pg_roles')) return ok(`${world.roleExists ? 1 : 0}|${world.principalExists ? 1 : 0}\n`);
       if (input.includes('FROM pg_roles')) return ok(world.roleExists ? '1\n' : '0\n');
-      if (input.includes('lane_dispatch.tickets')) return ok(world.held.map((t) => t.join('|')).join('\n'));
+      if (input.includes('lane_dispatch.tickets')) { world.afterHeldList?.(); return ok(world.held.map((t) => t.join('|')).join('\n')); }
       return ok();
     }
     throw new Error(`unhandled call: ${cmd} ${joined}`);
@@ -1509,6 +1520,8 @@ test('submit: a run that failed at pg_hba resumes: the item is reused, the role 
 });
 
 const MARK = 'lane-runner-admin submit evo-x2';
+// a registered submit login: its role, principal row and vault item exist and the role carries the mark (or `comment`)
+const submitWorld = ({ comment = MARK, ...extra } = {}) => Object.assign(fakeWorld({ roleExists: true, item: submitItem(), roleComment: comment, ...extra }), { principalExists: true });
 const UNMARKED = /exists without the comment "lane-runner-admin submit evo-x2": this tool did not make it/;
 
 async function handMadeSubmitScenario(mod = lib) {
@@ -1550,14 +1563,14 @@ async function handMadeRemoveScenario(mod = lib) {
 test('remove-submit: a login without the ownership comment is refused even with --force and a vault item (remove-submit train)', () => handMadeRemoveScenario());
 
 test('canary: with the ownership-comment refusal removed, add-submit resets and remove-submit --force drops a hand-made login', async () => {
-  const mutant = await importMutant(LIB_FILE, ['if (state && ownedLoginRecord(state[1], node) === null) throw', 'if (false) throw']);
+  const mutant = await importMutant(LIB_FILE, ["owned: row[1] === 't'", 'owned: true']);
   await assert.rejects(handMadeSubmitScenario(mutant), (err) => err.code === 'ERR_ASSERTION');
   await assert.rejects(handMadeRemoveScenario(mutant), (err) => err.code === 'ERR_ASSERTION');
 });
 
 test('remove-submit: refuses while the login owns live tickets, --force proceeds in the order NOLOGIN, terminate, check, drop, removes the RustFS user, archives the item, and leaves the shared policy and the runners row', async () => {
   const held = [['11111111-1111-4111-8111-111111111111', 'train']];
-  const refused = fakeWorld({ held, roleExists: true, item: submitItem(), roleComment: MARK });
+  const refused = submitWorld({ held });
   const { code, text } = await cli(refused, ['remove-submit', 'evo-x2', '--apply']);
   assert.equal(code, 1);
   assert.match(text, /lane_submit_evo_x2 still owns 1 live ticket\(s\): 11111111-1111-4111-8111-111111111111 \(train\); re-run with --force/);
@@ -1565,7 +1578,7 @@ test('remove-submit: refuses while the login owns live tickets, --force proceeds
   const listed = refused.calls.find((c) => c.input?.includes('lane_dispatch.tickets')).input;
   assert.match(listed, /WHERE owner = 'lane_submit_evo_x2' AND state IN \('queued','claimed','running'\) ORDER/);
 
-  const world = fakeWorld({ held, roleExists: true, item: submitItem(), roleComment: MARK, hba: lib.editHba(lib.editHba(HBA, ENTRY, 'add'), SUBMIT_ENTRY, 'add') });
+  const world = submitWorld({ held, hba: lib.editHba(lib.editHba(HBA, ENTRY, 'add'), SUBMIT_ENTRY, 'add') });
   const forced = await cli(world, ['remove-submit', 'evo-x2', '--force', '--apply']);
   assert.equal(forced.code, 0, forced.text);
   assert.deepEqual(world.pgOrder, ['nologin', 'terminate', 'check', 'drop']);
@@ -1582,18 +1595,18 @@ test('remove-submit: refuses while the login owns live tickets, --force proceeds
 });
 
 async function enqueueBeforeSessionsEndScenario(mod = lib) {
-  const world = fakeWorld({ roleExists: true, item: submitItem(), roleComment: MARK });
+  const world = submitWorld();
   world.heldInTx = [['22222222-2222-4222-8222-222222222222', 'pr']];
   const { code, text } = await cli(world, ['remove-submit', 'evo-x2', '--apply'], mod);
   assert.equal(code, 1);
-  assert.match(text, /lane_submit_evo_x2 enqueued ticket\(s\) before its sessions ended: 22222222-2222-4222-8222-222222222222 \(pr\); its login is back as it was and nothing else changed/);
+  assert.match(text, /lane_submit_evo_x2 enqueued ticket\(s\) before its sessions ended: 22222222-2222-4222-8222-222222222222 \(pr\); its recorded login was put back \(LOGIN only while its principal row exists\) and this run changed nothing else/);
   assert.equal(world.roleComment, MARK, 'the restore clears the recorded login');
   assert.deepEqual(world.pgOrder, ['nologin', 'terminate', 'check-refused', 'login'], 'the login is disabled and its sessions gone before the locked check, and restored on its refusal');
   assert.ok(world.roleExists && world.roleLogin, 'the role exists and can log in again');
   assert.equal(world.principalDeleted, false);
   assert.equal(world.archived, null);
 
-  const halfRemoved = fakeWorld({ roleExists: true, item: submitItem(), roleComment: MARK });
+  const halfRemoved = submitWorld();
   halfRemoved.roleLogin = false;
   halfRemoved.heldInTx = world.heldInTx;
   assert.equal((await cli(halfRemoved, ['remove-submit', 'evo-x2', '--apply'], mod)).code, 1);
@@ -1614,7 +1627,7 @@ test('canary: with the LOGIN restore removed, the order scenario fails', async (
 });
 
 async function terminateFailsScenario(mod = lib) {
-  const world = fakeWorld({ roleExists: true, item: submitItem(), roleComment: MARK });
+  const world = submitWorld();
   world.fail.terminate = true;
   const failed = await cli(world, ['remove-submit', 'evo-x2', '--apply'], mod);
   assert.equal(failed.code, 1);
@@ -1622,7 +1635,7 @@ async function terminateFailsScenario(mod = lib) {
   assert.ok(world.roleLogin, 'the login works again');
   assert.equal(world.roleComment, MARK);
 
-  const stranded = fakeWorld({ roleExists: true, item: submitItem(), roleComment: MARK });
+  const stranded = submitWorld();
   stranded.fail.terminate = true;
   stranded.fail.restore = true;
   const both = await cli(stranded, ['remove-submit', 'evo-x2', '--apply'], mod);
@@ -1643,7 +1656,7 @@ async function terminateFailsScenario(mod = lib) {
 test('remove-submit: a failed terminate restores LOGIN, and a run whose restore also failed is restored by the next run from the recorded state', () => terminateFailsScenario());
 
 test('canary: with the recorded login ignored, the resumed run leaves the login disabled', async () => {
-  const mutant = await importMutant(LIB_FILE, ["const wasLogin = recorded === '' ? state?.[0] === 't' : recorded === 't';", "const wasLogin = state?.[0] === 't';"]);
+  const mutant = await importMutant(LIB_FILE, ["const wasLogin = Boolean(state) && (state.canLogin || state.recorded === 't');", 'const wasLogin = Boolean(state) && state.canLogin;']);
   await assert.rejects(terminateFailsScenario(mutant), (err) => err.code === 'ERR_ASSERTION');
 });
 
@@ -1655,11 +1668,75 @@ test('canary: with NOLOGIN and terminate outside the try, a failed terminate lea
   await assert.rejects(terminateFailsScenario(mutant), (err) => err.code === 'ERR_ASSERTION');
 });
 
-test('the ownership guard accepts the mark with or without a recorded login, and nothing else', () => {
-  assert.equal(lib.ownedLoginRecord(MARK, 'evo-x2'), '');
-  assert.equal(lib.ownedLoginRecord(`${MARK}; login-before-remove=t`, 'evo-x2'), 't');
-  assert.equal(lib.ownedLoginRecord(`${MARK}; login-before-remove=f`, 'evo-x2'), 'f');
-  for (const comment of ['', 'lane-runner-admin submit evo-x', `${MARK}x`, `${MARK}; login-before-remove=yes`, 'lane-runner-admin submit evo-x2-b']) assert.equal(lib.ownedLoginRecord(comment, 'evo-x2'), null, comment);
+async function strandedRefusedScenario(mod = lib) {
+  const world = submitWorld({ comment: `${MARK}; login-before-remove=t`, held: [['44444444-4444-4444-8444-444444444444', 'pr']] });
+  world.roleLogin = false;
+  const { code, text } = await cli(world, ['remove-submit', 'evo-x2', '--apply'], mod);
+  assert.equal(code, 1);
+  assert.match(text, /still owns 1 live ticket\(s\): 44444444-4444-4444-8444-444444444444 \(pr\); its recorded login was put back/);
+  assert.deepEqual(world.pgOrder, ['login'], 'the visible ticket stops the run, which first puts back the login it recorded');
+  assert.ok(world.roleLogin, 'a stranded login is usable again');
+  assert.equal(world.roleComment, MARK, 'the record is cleared');
+}
+
+test('remove-submit: a stranded run (login recorded, NOLOGIN) refused by a visible ticket puts the recorded login back before refusing', () => strandedRefusedScenario());
+
+test('canary: with the step-2 restore removed, the stranded refused run leaves the login disabled', async () => {
+  const mutant = await importMutant(LIB_FILE, ["if (back) await ctx.psql(restoreLoginSql(role, node, state.recorded === 't'), { label: 'restore login' });", '']);
+  await assert.rejects(strandedRefusedScenario(mutant), (err) => err.code === 'ERR_ASSERTION');
+});
+
+test('remove-submit: a role whose principal a committed removal already deleted is not re-enabled by a later restore', async () => {
+  const world = submitWorld();
+  world.fail.drop = true;
+  assert.equal((await cli(world, ['remove-submit', 'evo-x2', '--apply'])).code, 1);
+  assert.deepEqual(world.pgOrder, ['nologin', 'terminate', 'check', 'drop-failed']);
+  assert.equal(world.principalExists, false);
+  assert.equal(world.roleComment, `${MARK}; login-before-remove=t`);
+  delete world.fail.drop;
+  world.fail.terminate = true;
+  world.pgOrder = [];
+  assert.equal((await cli(world, ['remove-submit', 'evo-x2', '--apply'])).code, 1);
+  assert.deepEqual(world.pgOrder, ['nologin', 'terminate-failed', 'login-skipped'], 'the restore asks for LOGIN, and the SQL condition withholds it with no principal');
+  assert.equal(world.roleLogin, false, 'a role with no principal stays NOLOGIN');
+  assert.equal(world.roleComment, MARK);
+});
+
+test('remove-submit: a login re-enabled by hand after a recorded f counts as able to log in, so a failure puts LOGIN back', async () => {
+  const world = submitWorld({ comment: `${MARK}; login-before-remove=f` });
+  world.fail.terminate = true;
+  assert.equal((await cli(world, ['remove-submit', 'evo-x2', '--apply'])).code, 1);
+  assert.deepEqual(world.pgOrder, ['nologin', 'terminate-failed', 'login']);
+  assert.ok(world.roleLogin);
+});
+
+async function ownershipChangedScenario(mod = lib) {
+  const world = submitWorld();
+  world.afterHeldList = () => { world.roleComment = 'someone else took this role'; };
+  const { code, text } = await cli(world, ['remove-submit', 'evo-x2', '--apply'], mod);
+  assert.equal(code, 1);
+  assert.match(text, /role lane_submit_evo_x2 exists without the comment "lane-runner-admin submit evo-x2"/);
+  assert.deepEqual(world.pgOrder, [], 'nothing was disabled');
+  assert.equal(world.roleComment, 'someone else took this role', 'a foreign comment is never overwritten');
+}
+
+test('remove-submit: ownership is checked again right before the role is touched, so a foreign comment is never overwritten', () => ownershipChangedScenario());
+
+test('canary: with the step-3 ownership re-check removed, a foreign comment is overwritten', async () => {
+  const mutant = await importMutant(LIB_FILE, ['if (state && !state.owned) throw unmarkedError(role, node, REMOVE_VERB);', '']);
+  await assert.rejects(ownershipChangedScenario(mutant), (err) => err.code === 'ERR_ASSERTION');
+});
+
+test('the ownership guard sees the whole comment: the mark followed by a separator or a newline is foreign', async () => {
+  for (const comment of [`${MARK}|x`, `${MARK}\nx`, `${MARK}; login-before-remove=t|x`]) {
+    const add = fakeWorld({ roleExists: true, roleComment: comment });
+    assert.equal((await cli(add, SUBMIT)).code, 1, JSON.stringify(comment));
+    const remove = submitWorld({ comment });
+    const { code, text } = await cli(remove, ['remove-submit', 'evo-x2', '--force', '--apply']);
+    assert.equal(code, 1, JSON.stringify(comment));
+    assert.match(text, /exists without the comment/);
+    assert.deepEqual(remove.pgOrder, []);
+  }
 });
 
 test('submit arguments: --ip is required, --out needs an absolute --broker-home, and runner-only flags are refused with exit 2 before anything runs', async () => {
@@ -1672,26 +1749,60 @@ test('submit arguments: --ip is required, --out needs an absolute --broker-home,
   assert.equal(world.calls.length, 0);
 });
 
-test('real postgres: the submit SQL marks the role, the state query reads the mark and login, and NOLOGIN, terminate and LOGIN restore run in that order', { skip: pgSkip }, async (t) => {
+async function submitPgScenario(t, mod = lib, port = 55436) {
   const root = makeTmpDir('lrapgsubmit-');
   const data = path.join(root, 'data');
   const sock = path.join(root, 's');
   fs.mkdirSync(sock);
   const must = (cmd, args) => { const r = spawnSync(PG(cmd), args, { env: PG_ENV, encoding: 'utf8' }); assert.equal(r.status, 0, `${cmd}: ${r.stderr}`); return r; };
   must('initdb', ['-D', data, '-U', 'me', '--auth=trust']);
-  must('pg_ctl', ['-D', data, '-w', '-l', path.join(root, 'log'), '-o', `-c listen_addresses='' -c unix_socket_directories=${sock} -c port=55436`, 'start']);
+  must('pg_ctl', ['-D', data, '-w', '-l', path.join(root, 'log'), '-o', `-c listen_addresses='' -c unix_socket_directories=${sock} -c port=${port}`, 'start']);
   t.after(() => { spawnSync(PG('pg_ctl'), ['-D', data, '-m', 'immediate', 'stop'], { env: PG_ENV }); fs.rmSync(root, { recursive: true, force: true }); });
-  const sql = (input) => { const r = spawnSync(PG('psql'), ['-X', '-At', '-h', sock, '-p', '55436', '-U', 'me', '-d', 'postgres', '-v', 'ON_ERROR_STOP=1', '-F', '|', '-f', '-'], { input, env: PG_ENV, encoding: 'utf8' }); assert.equal(r.status, 0, r.stderr); return r.stdout.trim(); };
+  const run = (input) => spawnSync(PG('psql'), ['-X', '-At', '-h', sock, '-p', String(port), '-U', 'me', '-d', 'postgres', '-v', 'ON_ERROR_STOP=1', '-F', '|', '-f', '-'], { input, env: PG_ENV, encoding: 'utf8' });
+  const sql = (input) => { const r = run(input); assert.equal(r.status, 0, r.stderr); return r.stdout.trim(); };
+  const failing = (input) => assert.notEqual(run(input).status, 0, 'the spliced statement fails');
+  const splice = (text, before) => { const lines = text.split('\n'); const at = lines.findIndex((line) => line.startsWith(before)); assert.ok(at > 0, before); lines.splice(at, 0, 'SELECT 1/0;'); return lines.join('\n'); };
+  const role = 'lane_submit_evo_x2';
+  const state = () => sql(mod.roleStateSql(role, 'evo-x2'));
+  const comment = () => sql(`SELECT shobj_description(oid, 'pg_authid') FROM pg_roles WHERE rolname = '${role}'`);
   sql("CREATE ROLE lane_submit NOLOGIN; CREATE SCHEMA lane_dispatch; CREATE TABLE lane_dispatch.principals (login_role text, kind text); CREATE FUNCTION lane_dispatch.ld_set_principal(text, text, text, text[], text[], int) RETURNS void LANGUAGE sql AS $$ INSERT INTO lane_dispatch.principals VALUES ($1, $2) $$;");
-  assert.equal(sql(lib.roleStateSql('lane_submit_evo_x2')), '', 'an absent role answers no row');
-  sql(lib.submitRoleSql({ role: 'lane_submit_evo_x2', node: 'evo-x2', password: 'p', roleExists: false }));
-  assert.equal(sql(lib.roleStateSql('lane_submit_evo_x2')), 't|lane-runner-admin submit evo-x2');
-  assert.equal(sql("SELECT rolconnlimit FROM pg_roles WHERE rolname = 'lane_submit_evo_x2'"), '24');
-  assert.equal(sql("SELECT kind FROM lane_dispatch.principals WHERE login_role = 'lane_submit_evo_x2'"), 'submit');
-  sql(lib.recordAndDisableSql('lane_submit_evo_x2', 'evo-x2', true) + lib.terminateSessionsSql('lane_submit_evo_x2'));
-  assert.equal(sql(lib.roleStateSql('lane_submit_evo_x2')), 'f|lane-runner-admin submit evo-x2; login-before-remove=t');
-  sql(lib.restoreLoginSql('lane_submit_evo_x2', 'evo-x2', true));
-  assert.equal(sql(lib.roleStateSql('lane_submit_evo_x2')), 't|lane-runner-admin submit evo-x2');
-  sql("CREATE ROLE lane_submit_train LOGIN");
-  assert.equal(sql(lib.roleStateSql('lane_submit_train')), 't|', 'a hand-made role answers with an empty mark');
+  assert.equal(state(), '', 'an absent role answers no row');
+  sql(mod.submitRoleSql({ role, node: 'evo-x2', password: 'p', roleExists: false }));
+  assert.equal(state(), 't|t|', 'the new role can log in and carries the bare mark');
+  assert.equal(sql(`SELECT rolconnlimit FROM pg_roles WHERE rolname = '${role}'`), '24');
+  assert.equal(sql(`SELECT kind FROM lane_dispatch.principals WHERE login_role = '${role}'`), 'submit');
+
+  failing(splice(mod.recordAndDisableSql(role, 'evo-x2', true), 'DO $lra$'));
+  assert.equal(state(), 't|t|', 'a failure between the comment and NOLOGIN leaves both as they were');
+  assert.equal(comment(), MARK);
+  sql(mod.recordAndDisableSql(role, 'evo-x2', true) + mod.terminateSessionsSql(role));
+  assert.equal(state(), 'f|t|t');
+  failing(splice(mod.restoreLoginSql(role, 'evo-x2', true), 'COMMENT ON ROLE'));
+  assert.equal(state(), 'f|t|t', 'a failure between LOGIN and the comment leaves both as they were');
+  sql(mod.restoreLoginSql(role, 'evo-x2', true));
+  assert.equal(state(), 't|t|');
+
+  sql(mod.recordAndDisableSql(role, 'evo-x2', true));
+  sql(`DELETE FROM lane_dispatch.principals WHERE login_role = '${role}'`);
+  sql(mod.restoreLoginSql(role, 'evo-x2', true));
+  assert.equal(state(), 'f|t|', 'with its principal gone the restore clears the record and keeps NOLOGIN');
+
+  for (const [foreign, label] of [[`${MARK}|x`, 'a separator'], [`${MARK}\nx`, 'a newline'], [`${MARK}; login-before-remove=t\n`, 'a trailing newline'], ['someone else', 'another comment']]) {
+    sql(`COMMENT ON ROLE ${role} IS E'${foreign.replaceAll('\n', '\\n')}'`);
+    assert.equal(state(), 'f|f|', `a comment with ${label} is not the mark`);
+  }
+  sql('CREATE ROLE lane_submit_train LOGIN');
+  assert.equal(sql(mod.roleStateSql('lane_submit_train', 'train')), 't|f|', 'a hand-made role is not owned');
+}
+
+test('real postgres: the submit SQL marks the role, ownership is decided on the whole comment, record and restore are atomic, and a restore with no principal keeps NOLOGIN', { skip: pgSkip }, (t) => submitPgScenario(t));
+
+test('canary: with BEGIN removed from the record-and-disable SQL, the atomicity check fails', { skip: pgSkip }, async (t) => {
+  const mutant = await importMutant(LIB_FILE, ["export const recordAndDisableSql = (role, node, wasLogin) => ['BEGIN;', ", "export const recordAndDisableSql = (role, node, wasLogin) => ["]);
+  await assert.rejects(submitPgScenario(t, mutant, 55437), (err) => err.code === 'ERR_ASSERTION');
+});
+
+test('canary: with the principal condition removed from the restore, the no-principal check fails', { skip: pgSkip }, async (t) => {
+  const mutant = await importMutant(LIB_FILE, ['IF EXISTS (SELECT 1 FROM lane_dispatch.principals WHERE login_role = ${sqlLit(role)}) THEN ALTER ROLE ${sqlIdent(role)} LOGIN;', 'IF true THEN ALTER ROLE ${sqlIdent(role)} LOGIN;']);
+  await assert.rejects(submitPgScenario(t, mutant, 55438), (err) => err.code === 'ERR_ASSERTION');
 });
