@@ -1658,3 +1658,12 @@ test('a cancel recorded after a watchdog or deadline kill wins: the published re
     for (const field of ['reason', 'runLimitMs', 'deadlineMs', 'deadline', 'guard']) assert.equal(result[field] ?? null, null, `${name}: ${field}`);
   }
 });
+
+test('buildResult marks a never-started cancelled result as a proven stop, and leaves a started cancel unproven (BRAIN-1951)', () => {
+  const neverStarted = buildResult(makeHeader(), tmpDir('never-started-cancel'), { kind: 'cancelled', exit: 130, neverStarted: true });
+  assert.equal(neverStarted.stopProven, true);
+  assert.equal(neverStarted.neverStarted, true);
+  const started = buildResult(makeHeader(), tmpDir('started-cancel'), { kind: 'cancelled', exit: 130 });
+  assert.equal(started.stopProven, undefined);
+  assert.equal(started.neverStarted, undefined);
+});
