@@ -8,7 +8,7 @@ import { createQueueClient } from './queue-client.js';
 import { blobKey } from './pull-snapshot.js';
 import { parseDuration } from './run.js';
 import { createS3Client } from './s3-client.js';
-import { atomicWriteJson, ensureDurableDir, ensureStateDirs, fsyncDirectory, LockTimeoutError, paths, readJsonSafe } from './state.js';
+import { atomicWriteJson, ensureDurableDir, ensureStateDirs, fsyncDirectory, isUuid, LockTimeoutError, paths, readJsonSafe } from './state.js';
 
 const HOUR_MS = 3_600_000;
 export const OBJECTS_AFTER_MS = 24 * HOUR_MS;
@@ -165,8 +165,7 @@ export function ledgerRetentionFor(settings) {
   return settings.ledgerRetentionMs;
 }
 
-const TICKET_JSON = /^([0-9a-f-]{36})\.json$/;
-const TICKET_DIR = /^[0-9a-f-]{36}$/;
+const LEDGER_SUFFIX = '.json';
 const LOCK_FILE = 'recover.lock';
 const LOCAL_LOCK_TIMEOUT_MS = 200;
 
@@ -209,15 +208,15 @@ export async function sweepLocal(root, retentionMs, now) {
   let expired = 0;
   const owned = new Set();
   for (const name of fs.existsSync(ledgerDir(root)) ? fs.readdirSync(ledgerDir(root)) : []) {
-    const id = TICKET_JSON.exec(name)?.[1];
-    if (!id) continue;
+    const id = name.endsWith(LEDGER_SUFFIX) ? name.slice(0, -LEDGER_SUFFIX.length) : null;
+    if (!isUuid(id)) continue;
     owned.add(id);
     const ledgerDue = () => now - (readLedger(root, id)?.acceptedAt ?? now) >= retentionMs;
     if (ledgerDue() && (await expireTicket(root, id, ledgerDue))) expired++;
   }
   const pullDir = paths(root).pull;
   for (const name of fs.existsSync(pullDir) ? fs.readdirSync(pullDir) : []) {
-    if (!TICKET_DIR.test(name) || owned.has(name)) continue;
+    if (!isUuid(name) || owned.has(name)) continue;
     const dir = path.join(pullDir, name);
     const seenAt = dirWrittenAt(dir);
     const dirDue = () => readLedger(root, name) === null && now - seenAt >= retentionMs;

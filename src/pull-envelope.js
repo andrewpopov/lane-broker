@@ -18,7 +18,6 @@ const REQUIRED_BINDING_FIELDS = ['protocol', 'generation', 'manifestHash'];
 export const pullTicketDir = (root, id) => path.join(paths(root).pull, id);
 const LOCK_TIMEOUT_MS = 500;
 
-const TICKET_DIR_NAME = /^[0-9a-f-]{36}$/;
 export const owedCancelFile = (root, id) => path.join(pullTicketDir(root, id), 'cancel-owed.json');
 
 export const envelopeFile = (root, id) => path.join(pullTicketDir(root, id), 'envelope.json');
@@ -90,7 +89,7 @@ export const writeOwedCancel = (root, id, owed) => atomicWriteJson(owedCancelFil
 
 export function owedCancelIds(root) {
   try {
-    return fs.readdirSync(paths(root).pull).filter((name) => TICKET_DIR_NAME.test(name) && fs.existsSync(owedCancelFile(root, name)));
+    return fs.readdirSync(paths(root).pull).filter((name) => isUuid(name) && fs.existsSync(owedCancelFile(root, name)));
   } catch {
     return [];
   }
