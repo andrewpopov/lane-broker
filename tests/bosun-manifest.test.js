@@ -6,7 +6,7 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { CORE_SCHEMA, load } from 'js-yaml';
 import { makeTmpDir } from './helpers/tmp.js';
-import { expandSelf, validateBosunManifest } from './helpers/bosun-manifest-schema.js';
+import { expandSelf, validateBosunManifest, validatePinnedChild } from './helpers/bosun-manifest-schema.js';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const manifestText = fs.readFileSync(path.join(root, 'bosun', 'lane.yaml'), 'utf8');
@@ -83,4 +83,37 @@ test('canary: a hook argv that does not name ${self} or ${node} fails the valida
     ['setup escapes the package', (m) => { m.setup.argv[0] = '${self}/../runner-prereqs.sh'; }, /setup\.argv\[0\] is \$\{self\}\/\.\.\//],
   ];
   for (const [label, edit, expected] of cases) assert.match(mutated(edit).join('\n'), expected, label);
+});
+
+test('browsers is an overridable param, off by default, that setup passes to the script', () => {
+  const { params, setup } = loadManifest();
+  assert.deepEqual(params.browsers, { type: 'string', default: 'false', overridable: true });
+  assert.deepEqual(setup.argv.slice(1), ['--path', '${param:runnerPath}', '--browsers', '${param:browsers}']);
+});
+
+// L-5: the README's pinned-package child for a root daemon is bosun's pinned form, and names no path into the package.
+const pinnedChildFromReadme = () => {
+  const readme = fs.readFileSync(path.join(root, 'README.md'), 'utf8');
+  const blocks = [...readme.matchAll(/^```yaml\n([\s\S]*?)^```$/gm)].map(([, body]) => body).filter((body) => body.includes('manifest: { package: "@andrewpopov/lane-broker"'));
+  assert.equal(blocks.length, 1, 'README documents one pinned lane child');
+  return { text: blocks[0], child: load(blocks[0], { schema: CORE_SCHEMA }).modules.children.lane };
+};
+
+test('the README pinned form parses as a pinned child of this package and its manifest', () => {
+  const { text, child } = pinnedChildFromReadme();
+  const { name } = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'));
+  assert.deepEqual(validatePinnedChild(child, { name, manifest: loadManifest() }), []);
+  assert.ok(fs.existsSync(path.join(root, child.manifest.path)), child.manifest.path);
+  assert.doesNotMatch(text, /node_modules|lane-broker\/(bin|bosun)/, 'the host config names no path into the package');
+});
+
+test('canary: the pinned-child validator refuses a floating version, an argv, and an unknown param by name', () => {
+  const { child } = pinnedChildFromReadme();
+  const { name } = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'));
+  const judge = (edit) => { const copy = structuredClone(child); edit(copy); return validatePinnedChild(copy, { name, manifest: loadManifest() }).join('\n'); };
+  assert.match(judge((c) => { c.manifest.version = '^0.129.1'; }), /child\.manifest\.version is \^0\.129\.1/);
+  assert.match(judge((c) => { c.argv = ['/opt/homebrew/bin/lane', 'agent']; }), /child\.argv cannot be set beside child\.manifest/);
+  assert.match(judge((c) => { c.params.bogus = 'x'; }), /child\.params\.bogus is not an overridable param/);
+  assert.match(judge((c) => { c.params.browsers = true; }), /child\.params\.browsers must be a string/);
+  assert.match(judge((c) => { c.manifest.package = '@andrewpopov/other'; }), /child\.manifest\.package is @andrewpopov\/other/);
 });
