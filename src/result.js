@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { paths, stateHome, isTicketId, UnreadableRecordError } from './state.js';
+import { paths, stateHome, isTicketId, canonicalTicketId, UnreadableRecordError } from './state.js';
 import { leaseFile } from './lease.js';
 import { listQueueStrict } from './scheduler.js';
 import { pendingFile } from './pending.js';
@@ -78,7 +78,7 @@ export function resultCommand(args, root = stateHome(), readers = defaultReaders
     process.stderr.write('lane result: usage: lane result <id> [--json] (exactly one valid ticket id)\n');
     return { exitCode: 2 };
   }
-  const id = operands[0];
+  const id = canonicalTicketId(operands[0]);
   let found;
   try {
     found = lookup(root, id, readers);

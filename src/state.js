@@ -155,6 +155,11 @@ export function isUuid(v) {
   return typeof v === 'string' && UUID_RE.test(v);
 }
 
+/** The one form a ticket uuid is stored, printed and looked up in: lowercase, as Postgres `uuid` returns it. `isUuid` still reads either case so a record already on disk under an uppercase name (`uuidgen` on macOS) is found and settled under that name. Any other ticket id is returned unchanged. */
+export function canonicalTicketId(v) {
+  return isUuid(v) ? v.toLowerCase() : v;
+}
+
 const EXECUTION_ID_RE = new RegExp(`^(${UUID_PATTERN})(?:\\.e([1-9][0-9]{0,14}))?$`);
 
 /** A runner-side execution id: the submitter's ticket UUID, or that UUID plus `.e<epoch>` when a pull agent runs one epoch of it. */

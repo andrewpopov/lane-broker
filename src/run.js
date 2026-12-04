@@ -5,7 +5,7 @@ import crypto from 'node:crypto';
 import { childExitSafeFlags } from './node-exit-safe.js';
 import { spawn, execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { ensureStateDirs, writeReleasedMarkerFile, withLock, paths, stateHome, readJsonSafe, appendHistory, LockTimeoutError, MigrationInProgressError, assertNotMigrating, isUuid } from './state.js';
+import { ensureStateDirs, writeReleasedMarkerFile, withLock, paths, stateHome, readJsonSafe, appendHistory, LockTimeoutError, MigrationInProgressError, assertNotMigrating, isUuid, canonicalTicketId } from './state.js';
 import { classTransportMismatch } from './classes.js';
 import { remoteExcludePreflight } from './remote-exclude.js';
 import { MIN_CPU_GRANT_CORES } from './cpu-limit.js';
@@ -421,6 +421,7 @@ export async function runCommand({
   // PKG-402 (`lane remote-exec` only): `{transport, ticket, runner}` of the dispatch that brought this job here, for the ran-on record.
   dispatchedAs,
 }) {
+  ticketId = canonicalTicketId(ticketId);
   if (!cmd || cmd.length === 0) {
     process.stderr.write('lane run: no command given (pass it after --)\n');
     return { exitCode: 2 };

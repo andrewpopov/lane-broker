@@ -1,6 +1,6 @@
 import path from 'node:path';
 import fs from 'node:fs';
-import { paths, atomicWriteJson, readJsonSafe, bootId, listJsonRecordsStrict, stateHome, isTicketId } from './state.js';
+import { paths, atomicWriteJson, readJsonSafe, bootId, listJsonRecordsStrict, stateHome, isTicketId, canonicalTicketId } from './state.js';
 import { trackerForLease, reapLogLine, cancelGraceMs } from './descendants.js';
 import { writeBrokerLog } from './admission.js';
 import { isPidAlive, processStartTime, isProcessAlive } from './process-liveness.js';
@@ -102,7 +102,7 @@ export function liveLease(root, id, currentBootId = bootId()) {
 
 /** `lane lease-check <id>`: exit 0, silently, only for a live lease on this host; 1 with one stderr line otherwise. */
 export function leaseCheckCommand(args, root = stateHome()) {
-  const id = args.length === 1 ? args[0] : '';
+  const id = args.length === 1 ? canonicalTicketId(args[0]) : '';
   const { lease, reason } = args.length === 1 ? liveLease(root, id) : { lease: null, reason: 'expected exactly one <id>' };
   if (lease) return { exitCode: 0 };
   process.stderr.write(`lane lease-check: ${id || '""'} is not a live lease on this host (${reason})\n`);
