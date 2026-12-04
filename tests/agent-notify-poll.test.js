@@ -1,9 +1,28 @@
 // @requires pg
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import pg from 'pg';
-import { sleep, waitFor, scenarioSuite } from './agent-run-harness.js';
+import { waitFor, scenarioSuite } from './agent-run-harness.js';
+import { agentPaths } from '../src/agent/store.js';
+
+/** The agent has finished its first claim round (its status file is written after it) and, unless `listening: false`, holds its LISTEN: a ticket submitted now arrives while the loop waits, not into a round still in flight on a slow host. */
+const idle = (rw, agent, { listening = true } = {}) => waitFor(() => fs.existsSync(agentPaths(rw.root).status) && (!listening || agent.core.ld.listening), { timeoutMs: 60_000, intervalMs: 20 });
+
+const POLL_BOUND_MS = 15_000;
+const FALLBACK_MARGIN_MS = 20_000;
 
 const claimedWithin = (agent, ms) => waitFor(() => agent.core.table.all().length === 1, { timeoutMs: ms, intervalMs: 20 }).then(() => true, () => false);
+
+/** Unscaled on purpose: the claim must land strictly before the poll fallback's next round (due `pollMs` after the agent's last claim round began, less a margin for a slow round), so only a NOTIFY can have made it. */
+async function claimedBeforeFallback(agent, pollMs) {
+  const lastRoundAt = Math.max(...agent.timesOf('ld_claim'));
+  const deadline = lastRoundAt + pollMs - FALLBACK_MARGIN_MS;
+  while (Date.now() < deadline) {
+    if (agent.core.table.all().length === 1) return true;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  return false;
+}
 
 const noListen = async (config) => {
   const client = new pg.Client(config);
@@ -15,25 +34,25 @@ const noListen = async (config) => {
 };
 
 const scenarios = {
-  'a NOTIFY wakes the claim loop: the ticket is claimed within 1 s although the poll fallback is a minute away': async (w, rw, load) => {
+  'a NOTIFY wakes the claim loop: the ticket is claimed long before the poll fallback, a minute away': async (w, rw, load) => {
     const agent = await rw.agent({ load, config: { pollMs: 60_000 } });
-    await sleep(300);
+    await idle(rw, agent);
     await rw.submit();
-    assert.equal(await claimedWithin(agent, 1000), true, 'claimed within 1 s of the NOTIFY');
+    assert.equal(await claimedBeforeFallback(agent, 60_000), true, 'claimed by the NOTIFY, before the poll fallback could have');
   },
 
-  'with LISTEN disabled the poll fallback claims within pollMs': async (w, rw, load) => {
+  'with LISTEN disabled the poll fallback claims on the next poll': async (w, rw, load) => {
     const agent = await rw.agent({ load, config: { pollMs: 400 }, coreOptions: { connect: noListen } });
-    await sleep(100);
+    await idle(rw, agent, { listening: false });
     await rw.submit();
-    assert.equal(await claimedWithin(agent, 2500), true, 'claimed by the poll');
+    assert.equal(await claimedWithin(agent, POLL_BOUND_MS), true, 'claimed by the poll');
   },
 };
 
 const RUN = 'agent/run.js';
 const canaries = [
-  ['a NOTIFY wakes the claim loop: the ticket is claimed within 1 s although the poll fallback is a minute away', RUN, ['driver?.poke(event.channel); waker.poke();', '']],
-  ['with LISTEN disabled the poll fallback claims within pollMs', RUN, ['await waker.wait(Math.max(0, Math.min(pollAt, lastSignOfLife() + config.pollMs) - now()));', 'await waker.wait(1e9);']],
+  ['a NOTIFY wakes the claim loop: the ticket is claimed long before the poll fallback, a minute away', RUN, ['driver?.poke(event.channel); waker.poke();', '']],
+  ['with LISTEN disabled the poll fallback claims on the next poll', RUN, ['await waker.wait(Math.max(0, Math.min(pollAt, lastSignOfLife() + config.pollMs) - now()));', 'await waker.wait(1e9);']],
 ];
 
 scenarioSuite('agent claim wakeups on a disposable Postgres', { scenarios, canaries });
