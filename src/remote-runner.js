@@ -305,8 +305,7 @@ export function buildResult(header, ticketDir, { kind, exit = null, signal = nul
     blobStats: readJsonSafe(path.join(ticketDir, 'blob-stats.json')) ?? undefined,
     // BRAIN-1035: additive stop-proof provenance for a pull agent; each is present only when true / named, so a result without them keeps its shape (queued cancels, rejects and shutdown records gain them)
     ...(neverStarted ? { neverStarted: true } : {}),
-    // BRAIN-1951: a run that never started has nothing left to stop, so it is a proven stop; the submitter must not wait out `cancel-unproven` for it
-    ...(stopProven || neverStarted ? { stopProven: true } : {}),
+    ...(stopProven ? { stopProven: true } : {}),
     ...(shutdownProof ? { shutdownProof } : {}),
   };
 }

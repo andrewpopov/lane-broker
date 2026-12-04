@@ -36,6 +36,9 @@ export const claimCpuArgs = (claim) => (Number.isFinite(claim.cpuCores) ? ['--cl
 /** The header `buildResult` reads, rebuilt from what the queue bound this execution to (the stream is not trusted when it is the thing refused). */
 const headerOf = ({ id, claim: { binding, header } }) => ({ ...header, ticketId: id, generation: binding.generation, protocol: binding.protocol, manifest: { manifestHash: binding.manifestHash } });
 
+/** A reported cancel is confirmed by a proven stop, or by a cancelled run that never started (nothing was spawned, so nothing is left to stop) unless the guard asked for that cancel: a guard kill keeps its old unproven path. A rejected or refused result is not a cancel. */
+export const cancelConfirmedOf = (result, guardKill) => result.stopProven === true || (guardKill === undefined && result.kind === 'cancelled' && result.neverStarted === true);
+
 /** After the queue accepts this finish, may the local execution still be running? Then the record waits in KILLING for proof. */
 export const mayStillRun = (result) => result.reason === 'publisher-gone' || (result.kind === 'cancelled' && result.stopProven !== true && result.neverStarted !== true)
   || (result.kind === 'unfinished' && result.neverStarted !== true && result.stopProven !== true && !result.shutdownProof);
@@ -526,7 +529,7 @@ export class ExecutionDriver {
       const { guardKill, guardStop, cancel } = this.table.get(execId) ?? {};
       const guardKilled = guardKill !== undefined && result.kind === 'cancelled' && (result.stopProven === true || guardStop?.proven === true);
       const cancelled = !guardKilled && (cancel?.requested === true || result.kind === 'cancelled');
-      const payload = { ...result, ...(guardKilled ? guardKillSettlement(guardKill) : {}), ...outputs, ...(uploadError === undefined ? {} : { uploadError }), ...(cancelled ? { cancelConfirmed: result.stopProven === true } : {}) };
+      const payload = { ...result, ...(guardKilled ? guardKillSettlement(guardKill) : {}), ...outputs, ...(uploadError === undefined ? {} : { uploadError }), ...(cancelled ? { cancelConfirmed: cancelConfirmedOf(result, guardKill) } : {}) };
       this.#finishing(record, ['SETTLING'], payload);
     } finally {
       await stopBeating();

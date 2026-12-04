@@ -83,3 +83,17 @@ test('a proven spawn-deadline result is acknowledged DONE, an unproven unfinishe
 test('canary: with the stopProven check dropped from the unfinished clause, the proven spawn-deadline result waits in KILLING', async () => {
   await assertCanaryFails('agent/execution.js', ['result.stopProven !== true && !result.shutdownProof', '!result.shutdownProof'], provenSpawnDeadlineReleases, null, /DONE, not KILLING/);
 });
+
+test('cancelConfirmedOf: a never-started cancel confirms, a started unproven one and a rejected result with a pending cancel do not (BRAIN-1951)', async () => {
+  const { cancelConfirmedOf } = await import('../src/agent/execution.js');
+  const { buildResult } = await import('../src/remote-runner.js');
+  assert.equal(cancelConfirmedOf({ kind: 'cancelled', neverStarted: true }), true);
+  assert.equal(cancelConfirmedOf({ kind: 'cancelled', stopProven: true }), true);
+  assert.equal(cancelConfirmedOf({ kind: 'cancelled', neverStarted: true }, { reason: 'run-limit' }), false, 'a guard-requested cancel of a queued run stays unproven so its run-limit reason survives');
+  assert.equal(cancelConfirmedOf({ kind: 'cancelled', stopProven: true }, { reason: 'run-limit' }), true, 'stopProven keeps its meaning');
+  assert.equal(cancelConfirmedOf({ kind: 'cancelled' }), false, 'a started cancel without proof stays unproven');
+  assert.equal(cancelConfirmedOf({ kind: 'rejected', neverStarted: true, reason: 'cache-miss' }), false, 'a rejection is not a confirmed cancel');
+  assert.equal(cancelConfirmedOf({ kind: 'refused', neverStarted: true }), false);
+  const header = { ticketId: 't', generation: 1, protocol: 2, manifest: { manifestHash: 'h' } };
+  assert.equal(buildResult(header, '/nonexistent-ticket-dir', { kind: 'cancelled', neverStarted: true }).stopProven, undefined, 'a never-started cancel must not read as stopProven, or a guard kill of a queued run turns into a completed 124');
+});
