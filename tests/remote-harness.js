@@ -8,7 +8,7 @@ import { afterEach } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { freshEnv, writeGlobalConfig, writeRepoConfig, gitFixture, laneRun, laneSpawn, waitFor, scaledMs, timeScale, GENEROUS_PROBE_DEADLINE_MS, BIN } from './helpers.js';
 import { paths, readJsonSafe } from '../src/state.js';
-import { makeTmpDir } from './helpers/tmp.js';
+import { makeTmpDir, reapProcessesInheriting } from './helpers/tmp.js';
 import { CAPABILITIES } from '../src/capabilities.js';
 
 /**
@@ -61,8 +61,22 @@ export function freshShadowEnv(extra) {
  * pass `sshBin` explicitly to dispatchRemote/selectRunner rather than
  * relying on PATH order for the ssh binary itself.
  */
+const fakeRunnerDirs = new Set();
+const fakeSshBinDirs = new Set();
+const CLOSED_MARKER = 'closed';
+
+// A test that throws mid-dispatch leaves the fake runner's chain (sh, lane, the command) alive, and node --test waits on the file's stdio forever.
+// Closing the transport first stops a dispatch the test never awaited from starting a fresh chain after the reap.
+afterEach(() => {
+  for (const binDir of fakeSshBinDirs) fs.writeFileSync(path.join(binDir, CLOSED_MARKER), '');
+  reapProcessesInheriting([...fakeRunnerDirs]);
+  fakeRunnerDirs.clear();
+  fakeSshBinDirs.clear();
+});
+
 export function makeFakeSshBin() {
   const binDir = tmpDir('fake-ssh-bin');
+  fakeSshBinDirs.add(binDir);
   // A real runner is a SEPARATE machine with its own `~/.cache/lane-broker`
   // -- its own internal `lane run` (inside `lane remote-exec`) never shares
   // queue/lease state with the client that dispatched to it. This same-
@@ -79,6 +93,7 @@ export function makeFakeSshBin() {
   const runnerHome = tmpDir('fake-runner-home');
   writeGlobalConfig(runnerHome, { cpuLimit: 'off' });
   const runnerState = tmpDir('fake-runner-state');
+  fakeRunnerDirs.add(runnerHome).add(runnerState);
   // BRAIN-319 T3b-5 (finding #5): a durable log of every `remote-probe` this
   // fake ssh sees, one destination name per line -- lets a test assert "no
   // probe happened at all" for an ineligible tree, not just "no dispatch."
@@ -119,6 +134,8 @@ for (let i = 0; i < argv.length; i += 1) {
 }
 const destination = rest[0];
 const commandString = rest[1];
+
+if (fs.existsSync(${JSON.stringify(path.join(binDir, CLOSED_MARKER))})) process.exit(255);
 
 if (commandString && commandString.includes('remote-probe')) {
   try { fs.appendFileSync(${JSON.stringify(probeLogPath)}, destination + '\\n'); } catch {}

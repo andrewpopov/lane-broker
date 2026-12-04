@@ -291,6 +291,7 @@ test('dispatchRemote: a ticket that starts just before its queueTimeoutMs deadli
   const dispatchedAt = Date.now();
   setTimeout(() => fs.rmSync(pauseFile, { force: true }), 100);
   const holdingCommand = `require('fs').writeFileSync(${JSON.stringify(startedFile)}, 'x'); const t = setInterval(() => { if (require('fs').existsSync(${JSON.stringify(gate)})) { clearInterval(t); process.exit(0); } }, 20);`;
+  const abort = new AbortController();
   const dispatched = dispatchRemote({
     ...makeDispatchArgs({ argv: [process.execPath, '-e', holdingCommand] }),
     runner,
@@ -298,12 +299,21 @@ test('dispatchRemote: a ticket that starts just before its queueTimeoutMs deadli
     sshBin,
     env,
     queueTimeoutMs,
+    abortSignal: abort.signal,
     deadlines: { resultMs: 5000, resultAttempts: 5 },
   });
-  await waitFor(() => fs.existsSync(startedFile), { timeoutMs: queueTimeoutMs, intervalMs: 20 });
-  await sleep(Math.max(0, dispatchedAt + queueTimeoutMs + 500 - Date.now()));
-  fs.writeFileSync(gate, 'go');
-  const result = await dispatched;
+  let result;
+  try {
+    await waitFor(() => fs.existsSync(startedFile), { timeoutMs: queueTimeoutMs, intervalMs: 20 });
+    await sleep(Math.max(0, dispatchedAt + queueTimeoutMs + 500 - Date.now()));
+    fs.writeFileSync(gate, 'go');
+    result = await dispatched;
+  } finally {
+    // A start wait that threw must not leave the holding command alive: open the gate, cancel the dispatch, and settle it.
+    fs.writeFileSync(gate, 'go');
+    abort.abort();
+    await dispatched.catch(() => {});
+  }
 
   assert.equal(result.outcome, 'confirmed', JSON.stringify(result));
   assert.equal(result.exitCode, 0);
