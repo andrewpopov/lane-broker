@@ -8,6 +8,10 @@ reference restates it as of the installed 0.34.0.** Its release commits
 (`lane-broker <version> (...)`) are the other release-by-release source; this
 changelog keeps the fleet-specific incidents and install notes that are not there.
 
+## 0.130.0
+
+- `lane-runner-admin add-submit|remove-submit <node>` creates and removes a fleet node's own submit login: `lane_submit_<node>` (`CONNECTION LIMIT 24`, a `submit` principal, a `pg_hba` block keyed apart from the node's runner block), a RustFS user `lane-submit-<node>` on the shared submitter policy `lane-train-rw`, their secrets in the bot vault, and with `--out`/`--broker-home` a complete dispatch-only `config.json` plus `password`, `rustfs.env` and `ca.pem`. The role carries the comment `lane-runner-admin submit <node>`, and neither command touches a role without it (`--force` included); `remove-submit` disables the login and ends its sessions before its locked live-ticket check, puts the login back as it was (recorded on the role, so a resumed run can) on any failure, and archives the vault item. `lane doctor --dispatch-only` checks a node's dispatch-only submitter: local execution refused, pull dispatch is configured (`lanePull.enabled` and a pull runner entry) and the configured login is this node's own `lane_submit_<node>` and answers `ld_known_hosts` as a submit principal, the node's own runner is online and placeable, and no pull-agent state in its home. `lane capabilities --json` lists `doctor-dispatch-only/1`. (#358)
+
 ## 0.129.1
 
 - Releases are cut by the merge train: a PR adds a `changes/` fragment instead of bumping the version, and the train writes the version, the CHANGELOG section and the `v<version>` tag when it lands (PKG-502).
