@@ -8,6 +8,10 @@ reference restates it as of the installed 0.34.0.** Its release commits
 (`lane-broker <version> (...)`) are the other release-by-release source; this
 changelog keeps the fleet-specific incidents and install notes that are not there.
 
+## 0.132.2
+
+- Cancelling a lane that was still queued on its runner (never started) now settles as a confirmed cancel at once. Before, the agent reported it unconfirmed, so the submitter waited out `unprovenCancelLostAfterMs` and then reported it lost 75 `cancel-unproven`. (#363)
+
 ## 0.132.1
 
 - A ticket uuid now has one stored form, lowercase. `lane run --id <uuid>` stores and prints the lowercase id even when you pass uppercase (macOS `uuidgen`), and `lane cancel`, `wait`, `result`, `lease-check` and `priority` accept either case. A pull record already on disk under an uppercase id no longer fails every `lane reconcile` pass with "pull ticket id must be a ticket uuid": the sweep settles it under its on-disk name like any other orphan. (#362)
