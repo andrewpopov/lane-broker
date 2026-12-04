@@ -8,7 +8,7 @@ import { afterEach } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { freshEnv, writeGlobalConfig, writeRepoConfig, gitFixture, laneRun, laneSpawn, waitFor, scaledMs, timeScale, GENEROUS_PROBE_DEADLINE_MS, BIN } from './helpers.js';
 import { paths, readJsonSafe } from '../src/state.js';
-import { makeTmpDir } from './helpers/tmp.js';
+import { makeTmpDir, reapProcessesInheriting } from './helpers/tmp.js';
 import { CAPABILITIES } from '../src/capabilities.js';
 
 /**
@@ -61,6 +61,32 @@ export function freshShadowEnv(extra) {
  * pass `sshBin` explicitly to dispatchRemote/selectRunner rather than
  * relying on PATH order for the ssh binary itself.
  */
+const fakeRunnerDirs = new Set();
+const fakeSshBinDirs = new Set();
+const CLOSED_MARKER = 'closed';
+const MAX_REAP_SCANS = 5;
+const REAP_SETTLE_MS = 100;
+
+/** Registers a fake transport's dirs for the afterEach reap; every fake ssh script embeds `closedGuard(binDir)`. */
+function registerFakeTransport(binDir, runnerDirs) {
+  fakeSshBinDirs.add(binDir);
+  for (const dir of runnerDirs) fakeRunnerDirs.add(dir);
+}
+
+const closedGuard = (binDir) => `if (require('fs').existsSync(${JSON.stringify(path.join(binDir, CLOSED_MARKER))})) process.exit(255);`;
+
+// A test that throws mid-dispatch leaves the fake runner's chain (sh, lane, the command) alive, and node --test waits on the file's stdio forever.
+// Closing the transport first stops a dispatch the test never awaited from starting a fresh chain after the reap; scanning again catches a fake ssh that read the marker just before it was written.
+afterEach(async () => {
+  if (fakeSshBinDirs.size === 0 && fakeRunnerDirs.size === 0) return;
+  for (const binDir of fakeSshBinDirs) fs.writeFileSync(path.join(binDir, CLOSED_MARKER), '');
+  reapProcessesInheriting([...fakeRunnerDirs]);
+  await sleep(REAP_SETTLE_MS);
+  for (let scans = 1; scans < MAX_REAP_SCANS && reapProcessesInheriting([...fakeRunnerDirs]) > 0; scans += 1);
+  fakeRunnerDirs.clear();
+  fakeSshBinDirs.clear();
+});
+
 export function makeFakeSshBin() {
   const binDir = tmpDir('fake-ssh-bin');
   // A real runner is a SEPARATE machine with its own `~/.cache/lane-broker`
@@ -79,6 +105,7 @@ export function makeFakeSshBin() {
   const runnerHome = tmpDir('fake-runner-home');
   writeGlobalConfig(runnerHome, { cpuLimit: 'off' });
   const runnerState = tmpDir('fake-runner-state');
+  registerFakeTransport(binDir, [runnerHome, runnerState]);
   // BRAIN-319 T3b-5 (finding #5): a durable log of every `remote-probe` this
   // fake ssh sees, one destination name per line -- lets a test assert "no
   // probe happened at all" for an ineligible tree, not just "no dispatch."
@@ -119,6 +146,8 @@ for (let i = 0; i < argv.length; i += 1) {
 }
 const destination = rest[0];
 const commandString = rest[1];
+
+${closedGuard(binDir)}
 
 if (commandString && commandString.includes('remote-probe')) {
   try { fs.appendFileSync(${JSON.stringify(probeLogPath)}, destination + '\\n'); } catch {}
@@ -572,6 +601,7 @@ export function installTwoRunnerSsh(binDir, runners) {
   fs.writeFileSync(logPath, '');
   fs.writeFileSync(probesPath, JSON.stringify(Object.fromEntries(Object.keys(runners).map((n) => [n, IDLE]))));
   fs.writeFileSync(path.join(dir, 'runners.json'), JSON.stringify(runners));
+  registerFakeTransport(binDir, Object.values(runners).flatMap((r) => [r.home, r.state]));
   fs.writeFileSync(
     path.join(binDir, 'ssh'),
     `#!/usr/bin/env node
@@ -581,6 +611,7 @@ const argv = process.argv.slice(2);
 const rest = [];
 for (let i = 0; i < argv.length; i += 1) { if (argv[i] === '-o') { i += 1; continue; } rest.push(argv[i]); }
 const [dest, cmd] = rest;
+${closedGuard(binDir)}
 const sub = (/remote-(probe|exec|result|cancel|withdraw|artifacts-release|artifacts)/.exec(cmd) || [])[1];
 fs.appendFileSync(${JSON.stringify(logPath)}, sub + ' ' + dest + '\\n');
 const done = (code) => { fs.appendFileSync(${JSON.stringify(logPath)}, 'end-' + sub + ' ' + dest + ' ' + code + '\\n'); process.exitCode = code; process.exit(code); };

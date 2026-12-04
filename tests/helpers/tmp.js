@@ -89,11 +89,18 @@ function killStragglers(pids) {
   while (Date.now() < deadline && pids.some(isPidAlive)) sleepMs(25);
 }
 
+/** SIGKILL every process that inherited LANE_BROKER_STATE/HOME naming one of `dirs`: a test that fails mid-dispatch leaves its runner chain alive, and that chain holds the file's stdio open. */
+export function reapProcessesInheriting(dirs) {
+  const pids = inheritedEnvPids(dirs);
+  killStragglers(pids);
+  return pids.length;
+}
+
 function removeAll() {
   const dirs = [...created];
   const deadline = Date.now() + SETTLE_MS;
   while (Date.now() < deadline && processesMentioning(dirs).length > 0) sleepMs(100);
-  killStragglers(inheritedEnvPids(dirs));
+  reapProcessesInheriting(dirs);
   for (const dir of dirs) removeTmpDir(dir);
   created.clear();
 }
