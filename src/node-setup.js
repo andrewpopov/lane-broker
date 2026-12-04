@@ -10,9 +10,10 @@ import { ConfigError, loadEffectiveGlobalConfig } from './config.js';
 import { aliasOf, hostKeyState, keyPathOf, knownHostsOf, planSshBlock, repoBlock, sshConfigOf, withPinnedHost } from './ssh-hosts.js';
 
 export const UNSET = '-';
-const USAGE = 'usage: lane node-setup (--check | --dry-run | --apply) [--queue-url <url>] [--runner-name <host>] [--rustfs-endpoint <url>] [--repos <a,b>] [--path <dirs>] [--browsers true|false]';
+const USAGE = 'usage: lane node-setup (--check | --dry-run | --apply) [--queue-url <url>] [--runner-name <host>] [--rustfs-endpoint <url>] [--repos <a,b=alias>] [--path <dirs>] [--browsers true|false]';
 const SLOT_FILES = [['agent-password', 'password'], ['ca', 'ca.pem'], ['rustfs-env', 'rustfs.env']];
 const REPO_SLOT = /^[a-z0-9][a-z0-9_-]{0,63}$/;
+const ALIAS = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 const PREREQS = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'bosun', 'runner-prereqs.sh');
 const FLAGS = { '--queue-url': 'laneQueueUrl', '--runner-name': 'runnerName', '--rustfs-endpoint': 'rustfsEndpoint', '--repos': 'repos', '--path': 'path', '--browsers': 'browsers' };
 
@@ -72,29 +73,21 @@ function candidateProblem(candidate, brokerConfig) {
 
 function settleFile({ file, text, apply, r, label, kept }) {
   const held = readText(file);
-  if (held !== null && kept?.(held) === true && modeOf(file) === 0o600) return r.ok(`${label} ${file}`);
+  if (held !== null && kept(held) === true && modeOf(file) === 0o600) return r.ok(`${label} ${file}`);
   if (!apply) return r.problem(`drift: ${label} ${file} ${held === null ? 'is absent' : 'differs'}; --apply writes it`);
   writeFileAtomic(file, text, 0o600);
   return r.say(`wrote: ${label} ${file}`);
 }
 
-function brokerConfigStep({ home, apply, r }) {
-  const brokerHome = path.join(home, '.config', 'lane-broker');
+function brokerConfigProblem(brokerHome) {
   const file = path.join(brokerHome, 'config.json');
-  if (readText(file) === null) {
-    if (apply) privateDir(brokerHome);
-    settleFile({ file, text: jsonText({ version: 1, remoteBlobCache: true }), apply, r, label: 'broker config' });
-    return loadEffectiveGlobalConfig({ home: brokerHome }).config;
-  }
   try {
     const { config } = loadEffectiveGlobalConfig({ home: brokerHome });
     if (config.remoteBlobCache !== true) throw new ConfigError('"remoteBlobCache" must be true: the agent runs a pulled snapshot only from the blob cache');
-    r.ok(`broker config ${file} is hand-written and valid; it is not changed`);
-    return config;
+    return { config };
   } catch (err) {
     if (!(err instanceof ConfigError)) throw err;
-    r.problem(`refused: broker config ${file}: ${err.message}; it is not changed`);
-    return null;
+    return { problem: `refused: broker config ${file}: ${err.message}; it is not changed` };
   }
 }
 
@@ -105,18 +98,23 @@ function agentConfigStep({ args, home, apply, r }) {
   for (const name of unset) r.problem(`missing: param ${name}, which the agent config needs`);
   const dir = path.join(home, '.config', 'lane-agent');
   const absent = SLOT_FILES.filter(([, name]) => !fs.existsSync(path.join(dir, name)));
-  for (const [slot, name] of absent) r.problem(`missing: ${slot} at ${path.join(dir, name)}; bosun credentials put ${slot}`);
+  for (const [slot, name] of absent) r.problem(`missing: ${slot} at ${path.join(dir, name)}; bosun credentials put ${slot} < <file>`);
   if (unset.length > 0 || absent.length > 0) return undefined;
   const file = path.join(dir, 'config.json');
+  if (fs.lstatSync(file, { throwIfNoEntry: false })?.isSymbolicLink()) return r.problem(`refused: agent config ${file} is a symlink, which the agent will not open; it is not changed`);
   const heldText = readText(file);
   let existing = {};
   try {
     existing = heldText === null ? {} : JSON.parse(heldText);
   } catch {
-    return r.problem(`refused: agent config ${file} is not valid JSON; it is not changed`);
+    existing = null;
   }
-  const brokerConfig = brokerConfigStep({ home, apply, r });
-  if (brokerConfig === null) return undefined;
+  if (existing === null || typeof existing !== 'object' || Array.isArray(existing)) return r.problem(`refused: agent config ${file} is not a JSON object; it is not changed`);
+  const brokerHome = existing.brokerHome ?? path.join(home, '.config', 'lane-broker');
+  if (typeof brokerHome !== 'string' || !path.isAbsolute(brokerHome)) return r.problem(`refused: agent config ${file}: "brokerHome" must be an absolute path; it is not changed`);
+  const broker = brokerConfigProblem(brokerHome);
+  if (broker.problem !== undefined) return r.problem(broker.problem);
+  const brokerConfig = broker.config;
   const desired = agentConfigText(args, dir, existing);
   const problem = candidateProblem(desired, brokerConfig);
   if (problem !== null) return r.problem(`refused: agent config ${file}: ${problem}; it is not changed`);
@@ -126,9 +124,11 @@ function agentConfigStep({ args, home, apply, r }) {
 
 function sshStep({ args, home, apply, r }) {
   if (args.repos === UNSET) return r.say('skipped: repo read keys, no repos given');
-  const repos = args.repos.split(',').map((name) => name.trim()).filter(Boolean);
-  const bad = repos.find((repo) => !REPO_SLOT.test(repo));
-  if (bad !== undefined || new Set(repos).size !== repos.length || repos.length === 0) return r.problem(`refused: repos ${JSON.stringify(args.repos)} must be distinct names matching ${REPO_SLOT.source}`);
+  const items = args.repos.split(',').map((item) => item.trim()).filter(Boolean).map((item) => item.split('='));
+  const repos = items.map(([name]) => name);
+  const aliases = Object.fromEntries(items.map(([name, alias]) => [name, alias ?? aliasOf(name)]));
+  const valid = repos.length > 0 && new Set(repos).size === repos.length && items.every(([name, alias]) => REPO_SLOT.test(name) && (alias === undefined || ALIAS.test(alias)));
+  if (!valid) return r.problem(`refused: repos ${JSON.stringify(args.repos)} must be distinct names matching ${REPO_SLOT.source}, each optionally name=<ssh host alias>`);
   const configFile = sshConfigOf(home);
   const linkDangles = fs.lstatSync(configFile, { throwIfNoEntry: false })?.isSymbolicLink() && !fs.existsSync(configFile);
   if (linkDangles) return r.problem(`refused: ${configFile} is a link to nothing; it is not changed`);
@@ -136,14 +136,17 @@ function sshStep({ args, home, apply, r }) {
   let text = start;
   for (const repo of repos) {
     const key = keyPathOf(home, repo);
-    if (!fs.existsSync(key)) { r.problem(`missing: lane-ssh-ro --name ${repo} at ${key}; bosun credentials put lane-ssh-ro --name ${repo}`); continue; }
-    const plan = planSshBlock(text, repoBlock(home, repo), home);
+    const keyStat = fs.lstatSync(key, { throwIfNoEntry: false });
+    if (keyStat === undefined) { r.problem(`missing: lane-ssh-ro --name ${repo} at ${key}; bosun credentials put lane-ssh-ro --name ${repo} < <file>`); continue; }
+    if (!keyStat.isFile() || (keyStat.mode & 0o777) !== 0o600) { r.problem(`refused: repo ${repo}: ${key} must be a regular file with mode 0600`); continue; }
+    const alias = aliases[repo];
+    const plan = planSshBlock(text, repoBlock(home, repo, alias), home);
     if (plan.kind === 'conflict') r.problem(`refused: repo ${repo}: ${plan.detail}`);
-    else if (plan.kind === 'ok') r.ok(`Host ${aliasOf(repo)} in ${configFile}${plan.note ? ` (${plan.note})` : ''}`);
+    else if (plan.kind === 'ok') r.ok(`Host ${alias} in ${configFile}${plan.note ? ` (${plan.note})` : ''}`);
     else {
       text = plan.text;
-      if (apply) r.say(`wrote: Host ${aliasOf(repo)} in ${configFile}`);
-      else r.problem(`drift: Host ${aliasOf(repo)} is not in ${configFile}; --apply writes it`);
+      if (apply) r.say(`wrote: Host ${alias} in ${configFile}`);
+      else r.problem(`drift: Host ${alias} is not in ${configFile}; --apply writes it`);
     }
   }
   if (text !== start && apply) {
@@ -171,7 +174,7 @@ function prereqsStep({ args, r, run }) {
 
 const runPrereqs = (file, argv) => spawnSync(file, argv, { stdio: 'inherit' }).status ?? 1;
 
-/** Provisions what the lane agent needs under a root bosun: prerequisites, agent and broker configs, repo read-key ssh blocks. Exit 0 when nothing is left to do. */
+/** Provisions what the lane agent needs under a root bosun: prerequisites, the agent config, repo read-key ssh blocks. Exit 0 when nothing is left to do. */
 export function runNodeSetup(args, { home = os.homedir(), out = (line) => process.stdout.write(`${line}\n`), err = (line) => process.stderr.write(`${line}\n`), run = runPrereqs, uid = process.getuid() } = {}) {
   if (uid === 0) {
     err('refusing to run as root: node setup provisions the service user\'s home');

@@ -5,7 +5,7 @@ import path from 'node:path';
 // Port 443 passes networks that block 22; HostKeyAlias makes the one pinned github.com line serve every alias.
 export const SSH_HOST_NAME = 'ssh.github.com';
 export const SSH_PORT = 443;
-// GitHub's published ed25519 host key, the same line as agent-fleet's repos-ssh.ts.
+// GitHub's published ed25519 host key, the same line as agent-fleet's infra/node/node-bootstrap.sh.
 export const GITHUB_KNOWN_HOST = 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl';
 
 const BEGIN = '# lane-broker repos: begin ';
@@ -14,13 +14,13 @@ const END = '# lane-broker repos: end ';
 export const keyPathOf = (home, repo) => path.join(home, '.ssh', `${repo}_ro`);
 export const sshConfigOf = (home) => path.join(home, '.ssh', 'config');
 export const knownHostsOf = (home) => path.join(home, '.ssh', 'known_hosts');
-export const aliasOf = (repo) => `github-${repo}`;
+export const aliasOf = (repo) => `github-${repo.replaceAll('_', '-')}`;
 const expand = (home, file) => (file.startsWith('~/') ? path.join(home, file.slice(1)) : file);
 
-export function repoBlock(home, repo) {
+export function repoBlock(home, repo, alias = aliasOf(repo)) {
   return {
     marker: repo,
-    alias: aliasOf(repo),
+    alias,
     key: keyPathOf(home, repo),
     settings: [`HostName ${SSH_HOST_NAME}`, `Port ${SSH_PORT}`, 'HostKeyAlias github.com', 'User git', `IdentityFile ~/.ssh/${repo}_ro`, 'IdentitiesOnly yes', 'BatchMode yes', 'StrictHostKeyChecking yes'],
   };
@@ -107,8 +107,9 @@ export function hostKeyState(home, pinned = GITHUB_KNOWN_HOST) {
   let text;
   try {
     text = fs.readFileSync(knownHostsOf(home), 'utf8');
-  } catch {
-    return 'absent';
+  } catch (err) {
+    if (err.code === 'ENOENT') return 'absent';
+    throw err;
   }
   let exact = false;
   let other = false;
@@ -132,8 +133,8 @@ export function withPinnedHost(home, pinned = GITHUB_KNOWN_HOST) {
   let held = '';
   try {
     held = fs.readFileSync(knownHostsOf(home), 'utf8');
-  } catch {
-    // absent: the pinned line is the whole file
+  } catch (err) {
+    if (err.code !== 'ENOENT') throw err;
   }
   return `${held}${held === '' || held.endsWith('\n') ? '' : '\n'}${pinned}\n`;
 }
