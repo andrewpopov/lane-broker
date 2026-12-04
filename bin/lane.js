@@ -47,9 +47,12 @@ import { pullCheckCommand } from '../src/pull-check.js';
 import { pullGcCommand } from '../src/pull-gc.js';
 import { ticketByKeyCommand } from '../src/ticket-by-key.js';
 import { doctorCommand } from '../src/doctor.js';
+import fs from 'node:fs';
+import { fileURLToPath } from 'node:url';
 
 function usage() {
   return `Usage:
+  lane --version | lane version
   lane run [--repo <name>] [--lane <name>] [--weight <n>] [--cpu <cores>] [--memory <size>] [--priority high|medium|low] [--group <id>] [--exclusive [--exclusive-purpose upgrade|calibration] [--exclusive-deadline <dur>]] [--tag <tag>]... [--runner <name> | --target-host <name>] [--class <platform[+tag...]>] [--avoid-host <host>]... [--deadline <dur>] [--no-cache] [--no-reuse] [--retry "<why>"] [--detach [--id <ticket-id>]] [--dispatch-key <key> [--json]]
            [--timeout <duration>] [--allow-local-sim] [--local] [--log <path>] -- <command...>
   lane status [--json]
@@ -301,6 +304,12 @@ async function main() {
   }
 
   switch (sub) {
+    case '--version':
+    case 'version': {
+      const pkg = JSON.parse(fs.readFileSync(fileURLToPath(new URL('../package.json', import.meta.url)), 'utf8'));
+      process.stdout.write(`lane ${pkg.version}\n`);
+      return 0;
+    }
     case 'run': {
       let opts;
       let cmd;

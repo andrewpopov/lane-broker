@@ -39,6 +39,7 @@ exits with `supervisor exited unexpectedly with no result`. Wait until
 lane run --repo rouge --lane default -- npm test
 lane run --repo rouge --lane lint    -- npm run lint
 lane run --exclusive --exclusive-purpose upgrade --exclusive-deadline 20m --lane upgrade -- ./upgrade.sh   # whole-host maintenance (BRAIN-695)
+lane --version | lane version           # prints `lane <version>` from the package's own package.json (BRAIN-1948)
 lane status [--json]
 lane status --dispatch-key <key> [--json]   # the ticket a dispatch key names: id, state, host (PKG-438)
 lane run --repo rouge --lane e2e --class darwin+browser --avoid-host evo-x2 -- npm run e2e   # hard placement constraints, pull queue only (PKG-439)
