@@ -71,12 +71,13 @@ export function shellSplit(command) {
 
 const sqlTextArray = (items) => (items.length === 0 ? 'ARRAY[]::text[]' : `ARRAY[${items.map(sqlLit).join(',')}]::text[]`);
 
-const loginRoleSql = ({ role, password, roleExists, group, connectionLimit }) => [
+const loginRoleSql = ({ role, password, roleExists, group, connectionLimit, mark = null }) => [
   roleExists
     ? `ALTER ROLE ${sqlIdent(role)} LOGIN NOSUPERUSER NOREPLICATION NOBYPASSRLS NOCREATEDB NOCREATEROLE PASSWORD ${sqlLit(password)} CONNECTION LIMIT ${connectionLimit};`
     : `CREATE ROLE ${sqlIdent(role)} LOGIN NOSUPERUSER NOREPLICATION NOBYPASSRLS NOCREATEDB NOCREATEROLE PASSWORD ${sqlLit(password)} IN ROLE ${group} CONNECTION LIMIT ${connectionLimit};`,
   `ALTER ROLE ${sqlIdent(role)} SET statement_timeout = '2s';`,
   `ALTER ROLE ${sqlIdent(role)} SET idle_in_transaction_session_timeout = '5s';`,
+  ...(mark === null ? [] : [`COMMENT ON ROLE ${sqlIdent(role)} IS ${sqlLit(mark)};`]),
   `DO $lra$ BEGIN IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = ${sqlLit(role)} AND (rolsuper OR rolreplication OR rolbypassrls OR rolcreatedb OR rolcreaterole)) THEN RAISE EXCEPTION 'role ${role} still holds an elevated attribute'; END IF; END $lra$;`,
 ];
 
@@ -92,9 +93,13 @@ export function roleSql({ role, host, password, roleExists, tags, repos, maxClai
   ].join('\n');
 }
 
-export const submitRoleSql = ({ role, password, roleExists }) => [
+// The role's own comment is the durable proof this tool made it: it lives and dies with the role, whatever happens to the vault item.
+export const submitOwnerMark = (node) => `lane-runner-admin submit ${node}`;
+export const roleStateSql = (role) => `SELECT rolcanlogin, coalesce(shobj_description(oid, 'pg_authid'), '') FROM pg_roles WHERE rolname = ${sqlLit(role)};\n`;
+
+export const submitRoleSql = ({ role, node, password, roleExists }) => [
   'BEGIN;',
-  ...loginRoleSql({ role, password, roleExists, group: 'lane_submit', connectionLimit: SUBMIT_CONNECTION_LIMIT }),
+  ...loginRoleSql({ role, password, roleExists, group: 'lane_submit', connectionLimit: SUBMIT_CONNECTION_LIMIT, mark: submitOwnerMark(node) }),
   `SELECT lane_dispatch.ld_set_principal(${sqlLit(role)}, 'submit', NULL, ARRAY[]::text[], ARRAY[]::text[], 1);`,
   'COMMIT;',
   '',
@@ -111,10 +116,15 @@ export const roleAndPrincipalSql = (role) => `SELECT (SELECT count(*) FROM pg_ro
 export const roleExistsSql = (role) => `SELECT count(*) FROM pg_roles WHERE rolname = ${sqlLit(role)};\n`;
 // a runner holds what it claimed; a submitter owns every ticket it enqueued that has not settled, and only its own login can follow one
 const heldFrom = ({ role, host, kind }) => (kind === 'submit'
-  ? `FROM lane_dispatch.tickets WHERE owner = ${sqlLit(role)} AND state IN ('queued','claimed','running','quarantined')`
+  ? `FROM lane_dispatch.tickets WHERE owner = ${sqlLit(role)} AND state IN ('queued','claimed','running')`
   : `FROM lane_dispatch.tickets WHERE host = ${sqlLit(host)} AND state IN ('claimed','running')`);
 export const heldTicketsSql = (host, { role, kind = 'agent' } = {}) => `SELECT id, lane ${heldFrom({ role, host, kind })} ORDER BY created_at;\n`;
 export const reloadSql = () => 'SELECT pg_reload_conf();\n';
+
+export const disableLoginSql = (role) => `DO $lra$ BEGIN IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = ${sqlLit(role)}) THEN ALTER ROLE ${sqlIdent(role)} NOLOGIN; END IF; END $lra$;\n`;
+export const restoreLoginSql = (role) => `ALTER ROLE ${sqlIdent(role)} LOGIN;\n`;
+// The pids are selected first and terminated in a loop: pg_terminate_backend in a WHERE clause can run before the usename filter and kill other sessions.
+export const terminateSessionsSql = (role) => `DO $lra$ DECLARE target int; BEGIN FOR target IN SELECT pid FROM pg_stat_activity WHERE usename = ${sqlLit(role)} AND pid <> pg_backend_pid() LOOP IF NOT pg_terminate_backend(target, 10000) THEN RAISE EXCEPTION 'sessions of ${role} did not end within 10 s; re-run remove'; END IF; END LOOP; END $lra$;\n`;
 
 export function removeTxSql({ role, host, force, kind = 'agent' }) {
   const held = heldFrom({ role, host, kind });
@@ -122,7 +132,7 @@ export function removeTxSql({ role, host, force, kind = 'agent' }) {
     'BEGIN;',
     `SELECT 1 FROM lane_dispatch.principals WHERE login_role = ${sqlLit(role)} FOR UPDATE;`,
     ...(force ? [] : [`DO $lra$ BEGIN IF EXISTS (SELECT 1 ${held}) THEN RAISE EXCEPTION 'held tickets: %', (SELECT string_agg(id::text || ' (' || lane || ')', ', ' ORDER BY created_at) ${held}); END IF; END $lra$;`]),
-    `DO $lra$ BEGIN IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = ${sqlLit(role)}) THEN ALTER ROLE ${sqlIdent(role)} NOLOGIN; END IF; END $lra$;`,
+    ...(kind === 'submit' ? [] : [disableLoginSql(role).trimEnd()]),
     `DELETE FROM lane_dispatch.principals WHERE login_role = ${sqlLit(role)};`,
     ...(kind === 'submit' ? [] : [`DELETE FROM lane_dispatch.runners WHERE host = ${sqlLit(host)};`]),
     'COMMIT;',
@@ -131,10 +141,9 @@ export function removeTxSql({ role, host, force, kind = 'agent' }) {
 }
 
 // The login is already NOLOGIN; once its sessions are confirmed gone (the timeout form waits), a registration that committed in that window is deleted again.
-// The pids are selected first and terminated in a loop: pg_terminate_backend in a WHERE clause can run before the usename filter and kill other sessions.
 // A submitter has no runners row: the node's runner is its agent's, so a null host deletes none.
 export const dropRoleSql = (role, host) => [
-  `DO $lra$ DECLARE target int; BEGIN FOR target IN SELECT pid FROM pg_stat_activity WHERE usename = ${sqlLit(role)} AND pid <> pg_backend_pid() LOOP IF NOT pg_terminate_backend(target, 10000) THEN RAISE EXCEPTION 'sessions of ${role} did not end within 10 s; re-run remove'; END IF; END LOOP; END $lra$;`,
+  terminateSessionsSql(role).trimEnd(),
   ...(host === null ? [] : [`DELETE FROM lane_dispatch.runners WHERE host = ${sqlLit(host)};`]),
   `DROP ROLE IF EXISTS ${sqlIdent(role)};`,
   '',
@@ -954,10 +963,11 @@ function buildRemovePlan(ctx) {
 }
 
 // BRAIN-1853: a node's dispatcher submits as its own login, dispatch-only. Lane-admin authority stays here: nothing runs on the node.
-// A login this tool did not make (lane_submit_train, a hand-made one) has no item: a new password, or its removal, would cut off whoever uses it.
-const refuseHandMade = (ctx, role, verb) => async (item) => {
-  if (!item && await roleExistsOf(ctx, role)()) throw new Error(`role ${role} exists but the bot vault has no item "${ctx.itemTitle}": this tool did not make it, and ${verb}; leave it to whoever made it`);
-  return item;
+// A login this tool did not make (lane_submit_train, a hand-made one) lacks its comment: a new password, or its removal, would cut off whoever uses it.
+const refuseUnmarked = (ctx, role, node, verb) => async () => {
+  const [state] = await ctx.psqlRows(roleStateSql(role), 'read role');
+  if (state && state[1] !== submitOwnerMark(node)) throw new Error(`role ${role} exists without the comment "${submitOwnerMark(node)}": this tool did not make it, and ${verb}; leave it to whoever made it`);
+  return state ? `role ${role} carries the comment "${submitOwnerMark(node)}"` : `role ${role} absent`;
 };
 
 function buildAddSubmitPlan(ctx) {
@@ -966,21 +976,21 @@ function buildAddSubmitPlan(ctx) {
   const user = submitRustfsName(node);
   ctx.hbaEntry = { role, host: node, ip, note: ctx.opts.note };
   const roleExists = roleExistsOf(ctx, role);
-  const handMade = refuseHandMade(ctx, role, 'add-submit would reset its password');
+  const ours = refuseUnmarked(ctx, role, node, 'add-submit would reset its password');
   const stillThere = recheckRole(ctx, role);
   const steps = [
     {
       title: `1Password: item "${ctx.itemTitle}" in the bot vault (password, rustfs_access_key, rustfs_secret_key)`,
       kind: 'secrets',
-      async preview() { return (await handMade(await ctx.getItem())) ? 'item exists: its values will be reused' : 'item absent: would generate a 32-byte password, a 20-char access key and a 40-char secret and create it'; },
-      async apply() { await handMade(await ctx.getItem()); return ctx.ensureSecrets(); },
+      async preview() { await ours(); return (await ctx.getItem()) ? 'item exists: its values will be reused' : 'item absent: would generate a 32-byte password, a 20-char access key and a 40-char secret and create it'; },
+      async apply() { await ours(); return ctx.ensureSecrets(); },
     },
     {
       title: `postgres: role ${role} (IN ROLE lane_submit, CONNECTION LIMIT ${SUBMIT_CONNECTION_LIMIT}) and its submit principal row (via ssh ${DB_HOST}, sudo -u postgres psql, SQL on stdin)`,
       kind: 'postgres',
-      preview: async () => submitRoleSql({ role, password: REDACTED, roleExists: await roleExists() }),
+      preview: async () => submitRoleSql({ role, node, password: REDACTED, roleExists: await roleExists() }),
       async apply() {
-        await ctx.psql(submitRoleSql({ role, password: ctx.secrets.password, roleExists: await roleExists() }), { label: 'create role and principal', quiet: true });
+        await ctx.psql(submitRoleSql({ role, node, password: ctx.secrets.password, roleExists: await roleExists() }), { label: 'create role and principal', quiet: true });
         return `role ${role} and its submit principal row are in place`;
       },
     },
@@ -991,6 +1001,7 @@ function buildAddSubmitPlan(ctx) {
       preview: async () => [`mc admin user add ${MC_ALIAS} <access key> ${REDACTED}`, `mc admin policy attach ${MC_ALIAS} ${SUBMIT_RUSTFS_POLICY} --user <access key>`].join('\n'),
       async apply() {
         const { accessKey, secretKey } = ctx.secrets;
+        // mc has no stdin form for `user add`: the secret is briefly visible in this machine's process list.
         await ctx.mc(['admin', 'user', 'add', MC_ALIAS, accessKey, secretKey], { quiet: true });
         await ctx.mc(['admin', 'policy', 'attach', MC_ALIAS, SUBMIT_RUSTFS_POLICY, '--user', accessKey], { allow: /already/i });
         return `user ${user} holds ${SUBMIT_RUSTFS_POLICY}`;
@@ -1021,18 +1032,17 @@ function buildRemoveSubmitPlan(ctx) {
   const role = submitRole(node);
   const user = submitRustfsName(node);
   ctx.hbaEntry = { role, host: node };
-  const handMade = refuseHandMade(ctx, role, 'remove-submit would take it from whoever uses it (--force does not change that)');
+  const ours = refuseUnmarked(ctx, role, node, 'remove-submit would take it from whoever uses it (--force does not change that)');
   const live = () => ctx.psqlRows(heldTicketsSql(node, { role, kind: 'submit' }), 'list live tickets').then(parseTickets);
-  const archive = `vault=$(op-bot --bot-vault) && [ -n "$vault" ] && op-bot item delete "${ctx.itemTitle}" --vault "$vault" --archive`;
   return [
     {
-      title: `check ${role} was made by this tool (its item "${ctx.itemTitle}" is in the bot vault) before anything is changed`,
+      title: `check ${role} was made by this tool (its comment "${submitOwnerMark(node)}") before anything is changed`,
       kind: 'check',
-      preview: async () => ((await handMade(await ctx.getItem())) ? 'item present' : 'no item and no role: nothing of this login is left but what the steps below converge'),
-      apply: async () => ((await handMade(await ctx.getItem())) ? 'item present' : 'no item and no role'),
+      preview: ours,
+      apply: ours,
     },
     {
-      title: `check ${role} owns no queued, claimed, running or quarantined tickets${force ? ' (--force: proceed regardless)' : ''}`,
+      title: `check ${role} owns no queued, claimed or running tickets${force ? ' (--force: proceed regardless)' : ''}`,
       kind: 'check',
       async preview() {
         const tickets = await live();
@@ -1045,15 +1055,20 @@ function buildRemoveSubmitPlan(ctx) {
       },
     },
     {
-      title: `postgres: in one transaction lock the principal, re-check live tickets, set NOLOGIN and delete the principal row; then terminate sessions and drop role ${role} (the node's runners row is its agent's and stays)`,
+      title: `postgres: set NOLOGIN and terminate ${role}'s sessions, so it can enqueue nothing more; then in one transaction lock the principal, re-check live tickets and delete it (a refusal restores LOGIN); then drop the role (the node's runners row is its agent's and stays)`,
       kind: 'postgres',
-      preview: async () => `${removeTxSql({ role, host: node, force, kind: 'submit' })}\n${dropRoleSql(role, null)}`,
+      preview: async () => `${disableLoginSql(role)}${terminateSessionsSql(role)}${removeTxSql({ role, host: node, force, kind: 'submit' })}on failure, if it could log in before: ${restoreLoginSql(role)}${dropRoleSql(role, null)}`,
       async apply() {
+        // ld_enqueue reads the principal without a row lock, so the check below only holds once no session of the login is left to enqueue
+        const wasLogin = (await ctx.psqlRows(roleStateSql(role), 'read role'))[0]?.[0] === 't';
+        await ctx.psql(disableLoginSql(role), { label: 'disable login' });
+        await ctx.psql(terminateSessionsSql(role), { label: 'terminate sessions' });
         try {
-          await ctx.psql(removeTxSql({ role, host: node, force, kind: 'submit' }), { label: 'disable role and delete principal' });
+          await ctx.psql(removeTxSql({ role, host: node, force, kind: 'submit' }), { label: 'check live tickets and delete principal' });
         } catch (err) {
+          if (wasLogin) await ctx.psql(restoreLoginSql(role), { label: 'restore login' });
           const raced = /held tickets: (.*)/.exec(err.message)?.[1];
-          if (raced) throw new Error(`${role} enqueued ticket(s) while it was being removed: ${raced.trim()}; nothing was changed. Re-run with --force to remove it anyway`);
+          if (raced) throw new Error(`${role} enqueued ticket(s) before its sessions ended: ${raced.trim()}; its login is restored and nothing else changed. Re-run with --force to remove it anyway`);
           throw err;
         }
         await ctx.psql(dropRoleSql(role, null), { label: 'drop role' });
@@ -1074,10 +1089,14 @@ function buildRemoveSubmitPlan(ctx) {
       },
     },
     {
-      title: `1Password: leave "${ctx.itemTitle}" in place`,
-      kind: 'note',
-      preview: async () => `archive it once the node is retired: ${archive}`,
-      apply: async () => `left in place; archive it with: ${archive}`,
+      title: `1Password: archive "${ctx.itemTitle}" (op-bot item delete --archive, so it stays recoverable)`,
+      kind: 'secrets',
+      preview: async () => ((await ctx.getItem()) ? `would run: op-bot item delete "${ctx.itemTitle}" --vault <bot vault> --archive` : 'no item: nothing to archive'),
+      async apply() {
+        if (!(await ctx.getItem())) return 'no item: nothing to archive';
+        await ctx.run('op-bot', ['item', 'delete', ctx.itemTitle, '--vault', await ctx.botVault(), '--archive'], { label: 'op-bot item delete' });
+        return `archived "${ctx.itemTitle}"`;
+      },
     },
   ];
 }

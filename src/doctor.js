@@ -4,7 +4,7 @@ import { parseArgs } from 'node:util';
 import { parse as parsePgConnectionString } from 'pg-connection-string';
 import { AGENT_CONFIG_DIR } from './agent/config.js';
 import { agentPaths } from './agent/store.js';
-import { brokerHome, isDispatchOnly, loadGlobalConfigOrError, LOCAL_EXECUTION_MARKER } from './config.js';
+import { brokerHome, isDispatchOnly, loadGlobalConfigOrError, LOCAL_EXECUTION_MARKER, pullConfigured, pullRunners } from './config.js';
 import { canonicalHostId } from './placement.js';
 import { pullServices } from './pull-services.js';
 import { QUEUE_PROBE } from './queue-client.js';
@@ -27,10 +27,28 @@ function localExecutionRefused(cfg) {
     : { ok: false, detail: `this host would execute lanes itself: set "localExecution": "refused", or create ${path.join(brokerHome(), LOCAL_EXECUTION_MARKER)}` };
 }
 
-async function submitterReachesQueue({ cfg, configError, services, options }) {
+/** The login lane-runner-admin add-submit makes for a node (ops/runner/runner-admin-lib.js submitRole; a test holds the two equal). */
+export const nodeSubmitLogin = (id) => `lane_submit_${id.replaceAll('-', '_')}`;
+
+function nodeId(cfg, node) {
+  if (!node) return { error: 'no node identity: pass --node <runner> or run under bosun, which sets BOSUN_NODE' };
+  try {
+    return { id: canonicalHostId(node, cfg.hostAliases, 'node').id };
+  } catch (err) {
+    return { error: err.message };
+  }
+}
+
+async function submitterReachesQueue({ cfg, configError, node, services, options }) {
   if (configError) return { ok: false, detail: configError };
+  if (!pullConfigured(cfg)) {
+    const gaps = [...(cfg.lanePull?.enabled === true ? [] : ['"lanePull.enabled" is not true']), ...(pullRunners(cfg).length > 0 ? [] : ['"runners" has no pull entry'])];
+    return { ok: false, detail: `pull dispatch is not configured: ${gaps.length > 0 ? gaps.join(', ') : services.reason ?? 'a connection key is missing'}` };
+  }
   if (!services.available) return { ok: false, detail: `no queue client: ${services.reason}` };
   const login = parsePgConnectionString(cfg.laneQueueUrl).user ?? '(no user)';
+  if (node.error) return { ok: false, detail: `cannot tell whether ${login} is this node's login: ${node.error}` };
+  if (login !== nodeSubmitLogin(node.id)) return { ok: false, detail: `${login} is not this node's submit login ${nodeSubmitLogin(node.id)}` };
   try {
     const known = await services.queue.knownHosts(options);
     return { ok: true, detail: `${login} answered ld_known_hosts as a submit principal (${known.length} known hosts)` };
@@ -39,14 +57,9 @@ async function submitterReachesQueue({ cfg, configError, services, options }) {
   }
 }
 
-async function ownRunnerPlaceable({ cfg, node, repo, services, options }) {
-  if (!node) return { ok: false, detail: 'no node identity: pass --node <runner> or run under bosun, which sets BOSUN_NODE' };
-  let id;
-  try {
-    ({ id } = canonicalHostId(node, cfg.hostAliases, 'node'));
-  } catch (err) {
-    return { ok: false, detail: err.message };
-  }
+async function ownRunnerPlaceable({ node, repo, services, options }) {
+  if (node.error) return { ok: false, detail: node.error };
+  const { id } = node;
   if (!services.available) return { ok: false, detail: `cannot ask the queue about ${id}: ${services.reason}` };
   const tags = [hostTag(id)];
   try {
@@ -70,10 +83,11 @@ export async function dispatchOnlyChecks({
   node, repo, cfg, configError = null, servicesFor = pullServices, agentConfigDir = AGENT_CONFIG_DIR, remoteRoot = defaultRemoteRoot(), options = QUEUE_PROBE,
 }) {
   const services = servicesFor(cfg);
+  const self = nodeId(cfg, node);
   return [
     { name: 'local-execution-refused', ...localExecutionRefused(cfg) },
-    { name: 'submit-principal-reaches-queue', ...(await submitterReachesQueue({ cfg, configError, services, options })) },
-    { name: 'own-runner-placeable', ...(await ownRunnerPlaceable({ cfg, node, repo, services, options })) },
+    { name: 'submit-principal-reaches-queue', ...(await submitterReachesQueue({ cfg, configError, node: self, services, options })) },
+    { name: 'own-runner-placeable', ...(await ownRunnerPlaceable({ node: self, repo, services, options })) },
     { name: 'no-pull-agent-state', ...noPullAgentState({ agentConfigDir, remoteRoot }) },
   ];
 }

@@ -45,7 +45,13 @@ function homeOf(t, { refused = true } = {}) {
     brokerHome,
     agentConfigDir: path.join(dir, '.config', 'lane-agent'),
     remoteRoot: path.join(dir, '.cache', 'lane-broker', 'remote'),
-    cfg: { localExecution: refused ? 'refused' : 'allowed', hostAliases: {}, laneQueueUrl: 'postgres://lane_submit_grandy@pitelite.tail615381.ts.net:5432/lane_queue_db' },
+    cfg: {
+      localExecution: refused ? 'refused' : 'allowed',
+      hostAliases: {},
+      laneQueueUrl: 'postgres://lane_submit_grandy@pitelite.tail615381.ts.net:5432/lane_queue_db',
+      lanePull: { enabled: true, passwordFile: '/h/password', caFile: '/h/ca.pem', rustfs: { endpoint: 'http://pitelite:9000', credentialsEnvFile: '/h/rustfs.env' } },
+      runners: [{ name: 'grandy', transport: 'pull' }],
+    },
   };
 }
 
@@ -109,6 +115,46 @@ test('submit-principal-reaches-queue fails on an invalid config or a missing cli
   assert.equal(missing['submit-principal-reaches-queue'].ok, false);
   assert.match(missing['submit-principal-reaches-queue'].detail, /config lacks laneQueueUrl/);
   assert.equal(missing['own-runner-placeable'].ok, false);
+});
+
+async function unconfiguredScenario(load, t) {
+  const home = homeOf(t);
+  const disabled = (await run(load, { ...home, cfg: { ...home.cfg, lanePull: { ...home.cfg.lanePull, enabled: false } } }))['submit-principal-reaches-queue'];
+  assert.equal(disabled.ok, false, 'a submitter with pull switched off never enqueues');
+  assert.match(disabled.detail, /pull dispatch is not configured: "lanePull\.enabled" is not true$/);
+  const noRunner = (await run(load, { ...home, cfg: { ...home.cfg, runners: [{ name: 'grandy', transport: 'push', ssh: 'grandy' }] } }))['submit-principal-reaches-queue'];
+  assert.equal(noRunner.ok, false, 'with no pull runner entry pullConfigured is false and lane run never dispatches by pull');
+  assert.match(noRunner.detail, /pull dispatch is not configured: "runners" has no pull entry$/);
+}
+
+test('submit-principal-reaches-queue fails when lanePull.enabled is off or no runner entry is a pull one, though the queue would answer', (t) => unconfiguredScenario(realSrc, t));
+
+test('canary: with the pullConfigured requirement removed, the unconfigured scenario passes', (t) =>
+  assertCanaryFails('doctor.js', ['if (!pullConfigured(cfg)) {', 'if (false) {'], (load) => unconfiguredScenario(load, t), null, /never enqueues/));
+
+async function otherNodesLoginScenario(load, t) {
+  const home = homeOf(t);
+  const cfg = { ...home.cfg, laneQueueUrl: 'postgres://lane_submit_workbook_pro@pitelite.tail615381.ts.net:5432/lane_queue_db' };
+  const check = (await run(load, { ...home, cfg }))['submit-principal-reaches-queue'];
+  assert.equal(check.ok, false, 'another node\'s login must not pass for this node\'s');
+  assert.match(check.detail, /^lane_submit_workbook_pro is not this node's submit login lane_submit_grandy$/);
+}
+
+test('submit-principal-reaches-queue fails when the configured login is another node\'s, and maps the node through hostAliases', async (t) => {
+  await otherNodesLoginScenario(realSrc, t);
+  const home = homeOf(t);
+  const cfg = { ...home.cfg, hostAliases: { grandy: 'mac-grandy' }, laneQueueUrl: 'postgres://lane_submit_mac_grandy@pitelite.tail615381.ts.net:5432/lane_queue_db' };
+  const aliased = (await run(realSrc, { ...home, cfg }, { queue: queueOf({ runners: [{ host: 'mac-grandy', seenAgoS: 3, repos: [REPO] }] }) }))['submit-principal-reaches-queue'];
+  assert.equal(aliased.ok, true, aliased.detail);
+});
+
+test('canary: with the login-is-this-node\'s comparison removed, the other node\'s login passes', (t) =>
+  assertCanaryFails('doctor.js', ['if (login !== nodeSubmitLogin(node.id)) return', 'if (false) return'], (load) => otherNodesLoginScenario(load, t), null, /must not pass/));
+
+test('doctor and lane-runner-admin derive the same submit login from a node', async () => {
+  const { nodeSubmitLogin } = await import('../src/doctor.js');
+  const { submitRole } = await import('../ops/runner/runner-admin-lib.js');
+  for (const node of ['grandy', 'mac-grandy', 'evo-x2']) assert.equal(nodeSubmitLogin(node), submitRole(node));
 });
 
 async function offlineRunnerScenario(load, t) {
