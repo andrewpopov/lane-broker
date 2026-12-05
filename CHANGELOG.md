@@ -8,6 +8,10 @@ reference restates it as of the installed 0.34.0.** Its release commits
 (`lane-broker <version> (...)`) are the other release-by-release source; this
 changelog keeps the fleet-specific incidents and install notes that are not there.
 
+## 0.134.0
+
+- The bosun lane module takes `memoryReserveBytes` (default `-`, unchanged); `lane node-setup --memory-reserve-bytes <n>` writes it into the runner's broker config, refusing a conflicting `config.d` overlay or an invalid agent config. Under bosun, a small node whose bosun budget already holds the system reserve sets it lower so it can claim tickets that budget allows (BRAIN-2038).
+
 ## 0.133.1
 
 - The package ships `npm-shrinkwrap.json` (renamed from `package-lock.json`), so bosun can install it into an account store from a version and integrity pin: bosun refuses a package with dependencies and no shrinkwrap (BRAIN-1853, #366).
