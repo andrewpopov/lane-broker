@@ -26,7 +26,7 @@ const addRepoKey = (home, repo) => fs.writeFileSync(path.join(home, '.ssh', `${r
 const setup = (home, { mode = 'apply', ...params } = {}, deps = {}) => {
   const out = [];
   const err = [];
-  const args = { mode, laneQueueUrl: UNSET, runnerName: UNSET, rustfsEndpoint: UNSET, repos: UNSET, path: null, browsers: null, ...params };
+  const args = { mode, laneQueueUrl: UNSET, runnerName: UNSET, rustfsEndpoint: UNSET, repos: UNSET, memoryReserveBytes: UNSET, path: null, browsers: null, ...params };
   const code = runNodeSetup(args, { home, out: (line) => out.push(line), err: (line) => err.push(line), run: () => 0, uid: 1000, ...deps });
   return { code, out: out.join('\n'), err: err.join('\n') };
 };
@@ -322,7 +322,7 @@ test('bosun appends --apply or --dry-run to the default params: every value stay
   for (const [flag, mode] of [['--apply', 'apply'], ['--dry-run', 'check']]) {
     const args = parseNodeSetupArgs([...defaults, flag]);
     assert.equal(args?.mode, mode);
-    assert.deepEqual([args.laneQueueUrl, args.runnerName, args.rustfsEndpoint, args.repos], [UNSET, UNSET, UNSET, UNSET]);
+    assert.deepEqual([args.laneQueueUrl, args.runnerName, args.rustfsEndpoint, args.repos, args.memoryReserveBytes], [UNSET, UNSET, UNSET, UNSET, UNSET]);
     assert.deepEqual([args.path, args.browsers], ['/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin', 'false']);
   }
 });
@@ -334,4 +334,44 @@ test('arguments: both spellings of the dry run mean check, a flag without a valu
   assert.equal(parseNodeSetupArgs(['--apply', '--repos']), null);
   assert.equal(parseNodeSetupArgs(['--apply', '--bogus']), null);
   assert.equal(parseNodeSetupArgs([]), null);
+});
+
+const brokerConfigFile = (home) => path.join(home, '.config', 'lane-broker', 'config.json');
+
+test('memoryReserveBytes: the flag parses, and the value is written to the broker config idempotently, keeping other keys', () => {
+  assert.equal(parseNodeSetupArgs(['--apply', '--memory-reserve-bytes', '536870912']).memoryReserveBytes, '536870912');
+  const home = newHome();
+  fs.mkdirSync(path.dirname(brokerConfigFile(home)), { recursive: true });
+  fs.writeFileSync(brokerConfigFile(home), JSON.stringify({ capacity: 3 }), { mode: 0o600 });
+  assert.equal(setup(home, { mode: 'check', memoryReserveBytes: '536870912' }).code, 1);
+  const first = setup(home, { memoryReserveBytes: '536870912' });
+  assert.equal(first.code, 0, first.err);
+  assert.match(first.out, /wrote: memoryReserveBytes 536870912/);
+  assert.deepEqual(JSON.parse(fs.readFileSync(brokerConfigFile(home), 'utf8')), { capacity: 3, memoryReserveBytes: 536870912 });
+  const before = stamp(brokerConfigFile(home));
+  const again = setup(home, { memoryReserveBytes: '536870912' });
+  assert.equal(again.code, 0, again.err);
+  assert.doesNotMatch(again.out, /wrote:/);
+  assert.equal(setup(home, { mode: 'check', memoryReserveBytes: '536870912' }).code, 0);
+  assert.equal(stamp(brokerConfigFile(home)), before);
+});
+
+test('memoryReserveBytes: "-" leaves an existing value untouched and creates no broker config', () => {
+  const home = newHome();
+  assert.equal(setup(home, {}).code, 0);
+  assert.equal(fs.existsSync(brokerConfigFile(home)), false);
+  fs.mkdirSync(path.dirname(brokerConfigFile(home)), { recursive: true });
+  fs.writeFileSync(brokerConfigFile(home), JSON.stringify({ memoryReserveBytes: 1 }), { mode: 0o600 });
+  assert.equal(setup(home, { memoryReserveBytes: UNSET }).code, 0);
+  assert.equal(JSON.parse(fs.readFileSync(brokerConfigFile(home), 'utf8')).memoryReserveBytes, 1);
+});
+
+test('memoryReserveBytes: a non-integer or negative value is refused and nothing is written', () => {
+  const home = newHome();
+  for (const value of ['-5', '1.5', '2GiB', '', '01']) {
+    const { code, err } = setup(home, { memoryReserveBytes: value });
+    assert.equal(code, 1, value);
+    assert.match(err, /refused: memoryReserveBytes/, value);
+  }
+  assert.equal(fs.existsSync(brokerConfigFile(home)), false);
 });

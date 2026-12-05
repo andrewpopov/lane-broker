@@ -10,15 +10,15 @@ import { ConfigError, loadEffectiveGlobalConfig } from './config.js';
 import { aliasOf, hostKeyState, keyPathOf, knownHostsOf, planSshBlock, repoBlock, sshConfigOf, withPinnedHost } from './ssh-hosts.js';
 
 export const UNSET = '-';
-const USAGE = 'usage: lane node-setup (--check | --dry-run | --apply) [--queue-url <url>] [--runner-name <host>] [--rustfs-endpoint <url>] [--repos <a,b=alias>] [--path <dirs>] [--browsers true|false]';
+const USAGE = 'usage: lane node-setup (--check | --dry-run | --apply) [--queue-url <url>] [--runner-name <host>] [--rustfs-endpoint <url>] [--repos <a,b=alias>] [--memory-reserve-bytes <n>] [--path <dirs>] [--browsers true|false]';
 const SLOT_FILES = [['agent-password', 'password'], ['ca', 'ca.pem'], ['rustfs-env', 'rustfs.env']];
 const REPO_SLOT = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 const ALIAS = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 const PREREQS = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'bosun', 'runner-prereqs.sh');
-const FLAGS = { '--queue-url': 'laneQueueUrl', '--runner-name': 'runnerName', '--rustfs-endpoint': 'rustfsEndpoint', '--repos': 'repos', '--path': 'path', '--browsers': 'browsers' };
+const FLAGS = { '--queue-url': 'laneQueueUrl', '--runner-name': 'runnerName', '--rustfs-endpoint': 'rustfsEndpoint', '--repos': 'repos', '--memory-reserve-bytes': 'memoryReserveBytes', '--path': 'path', '--browsers': 'browsers' };
 
 export function parseNodeSetupArgs(argv) {
-  const args = { mode: null, laneQueueUrl: UNSET, runnerName: UNSET, rustfsEndpoint: UNSET, repos: UNSET, path: null, browsers: null };
+  const args = { mode: null, laneQueueUrl: UNSET, runnerName: UNSET, rustfsEndpoint: UNSET, repos: UNSET, memoryReserveBytes: UNSET, path: null, browsers: null };
   for (let i = 0; i < argv.length; i += 1) {
     const flag = argv[i];
     if (flag === '--check' || flag === '--dry-run') args.mode = 'check';
@@ -122,6 +122,36 @@ function agentConfigStep({ args, home, apply, r }) {
   return settleFile({ file, text: jsonText(desired), apply, r, label: 'agent config', kept: (held) => isDeepStrictEqual(JSON.parse(held), desired) });
 }
 
+// The agent's claim figures subtract the broker config's memoryReserveBytes; under bosun the budget already holds the system reserve, so a small node lowers it here.
+function memoryReserveStep({ args, home, apply, r }) {
+  if (args.memoryReserveBytes === UNSET) return r.say('skipped: memoryReserveBytes, not given (the broker config stays)');
+  if (!/^(0|[1-9]\d*)$/.test(args.memoryReserveBytes) || !Number.isSafeInteger(Number(args.memoryReserveBytes))) return r.problem(`refused: memoryReserveBytes ${JSON.stringify(args.memoryReserveBytes)} must be a non-negative integer number of bytes, or "${UNSET}"`);
+  const bytes = Number(args.memoryReserveBytes);
+  const agentFile = path.join(home, '.config', 'lane-agent', 'config.json');
+  let brokerHome = path.join(home, '.config', 'lane-broker');
+  try {
+    const held = JSON.parse(readText(agentFile) ?? '{}').brokerHome;
+    if (typeof held === 'string' && path.isAbsolute(held)) brokerHome = held;
+  } catch {
+    // an unreadable agent config is the agent config step's problem; the default broker home applies
+  }
+  const file = path.join(brokerHome, 'config.json');
+  if (fs.lstatSync(file, { throwIfNoEntry: false })?.isSymbolicLink()) return r.problem(`refused: broker config ${file} is a symlink; it is not changed`);
+  const heldText = readText(file);
+  let existing = {};
+  try {
+    existing = heldText === null ? {} : JSON.parse(heldText);
+  } catch {
+    existing = null;
+  }
+  if (existing === null || typeof existing !== 'object' || Array.isArray(existing)) return r.problem(`refused: broker config ${file} is not a JSON object; it is not changed`);
+  if (existing.memoryReserveBytes === bytes) return r.ok(`memoryReserveBytes ${bytes} in ${file}`);
+  if (!apply) return r.problem(`drift: memoryReserveBytes in ${file} is ${existing.memoryReserveBytes ?? 'unset'}, want ${bytes}; --apply writes it`);
+  fs.mkdirSync(brokerHome, { recursive: true, mode: 0o700 });
+  writeFileAtomic(file, jsonText({ ...existing, memoryReserveBytes: bytes }), heldText === null ? 0o600 : modeOf(file));
+  return r.say(`wrote: memoryReserveBytes ${bytes} in ${file}`);
+}
+
 function sshStep({ args, home, apply, r }) {
   if (args.repos === UNSET) return r.say('skipped: repo read keys, no repos given');
   const items = args.repos.split(',').map((item) => item.trim()).filter(Boolean).map((item) => item.split('='));
@@ -183,7 +213,7 @@ export function runNodeSetup(args, { home = os.homedir(), out = (line) => proces
   const apply = args.mode === 'apply';
   const r = reporter(out, err);
   prereqsStep({ args, r, run });
-  for (const step of [agentConfigStep, sshStep]) step({ args, home, apply, r });
+  for (const step of [agentConfigStep, memoryReserveStep, sshStep]) step({ args, home, apply, r });
   return r.state.problems === 0 ? 0 : 1;
 }
 
