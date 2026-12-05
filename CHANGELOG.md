@@ -8,6 +8,10 @@ reference restates it as of the installed 0.34.0.** Its release commits
 (`lane-broker <version> (...)`) are the other release-by-release source; this
 changelog keeps the fleet-specific incidents and install notes that are not there.
 
+## 0.135.0
+
+- The lane agent evaluates requirement strings at claim time (BRAIN-2073 slice 1, BRAIN-2074): `tool:<exe>[>=version]`, `os:`, `arch:`, `browser:`, `repo-read:[<owner>/]<repo>` beside bare executable names (unchanged). Probes are async with fixed argv, timeouts that kill the probe's process group, output caps, a TTL and negative cache keyed by resolved executable, and a per-cycle probe budget with rotation; the satisfied list goes to the queue as before (`p_has_tools`). The local fallback checks the same grammar.
+
 ## 0.134.0
 
 - The bosun lane module takes `memoryReserveBytes` (default `-`, unchanged); `lane node-setup --memory-reserve-bytes <n>` writes it into the runner's broker config, refusing a conflicting `config.d` overlay or an invalid agent config. Under bosun, a small node whose bosun budget already holds the system reserve sets it lower so it can claim tickets that budget allows (BRAIN-2038).
