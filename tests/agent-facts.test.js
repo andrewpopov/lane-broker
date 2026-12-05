@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { tmpDir } from './remote-harness.js';
+import { resolveOnPath } from '../src/runner-readiness.js';
 import { presentTools, toolsOnPath } from '../src/agent/claims.js';
 import { localRequirementsHold } from '../src/supervisor.js';
 import { evaluate, evaluateSync, invalidate, parseRequirement, parseVersion, playwrightCacheDir, execProbe, execProbeAsync } from '../src/agent/facts.js';
@@ -286,4 +287,34 @@ test('evaluate on the claim path keeps the event loop running while a real versi
   clearInterval(timer);
   assert.deepEqual(out.satisfied, ['tool:slowtool>=3']);
   assert.ok(ticks >= 5, `timers fired during the probe (${ticks})`);
+});
+
+test('a probe whose descendant keeps the pipes open settles at its deadline, group-killed, in both evaluators', async () => {
+  const t0 = Date.now();
+  const hung = await execProbeAsync('sh', ['-c', 'sleep 30 & echo $! ; wait'], { timeoutMs: 400, env: process.env });
+  assert.equal(hung.error, 'ETIMEDOUT');
+  assert.ok(Date.now() - t0 < 5000, `settled at the deadline, not when the descendant exited (${Date.now() - t0} ms)`);
+  const pid = Number(hung.stdout.trim());
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' }, 'the descendant was killed with the group');
+  const flood = await execProbeAsync('sh', ['-c', '(yes x | head -c 5000000 &) ; sleep 30'], { timeoutMs: 5000, env: process.env, maxBytes: 1000 });
+  assert.equal(flood.error, 'ENOBUFS');
+  assert.ok(flood.stdout.length < 200_000, 'collection stopped at the cap');
+  const t1 = Date.now();
+  assert.equal(execProbe('sh', ['-c', 'sleep 3 & wait'], { timeoutMs: 300, env: process.env }).error, 'ETIMEDOUT');
+  assert.ok(Date.now() - t1 < 2500, 'the sync twin returns at its deadline too');
+});
+
+test('resolveOnPath answers an absolute path, so a relative PATH entry does not collide across working directories', () => {
+  const dir = tmpDir('facts-rel');
+  exe(dir, 'reltool');
+  const prev = process.cwd();
+  process.chdir(dir);
+  try {
+    assert.equal(fs.realpathSync(resolveOnPath('reltool', '.')), fs.realpathSync(path.join(dir, 'reltool')));
+    assert.ok(path.isAbsolute(resolveOnPath('reltool', '.')));
+  } finally {
+    process.chdir(prev);
+  }
+  assert.equal(resolveOnPath('reltool', '.'), null);
 });

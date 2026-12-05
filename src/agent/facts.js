@@ -67,26 +67,40 @@ export function execProbeAsync(file, args, { timeoutMs, env, maxBytes = PROBE_OU
   return new Promise((resolve) => {
     let child;
     try {
-      child = spawn(file, args, { env, shell: false, stdio: ['ignore', 'pipe', 'pipe'] });
+      child = spawn(file, args, { env, shell: false, stdio: ['ignore', 'pipe', 'pipe'], detached: process.platform !== 'win32' });
     } catch (err) {
       return resolve({ status: null, stdout: '', stderr: '', error: err.code ?? 'spawn' });
     }
     const out = { stdout: '', stderr: '' };
-    let error = null;
-    const stop = (why) => { error ??= why; child.kill('SIGKILL'); };
-    const timer = setTimeout(() => stop('ETIMEDOUT'), timeoutMs);
+    let settled = false;
+    const settle = (status, error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve({ status, stdout: out.stdout, stderr: out.stderr, error });
+    };
+    const killGroup = () => {
+      try {
+        if (process.platform === 'win32') child.kill('SIGKILL');
+        else process.kill(-child.pid, 'SIGKILL');
+      } catch {
+        child.kill('SIGKILL');
+      }
+      child.stdout.destroy();
+      child.stderr.destroy();
+    };
+    const abort = (why) => { killGroup(); settle(null, why); };
+    const timer = setTimeout(() => abort('ETIMEDOUT'), timeoutMs);
     for (const name of ['stdout', 'stderr']) {
       child[name].setEncoding('utf8');
       child[name].on('data', (chunk) => {
+        if (settled) return;
         out[name] += chunk;
-        if (out.stdout.length + out.stderr.length > maxBytes) stop('ENOBUFS');
+        if (out.stdout.length + out.stderr.length > maxBytes) abort('ENOBUFS');
       });
     }
-    child.on('error', (err) => { error ??= err.code ?? 'error'; });
-    child.on('close', (status, signal) => {
-      clearTimeout(timer);
-      resolve({ status, ...out, error: error ?? (signal ? signal : null) });
-    });
+    child.on('error', (err) => settle(null, err.code ?? 'error'));
+    child.on('close', (status, signal) => settle(status, signal ?? null));
   });
 }
 
@@ -158,6 +172,8 @@ function mergeIntoCache(stateDir, changes) {
   }
 }
 
+let processGitEnv;
+
 function context(opts, defaultExec) {
   const env = opts.env ?? process.env;
   let gitEnv;
@@ -171,7 +187,7 @@ function context(opts, defaultExec) {
     platform: opts.platform ?? process.platform,
     arch: opts.arch ?? process.arch,
     repoOwner: opts.repoOwner ?? DEFAULT_REPO_OWNER,
-    gitEnv: () => (gitEnv ??= (opts.gitEnv ?? scrubbedGitEnv)()),
+    gitEnv: () => (gitEnv ??= opts.gitEnv ? opts.gitEnv() : (processGitEnv ??= scrubbedGitEnv())),
     budget: opts.budget ?? DEFAULT_PROBE_BUDGET,
   };
 }

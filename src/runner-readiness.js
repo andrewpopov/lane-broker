@@ -43,7 +43,7 @@ export const effectiveRequiresTags = (configured = [], perRun = []) => [...new S
 export function resolveOnPath(name, envPath = process.env.PATH ?? '') {
   for (const dir of envPath.split(path.delimiter)) {
     if (!dir) continue;
-    const file = path.join(dir, name);
+    const file = path.resolve(dir, name);
     try {
       fs.accessSync(file, fs.constants.X_OK);
       if (fs.statSync(file).isFile()) return file;
