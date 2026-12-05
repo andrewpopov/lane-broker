@@ -10,7 +10,7 @@ import { remoteExcludeShapeProblem, remoteExcludeConflict, excludingPattern } fr
 import { unsupportedHookKeys, hookRefusalMessage, EXCLUSIVE_PURPOSES, exclusiveDeadlineProblem, remoteExclusiveRefusal } from './exclusive.js';
 import { PRIORITY_TIERS, DEFAULT_PRIORITY, isPriorityTier } from './priority.js';
 import { DEFAULT_DEPS_CACHE_MAX_BYTES, DEFAULT_DEPS_CACHE_REGISTRIES, registriesProblem } from './deps-cache.js';
-import { isValidRequiresShape, VERSION_FLOOR_RE } from './runner-readiness.js';
+import { isValidRequiresShape, isValidRequirementList, VERSION_FLOOR_RE } from './runner-readiness.js';
 import { deviceGatesProblem } from './device-gates.js';
 import { HOST_ID_RE } from './placement.js';
 import { CPU_LIMIT_MODES, MEMORY_LIMIT_MODES, MIN_CPU_GRANT_CORES } from './cpu-limit.js';
@@ -901,12 +901,17 @@ function assertRequires(requires, where) {
   assert(isValidRequiresShape(requires), `${where} must be an array of executable names (letters, digits, "." "_" "+" "-"; no paths), e.g. ["rg", "poetry"]`);
 }
 
+/** BRAIN-2074: `requires` also takes the requirement grammar. */
+function assertRequirements(requires, where) {
+  assert(isValidRequirementList(requires), `${where} must be an array of executable names (letters, digits, "." "_" "+" "-"; no paths) or requirements tool:<exe>[>=<version>], os:<darwin|linux|win32>, arch:<arm64|x64>, browser:<chromium|webkit|firefox>, repo-read:<repo>, e.g. ["rg", "tool:node>=22", "os:linux"]`);
+}
+
 function validateRepoConfig(cfg, sourcePath) {
   assert(cfg && typeof cfg === 'object', `${sourcePath}: config must be an object`);
   assert(Number.isInteger(cfg.version), `${sourcePath}: "version" must be an integer`);
   assert(cfg.lanes && typeof cfg.lanes === 'object' && !Array.isArray(cfg.lanes), `${sourcePath}: "lanes" must be an object`);
   assertNoHookKeys(cfg, sourcePath);
-  if (cfg.requires !== undefined) assertRequires(cfg.requires, `${sourcePath}: "requires"`);
+  if (cfg.requires !== undefined) assertRequirements(cfg.requires, `${sourcePath}: "requires"`);
   if (cfg.requiresTags !== undefined) assertRequires(cfg.requiresTags, `${sourcePath}: "requiresTags"`);
   for (const [name, lane] of Object.entries(cfg.lanes)) {
     assert(lane && typeof lane === 'object', `${sourcePath}: lane "${name}" must be an object`);
@@ -1001,7 +1006,7 @@ function validateRepoConfig(cfg, sourcePath) {
     if (lane.remote !== undefined) {
       assert(typeof lane.remote === 'boolean', `${sourcePath}: lane "${name}".remote must be a boolean`);
     }
-    if (lane.requires !== undefined) assertRequires(lane.requires, `${sourcePath}: lane "${name}".requires`);
+    if (lane.requires !== undefined) assertRequirements(lane.requires, `${sourcePath}: lane "${name}".requires`);
     if (lane.requiresTags !== undefined) assertRequires(lane.requiresTags, `${sourcePath}: lane "${name}".requiresTags`);
     if (lane.avoidTags !== undefined) {
       assertRequires(lane.avoidTags, `${sourcePath}: lane "${name}".avoidTags`);

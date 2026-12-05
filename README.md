@@ -1042,6 +1042,17 @@ A lane (and, as a default for every lane, the repo) may name executables a runne
 and an `undeclaredLanes: {"as": ...}` lane inherits the template's. Anything else (a string, a non-string entry, a path) is a config error
 naming the field.
 
+**Requirement grammar (BRAIN-2074).** An entry of `requires` is a bare executable name (above) or one of these, answered by the runner as a live fact:
+
+| Entry | Holds when |
+|---|---|
+| `tool:<exe>` / `tool:<exe>>=<version>` | `<exe>` is on PATH / and its version is at least `<version>` (`16` is `16.0.0`). The version is the first number `<exe> --version` prints (`go version`, `java -version`, `ssh -V`, `tmux -V` where that is how the tool says it) |
+| `os:darwin\|linux\|win32`, `arch:arm64\|x64` | the runner's `process.platform` / `process.arch` |
+| `browser:chromium\|webkit\|firefox` | that browser is in the runner user's Playwright cache (`PLAYWRIGHT_BROWSERS_PATH`, else `~/Library/Caches/ms-playwright`, `~/.cache/ms-playwright` or `%LOCALAPPDATA%\ms-playwright`) |
+| `repo-read:<repo>` / `repo-read:<owner>/<repo>` | `git ls-remote` of `git@github-<repo, _ as ->:<owner>/<repo>.git` succeeds as the runner user (the `lane node-setup --repos` alias, BatchMode, 15 s); a bare repo is owned by `andrewpopov` |
+
+Anything else is not a requirement and no runner satisfies it. The agent evaluates the strings `ld_needed_tools()` returns (`src/agent/facts.js`) and sends the satisfied ones as `p_has_tools`; `ld_claim` is unchanged. Probes are fixed argv (no shell) with a timeout and an output cap, and run without blocking the agent's event loop (the synchronous twin serves `remote-probe` and the local-fallback check). Versioned-tool and `repo-read` answers are cached in `<stateDir>/facts.json` (tool 10 minutes, `repo-read` 30 minutes when ok and 5 when failed) and at most 4 uncached probes run per claim cycle, longest-unprobed first, so a long list is covered over a few cycles (an unprobed one reads unmet, an expired one keeps its last answer meanwhile). One bad entry is that entry's negative, never the cycle's. A versioned-tool answer is keyed by the executable PATH resolves it to. Concurrent agents and probes merge cache writes per key without a lock, so a racing write can briefly restore a stale positive until its TTL ends. Nothing yet invalidates a fact from a failed `remoteSetup` (a result carries no clone/alias failure class), so a broken alias reads satisfied until its TTL ends. The pre-start PATH re-check considers bare names only; the local-fallback check evaluates every entry. `lane remote-probe --requires` answers the same strings for push placement.
+
 The submitter sends the names in the runner probe it already makes (`lane remote-probe --requires rg,poetry`); the runner answers
 `tools: {"rg": true, "poetry": false}`, resolving each against the `PATH` of the login shell the probe ran in. A runner lacking one is
 skipped for that lane only (`remote-skip` / the selection reason reads `missing tool poetry (required by the lane)`), and `lane status`

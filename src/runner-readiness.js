@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { evaluateSync, isValidRequirement } from './agent/facts.js';
 
 /**
  * BRAIN-623: is a runner READY for a lane, beyond having room? One list of checks, `READINESS_CHECKS`; each owns a slice of both
@@ -21,6 +22,9 @@ export function isValidRequiresShape(requires) {
   return Array.isArray(requires) && requires.every((name) => typeof name === 'string' && EXECUTABLE_NAME_RE.test(name));
 }
 
+/** BRAIN-2074: a `requires` list whose entries are bare executable names or the requirement grammar (`tool:`, `os:`, `arch:`, `browser:`, `repo-read:`). */
+export const isValidRequirementList = (requires) => Array.isArray(requires) && requires.every(isValidRequirement);
+
 /** PKG-468: every pull runner implicitly carries `host:<runner name>` (the queue adds it to its principal's tags), so a ticket can be pinned to one runner. */
 export const HOST_TAG_PREFIX = 'host:';
 export const hostTag = (runnerName) => `${HOST_TAG_PREFIX}${runnerName}`;
@@ -35,18 +39,23 @@ export const isValidRunTag = (tag) => typeof tag === 'string' && TAG_NAME_RE.tes
 /** The tags a ticket requires: the lane's configured `requiresTags` plus this run's own, deduplicated and sorted. */
 export const effectiveRequiresTags = (configured = [], perRun = []) => [...new Set([...configured, ...perRun])].sort();
 
-/** True iff an executable file called `name` sits in a directory of `envPath`. */
-export function isOnPath(name, envPath = process.env.PATH ?? '') {
-  return envPath.split(path.delimiter).some((dir) => {
-    if (!dir) return false;
+/** The path of the executable file called `name` in a directory of `envPath`, or null. */
+export function resolveOnPath(name, envPath = process.env.PATH ?? '') {
+  for (const dir of envPath.split(path.delimiter)) {
+    if (!dir) continue;
+    const file = path.resolve(dir, name);
     try {
-      fs.accessSync(path.join(dir, name), fs.constants.X_OK);
-      return fs.statSync(path.join(dir, name)).isFile();
+      fs.accessSync(file, fs.constants.X_OK);
+      if (fs.statSync(file).isFile()) return file;
     } catch {
-      return false;
+      // not here
     }
-  });
+  }
+  return null;
 }
+
+/** True iff an executable file called `name` sits in a directory of `envPath`. */
+export const isOnPath = (name, envPath = process.env.PATH ?? '') => resolveOnPath(name, envPath) !== null;
 
 /** Is there anything to check? An empty array, null, undefined and false are not; a non-empty array, a string and `true` are. */
 export const hasNeed = (need) => (Array.isArray(need) ? need.length > 0 : Boolean(need));
@@ -70,8 +79,12 @@ const toolsCheck = {
   flag: '--requires',
   /** The lane's executable names, deduplicated. */
   need: (lane) => [...new Set(lane?.requires ?? [])],
-  /** Runner side: `{ <name>: true|false }` for each requested name that is a valid executable name. */
-  report: (names, { envPath } = {}) => Object.fromEntries(names.filter((n) => EXECUTABLE_NAME_RE.test(n)).map((n) => [n, isOnPath(n, envPath)])),
+  /** Runner side: `{ <requirement>: true|false }` for each requested bare executable name (on `envPath`) or grammar requirement (its fact, BRAIN-2074). */
+  report: (names, { envPath } = {}) => {
+    const valid = names.filter(isValidRequirement);
+    const { satisfied } = evaluateSync(valid, { envPath });
+    return Object.fromEntries(valid.map((n) => [n, satisfied.includes(n)]));
+  },
   /** Submitter side: `{ reason, missing }` or null. */
   gap: (probe, names = []) => {
     if (names.length === 0) return null;
