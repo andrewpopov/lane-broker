@@ -92,12 +92,12 @@ test('canary: a hook argv that does not name ${self} or ${node} fails the valida
 test('browsers is an overridable param, off by default, that setup passes on to the prerequisites script', () => {
   const { params, setup } = loadManifest();
   assert.deepEqual(params.browsers, { type: 'string', default: 'false', overridable: true });
-  assert.deepEqual(setup.argv.slice(3), ['--path', '${param:runnerPath}', '--browsers', '${param:browsers}', '--queue-url', '${param:laneQueueUrl}', '--runner-name', '${param:runnerName}', '--rustfs-endpoint', '${param:rustfsEndpoint}', '--repos', '${param:repos}']);
+  assert.deepEqual(setup.argv.slice(3), ['--path', '${param:runnerPath}', '--browsers', '${param:browsers}', '--queue-url', '${param:laneQueueUrl}', '--runner-name', '${param:runnerName}', '--rustfs-endpoint', '${param:rustfsEndpoint}', '--repos', '${param:repos}', '--memory-reserve-bytes', '${param:memoryReserveBytes}']);
 });
 
 test('L-1/L-4: the agent config and the repo read keys are overridable string params, unset by default, all handed to setup', () => {
   const { params, setup } = loadManifest();
-  for (const name of ['laneQueueUrl', 'runnerName', 'rustfsEndpoint', 'repos']) {
+  for (const name of ['laneQueueUrl', 'runnerName', 'rustfsEndpoint', 'repos', 'memoryReserveBytes']) {
     assert.deepEqual(params[name], { type: 'string', default: '-', overridable: true }, name);
     assert.ok(setup.argv.includes(`\${param:${name}}`), `setup passes ${name}`);
   }
