@@ -29,7 +29,8 @@
     "bosun",
     "ops",
     "sql",
-    "src"
+    "src",
+    "npm-shrinkwrap.json"
   ],
   "engines": {
     "node": ">=20"

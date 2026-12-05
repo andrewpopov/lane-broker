@@ -1,6 +1,6 @@
 # Release notes for the next version
 
-Don't change the version in `package.json` or `package-lock.json`, and don't edit `CHANGELOG.md`. The merge train owns all three (`.train.json` `release`, PKG-502): a PR that changes them is not landable.
+Don't change the version in `package.json` or `npm-shrinkwrap.json`, and don't edit `CHANGELOG.md`. The merge train owns all three (`.train.json` `release`, PKG-502): a PR that changes them is not landable.
 
 Instead, a PR that changes behaviour adds one file here, any name ending `.md`:
 
