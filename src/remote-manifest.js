@@ -30,7 +30,7 @@ export function scrubbedGitEnv() {
   const env = { ...process.env };
   let names = [];
   try {
-    names = execFileSync('git', ['rev-parse', '--local-env-vars'], { encoding: 'utf8' })
+    names = execFileSync('git', ['rev-parse', '--local-env-vars'], { encoding: 'utf8', timeout: 5000 })
       .split('\n')
       .map((s) => s.trim())
       .filter(Boolean);

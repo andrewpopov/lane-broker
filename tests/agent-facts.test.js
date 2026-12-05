@@ -4,7 +4,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { tmpDir } from './remote-harness.js';
 import { presentTools, toolsOnPath } from '../src/agent/claims.js';
-import { evaluate, invalidate, parseRequirement, parseVersion, playwrightCacheDir, execProbe } from '../src/agent/facts.js';
+import { localRequirementsHold } from '../src/supervisor.js';
+import { evaluate, evaluateSync, invalidate, parseRequirement, parseVersion, playwrightCacheDir, execProbe, execProbeAsync } from '../src/agent/facts.js';
 
 /** BRAIN-2074: the requirement grammar's runner-side facts, through injected exec, clock and filesystem seams. */
 
@@ -22,8 +23,9 @@ function rig({ tools = [], versions = {}, repoOk = true, now = 1_000_000 } = {})
   };
   const stateDir = tmpDir('facts-state');
   const home = tmpDir('facts-home');
-  const run = (reqs, extra = {}) => evaluate(reqs, { stateDir, envPath: bin, exec, now: () => clock.at, home, env: {}, platform: 'linux', arch: 'x64', gitEnv: () => ({ GIT_DIR: undefined, PATH: '/x' }), ...extra });
-  return { run, calls, clock, stateDir, home, bin, exec };
+  const run = (reqs, extra = {}) => evaluateSync(reqs, { stateDir, envPath: bin, exec, now: () => clock.at, home, env: {}, platform: 'linux', arch: 'x64', gitEnv: () => ({ GIT_DIR: undefined, PATH: '/x' }), ...extra });
+  const runAsync = (reqs, extra = {}) => evaluate(reqs, { stateDir, envPath: bin, exec: async (...a) => exec(...a), now: () => clock.at, home, env: {}, platform: 'linux', arch: 'x64', gitEnv: () => ({ PATH: '/x' }), ...extra });
+  return { run, runAsync, calls, clock, stateDir, home, bin, exec };
 }
 
 test('a bare name is satisfied exactly when it is an executable on PATH, and never spawns', () => {
@@ -91,7 +93,7 @@ test('answers are cached in facts.json: tool 10 minutes, repo-read 30 when ok an
   const r = rig({ tools: ['node'], versions: { node: '22.0.0' } });
   r.run(['tool:node>=22', 'repo-read:a']);
   assert.equal(r.calls.length, 2);
-  assert.deepEqual(Object.keys(JSON.parse(fs.readFileSync(path.join(r.stateDir, 'facts.json'), 'utf8'))).sort(), ['repo-read:a', 'tool:node>=22']);
+  assert.deepEqual(Object.keys(JSON.parse(fs.readFileSync(path.join(r.stateDir, 'facts.json'), 'utf8'))).sort(), ['repo-read:a', `tool:node>=22@${path.join(r.bin, 'node')}`]);
   r.clock.at += 9 * 60_000;
   r.run(['tool:node>=22', 'repo-read:a']);
   assert.equal(r.calls.length, 2, 'both still fresh');
@@ -139,7 +141,7 @@ test('a malformed requirement, a non-string and a throwing probe are individual 
   assert.deepEqual(out.satisfied, ['rg', 'os:linux']);
   assert.match(out.unmet['repo-read:boom'], /probe failed: spawn exploded/);
   for (const bad of ['tool:', 'repo-read:', 'repo-read:../x', '42', 'null', 'a b']) assert.match(out.unmet[bad], /not a requirement/, bad);
-  assert.equal(evaluate('not an array', { stateDir: r.stateDir }).satisfied.length, 0);
+  assert.equal(evaluateSync('not an array', { stateDir: r.stateDir }).satisfied.length, 0);
   assert.equal(parseRequirement('tool:rg>=1.2.3.4'), null);
 });
 
@@ -195,4 +197,93 @@ test('presentTools answers bare names exactly as the PATH check did and adds the
   const stateDir = tmpDir('facts-present-state');
   const withGrammar = await presentTools({ ld, envPath: bin, facts: (reqs, opts) => evaluate(reqs, { ...opts, stateDir, platform: 'linux', exec: () => ({ status: 128, stdout: '', stderr: 'denied' }), gitEnv: () => ({}) }) });
   assert.deepEqual(withGrammar, ['rg', 'os:linux', 'tool:rg']);
+});
+
+test('the async evaluator gives the same answers as the sync one through the same seams', async () => {
+  const r = rig({ tools: ['node'], versions: { node: '22.0.0' } });
+  const reqs = ['rg', 'tool:node>=22', 'tool:node>=23', 'os:linux', 'repo-read:a', 'bogus!'];
+  const sync = r.run(reqs, { stateDir: tmpDir('facts-twin-a') });
+  const asyncAnswer = await r.runAsync(reqs, { stateDir: tmpDir('facts-twin-b') });
+  assert.deepEqual(asyncAnswer, sync);
+});
+
+test('the claim path never blocks the event loop: a slow real probe lets timers run, is killed at its timeout, and is output-capped', async () => {
+  let ticks = 0;
+  const timer = setInterval(() => { ticks += 1; }, 20);
+  const slow = await execProbeAsync(process.execPath, ['-e', 'setTimeout(() => process.stdout.write("ok"), 400)'], { timeoutMs: 5000, env: process.env });
+  clearInterval(timer);
+  assert.equal(slow.stdout, 'ok');
+  assert.ok(ticks >= 5, `timers kept firing during the probe (${ticks})`);
+  const hung = await execProbeAsync(process.execPath, ['-e', 'setTimeout(() => {}, 10000)'], { timeoutMs: 150, env: process.env });
+  assert.equal(hung.error, 'ETIMEDOUT');
+  const big = await execProbeAsync(process.execPath, ['-e', 'process.stdout.write("x".repeat(100000))'], { timeoutMs: 5000, env: process.env, maxBytes: 1000 });
+  assert.equal(big.error, 'ENOBUFS');
+  const echo = await execProbeAsync(process.execPath, ['-e', 'process.stdout.write(process.argv[1])', '$(echo hi);ls'], { timeoutMs: 5000, env: process.env });
+  assert.deepEqual([echo.status, echo.stdout, echo.error], [0, '$(echo hi);ls', null]);
+  assert.equal((await execProbeAsync('/nonexistent/prog', [], { timeoutMs: 1000, env: {} })).error, 'ENOENT');
+});
+
+test('no cutoff on the requirement list: a bare name at the end of a 400-entry list is still answered, and the rest rotate under the budget', async () => {
+  const r = rig({ tools: ['last-tool'] });
+  const reqs = [...Array.from({ length: 400 }, (_, i) => `repo-read:r${String(i).padStart(3, '0')}`), 'last-tool', 'os:linux'];
+  const out = await r.runAsync(reqs);
+  assert.ok(out.satisfied.includes('last-tool') && out.satisfied.includes('os:linux'));
+  assert.equal(r.calls.length, 4, 'only the budget of process probes ran');
+  for (let i = 0; i < 99; i++) await r.runAsync(reqs);
+  assert.equal(r.calls.length, 400, 'every repo-read was probed exactly once across the rotation');
+});
+
+test('concurrent writers: a stale snapshot never erases another process\'s newer answer (merge per key, newest at wins)', () => {
+  const r = rig();
+  const exec = (file, args, opts) => {
+    invalidate('repo-read:a', { stateDir: r.stateDir, now: () => 9000 });
+    return r.exec(file, args, opts);
+  };
+  r.run(['repo-read:a'], { exec, now: () => 5000 });
+  const cache = JSON.parse(fs.readFileSync(path.join(r.stateDir, 'facts.json'), 'utf8'));
+  assert.equal(cache['repo-read:a'].reason, 'failed in use', 'the other process\'s newer invalidate survived this process\'s older probe result');
+  const older = rig();
+  older.run(['repo-read:a']);
+  const stale = JSON.parse(fs.readFileSync(path.join(older.stateDir, 'facts.json'), 'utf8'));
+  stale['repo-read:a'].at += 10 * 60_000;
+  fs.writeFileSync(path.join(older.stateDir, 'facts.json'), JSON.stringify(stale));
+  older.clock.at += 31 * 60_000;
+  older.run(['repo-read:a', 'repo-read:c'], { exec: older.exec });
+  assert.ok(JSON.parse(fs.readFileSync(path.join(older.stateDir, 'facts.json'), 'utf8'))['repo-read:a'].at >= stale['repo-read:a'].at);
+});
+
+test('a tool fact is tied to the executable PATH resolves it to: another PATH with another version is probed and answered on its own', () => {
+  const [one, two] = [rig({ tools: ['node'], versions: { node: '22.1.0' } }), rig({ tools: ['node'], versions: { node: '18.0.0' } })];
+  const stateDir = tmpDir('facts-shared-state');
+  assert.deepEqual(one.run(['tool:node>=20'], { stateDir }).satisfied, ['tool:node>=20']);
+  const other = two.run(['tool:node>=20'], { stateDir });
+  assert.deepEqual(other.satisfied, []);
+  assert.match(other.unmet['tool:node>=20'], /node 18\.0\.0 is below 20\.0\.0/);
+  assert.equal(two.calls.length, 1, 'the first PATH\'s cached answer was not reused');
+  assert.equal(invalidate('tool:node>=20', { stateDir }), true);
+  assert.equal(invalidate('tool:other>=1', { stateDir }), false);
+});
+
+test('local fallback: every requires entry must hold, a grammar-only list is not waved through, bare names behave as before', () => {
+  const bin = tmpDir('facts-fallback-bin');
+  exe(bin, 'rg');
+  const stateDir = tmpDir('facts-fallback-state');
+  const hold = (requires, extra = {}) => localRequirementsHold(requires, bin, { stateDir, platform: 'linux', ...extra });
+  assert.equal(hold([]), true);
+  assert.equal(hold(['rg']), true);
+  assert.equal(hold(['rg', 'jq']), false);
+  assert.equal(hold(['os:linux', 'rg']), true);
+  assert.equal(hold(['os:darwin']), false, 'a grammar-only list that does not hold is refused');
+  assert.equal(hold(['repo-read:a'], { exec: () => ({ status: 128, stdout: '', stderr: 'denied' }), gitEnv: () => ({}) }), false);
+});
+
+test('evaluate on the claim path keeps the event loop running while a real versioned-tool probe is slow', async () => {
+  const bin = tmpDir('facts-slow-bin');
+  fs.writeFileSync(path.join(bin, 'slowtool'), '#!/bin/sh\nsleep 0.5\necho 3.0.0\n', { mode: 0o755 });
+  let ticks = 0;
+  const timer = setInterval(() => { ticks += 1; }, 20);
+  const out = await evaluate(['tool:slowtool>=3'], { stateDir: tmpDir('facts-slow-state'), envPath: `${bin}${path.delimiter}/usr/bin:/bin` });
+  clearInterval(timer);
+  assert.deepEqual(out.satisfied, ['tool:slowtool>=3']);
+  assert.ok(ticks >= 5, `timers fired during the probe (${ticks})`);
 });

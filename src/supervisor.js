@@ -33,8 +33,7 @@ import { isPidAlive, isProcessAlive } from './process-liveness.js';
 import { selectLeaseTree } from './cpu.js';
 import { DescendantTracker, hasLiveMembers, leaderIdentityOf, reapLogLine, cancelGraceMs, REAP_TAG_VAR } from './descendants.js';
 import { reloadGlobalConfig, isDispatchOnly, pushRunners, pullRunners, pullQueuedTimeoutMs, pullLocalFallbackEnabled, noPushRunnersReason } from './config.js';
-import { toolsOnPath } from './agent/claims.js';
-import { isBareRequirement } from './agent/facts.js';
+import { evaluateSync } from './agent/facts.js';
 import { localFallbackActive } from './queue-health.js';
 import { enforceCpuLimitStartup, CpuLimitUnavailableError, resolveExecutionCpuCores, CPU_LIMIT_CAPABILITY, spawnInCpuScope, stopLeaseCpuScope, scopeMemoryPeakReader, scopeMemoryPeakTracker, enforcementLabel } from './cpu-limit.js';
 import { stateHome, RUNNER_SHUTDOWN_REASON, LOST_REASONS } from './state.js';
@@ -985,6 +984,12 @@ export async function publishAttemptTerminal(root, id, generation, { drain, buil
   return { published, finalResult };
 }
 
+/** BRAIN-2074: every `requires` entry (bare name or grammar) holds on this machine, for the local fallback; a grammar-only list is checked, not waved through. */
+export function localRequirementsHold(requires, envPath, opts = {}) {
+  const required = [...new Set(requires)];
+  return evaluateSync(required, { envPath, ...opts }).satisfied.length === required.length;
+}
+
 async function dispatchRemoteAttempt(root, enriched, globalCfg, abortSignal, rebind, cpuLimit) {
   const attemptStartedAt = Date.now();
   // BRAIN-850 S3: once cancelled, a lock write fails fast (the process then exits with the attempt kept) instead of retrying contention forever
@@ -1105,10 +1110,7 @@ async function dispatchRemoteAttempt(root, enriched, globalCfg, abortSignal, reb
     return { fallback: true, rebindFailed: true, attemptGeneration: gen };
   }
 
-  const requiredToolsPresent = () => {
-    const required = (enriched.remote?.requires ?? []).filter(isBareRequirement);
-    return toolsOnPath(required, process.env.PATH).length === required.length;
-  };
+  const requiredToolsPresent = () => localRequirementsHold(enriched.remote?.requires ?? [], process.env.PATH);
   let movedByPullFallback = false;
   let onPullUnreachablePath = false;
   const pullFallbackNow = () => movedByPullFallback || (onPullUnreachablePath && localFallbackActive(root, globalCfg, enriched) && requiredToolsPresent());

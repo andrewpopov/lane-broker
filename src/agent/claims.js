@@ -144,7 +144,7 @@ export async function presentTools({ ld, envPath, facts = evaluate }) {
     if (err.code === UNDEFINED_FUNCTION) return null;
     throw err;
   }
-  return facts(needed ?? [], { envPath }).satisfied;
+  return (await facts(needed ?? [], { envPath })).satisfied;
 }
 
 let fallbackLogged = false;

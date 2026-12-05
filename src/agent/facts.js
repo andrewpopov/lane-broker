@@ -1,8 +1,8 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawnSync } from 'node:child_process';
-import { EXECUTABLE_NAME_RE, isOnPath } from '../runner-readiness.js';
+import { spawn, spawnSync } from 'node:child_process';
+import { EXECUTABLE_NAME_RE, isOnPath, resolveOnPath } from '../runner-readiness.js';
 import { atomicWriteFile, readJsonSafe, stateHome } from '../state.js';
 import { scrubbedGitEnv } from '../remote-manifest.js';
 import { aliasOf } from '../ssh-hosts.js';
@@ -11,7 +11,6 @@ import { aliasOf } from '../ssh-hosts.js';
 
 export const DEFAULT_REPO_OWNER = 'andrewpopov';
 export const DEFAULT_PROBE_BUDGET = 4;
-export const MAX_REQUIREMENTS = 256;
 export const MAX_REQUIREMENT_LENGTH = 200;
 export const TOOL_TTL_MS = 10 * 60_000;
 export const REPO_READ_OK_TTL_MS = 30 * 60_000;
@@ -64,16 +63,44 @@ export function execProbe(file, args, { timeoutMs, env, maxBytes = PROBE_OUTPUT_
   return { status: res.status, stdout: res.stdout ?? '', stderr: res.stderr ?? '', error: res.error?.code ?? (res.signal ? res.signal : null) };
 }
 
+export function execProbeAsync(file, args, { timeoutMs, env, maxBytes = PROBE_OUTPUT_CAP_BYTES }) {
+  return new Promise((resolve) => {
+    let child;
+    try {
+      child = spawn(file, args, { env, shell: false, stdio: ['ignore', 'pipe', 'pipe'] });
+    } catch (err) {
+      return resolve({ status: null, stdout: '', stderr: '', error: err.code ?? 'spawn' });
+    }
+    const out = { stdout: '', stderr: '' };
+    let error = null;
+    const stop = (why) => { error ??= why; child.kill('SIGKILL'); };
+    const timer = setTimeout(() => stop('ETIMEDOUT'), timeoutMs);
+    for (const name of ['stdout', 'stderr']) {
+      child[name].setEncoding('utf8');
+      child[name].on('data', (chunk) => {
+        out[name] += chunk;
+        if (out.stdout.length + out.stderr.length > maxBytes) stop('ENOBUFS');
+      });
+    }
+    child.on('error', (err) => { error ??= err.code ?? 'error'; });
+    child.on('close', (status, signal) => {
+      clearTimeout(timer);
+      resolve({ status, ...out, error: error ?? (signal ? signal : null) });
+    });
+  });
+}
+
 const onPathAnswer = (name, ctx) => (isOnPath(name, ctx.envPath) ? { ok: true } : { ok: false, reason: `${name} not on PATH` });
 
-const probeToolVersion = (parsed, ctx) => {
-  const onPath = onPathAnswer(parsed.name, ctx);
-  if (!onPath.ok) return onPath;
-  const res = ctx.exec(parsed.name, VERSION_ARGV[parsed.name] ?? ['--version'], { timeoutMs: TOOL_PROBE_TIMEOUT_MS, env: { PATH: ctx.envPath } });
-  const have = res.error ? null : parseVersion(`${res.stdout}\n${res.stderr}`);
-  if (!have) return { ok: false, reason: `${parsed.name} reports no version${res.error ? ` (${res.error})` : ''}` };
-  return atLeast(have, parsed.min) ? { ok: true } : { ok: false, reason: `${parsed.name} ${showVersion(have)} is below ${showVersion(parsed.min)}` };
-};
+/** A probe is `{ done: result }` or `{ run: [file, args, opts], finish(res) -> result }`, so the sync and async evaluators share every decision and differ only in how they run `run`. */
+const planToolVersion = (parsed, ctx) => ({
+  run: [parsed.name, VERSION_ARGV[parsed.name] ?? ['--version'], { timeoutMs: TOOL_PROBE_TIMEOUT_MS, env: { PATH: ctx.envPath } }],
+  finish: (res) => {
+    const have = res.error ? null : parseVersion(`${res.stdout}\n${res.stderr}`);
+    if (!have) return { ok: false, reason: `${parsed.name} reports no version${res.error ? ` (${res.error})` : ''}` };
+    return atLeast(have, parsed.min) ? { ok: true } : { ok: false, reason: `${parsed.name} ${showVersion(have)} is below ${showVersion(parsed.min)}` };
+  },
+});
 
 export function playwrightCacheDir({ env, home, platform }) {
   if (env.PLAYWRIGHT_BROWSERS_PATH && env.PLAYWRIGHT_BROWSERS_PATH !== '0') return env.PLAYWRIGHT_BROWSERS_PATH;
@@ -93,18 +120,22 @@ const probeBrowser = (parsed, ctx) => {
   return names.some((n) => n.startsWith(`${parsed.value}-`)) ? { ok: true } : { ok: false, reason: `no ${parsed.value} in ${dir}` };
 };
 
-const probeRepoRead = (parsed, ctx) => {
+const planRepoRead = (parsed, ctx) => {
   const url = `git@${aliasOf(parsed.repo)}:${parsed.owner ?? ctx.repoOwner}/${parsed.repo}.git`;
   const env = { ...ctx.gitEnv(), GIT_TERMINAL_PROMPT: '0', GIT_SSH_COMMAND: 'ssh -o BatchMode=yes -o ConnectTimeout=10' };
-  const res = ctx.exec('git', ['ls-remote', '--exit-code', url, 'HEAD'], { timeoutMs: REPO_PROBE_TIMEOUT_MS, env });
-  if (res.status === 0 && !res.error) return { ok: true };
-  const detail = (res.error ?? res.stderr.trim().split('\n').pop() ?? '').slice(0, 100);
-  return { ok: false, reason: `git ls-remote ${aliasOf(parsed.repo)} failed${detail ? `: ${detail}` : ''}` };
+  return {
+    run: ['git', ['ls-remote', '--exit-code', url, 'HEAD'], { timeoutMs: REPO_PROBE_TIMEOUT_MS, env }],
+    finish: (res) => {
+      if (res.status === 0 && !res.error) return { ok: true };
+      const detail = (res.error ?? res.stderr.trim().split('\n').pop() ?? '').slice(0, 100);
+      return { ok: false, reason: `git ls-remote ${aliasOf(parsed.repo)} failed${detail ? `: ${detail}` : ''}` };
+    },
+  };
 };
 
 const KINDS = {
-  tool: { probe: probeToolVersion, ttl: () => TOOL_TTL_MS },
-  repo: { probe: probeRepoRead, ttl: (entry) => (entry.ok ? REPO_READ_OK_TTL_MS : REPO_READ_FAIL_TTL_MS) },
+  tool: { plan: planToolVersion, ttl: () => TOOL_TTL_MS },
+  repo: { plan: planRepoRead, ttl: (entry) => (entry.ok ? REPO_READ_OK_TTL_MS : REPO_READ_FAIL_TTL_MS) },
 };
 const kindOf = (parsed) => (parsed.kind === 'tool' && parsed.min !== null ? KINDS.tool : parsed.kind === 'repo-read' ? KINDS.repo : null);
 
@@ -116,27 +147,31 @@ function readCache(stateDir) {
   return Object.fromEntries(Object.entries(entries).filter(([, e]) => e && typeof e.ok === 'boolean' && Number.isFinite(e.at)));
 }
 
-function writeCache(stateDir, cache) {
+/** Re-reads the file just before the atomic write and keeps, per key, the newest `at`, so one process's snapshot never erases another's newer answer. */
+function mergeIntoCache(stateDir, changes) {
   try {
-    atomicWriteFile(cachePathOf(stateDir), `${JSON.stringify(cache)}\n`);
+    const onDisk = readCache(stateDir);
+    for (const [key, entry] of Object.entries(changes)) if (!(onDisk[key]?.at > entry.at)) onDisk[key] = entry;
+    atomicWriteFile(cachePathOf(stateDir), `${JSON.stringify(onDisk)}\n`);
   } catch {
     // an unwritable cache only costs a re-probe next cycle
   }
 }
 
-function context(opts) {
+function context(opts, defaultExec) {
   const env = opts.env ?? process.env;
+  let gitEnv;
   return {
     stateDir: opts.stateDir ?? stateHome(),
     envPath: opts.envPath ?? env.PATH ?? '',
     now: opts.now ?? Date.now,
-    exec: opts.exec ?? execProbe,
+    exec: opts.exec ?? defaultExec,
     env,
     home: opts.home ?? os.homedir(),
     platform: opts.platform ?? process.platform,
     arch: opts.arch ?? process.arch,
     repoOwner: opts.repoOwner ?? DEFAULT_REPO_OWNER,
-    gitEnv: opts.gitEnv ?? scrubbedGitEnv,
+    gitEnv: () => (gitEnv ??= (opts.gitEnv ?? scrubbedGitEnv)()),
     budget: opts.budget ?? DEFAULT_PROBE_BUDGET,
   };
 }
@@ -147,54 +182,92 @@ const answer = (kind, parsed, ctx) => {
   return null;
 };
 
-// Probes that spawn a process (versioned tools, repo-read) are cached and share `budget` per call: never-probed and longest-expired first, so a long list rotates; the rest keep a stale answer.
-export function evaluate(requirements, opts = {}) {
-  const ctx = context(opts);
-  const satisfied = [];
-  const unmet = {};
-  const cache = readCache(ctx.stateDir);
-  const pending = [];
-  const settle = (req, result) => (result.ok ? satisfied.push(req) : (unmet[req] = result.reason ?? 'unmet'));
-  for (const req of [...new Set(Array.isArray(requirements) ? requirements.slice(0, MAX_REQUIREMENTS) : [])]) {
+const labelOf = (req) => String(req).slice(0, MAX_REQUIREMENT_LENGTH);
+
+/** The cache key of a requirement's fact: a tool's is tied to the executable PATH resolves it to, so another PATH or install never reuses its version. */
+const factKey = (parsed, req, ctx) => (parsed.kind === 'tool' ? `${req}@${resolveOnPath(parsed.name, ctx.envPath)}` : req);
+
+/** Everything that needs no process: answers it, and returns the requirements that need a probe (with their cached answer, if any). */
+function sweep(requirements, ctx) {
+  const state = { satisfied: [], unmet: {}, pending: [], changes: {}, cache: readCache(ctx.stateDir) };
+  const settle = (req, result) => (result.ok ? state.satisfied.push(req) : (state.unmet[labelOf(req)] = result.reason ?? 'unmet'));
+  state.settle = settle;
+  for (const req of [...new Set(Array.isArray(requirements) ? requirements : [])]) {
     try {
       const parsed = parseRequirement(req);
-      if (!parsed) { unmet[String(req).slice(0, MAX_REQUIREMENT_LENGTH)] = 'not a requirement this runner understands'; continue; }
+      if (!parsed) { state.unmet[labelOf(req)] = 'not a requirement this runner understands'; continue; }
       if (parsed.kind === 'bare') { settle(req, onPathAnswer(req, ctx)); continue; }
       const fixed = answer(parsed.kind, parsed, ctx);
       if (fixed) { settle(req, fixed); continue; }
       if (parsed.kind === 'browser') { settle(req, probeBrowser(parsed, ctx)); continue; }
-      if (parsed.kind === 'tool' && parsed.min === null) { settle(req, onPathAnswer(parsed.name, ctx)); continue; }
-      const entry = cache[req];
+      if (parsed.kind === 'tool' && (parsed.min === null || !isOnPath(parsed.name, ctx.envPath))) { settle(req, onPathAnswer(parsed.name, ctx)); continue; }
+      const key = factKey(parsed, req, ctx);
+      const entry = state.cache[key];
       if (entry && ctx.now() - entry.at < kindOf(parsed).ttl(entry)) settle(req, entry);
-      else pending.push({ req, parsed, entry });
+      else state.pending.push({ req, key, parsed, entry });
     } catch (err) {
-      unmet[String(req).slice(0, MAX_REQUIREMENT_LENGTH)] = `check failed: ${err.message}`;
+      state.unmet[labelOf(req)] = `check failed: ${err.message}`;
     }
   }
-  pending.sort((a, b) => (a.entry?.at ?? 0) - (b.entry?.at ?? 0) || (a.req < b.req ? -1 : 1));
-  let changed = false;
-  pending.forEach(({ req, parsed, entry }, i) => {
-    if (i >= ctx.budget) return settle(req, entry ?? { ok: false, reason: 'not probed yet (probe budget)' });
+  state.pending.sort((a, b) => (a.entry?.at ?? 0) - (b.entry?.at ?? 0) || (a.req < b.req ? -1 : 1));
+  for (const { req, entry } of state.pending.slice(ctx.budget)) settle(req, entry ?? { ok: false, reason: 'not probed yet (probe budget)' });
+  state.pending = state.pending.slice(0, ctx.budget);
+  return state;
+}
+
+function record(state, ctx, { req, key }, result) {
+  state.changes[key] = { ok: result.ok, ...(result.ok ? {} : { reason: result.reason }), at: ctx.now() };
+  state.settle(req, result);
+}
+
+const failedProbe = (err) => ({ ok: false, reason: `probe failed: ${err.message}` });
+
+function conclude(state, ctx) {
+  if (Object.keys(state.changes).length > 0) mergeIntoCache(ctx.stateDir, state.changes);
+  return { satisfied: state.satisfied, unmet: state.unmet };
+}
+
+// Probes that spawn a process (versioned tools, repo-read) are cached and share `budget` per call, never-probed and longest-expired first, so a long list rotates; the rest keep a stale answer.
+// `evaluate` is the agent's claim path: probes run without blocking the event loop that carries heartbeats and cancellation.
+export async function evaluate(requirements, opts = {}) {
+  const ctx = context(opts, execProbeAsync);
+  const state = sweep(requirements, ctx);
+  for (const item of state.pending) {
     let result;
     try {
-      result = kindOf(parsed).probe(parsed, ctx);
+      const step = kindOf(item.parsed).plan(item.parsed, ctx);
+      result = step.finish(await ctx.exec(...step.run));
     } catch (err) {
-      result = { ok: false, reason: `probe failed: ${err.message}` };
+      result = failedProbe(err);
     }
-    cache[req] = { ok: result.ok, ...(result.ok ? {} : { reason: result.reason }), at: ctx.now() };
-    changed = true;
-    settle(req, result);
-  });
-  if (changed) writeCache(ctx.stateDir, cache);
-  return { satisfied, unmet };
+    record(state, ctx, item, result);
+  }
+  return conclude(state, ctx);
+}
+
+// Synchronous twin for callers that cannot await: `lane remote-probe`'s readiness report and the supervisor's local-fallback check. Blocks for at most budget x probe timeout.
+export function evaluateSync(requirements, opts = {}) {
+  const ctx = context(opts, execProbe);
+  const state = sweep(requirements, ctx);
+  for (const item of state.pending) {
+    let result;
+    try {
+      const step = kindOf(item.parsed).plan(item.parsed, ctx);
+      result = step.finish(ctx.exec(...step.run));
+    } catch (err) {
+      result = failedProbe(err);
+    }
+    record(state, ctx, item, result);
+  }
+  return conclude(state, ctx);
 }
 
 export function invalidate(requirement, opts = {}) {
-  const ctx = context(opts);
+  const ctx = context(opts, execProbe);
   const parsed = parseRequirement(requirement);
   if (!parsed || !kindOf(parsed)) return false;
-  const cache = readCache(ctx.stateDir);
-  cache[requirement] = { ok: false, reason: 'failed in use', at: ctx.now() };
-  writeCache(ctx.stateDir, cache);
+  const keys = parsed.kind === 'tool' ? Object.keys(readCache(ctx.stateDir)).filter((k) => k.startsWith(`${requirement}@`)) : [requirement];
+  if (keys.length === 0) return false;
+  mergeIntoCache(ctx.stateDir, Object.fromEntries(keys.map((key) => [key, { ok: false, reason: 'failed in use', at: ctx.now() }])));
   return true;
 }
