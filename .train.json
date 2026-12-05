@@ -11,7 +11,7 @@
       "package.json": [
         "/version"
       ],
-      "package-lock.json": [
+      "npm-shrinkwrap.json": [
         "/version",
         "/packages//version"
       ]

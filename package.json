@@ -1,6 +1,6 @@
 {
   "name": "@andrewpopov/lane-broker",
-  "version": "0.133.0",
+  "version": "0.133.1",
   "description": "Machine-wide test-lane coordinator: serializes conflicting test lanes, caps concurrent heavy lanes, and refuses to start new work while the machine is overloaded.",
   "author": "Andrew Popov",
   "license": "MIT",
@@ -29,7 +29,8 @@
     "bosun",
     "ops",
     "sql",
-    "src"
+    "src",
+    "npm-shrinkwrap.json"
   ],
   "engines": {
     "node": ">=20"
