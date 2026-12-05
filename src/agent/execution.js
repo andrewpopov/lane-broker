@@ -14,6 +14,7 @@ import { BlobLease, VerdictError, bindingProblem, downloadVerified, hashFile, pr
 import { artifactsDirOf, uploadOutputs } from './upload.js';
 import { stopEvidence } from './stop-proof.js';
 import { isDraining, readLaneId, toolsOnPath } from './claims.js';
+import { invalidate, isBareRequirement } from './facts.js';
 import { Waker } from './waker.js';
 import { RunGuard, WorkloadTree, guardKillSettlement, windowOf } from './run-guard.js';
 import { forceStopRun } from './guard-stop.js';
@@ -61,8 +62,8 @@ export class ExecutionDriver {
 
   constructor({ core, remoteRoot, config, s3, timing = {}, waker = new Waker(), log = () => {}, spawnEnv = process.env, laneBin = laneBinPath, draining = isDraining,
     cancelExecution = cancelRemoteExecution, readResult = readRemoteResultRecord, now = Date.now, publish = publishBlob, makeLease = (root, hashes) => new BlobLease(root, hashes),
-    probeScope = probeLifetimeScope, readRows = readProcCpuRows, readTable = readProcessTable, forceStop = forceStopRun, spawnProcess = spawn, scopeRequired = process.platform === 'linux', scopeRetryMs = 60_000, onScopeChange = () => {} }) {
-    Object.assign(this, { core, remoteRoot: path.resolve(remoteRoot), config, s3, waker, log, spawnEnv, laneBin, draining, cancelExecution, readResult, now, publish, makeLease, probeScope, readRows, readTable, forceStop, spawnProcess, scopeRequired, scopeRetryMs, onScopeChange });
+    probeScope = probeLifetimeScope, readRows = readProcCpuRows, readTable = readProcessTable, forceStop = forceStopRun, spawnProcess = spawn, scopeRequired = process.platform === 'linux', scopeRetryMs = 60_000, onScopeChange = () => {}, invalidateFacts = (requires) => requires.filter((r) => r.startsWith('repo-read:')).forEach((r) => invalidate(r)) }) {
+    Object.assign(this, { core, remoteRoot: path.resolve(remoteRoot), config, s3, waker, log, spawnEnv, laneBin, draining, cancelExecution, readResult, now, publish, makeLease, probeScope, readRows, readTable, forceStop, spawnProcess, scopeRequired, scopeRetryMs, onScopeChange, invalidateFacts });
     this.timing = { ...DEFAULT_TIMING, ...timing };
     this.ld = core.ld;
     this.table = core.table;
@@ -307,7 +308,7 @@ export class ExecutionDriver {
         return this.#cas(execId, ['STARTING'], { subphase: 'FETCHING' });
       }
       if (this.draining() || this.scopeBlock()) return this.#releasing(record);
-      const required = record.claim.requires ?? [];
+      const required = (record.claim.requires ?? []).filter(isBareRequirement);
       const present = toolsOnPath(required, this.spawnEnv.PATH);
       const missing = required.filter((name) => !present.includes(name));
       if (missing.length > 0) {
@@ -492,6 +493,7 @@ export class ExecutionDriver {
     const result = await this.readResult(execId, { root: this.remoteRoot });
     if (result.missing && record.guardStop?.proven) return this.#upload(record, context, buildResult(headerOf(record), this.#ticketDir(execId), { kind: 'cancelled', stopProven: true }));
     if (result.missing) return this.#childAlive(record) ? this.#cas(execId, ['SETTLING'], { subphase: 'RUNNING' }) : this.#publisherGone(record);
+    if (result.kind === 'completed' && result.phase === 'setup' && result.exit !== 0) this.invalidateFacts(record.claim.requires ?? []);
     return this.#upload(record, context, result);
   }
 

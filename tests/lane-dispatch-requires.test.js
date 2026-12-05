@@ -27,6 +27,15 @@ const GUARDS = {
     assert.deepEqual([(await w.ticket(tid(3))).requires, (await w.ticket(tid(4))).requires], [['ffmpeg'], []]);
   },
 
+  'BRAIN-2074: a requirement-grammar string is claimed only by an agent that names it satisfied, and ld_needed_tools returns it verbatim': async (w) => {
+    const [s1, a1] = [await w.as(logins.s1), await w.as(logins.a1)];
+    await enqueue(s1, tid(1), { requires: ['rg', 'tool:node>=22', 'repo-read:agent_brain'] });
+    assert.deepEqual(await call(a1, 'ld_needed_tools'), ['repo-read:agent_brain', 'rg', 'tool:node>=22']);
+    assert.equal((await claim(a1, { has: ['rg', 'tool:node>=22'] })).status, 'none', 'the repo-read fact is unmet');
+    assert.equal((await claim(a1, { has: ['rg', 'repo-read:agent_brain'] })).status, 'none', 'the tool fact is unmet');
+    assert.equal((await claim(a1, { has: ['rg', 'tool:node>=22', 'repo-read:agent_brain'] })).id, tid(1));
+  },
+
   'ld_needed_tools lists the distinct, sorted tools of the queued tickets this agent is eligible for': async (w) => {
     const [s1, a1, a2] = [await w.as(logins.s1), await w.as(logins.a1), await w.as(logins.a2)];
     await enqueue(s1, tid(1), { requires: ['unzip', 'redis-server'] });

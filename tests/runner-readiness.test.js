@@ -273,3 +273,32 @@ test('readiness entries expire after the TTL: not shown, pruned on the next writ
   fs.writeFileSync(paths(root).runnerUnreachable, JSON.stringify(raw));
   assert.deepEqual(Object.keys(readReadiness(root, now)), ['wintop'], 'an entry without a finite at is dropped');
 });
+
+test('BRAIN-2074: the requirement grammar is valid in requires (not in requiresTags), with a message naming it', () => {
+  const { base } = freshEnv();
+  const grammar = ['rg', 'tool:node>=22', 'tool:git', 'os:linux', 'arch:arm64', 'browser:chromium', 'repo-read:agent_brain'];
+  const good = path.join(base, 'grammar-good');
+  writeRepoConfig(good, { version: 1, requires: grammar, lanes: { default: { weight: 1, requires: ['os:darwin'] } } });
+  assert.deepEqual(resolveTicketConfig({ cwd: good, repo: 'g', lane: 'default' }).requires, [...grammar, 'os:darwin']);
+  const resolveWith = (name, lane) => {
+    const dir = path.join(base, name);
+    writeRepoConfig(dir, { version: 1, lanes: { default: { weight: 1, ...lane } } });
+    return () => resolveTicketConfig({ cwd: dir, repo: 'b', lane: 'default' });
+  };
+  ['os:plan9', 'tool:', 'repo-read:../x', 'browser:ie', 'tool:node>=x'].forEach((bad, i) => {
+    assert.throws(resolveWith(`grammar-bad${i}`, { requires: [bad] }), /requires must be an array of executable names .* or requirements tool:<exe>/, bad);
+  });
+  assert.throws(resolveWith('grammar-tags', { requiresTags: ['os:linux'] }), /requiresTags must be an array of executable names/);
+});
+
+test('BRAIN-2074: the runner side answers grammar requirements it is asked about, bare names as before, and ignores what is not a requirement', async () => {
+  const { env } = freshEnv();
+  const bin = tmpDir('readiness-grammar-path');
+  fs.writeFileSync(path.join(bin, 'fake-tool-xyz'), '#!/bin/sh\n', { mode: 0o755 });
+  const here = `os:${process.platform}`;
+  const elsewhere = process.platform === 'linux' ? 'os:darwin' : 'os:linux';
+  const asked = ['fake-tool-xyz', 'absent-xyz', here, elsewhere, 'tool:fake-tool-xyz', 'tool:absent-xyz', '../evil', 'os:plan9'];
+  const probe = JSON.parse((await laneRun(['remote-probe', '--requires', asked.join(',')], { env: { ...env, PATH: `${bin}${path.delimiter}${env.PATH}` } })).stdout);
+  assert.deepEqual(probe.tools, { 'fake-tool-xyz': true, 'absent-xyz': false, [here]: true, [elsewhere]: false, 'tool:fake-tool-xyz': true, 'tool:absent-xyz': false });
+  assert.deepEqual(reportReadiness({ tools: ['rg', 'os:plan9'] }, { envPath: bin }), { tools: { rg: false } });
+});

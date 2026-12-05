@@ -34,6 +34,7 @@ import { selectLeaseTree } from './cpu.js';
 import { DescendantTracker, hasLiveMembers, leaderIdentityOf, reapLogLine, cancelGraceMs, REAP_TAG_VAR } from './descendants.js';
 import { reloadGlobalConfig, isDispatchOnly, pushRunners, pullRunners, pullQueuedTimeoutMs, pullLocalFallbackEnabled, noPushRunnersReason } from './config.js';
 import { toolsOnPath } from './agent/claims.js';
+import { isBareRequirement } from './agent/facts.js';
 import { localFallbackActive } from './queue-health.js';
 import { enforceCpuLimitStartup, CpuLimitUnavailableError, resolveExecutionCpuCores, CPU_LIMIT_CAPABILITY, spawnInCpuScope, stopLeaseCpuScope, scopeMemoryPeakReader, scopeMemoryPeakTracker, enforcementLabel } from './cpu-limit.js';
 import { stateHome, RUNNER_SHUTDOWN_REASON, LOST_REASONS } from './state.js';
@@ -1105,7 +1106,7 @@ async function dispatchRemoteAttempt(root, enriched, globalCfg, abortSignal, reb
   }
 
   const requiredToolsPresent = () => {
-    const required = enriched.remote?.requires ?? [];
+    const required = (enriched.remote?.requires ?? []).filter(isBareRequirement);
     return toolsOnPath(required, process.env.PATH).length === required.length;
   };
   let movedByPullFallback = false;

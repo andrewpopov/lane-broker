@@ -14,6 +14,7 @@ import { admissibleMemoryBytes, detectResourceCapacity, cpuBudgetCores, effectiv
 import { PROBE_LOCK_WAIT_MS, probeCpuHeadroom, probeHeadroom } from '../remote-runner.js';
 import { clearPendingClaim, newExecutionRecord, readPendingClaim, writePendingClaim } from './store.js';
 import { reportReadiness } from '../runner-readiness.js';
+import { evaluate } from './facts.js';
 
 export const MAX_FREE_MEM = Number.MAX_SAFE_INTEGER;
 
@@ -134,8 +135,8 @@ export const toolsOnPath = (names, envPath) => {
   return names.filter((name) => found[name] === true);
 };
 
-/** BRAIN-1135: the tools the queued tickets this agent may claim require that are on `envPath` (its lanes' PATH); null on a queue before migration 008. */
-export async function presentTools({ ld, envPath }) {
+/** BRAIN-1135: the requirements of the queued tickets this agent may claim that hold here (bare names on `envPath`, its lanes' PATH; BRAIN-2074 grammar by `facts`); null on a queue before migration 008. */
+export async function presentTools({ ld, envPath, facts = evaluate }) {
   let needed;
   try {
     needed = await ld.neededTools();
@@ -143,7 +144,7 @@ export async function presentTools({ ld, envPath }) {
     if (err.code === UNDEFINED_FUNCTION) return null;
     throw err;
   }
-  return toolsOnPath(needed ?? [], envPath);
+  return facts(needed ?? [], { envPath }).satisfied;
 }
 
 let fallbackLogged = false;

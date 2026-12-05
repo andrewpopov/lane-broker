@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { evaluate, isValidRequirement } from './agent/facts.js';
 
 /**
  * BRAIN-623: is a runner READY for a lane, beyond having room? One list of checks, `READINESS_CHECKS`; each owns a slice of both
@@ -20,6 +21,9 @@ export const EXECUTABLE_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._+-]*$/;
 export function isValidRequiresShape(requires) {
   return Array.isArray(requires) && requires.every((name) => typeof name === 'string' && EXECUTABLE_NAME_RE.test(name));
 }
+
+/** BRAIN-2074: a `requires` list whose entries are bare executable names or the requirement grammar (`tool:`, `os:`, `arch:`, `browser:`, `repo-read:`). */
+export const isValidRequirementList = (requires) => Array.isArray(requires) && requires.every(isValidRequirement);
 
 /** PKG-468: every pull runner implicitly carries `host:<runner name>` (the queue adds it to its principal's tags), so a ticket can be pinned to one runner. */
 export const HOST_TAG_PREFIX = 'host:';
@@ -70,8 +74,12 @@ const toolsCheck = {
   flag: '--requires',
   /** The lane's executable names, deduplicated. */
   need: (lane) => [...new Set(lane?.requires ?? [])],
-  /** Runner side: `{ <name>: true|false }` for each requested name that is a valid executable name. */
-  report: (names, { envPath } = {}) => Object.fromEntries(names.filter((n) => EXECUTABLE_NAME_RE.test(n)).map((n) => [n, isOnPath(n, envPath)])),
+  /** Runner side: `{ <requirement>: true|false }` for each requested bare executable name (on `envPath`) or grammar requirement (its fact, BRAIN-2074). */
+  report: (names, { envPath } = {}) => {
+    const valid = names.filter(isValidRequirement);
+    const { satisfied } = evaluate(valid, { envPath });
+    return Object.fromEntries(valid.map((n) => [n, satisfied.includes(n)]));
+  },
   /** Submitter side: `{ reason, missing }` or null. */
   gap: (probe, names = []) => {
     if (names.length === 0) return null;
