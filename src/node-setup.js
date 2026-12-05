@@ -129,11 +129,17 @@ function memoryReserveStep({ args, home, apply, r }) {
   const bytes = Number(args.memoryReserveBytes);
   const agentFile = path.join(home, '.config', 'lane-agent', 'config.json');
   let brokerHome = path.join(home, '.config', 'lane-broker');
-  try {
-    const held = JSON.parse(readText(agentFile) ?? '{}').brokerHome;
-    if (typeof held === 'string' && path.isAbsolute(held)) brokerHome = held;
-  } catch {
-    // an unreadable agent config is the agent config step's problem; the default broker home applies
+  const agentText = readText(agentFile);
+  if (agentText !== null) {
+    let held;
+    try {
+      held = JSON.parse(agentText);
+    } catch {
+      held = null;
+    }
+    if (held === null || typeof held !== 'object' || Array.isArray(held)) return r.problem(`refused: agent config ${agentFile} is not a JSON object, so the broker home is unknown; it is not changed`);
+    if (held.brokerHome !== undefined && (typeof held.brokerHome !== 'string' || !path.isAbsolute(held.brokerHome))) return r.problem(`refused: agent config ${agentFile}: "brokerHome" must be an absolute path; it is not changed`);
+    brokerHome = held.brokerHome ?? brokerHome;
   }
   const file = path.join(brokerHome, 'config.json');
   if (fs.lstatSync(file, { throwIfNoEntry: false })?.isSymbolicLink()) return r.problem(`refused: broker config ${file} is a symlink; it is not changed`);
@@ -145,6 +151,13 @@ function memoryReserveStep({ args, home, apply, r }) {
     existing = null;
   }
   if (existing === null || typeof existing !== 'object' || Array.isArray(existing)) return r.problem(`refused: broker config ${file} is not a JSON object; it is not changed`);
+  try {
+    const { config, sources } = loadEffectiveGlobalConfig({ home: brokerHome });
+    if (!['config.json', 'default'].includes(sources.memoryReserveBytes) && config.memoryReserveBytes !== bytes) return r.problem(`refused: ${sources.memoryReserveBytes} in ${brokerHome} sets memoryReserveBytes ${config.memoryReserveBytes}, which overrides config.json at claim time; change or remove it, or give ${config.memoryReserveBytes}`);
+  } catch (err) {
+    if (!(err instanceof ConfigError)) throw err;
+    return r.problem(`refused: broker config ${file}: ${err.message}; it is not changed`);
+  }
   if (existing.memoryReserveBytes === bytes) return r.ok(`memoryReserveBytes ${bytes} in ${file}`);
   if (!apply) return r.problem(`drift: memoryReserveBytes in ${file} is ${existing.memoryReserveBytes ?? 'unset'}, want ${bytes}; --apply writes it`);
   fs.mkdirSync(brokerHome, { recursive: true, mode: 0o700 });

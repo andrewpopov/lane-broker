@@ -375,3 +375,27 @@ test('memoryReserveBytes: a non-integer or negative value is refused and nothing
   }
   assert.equal(fs.existsSync(brokerConfigFile(home)), false);
 });
+
+test('memoryReserveBytes: a config.d overlay that sets a different value is refused, an equal one is fine', () => {
+  const home = newHome();
+  const overlay = path.join(path.dirname(brokerConfigFile(home)), 'config.d', 'local.json');
+  fs.mkdirSync(path.dirname(overlay), { recursive: true });
+  fs.writeFileSync(overlay, JSON.stringify({ memoryReserveBytes: 4294967296 }));
+  const { code, err } = setup(home, { memoryReserveBytes: '536870912' });
+  assert.equal(code, 1);
+  assert.match(err, /refused: .*local\.json.* sets memoryReserveBytes 4294967296/);
+  assert.equal(fs.existsSync(brokerConfigFile(home)), false);
+  assert.equal(setup(home, { memoryReserveBytes: '4294967296' }).code, 0);
+});
+
+test('memoryReserveBytes: an unreadable agent config or a relative brokerHome is refused, an absent one uses the default home', () => {
+  const home = newHome();
+  fs.writeFileSync(configFile(home), '{ not json', { mode: 0o600 });
+  assert.match(setup(home, { memoryReserveBytes: '1' }).err, /refused: agent config .*not a JSON object/);
+  fs.writeFileSync(configFile(home), JSON.stringify({ brokerHome: 'relative/dir' }), { mode: 0o600 });
+  assert.match(setup(home, { memoryReserveBytes: '1' }).err, /"brokerHome" must be an absolute path/);
+  assert.equal(fs.existsSync(brokerConfigFile(home)), false);
+  fs.rmSync(configFile(home));
+  assert.equal(setup(home, { memoryReserveBytes: '1' }).code, 0);
+  assert.equal(JSON.parse(fs.readFileSync(brokerConfigFile(home), 'utf8')).memoryReserveBytes, 1);
+});
