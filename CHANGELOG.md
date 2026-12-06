@@ -8,6 +8,10 @@ reference restates it as of the installed 0.34.0.** Its release commits
 (`lane-broker <version> (...)`) are the other release-by-release source; this
 changelog keeps the fleet-specific incidents and install notes that are not there.
 
+## 0.138.0
+
+- Add `lane status --no-reconcile` for monitoring collectors to report orphaned remote attempts without launching a detached reconcile sweep. (#372)
+
 ## 0.137.0
 
 - The orphan sweep ages out interrupted pull preparation and persistent reconcile errors. Status shows orphan age and the latest sweep error. Operators can record a lost orphan locally with `lane cancel --force-settle`. (#371)
