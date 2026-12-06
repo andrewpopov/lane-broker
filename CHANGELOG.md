@@ -8,6 +8,10 @@ reference restates it as of the installed 0.34.0.** Its release commits
 (`lane-broker <version> (...)`) are the other release-by-release source; this
 changelog keeps the fleet-specific incidents and install notes that are not there.
 
+## 0.136.0
+
+- Migration 016: a runner reports its satisfied and unmet requirements and a `deny` list (`ld_report_facts`, `runners.facts/unmet/deny`); `ld_claim`, its head reservation and `ld_needed_tools` skip tickets the runner denies (`repo:<name>`, `lane:<repo>/<lane>` or a requirement); the lane module and `lane node-setup` take a `deny` param; `ld_enqueue` bounds `requires` to 16 entries of 120 characters in the grammar's shape. (#369)
+
 ## 0.135.0
 
 - The lane agent evaluates requirement strings at claim time (BRAIN-2073 slice 1, BRAIN-2074): `tool:<exe>[>=version]`, `os:`, `arch:`, `browser:`, `repo-read:[<owner>/]<repo>` beside bare executable names (unchanged). Probes are async with fixed argv, timeouts that kill the probe's process group, output caps, a TTL and negative cache keyed by resolved executable, and a per-cycle probe budget with rotation; the satisfied list goes to the queue as before (`p_has_tools`). The local fallback checks the same grammar. (#368)
