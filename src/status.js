@@ -785,6 +785,9 @@ function spawnReconcileSweep(status) {
   if (!status.remote?.some((r) => r.orphaned && (!r.moveInterrupted || r.reconcilable))) return;
   try {
     const child = spawn(process.execPath, [...childExitSafeFlags(), LANE_BIN, 'reconcile'], { detached: true, stdio: 'ignore', env: process.env });
+    if (process.env.LANE_BROKER_TEST_RECONCILE_SPAWN_LOG) {
+      fs.appendFileSync(process.env.LANE_BROKER_TEST_RECONCILE_SPAWN_LOG, `${process.pid}\n`);
+    }
     child.on('error', () => {});
     child.unref();
   } catch {
@@ -792,10 +795,10 @@ function spawnReconcileSweep(status) {
   }
 }
 
-export async function statusCommand({ json } = {}) {
+export async function statusCommand({ json, reconcile = true } = {}) {
   const root = ensureStateDirs().root;
   const status = await collectStatus({ scanExternal: true, sampleDeviceGates: true });
-  spawnReconcileSweep(status);
+  if (reconcile) spawnReconcileSweep(status);
 
   // The lock diagnostic goes to stderr in BOTH modes, before either branch:
   // a --json caller that only reads stdout still gets `lockError` in the
