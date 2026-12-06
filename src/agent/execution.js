@@ -14,6 +14,7 @@ import { BlobLease, VerdictError, bindingProblem, downloadVerified, hashFile, pr
 import { artifactsDirOf, uploadOutputs } from './upload.js';
 import { stopEvidence } from './stop-proof.js';
 import { isDraining, readLaneId, toolsOnPath } from './claims.js';
+import { isBareRequirement } from './facts.js';
 import { Waker } from './waker.js';
 import { RunGuard, WorkloadTree, guardKillSettlement, windowOf } from './run-guard.js';
 import { forceStopRun } from './guard-stop.js';
@@ -307,7 +308,7 @@ export class ExecutionDriver {
         return this.#cas(execId, ['STARTING'], { subphase: 'FETCHING' });
       }
       if (this.draining() || this.scopeBlock()) return this.#releasing(record);
-      const required = record.claim.requires ?? [];
+      const required = (record.claim.requires ?? []).filter(isBareRequirement);
       const present = toolsOnPath(required, this.spawnEnv.PATH);
       const missing = required.filter((name) => !present.includes(name));
       if (missing.length > 0) {

@@ -33,6 +33,15 @@ const scenarios = {
     assert.ok(rw.logs.some((line) => line.includes(`missing tool ${TOOL}`)), rw.logs.join(' | '));
   },
 
+  'BRAIN-2074: a grammar requirement is not re-checked as a PATH tool before start': async (w, rw, load) => {
+    const requires = ['repo-read:brain2074', 'os:linux', 'tool:brain2074>=1'];
+    const ticket = await rw.submit({ requires });
+    const agent = await rw.agent({ load, tools: async () => requires });
+    const row = await rw.claimed(ticket);
+    await rw.untilGone(agent, rw.execId(row));
+    assert.equal(agent.names().includes('ld_release'), false, 'grammar strings are not PATH names, so the pre-start check never released it');
+  },
+
   'on a queue older than migration 008 the agent claims with the old 4-argument call and runs a ticket': async (w, rw, load) => {
     await downgradeToV6(w);
     const ticket = await rw.submit();
@@ -44,8 +53,9 @@ const scenarios = {
 };
 
 const canaries = [
-  ['a runner without a required tool on its lanes\' PATH never claims the ticket, and claims and runs it once the tool is there', 'agent/claims.js', ['return toolsOnPath(needed ?? [], envPath);', 'return needed ?? [];']],
+  ['a runner without a required tool on its lanes\' PATH never claims the ticket, and claims and runs it once the tool is there', 'agent/claims.js', ['return (await facts(needed ?? [], { envPath })).satisfied;', 'return needed ?? [];']],
   ['a runner without a required tool on its lanes\' PATH never claims the ticket, and claims and runs it once the tool is there', 'agent/run.js', ['envPath: laneEnv.PATH', 'envPath: process.env.PATH']],
+  ['BRAIN-2074: a grammar requirement is not re-checked as a PATH tool before start', 'agent/execution.js', ['(record.claim.requires ?? []).filter(isBareRequirement)', '(record.claim.requires ?? [])']],
   ['a claimed ticket whose tool is missing when it would start is released never-started, and nothing is spawned', 'agent/execution.js', ['if (missing.length > 0) {', 'if (false) {']],
   ['on a queue older than migration 008 the agent claims with the old 4-argument call and runs a ticket', 'agent/claims.js', ['if (err.code === UNDEFINED_FUNCTION) return null;', '']],
 ];
