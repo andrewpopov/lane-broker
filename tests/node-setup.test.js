@@ -418,7 +418,7 @@ test('BRAIN-2082 deny: the flag parses, the entries are written to the agent con
 });
 
 test('BRAIN-2082 deny: an entry that is not repo:, lane: or a requirement, or a list that names nothing, is refused and the agent config is not written', () => {
-  for (const deny of ['durvivors repo', 'repo:', 'repo:Bad Name', 'lane:rouge', 'lane:rouge/', 'os:plan9', ',', 'repo:a,z y']) {
+  for (const deny of ['durvivors repo', 'repo:', 'repo:Bad Name', 'lane:rouge', 'lane:rouge/', 'os:plan9', ',', 'repo:a,z y', `tool:${'a'.repeat(121)}`]) {
     const home = newHome();
     const { code, err } = setup(home, { ...PARAMS, deny });
     assert.equal(code, 1, deny);

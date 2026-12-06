@@ -1,5 +1,8 @@
 // @requires pg
+import test from 'node:test';
 import assert from 'node:assert/strict';
+import { factsReporter } from '../src/agent/claims.js';
+import { denyEntryProblem } from '../src/agent/facts.js';
 import { happens, scenarioSuite, sleep } from './agent-run-harness.js';
 
 /** BRAIN-2082: the agent publishes its facts and deny list (ld_report_facts) before its first claim and again only when they change. */
@@ -44,7 +47,37 @@ const canaries = [
   [NAMES[0], 'agent/claims.js', ['  await report?.(evaluated);\n', '']],
   [NAMES[0], 'agent/run.js', ['deny: config.deny ?? [], log', 'deny: [], log']],
   [NAMES[1], 'agent/claims.js', ['    if (key === sent) return;\n', '']],
-  [NAMES[2], 'agent/claims.js', ['      if (err.code !== UNDEFINED_FUNCTION) throw err;\n      unsupported = true;', '      unsupported = true;\n      if (true) throw err;']],
+  [NAMES[2], 'agent/claims.js', ['      if (err.code !== UNDEFINED_FUNCTION) throw err;\n', '      throw err;\n']],
 ];
 
 scenarioSuite('lane agent: facts and deny report (BRAIN-2082)', { scenarios, canaries });
+
+const UNDEFINED = Object.assign(new Error('function does not exist'), { code: '42883' });
+
+test('after a pre-016 answer the reporter asks again once the retry interval passes, reports then, and warned only once', async () => {
+  let clock = 0;
+  let present = false;
+  const sent = [];
+  const logs = [];
+  const ld = { reportFacts: async (...args) => { if (!present) throw UNDEFINED; sent.push(args); } };
+  const report = factsReporter({ ld, deny: ['repo:x'], log: (line) => logs.push(line), now: () => clock, retryMs: 1000 });
+  const evaluated = { satisfied: [], unmet: {} };
+  await report(evaluated);
+  clock = 500;
+  await report(evaluated);
+  assert.deepEqual([sent.length, logs.length], [0, 1]);
+  present = true;
+  clock = 1500;
+  await report(evaluated);
+  assert.deepEqual(sent, [[[], {}, ['repo:x']]], 'reported once migration 016 is there');
+  await report(evaluated);
+  assert.equal(sent.length, 1, 'unchanged facts are not re-sent');
+  present = false;
+  assert.equal(logs.length, 1);
+});
+
+test('a deny entry over the queue\'s 120 characters is refused by validation, 120 is accepted', () => {
+  assert.equal(denyEntryProblem(`repo:${'a'.repeat(5)}`), null);
+  assert.equal(denyEntryProblem(`tool:${'a'.repeat(115)}`), null);
+  assert.match(denyEntryProblem(`tool:${'a'.repeat(116)}`), /at most 120/);
+});

@@ -14,7 +14,7 @@ import { admissibleMemoryBytes, detectResourceCapacity, cpuBudgetCores, effectiv
 import { PROBE_LOCK_WAIT_MS, probeCpuHeadroom, probeHeadroom } from '../remote-runner.js';
 import { clearPendingClaim, newExecutionRecord, readPendingClaim, writePendingClaim } from './store.js';
 import { reportReadiness } from '../runner-readiness.js';
-import { evaluate } from './facts.js';
+import { MAX_FACT_TEXT, evaluate } from './facts.js';
 
 export const MAX_FREE_MEM = Number.MAX_SAFE_INTEGER;
 
@@ -149,7 +149,8 @@ export async function presentTools({ ld, envPath, facts = evaluate, report }) {
   return evaluated.satisfied;
 }
 
-const MAX_REPORTED = { satisfied: 64, unmet: 32, text: 120 };
+const UNSUPPORTED_RETRY_MS = 5 * 60_000;
+const MAX_REPORTED = { satisfied: 64, unmet: 32, text: MAX_FACT_TEXT };
 
 /** What `ld_report_facts` takes: the evaluation trimmed to the queue's bounds, so a long list never fails the report (the claim still sends every satisfied requirement). */
 export function boundedFacts({ satisfied, unmet }, deny) {
@@ -165,11 +166,12 @@ export function boundedFacts({ satisfied, unmet }, deny) {
  * BRAIN-2082: publishes the evaluation and the configured deny list through `ld_report_facts` before a claim and again only when they change. A report that fails retryably or
  * otherwise throws, so a runner with a deny list never claims unreported; a queue before migration 016 lacks the function: logged once, and claiming goes on as before.
  */
-export function factsReporter({ ld, deny = [], log = () => {} }) {
+export function factsReporter({ ld, deny = [], log = () => {}, now = Date.now, retryMs = UNSUPPORTED_RETRY_MS }) {
   let sent = null;
-  let unsupported = false;
+  let unsupportedAt = null;
+  let warned = false;
   return async (evaluated) => {
-    if (unsupported) return;
+    if (unsupportedAt !== null && now() - unsupportedAt < retryMs) return;
     const facts = boundedFacts(evaluated, deny);
     const key = JSON.stringify(facts);
     if (key === sent) return;
@@ -177,10 +179,12 @@ export function factsReporter({ ld, deny = [], log = () => {} }) {
       await ld.reportFacts(facts.satisfied, facts.unmet, facts.deny);
     } catch (err) {
       if (err.code !== UNDEFINED_FUNCTION) throw err;
-      unsupported = true;
-      log(`ld_report_facts: the queue predates migration 016; claiming without reporting facts${deny.length > 0 ? ' (deny is NOT enforced by this queue)' : ''}`);
+      unsupportedAt = now();
+      if (!warned) log(`ld_report_facts: the queue predates migration 016; claiming without reporting facts${deny.length > 0 ? ' (deny is NOT enforced by this queue)' : ''}; asking again every ${retryMs / 60_000} minutes`);
+      warned = true;
       return;
     }
+    unsupportedAt = null;
     sent = key;
   };
 }
