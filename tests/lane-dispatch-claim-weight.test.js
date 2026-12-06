@@ -202,7 +202,7 @@ const GUARDS = {
 
 };
 
-const HEAD_ORDER = "AND NOT (t.lane_key = ANY (coalesce(p_held_keys, '{}')))\n     AND t.requires <@ coalesce(p_has_tools, '{}')\n   ORDER BY lane_dispatch.eff_score(t.priority, t.ages, extract(epoch FROM v_now - t.created_at)) DESC,\n            CASE WHEN lane_dispatch.eff_score(t.priority, t.ages, extract(epoch FROM v_now - t.created_at)) >= 2.0\n                  AND extract(epoch FROM v_now - t.created_at) >= lane_dispatch.age_horizon_s() THEN t.created_at END NULLS LAST,\n            lane_dispatch.scarcity(t.requires_tags, lane_dispatch.ticket_repo(t.header), t.class_platform, t.avoid_hosts), t.created_at, t.id LIMIT 1;";
+const HEAD_ORDER = "AND NOT (t.lane_key = ANY (coalesce(p_held_keys, '{}')))\n     AND t.requires <@ coalesce(p_has_tools, '{}')\n     AND NOT lane_dispatch.denied(v_deny, lane_dispatch.ticket_repo(t.header), t.lane, t.requires)\n   ORDER BY lane_dispatch.eff_score(t.priority, t.ages, extract(epoch FROM v_now - t.created_at)) DESC,\n            CASE WHEN lane_dispatch.eff_score(t.priority, t.ages, extract(epoch FROM v_now - t.created_at)) >= 2.0\n                  AND extract(epoch FROM v_now - t.created_at) >= lane_dispatch.age_horizon_s() THEN t.created_at END NULLS LAST,\n            lane_dispatch.scarcity(t.requires_tags, lane_dispatch.ticket_repo(t.header), t.class_platform, t.avoid_hosts), t.created_at, t.id LIMIT 1;";
 const WEIGHT_FIT = "AND lane_dispatch.ticket_weight(t.header, p_weight_limit) <= coalesce(p_free_weight::numeric, 'Infinity'::numeric)";
 const HEAD_WEIGHT_FIT = " AND v_head.weight <= coalesce(p_free_weight::numeric, 'Infinity'::numeric)";
 const HEAD_FITS = 'a head whose weight does not fit now is reserved even though its cores and memory fit, and is claimed once the weight is free';
@@ -213,7 +213,7 @@ const OLD = 'an agent that sends no weight claims a heavy ticket as before';
 const ELASTIC = 'an elastic ticket at its floor must also fit the free weight, and is granted the free cores once it does';
 const CANARIES = [
   [HEAD_FITS, HEAD_WEIGHT_FIT, ''],
-  [FRESH, HEAD_ORDER, "AND NOT (t.lane_key = ANY (coalesce(p_held_keys, '{}')))\n     AND t.requires <@ coalesce(p_has_tools, '{}')\n   ORDER BY t.created_at, t.id LIMIT 1;"],
+  [FRESH, HEAD_ORDER, "AND NOT (t.lane_key = ANY (coalesce(p_held_keys, '{}')))\n     AND t.requires <@ coalesce(p_has_tools, '{}')\n     AND NOT lane_dispatch.denied(v_deny, lane_dispatch.ticket_repo(t.header), t.lane, t.requires)\n   ORDER BY t.created_at, t.id LIMIT 1;"],
   ['a ticket that does not age never reserves, however long it has waited', "CASE WHEN t.ages THEN v_now - t.created_at ELSE interval '0' END", 'v_now - t.created_at'],
   [HEAVIER, WEIGHT_FIT, ''],
   [LIMIT, "coalesce(p_weight_limit::numeric, 'Infinity'::numeric)", "'Infinity'::numeric"],

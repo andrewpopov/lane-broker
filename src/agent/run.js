@@ -1,6 +1,6 @@
 import { openAgentCore } from './agent.js';
 import { AgentConfigError } from './config.js';
-import { brokerConfigReader, claimBlock, claimFigures, claimOnce, drainOwners, drainsOf, isDraining, presentTools } from './claims.js';
+import { brokerConfigReader, claimBlock, claimFigures, claimOnce, drainOwners, drainsOf, factsReporter, isDraining, presentTools } from './claims.js';
 import { ExecutionDriver } from './execution.js';
 import { createS3Client } from '../s3-client.js';
 import { Waker } from './waker.js';
@@ -53,7 +53,8 @@ export async function startAgent({ remoteRoot, config, version, log = (line) => 
   }
   budget = openBudgetShadow({ readConfig: readBrokerConfig, records: () => core.table.all(), log, now, ...budgetOptions });
   const laneEnv = { ...spawnEnv, ...brokerEnv };
-  const claimTools = tools ?? (() => presentTools({ ld: core.ld, envPath: laneEnv.PATH }));
+  const reportFacts = factsReporter({ ld: core.ld, deny: config.deny ?? [], log });
+  const claimTools = tools ?? (() => presentTools({ ld: core.ld, envPath: laneEnv.PATH, report: reportFacts }));
   driver = new Driver({ core, remoteRoot, config, s3, timing, waker, log, spawnEnv: laneEnv, laneBin, draining: isDrainingNow, now, onScopeChange: () => { poked = true; waker.poke(); }, ...driverOptions });
   driver.adoptAll();
   driver.watchScope();
