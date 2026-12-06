@@ -121,6 +121,12 @@ test('runner A down, runner B up: only A\'s first attempt is asked (no ssh for t
   const stateOf = Object.fromEntries(out.results.map((r) => [r.id, r.state]));
   assert.deepEqual(stateOf, { [a1]: 'unreachable', [b1]: 'adopted', [a2]: 'skipped-runner-down', [b2]: 'lost' });
   assert.ok(readAttempt(ctx.state, a1) && readAttempt(ctx.state, a2), 'a\'s attempts are kept');
+  const persisted = JSON.parse(fs.readFileSync(paths(ctx.state).sweepLast, 'utf8'));
+  assert.equal(persisted.ok, false);
+  assert.deepEqual(persisted.errors.map(({ id, reason }) => ({ id, reason })), [
+    { id: a1, reason: 'unreachable' },
+    { id: a2, reason: 'runner down' },
+  ]);
   assert.equal(resultOf(ctx.state, b1).exit, 4);
   assert.equal(resultOf(ctx.state, b2).exit, 75);
 });
@@ -200,6 +206,57 @@ test('claim: concurrent in-process sweeps run exactly one; a second call within 
   assert.equal((await sweep(ctx, { now: Date.now() + 6 * 60_000 })).ran, true, 'due again after 5 minutes');
 });
 
+test('sweep result persists thrown attempt errors and preserves firstSeenAt; success advances only on a clean sweep', async () => {
+  const ctx = context();
+  const id = seedOrphan(ctx);
+  const fails = async () => { throw new Error('reconcile exploded'); };
+  const t0 = Date.now();
+  await sweep(ctx, { now: t0, reconcileAttempt: fails });
+  const failed = JSON.parse(fs.readFileSync(paths(ctx.state).sweepLast, 'utf8'));
+  assert.equal(failed.ok, false);
+  assert.deepEqual(failed.errors[0], { id, reason: 'reconcile exploded', firstSeenAt: new Date(t0).toISOString() });
+  assert.equal(fs.existsSync(paths(ctx.state).reconcileLastSuccess), false);
+  await sweep(ctx, { now: t0 + 1000, force: true, reconcileAttempt: fails });
+  const repeated = JSON.parse(fs.readFileSync(paths(ctx.state).sweepLast, 'utf8'));
+  assert.equal(repeated.errors[0].firstSeenAt, failed.errors[0].firstSeenAt);
+  assert.equal(fs.existsSync(paths(ctx.state).reconcileLastSuccess), false);
+  fs.rmSync(path.join(paths(ctx.state).attempts, `${id}.json`));
+  await sweep(ctx, { now: t0 + 2000, force: true });
+  assert.equal(fs.readFileSync(paths(ctx.state).reconcileLastSuccess, 'utf8'), new Date(t0 + 2000).toISOString());
+});
+
+test('a thrown reconcile for one attempt does not prevent the next attempt settling', async () => {
+  const ctx = context();
+  const a = seedOrphan(ctx);
+  const b = seedOrphan(ctx);
+  const out = await sweep(ctx, {
+    reconcileAttempt: async (_root, id) => {
+      if (id === a) throw new Error('attempt A failed');
+      fs.rmSync(path.join(paths(ctx.state).attempts, `${id}.json`));
+      return { settled: true, state: 'adopted', exit: 0 };
+    },
+  });
+  assert.equal(out.ran, true);
+  const byId = Object.fromEntries(out.results.map(({ id, state }) => [id, state]));
+  assert.deepEqual(byId, { [a]: 'error', [b]: 'adopted' });
+  assert.deepEqual(out.errors.map(({ id }) => id), [a]);
+});
+
+test('sweep persistence failure does not discard completed reconciliation results', async () => {
+  const ctx = context();
+  const id = seedOrphan(ctx);
+  const out = await sweep(ctx, {
+    persistSweepWriter: () => { throw new Error('state path unwritable'); },
+    reconcileAttempt: async () => {
+      fs.rmSync(path.join(paths(ctx.state).attempts, `${id}.json`));
+      return { settled: true, state: 'adopted', exit: 0 };
+    },
+  });
+  assert.equal(out.ran, true);
+  assert.deepEqual(out.results, [{ id, runner: 'skybox', state: 'adopted', exit: 0 }]);
+  assert.deepEqual(out.errors, []);
+});
+
 test('claim: concurrent sweeps in separate processes, all held at the claim, run exactly one', async () => {
   const ctx = context();
   const hold = tmpDir('sweep-claim-hold');
@@ -221,7 +278,7 @@ test('a live-supervisor attempt and a moving attempt are not touched', async () 
   const live = seedOrphan(ctx, { record: completed(3), attempt: { supervisor: { pid: process.pid, startTime: processStartTime(process.pid), bootId: bootId() } } });
   const moving = seedOrphan(ctx, { record: completed(3), attempt: { moving: { from: 'skybox', to: 'other', phase: 'dispatching', at: Date.now() } } });
   const out = await sweep(ctx);
-  assert.deepEqual(out, { ran: true, results: [] });
+  assert.deepEqual(out, { ran: true, results: [], errors: [] });
   for (const id of [live, moving]) {
     assert.ok(readAttempt(ctx.state, id));
     assert.equal(resultOf(ctx.state, id), null);
@@ -322,7 +379,7 @@ test('sweep: a dispatching-move orphan is still not admitted', async () => {
   const ctx = context();
   addRunner(ctx, 'dest', 'normal');
   const id = seedOrphan(ctx, { record: { kind: 'unfinished', reason: 'withdrawn' }, attempt: { moving: { from: 'skybox', to: 'dest', phase: 'dispatching', at: 1234 } } });
-  assert.deepEqual(await sweep(ctx), { ran: true, results: [] });
+  assert.deepEqual(await sweep(ctx), { ran: true, results: [], errors: [] });
   assert.ok(readAttempt(ctx.state, id));
 });
 

@@ -1690,6 +1690,8 @@ answer is that ticket's problem, and the newer attempts behind it are still aske
 `lane cancel`, another sweep, the supervisor) finds no record and writes nothing. A confirmed `remote-cancel` trusts the runner's
 own cancel, whose descendant reap reports survivors without failing.
 
+Each completed sweep atomically writes `<state>/sweep-last.json` with its ISO run time, success flag and every unsettled attempt. A persistent attempt keeps its original `firstSeenAt`; `lane status --json` exposes these as `reconcile.lastRun`, `reconcile.lastSuccess` and `reconcile.errors`. `reconcile-last-run` means the sweep was claimed, while `reconcile-last-success` advances only after a sweep with no unsettled attempts. `lane runner watch` appends each unresolved attempt's id, age and reason to `<state>/sweep-errors.log`, trimming the log to its newest half before appending when it exceeds 1 MiB. Persistence failures do not change the sweep result.
+
 **Herd avoidance is best-effort.** Several tickets can still choose the same idle runner in the same interval: the destination is
 not reserved, only the runner's probe (which counts reserved cores at once) limits the pile-up. The cap, the cooldown and
 the no-revisit rule keep a ticket from bouncing.

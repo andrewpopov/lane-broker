@@ -152,6 +152,22 @@ test('watch runs the sweep: an orphan on a runner unreachable past runnerLostAft
   assert.equal(readAttempt(ctx.state, id), null);
 });
 
+test('watch logs persisted sweep errors with their id, age, and reason', async () => {
+  const root = tmpDir('heartbeat-sweep-error');
+  const id = crypto.randomUUID();
+  ensureStateDirs(root);
+  atomicWriteJson(path.join(paths(root).attempts, `${id}.json`), {
+    id, generation: 0, executor: 'remote', phase: 'running', runner: 'skybox', startedAt: NOW - HOUR,
+    supervisor: { pid: DEAD_PID, startTime: null, bootId: 'dead' }, binding: { protocol: 1, generation: 0, manifestHash: 'm'.repeat(64), runner: 'skybox' },
+  });
+  await runnerWatchOnce(root, {
+    cfg: CFG, sshBin: fakeSsh().bin, now: NOW,
+    reconcileAttempt: async () => { throw new Error('reconcile exploded'); },
+  });
+  const log = fs.readFileSync(paths(root).sweepErrorsLog, 'utf8');
+  assert.match(log, new RegExp(`sweep ${id} age=0ms reason=reconcile exploded`));
+});
+
 /** A child that records a contact for `name`, parked inside the critical section (after its read) until `<dir>/go` exists. */
 function contactWorker(dir) {
   const file = path.join(dir, 'worker.mjs');

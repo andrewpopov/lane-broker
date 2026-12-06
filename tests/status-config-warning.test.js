@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import { freshEnv, writeGlobalConfig } from './helpers.js';
 import { paths, atomicWriteJson } from '../src/state.js';
 import { collectStatus, renderStatusText } from '../src/status.js';
@@ -45,5 +46,23 @@ test('lane status shows no config warning when none is recorded', async () => {
   } finally {
     process.env.LANE_BROKER_HOME = prevHome;
     process.env.LANE_BROKER_STATE = prevState;
+  }
+});
+
+test('lane status tolerates a corrupt sweep-last marker', async () => {
+  const { home, state } = freshEnv();
+  writeGlobalConfig(home, { version: 1, capacity: 4, loadClose: 1000, loadOpen: 900, loadOpenSamples: 1, sampleMs: 100 });
+  const previous = [process.env.LANE_BROKER_HOME, process.env.LANE_BROKER_STATE];
+  process.env.LANE_BROKER_HOME = home;
+  process.env.LANE_BROKER_STATE = state;
+  try {
+    fs.writeFileSync(paths(state).sweepLast, '{corrupt');
+    const status = await collectStatus();
+    assert.deepEqual(status.reconcile, { lastRun: null, lastSuccess: null, errors: [] });
+  } finally {
+    for (const [key, value] of [['LANE_BROKER_HOME', previous[0]], ['LANE_BROKER_STATE', previous[1]]]) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
   }
 });
