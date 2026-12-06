@@ -135,8 +135,8 @@ export const toolsOnPath = (names, envPath) => {
   return names.filter((name) => found[name] === true);
 };
 
-/** BRAIN-1135: the requirements of the queued tickets this agent may claim that hold here (bare names on `envPath`, its lanes' PATH; BRAIN-2074 grammar by `facts`); null on a queue before migration 008. */
-export async function presentTools({ ld, envPath, facts = evaluate }) {
+/** BRAIN-1135: the requirements of the queued tickets this agent may claim that hold here (bare names on `envPath`, its lanes' PATH; BRAIN-2074 grammar by `facts`); null on a queue before migration 008. `report` receives each evaluation (BRAIN-2082). */
+export async function presentTools({ ld, envPath, facts = evaluate, report }) {
   let needed;
   try {
     needed = await ld.neededTools();
@@ -144,7 +144,45 @@ export async function presentTools({ ld, envPath, facts = evaluate }) {
     if (err.code === UNDEFINED_FUNCTION) return null;
     throw err;
   }
-  return (await facts(needed ?? [], { envPath })).satisfied;
+  const evaluated = await facts(needed ?? [], { envPath });
+  await report?.(evaluated);
+  return evaluated.satisfied;
+}
+
+const MAX_REPORTED = { satisfied: 64, unmet: 32, text: 120 };
+
+/** What `ld_report_facts` takes: the evaluation trimmed to the queue's bounds, so a long list never fails the report (the claim still sends every satisfied requirement). */
+export function boundedFacts({ satisfied, unmet }, deny) {
+  const fits = (text) => text.length <= MAX_REPORTED.text;
+  return {
+    satisfied: [...satisfied].filter(fits).sort().slice(0, MAX_REPORTED.satisfied),
+    unmet: Object.fromEntries(Object.entries(unmet).sort(([a], [b]) => (a < b ? -1 : 1)).filter(([req]) => fits(req)).slice(0, MAX_REPORTED.unmet).map(([req, reason]) => [req, String(reason).slice(0, MAX_REPORTED.text)])),
+    deny,
+  };
+}
+
+/**
+ * BRAIN-2082: publishes the evaluation and the configured deny list through `ld_report_facts` before a claim and again only when they change. A report that fails retryably or
+ * otherwise throws, so a runner with a deny list never claims unreported; a queue before migration 016 lacks the function: logged once, and claiming goes on as before.
+ */
+export function factsReporter({ ld, deny = [], log = () => {} }) {
+  let sent = null;
+  let unsupported = false;
+  return async (evaluated) => {
+    if (unsupported) return;
+    const facts = boundedFacts(evaluated, deny);
+    const key = JSON.stringify(facts);
+    if (key === sent) return;
+    try {
+      await ld.reportFacts(facts.satisfied, facts.unmet, facts.deny);
+    } catch (err) {
+      if (err.code !== UNDEFINED_FUNCTION) throw err;
+      unsupported = true;
+      log(`ld_report_facts: the queue predates migration 016; claiming without reporting facts${deny.length > 0 ? ' (deny is NOT enforced by this queue)' : ''}`);
+      return;
+    }
+    sent = key;
+  };
 }
 
 let fallbackLogged = false;

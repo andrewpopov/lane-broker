@@ -53,7 +53,7 @@ const scenarios = {
 };
 
 const canaries = [
-  ['a runner without a required tool on its lanes\' PATH never claims the ticket, and claims and runs it once the tool is there', 'agent/claims.js', ['return (await facts(needed ?? [], { envPath })).satisfied;', 'return needed ?? [];']],
+  ['a runner without a required tool on its lanes\' PATH never claims the ticket, and claims and runs it once the tool is there', 'agent/claims.js', ['return evaluated.satisfied;', 'return needed ?? [];']],
   ['a runner without a required tool on its lanes\' PATH never claims the ticket, and claims and runs it once the tool is there', 'agent/run.js', ['envPath: laneEnv.PATH', 'envPath: process.env.PATH']],
   ['BRAIN-2074: a grammar requirement is not re-checked as a PATH tool before start', 'agent/execution.js', ['(record.claim.requires ?? []).filter(isBareRequirement)', '(record.claim.requires ?? [])']],
   ['a claimed ticket whose tool is missing when it would start is released never-started, and nothing is spawned', 'agent/execution.js', ['if (missing.length > 0) {', 'if (false) {']],

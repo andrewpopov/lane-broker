@@ -6,19 +6,20 @@ import { isDeepStrictEqual } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { writeFileAtomic } from '@andrewpopov/bosun/module';
 import { AgentConfigError, loadAgentConfig } from './agent/config.js';
+import { denyEntryProblem } from './agent/facts.js';
 import { ConfigError, loadEffectiveGlobalConfig } from './config.js';
 import { aliasOf, hostKeyState, keyPathOf, knownHostsOf, planSshBlock, repoBlock, sshConfigOf, withPinnedHost } from './ssh-hosts.js';
 
 export const UNSET = '-';
-const USAGE = 'usage: lane node-setup (--check | --dry-run | --apply) [--queue-url <url>] [--runner-name <host>] [--rustfs-endpoint <url>] [--repos <a,b=alias>] [--memory-reserve-bytes <n>] [--path <dirs>] [--browsers true|false]';
+const USAGE = 'usage: lane node-setup (--check | --dry-run | --apply) [--queue-url <url>] [--runner-name <host>] [--rustfs-endpoint <url>] [--repos <a,b=alias>] [--memory-reserve-bytes <n>] [--deny <a,b>] [--path <dirs>] [--browsers true|false]';
 const SLOT_FILES = [['agent-password', 'password'], ['ca', 'ca.pem'], ['rustfs-env', 'rustfs.env']];
 const REPO_SLOT = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 const ALIAS = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 const PREREQS = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'bosun', 'runner-prereqs.sh');
-const FLAGS = { '--queue-url': 'laneQueueUrl', '--runner-name': 'runnerName', '--rustfs-endpoint': 'rustfsEndpoint', '--repos': 'repos', '--memory-reserve-bytes': 'memoryReserveBytes', '--path': 'path', '--browsers': 'browsers' };
+const FLAGS = { '--queue-url': 'laneQueueUrl', '--runner-name': 'runnerName', '--rustfs-endpoint': 'rustfsEndpoint', '--repos': 'repos', '--memory-reserve-bytes': 'memoryReserveBytes', '--deny': 'deny', '--path': 'path', '--browsers': 'browsers' };
 
 export function parseNodeSetupArgs(argv) {
-  const args = { mode: null, laneQueueUrl: UNSET, runnerName: UNSET, rustfsEndpoint: UNSET, repos: UNSET, memoryReserveBytes: UNSET, path: null, browsers: null };
+  const args = { mode: null, laneQueueUrl: UNSET, runnerName: UNSET, rustfsEndpoint: UNSET, repos: UNSET, memoryReserveBytes: UNSET, deny: UNSET, path: null, browsers: null };
   for (let i = 0; i < argv.length; i += 1) {
     const flag = argv[i];
     if (flag === '--check' || flag === '--dry-run') args.mode = 'check';
@@ -50,9 +51,19 @@ function reporter(out, err) {
   return { state, ok: (line) => out(`ok: ${line}`), say: out, problem: (line) => { state.problems += 1; err(line); } };
 }
 
-function agentConfigText(args, dir, existing) {
+/** The `deny` param as the agent config's list: undefined when unset ("-", which removes the key), else the distinct entries or a problem naming the first bad one. */
+export function denyOf(param) {
+  if (param === UNSET) return { list: undefined };
+  const list = [...new Set(param.split(',').map((item) => item.trim()).filter(Boolean))];
+  if (list.length === 0) return { problem: `refused: deny ${JSON.stringify(param)} names nothing; give entries or "${UNSET}"` };
+  const bad = list.find((entry) => denyEntryProblem(entry) !== null);
+  return bad === undefined ? { list } : { problem: `refused: deny entry ${JSON.stringify(bad)} ${denyEntryProblem(bad)}` };
+}
+
+function agentConfigText(args, dir, existing, deny) {
   const managed = { runnerName: args.runnerName, laneQueueUrl: args.laneQueueUrl, passwordFile: path.join(dir, 'password'), caFile: path.join(dir, 'ca.pem'), rustfsEnvFile: path.join(dir, 'rustfs.env') };
-  return { ...existing, ...managed, rustfs: { ...existing.rustfs, endpoint: args.rustfsEndpoint } };
+  const { deny: _held, ...kept } = existing;
+  return { ...kept, ...managed, rustfs: { ...existing.rustfs, endpoint: args.rustfsEndpoint }, ...(deny === undefined ? {} : { deny }) };
 }
 
 // The candidate goes through the agent's own loader, from a private temp dir, before anything is written.
@@ -115,7 +126,9 @@ function agentConfigStep({ args, home, apply, r }) {
   const broker = brokerConfigProblem(brokerHome);
   if (broker.problem !== undefined) return r.problem(broker.problem);
   const brokerConfig = broker.config;
-  const desired = agentConfigText(args, dir, existing);
+  const deny = denyOf(args.deny);
+  if (deny.problem !== undefined) return r.problem(`${deny.problem}; agent config ${file} is not changed`);
+  const desired = agentConfigText(args, dir, existing, deny.list);
   const problem = candidateProblem(desired, brokerConfig);
   if (problem !== null) return r.problem(`refused: agent config ${file}: ${problem}; it is not changed`);
   if (apply) privateDir(dir);

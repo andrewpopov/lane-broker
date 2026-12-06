@@ -44,6 +44,21 @@ export function parseRequirement(req) {
   return null;
 }
 
+export const MAX_DENY_ENTRIES = 32;
+const LANE_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+
+/** Why one `deny` entry is not valid, or null: `repo:<name>`, `lane:<repo>/<lane>`, or a requirement string of the grammar. */
+export function denyEntryProblem(entry) {
+  if (typeof entry !== 'string' || entry.length === 0 || entry.length > MAX_REQUIREMENT_LENGTH) return 'must be a non-empty string';
+  const [, kind, value] = /^(repo|lane):(.*)$/.exec(entry) ?? [];
+  if (kind === 'repo') return REPO_RE.test(value) ? null : `repo:<name> needs a name matching ${REPO_RE.source}`;
+  if (kind === 'lane') {
+    const [repo, lane, extra] = value.split('/');
+    return extra === undefined && REPO_RE.test(repo) && LANE_NAME_RE.test(lane ?? '') ? null : 'lane:<repo>/<lane> needs a repo name and a lane name';
+  }
+  return isValidRequirement(entry) ? null : 'is neither repo:<name>, lane:<repo>/<lane> nor a requirement of the grammar';
+}
+
 export const isBareRequirement = (req) => parseRequirement(req)?.kind === 'bare';
 export const isValidRequirement = (req) => parseRequirement(req) !== null;
 

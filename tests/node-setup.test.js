@@ -26,7 +26,7 @@ const addRepoKey = (home, repo) => fs.writeFileSync(path.join(home, '.ssh', `${r
 const setup = (home, { mode = 'apply', ...params } = {}, deps = {}) => {
   const out = [];
   const err = [];
-  const args = { mode, laneQueueUrl: UNSET, runnerName: UNSET, rustfsEndpoint: UNSET, repos: UNSET, memoryReserveBytes: UNSET, path: null, browsers: null, ...params };
+  const args = { mode, laneQueueUrl: UNSET, runnerName: UNSET, rustfsEndpoint: UNSET, repos: UNSET, memoryReserveBytes: UNSET, deny: UNSET, path: null, browsers: null, ...params };
   const code = runNodeSetup(args, { home, out: (line) => out.push(line), err: (line) => err.push(line), run: () => 0, uid: 1000, ...deps });
   return { code, out: out.join('\n'), err: err.join('\n') };
 };
@@ -322,7 +322,7 @@ test('bosun appends --apply or --dry-run to the default params: every value stay
   for (const [flag, mode] of [['--apply', 'apply'], ['--dry-run', 'check']]) {
     const args = parseNodeSetupArgs([...defaults, flag]);
     assert.equal(args?.mode, mode);
-    assert.deepEqual([args.laneQueueUrl, args.runnerName, args.rustfsEndpoint, args.repos, args.memoryReserveBytes], [UNSET, UNSET, UNSET, UNSET, UNSET]);
+    assert.deepEqual([args.laneQueueUrl, args.runnerName, args.rustfsEndpoint, args.repos, args.memoryReserveBytes, args.deny], [UNSET, UNSET, UNSET, UNSET, UNSET, UNSET]);
     assert.deepEqual([args.path, args.browsers], ['/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin', 'false']);
   }
 });
@@ -398,4 +398,40 @@ test('memoryReserveBytes: an unreadable agent config or a relative brokerHome is
   fs.rmSync(configFile(home));
   assert.equal(setup(home, { memoryReserveBytes: '1' }).code, 0);
   assert.equal(JSON.parse(fs.readFileSync(brokerConfigFile(home), 'utf8')).memoryReserveBytes, 1);
+});
+
+test('BRAIN-2082 deny: the flag parses, the entries are written to the agent config as an array the agent loads, idempotently, and "-" removes them', () => {
+  assert.equal(parseNodeSetupArgs(['--apply', '--deny', 'repo:durvivors']).deny, 'repo:durvivors');
+  const home = newHome();
+  const first = setup(home, { ...PARAMS, deny: ' repo:durvivors, lane:rouge/sim-full ,tool:node>=22,repo:durvivors' });
+  assert.equal(first.code, 0, first.err);
+  assert.deepEqual(JSON.parse(fs.readFileSync(configFile(home), 'utf8')).deny, ['repo:durvivors', 'lane:rouge/sim-full', 'tool:node>=22']);
+  assert.deepEqual(loadAgentConfig({ file: configFile(home), uid: process.getuid() }).deny, ['repo:durvivors', 'lane:rouge/sim-full', 'tool:node>=22']);
+  const before = stamp(configFile(home));
+  const again = setup(home, { ...PARAMS, deny: 'repo:durvivors,lane:rouge/sim-full,tool:node>=22' });
+  assert.doesNotMatch(again.out, /wrote:/);
+  assert.equal(stamp(configFile(home)), before);
+  assert.equal(setup(home, { ...PARAMS, mode: 'check' }).code, 1, 'an unset deny is drift while the config still holds one');
+  assert.equal(setup(home, PARAMS).code, 0);
+  assert.equal('deny' in JSON.parse(fs.readFileSync(configFile(home), 'utf8')), false);
+  assert.deepEqual(loadAgentConfig({ file: configFile(home), uid: process.getuid() }).deny, []);
+});
+
+test('BRAIN-2082 deny: an entry that is not repo:, lane: or a requirement, or a list that names nothing, is refused and the agent config is not written', () => {
+  for (const deny of ['durvivors repo', 'repo:', 'repo:Bad Name', 'lane:rouge', 'lane:rouge/', 'os:plan9', ',', 'repo:a,z y']) {
+    const home = newHome();
+    const { code, err } = setup(home, { ...PARAMS, deny });
+    assert.equal(code, 1, deny);
+    assert.match(err, /refused: deny/, deny);
+    assert.equal(fs.existsSync(configFile(home)), false, deny);
+  }
+});
+
+test('BRAIN-2082 deny: the agent config loader refuses a deny that is not an array of valid entries', () => {
+  const home = newHome();
+  setup(home, PARAMS);
+  for (const deny of ['repo:x', [1], ['repo:'], Array.from({ length: 33 }, (_, i) => `repo:r${i}`)]) {
+    fs.writeFileSync(configFile(home), JSON.stringify({ ...JSON.parse(fs.readFileSync(configFile(home), 'utf8')), deny }), { mode: 0o600 });
+    assert.throws(() => loadAgentConfig({ file: configFile(home), uid: process.getuid() }), /"deny"/, JSON.stringify(deny).slice(0, 30));
+  }
 });

@@ -6,6 +6,7 @@ import { DEFAULT_GLOBAL_CONFIG, defaultBrokerHome, loadGlobalConfig, laneQueueUr
 import { defaultStateHome } from '../state.js';
 import { S3Error, parseS3Credentials } from '../s3-client.js';
 import { scheduleProblem } from '../runner-schedule.js';
+import { MAX_DENY_ENTRIES, denyEntryProblem } from './facts.js';
 
 export class AgentConfigError extends Error {}
 
@@ -22,7 +23,7 @@ export const PG_LIVENESS = Object.freeze({ keepAlive: true, connectionTimeoutMil
 /** A backstop, not the stuck-run kill: silence (`silenceTimeoutMs`) ends a run that stops writing; this only catches one that never stops. */
 export const DEFAULT_MAX_RUN_MS = 6 * 3_600_000;
 const DEFAULTS = { stopClaimingBeforeCloseMs: 30 * 60_000, pollMs: LIVENESS_MS, speedFactor: 1, fetchBudgetMs: 10 * 60_000, maxRunMs: DEFAULT_MAX_RUN_MS };
-const KNOWN = new Set(['laneQueueUrl', 'passwordFile', 'caFile', 'runnerName', 'rustfs', 'rustfsEnvFile', 'brokerHome', 'stateDir', 'metricsTextfileDir', 'schedule', ...Object.keys(DEFAULTS)]);
+const KNOWN = new Set(['laneQueueUrl', 'passwordFile', 'caFile', 'runnerName', 'rustfs', 'rustfsEnvFile', 'brokerHome', 'stateDir', 'metricsTextfileDir', 'schedule', 'deny', ...Object.keys(DEFAULTS)]);
 const RUNNER_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 const RUSTFS_KEYS = new Set(['endpoint', 'region', 'snapBucket', 'outBucket']);
 
@@ -87,6 +88,16 @@ function parseRustfs(cfg, dir, uid) {
   }
 }
 
+function parseDeny(cfg) {
+  if (cfg.deny === undefined) return [];
+  if (!Array.isArray(cfg.deny) || cfg.deny.length > MAX_DENY_ENTRIES) throw new AgentConfigError(`"deny" must be an array of at most ${MAX_DENY_ENTRIES} strings`);
+  for (const entry of cfg.deny) {
+    const problem = denyEntryProblem(entry);
+    if (problem) throw new AgentConfigError(`"deny" entry ${JSON.stringify(entry)} ${problem}`);
+  }
+  return [...new Set(cfg.deny)];
+}
+
 // `config.json`, the password file and the CA are each 0600 and ours; TLS is verify-full and the password never enters a connection string.
 export function loadAgentConfig({ file = path.join(AGENT_CONFIG_DIR, 'config.json'), brokerConfig, uid = process.getuid() } = {}) {
   let cfg;
@@ -131,6 +142,7 @@ export function loadAgentConfig({ file = path.join(AGENT_CONFIG_DIR, 'config.jso
     spawnDeadlineMs: broker.spawnDeadlineMs,
     pg: { ...target, ...PG_LIVENESS, password, ssl: { ca, rejectUnauthorized: true, servername: target.host } },
     schedule: cfg.schedule ?? null,
+    deny: parseDeny(cfg),
     stopClaimingBeforeCloseMs: positiveNumber(cfg, 'stopClaimingBeforeCloseMs'),
     deviceGates: broker.deviceGates ?? null,
     pollMs: positiveNumber(cfg, 'pollMs', { max: LIVENESS_MS }),

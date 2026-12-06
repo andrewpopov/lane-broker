@@ -1048,6 +1048,7 @@ BEGIN
   IF EXISTS (SELECT 1 FROM lane_dispatch.tickets t WHERE t.id = p_id AND t.owner = session_user) THEN
     RETURN lane_dispatch.replay_view(p_id, p_dispatch_key, v_class, v_avoid, v_pins);
   END IF;
+  PERFORM lane_dispatch.assert_requires(p_requires);
   PERFORM lane_dispatch.check_placement_hosts(v_avoid);
   -- another try (up to three) only when the holder that beat this insert is already gone (withdrawn in between): the key is free again
   FOR v_try IN 1..3 LOOP
@@ -1203,6 +1204,56 @@ BEGIN
   RETURN jsonb_build_object('host', v_me.host, 'max_claims', v_me.max_claims, 'protocol_min', lane_dispatch.protocol_min(), 'head_reserve', true, 'claim_weight', true);
 END $$;
 
+-- BRAIN-2082: a requirement as the grammar writes it (README, "Requirement grammar"): a bare executable name, or kind:value with an optional >=version.
+-- The shape only: a kind or value no runner understands still enqueues (workers report it unmet), so a new kind needs no queue change.
+CREATE OR REPLACE FUNCTION lane_dispatch.assert_requires(p_requires text[]) RETURNS void
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, lane_dispatch, pg_temp AS $$
+DECLARE v_req text;
+BEGIN
+  IF cardinality(p_requires) > 16 THEN
+    RAISE EXCEPTION 'requires has % entries; at most 16', cardinality(p_requires) USING ERRCODE = '22023';
+  END IF;
+  FOREACH v_req IN ARRAY coalesce(p_requires, '{}') LOOP
+    IF v_req IS NULL OR length(v_req) > 120
+       OR v_req !~ '^([A-Za-z0-9][A-Za-z0-9._+-]*|[a-z][a-z0-9-]*:[A-Za-z0-9][A-Za-z0-9._+/-]*(>=[0-9]+(\.[0-9]+){0,2})?)$' THEN
+      RAISE EXCEPTION 'requires entry % is not a requirement: a bare executable name, or kind:value with an optional >=version, at most 120 characters', left(coalesce(v_req, 'NULL'), 40) USING ERRCODE = '22023';
+    END IF;
+  END LOOP;
+END $$;
+
+-- BRAIN-2082: the one deny predicate. A runner's deny list names a repo (`repo:<name>`), a lane (`lane:<repo>/<lane>`) or a requirement string of the ticket; discovery, claim selection and
+-- the head reservation all ask it, so a denied ticket never makes this runner wait. An empty or NULL deny denies nothing.
+CREATE OR REPLACE FUNCTION lane_dispatch.denied(p_deny text[], p_repo_name text, p_lane text, p_requires text[]) RETURNS boolean
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, lane_dispatch, pg_temp AS $$
+BEGIN
+  RETURN coalesce(p_deny, '{}') && (ARRAY['repo:' || p_repo_name, 'lane:' || p_repo_name || '/' || p_lane] || coalesce(p_requires, '{}'));
+END $$;
+
+-- BRAIN-2082: the runner (resolved from session_user, as ld_register does) publishes what it satisfied, what it could not and why, and its deny list. Bounded so a runner cannot
+-- grow its row: 64 satisfied, 32 unmet, 32 deny, every string at most 120 characters. The runner must have registered first.
+CREATE OR REPLACE FUNCTION lane_dispatch.ld_report_facts(p_satisfied text[], p_unmet jsonb, p_deny text[]) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, lane_dispatch, pg_temp AS $$
+DECLARE v_me record; v_satisfied text[] := coalesce(p_satisfied, '{}'); v_unmet jsonb := coalesce(p_unmet, '{}'::jsonb); v_deny text[] := coalesce(p_deny, '{}'); v_entry text; v_kv record;
+BEGIN
+  PERFORM lane_dispatch.ld_entry();
+  SELECT * INTO v_me FROM lane_dispatch.me('agent');
+  IF cardinality(v_satisfied) > 64 THEN RAISE EXCEPTION 'satisfied has % entries; at most 64', cardinality(v_satisfied) USING ERRCODE = '22023'; END IF;
+  IF cardinality(v_deny) > 32 THEN RAISE EXCEPTION 'deny has % entries; at most 32', cardinality(v_deny) USING ERRCODE = '22023'; END IF;
+  IF jsonb_typeof(v_unmet) <> 'object' THEN RAISE EXCEPTION 'unmet must be a JSON object of requirement to reason' USING ERRCODE = '22023'; END IF;
+  IF (SELECT count(*) FROM jsonb_object_keys(v_unmet)) > 32 THEN RAISE EXCEPTION 'unmet has more than 32 keys' USING ERRCODE = '22023'; END IF;
+  FOREACH v_entry IN ARRAY v_satisfied || v_deny LOOP
+    IF v_entry IS NULL OR length(v_entry) > 120 THEN RAISE EXCEPTION 'satisfied and deny entries must be strings of at most 120 characters' USING ERRCODE = '22023'; END IF;
+  END LOOP;
+  FOR v_kv IN SELECT k.key, k.value FROM jsonb_each(v_unmet) k LOOP
+    IF length(v_kv.key) > 120 OR jsonb_typeof(v_kv.value) <> 'string' OR length(v_kv.value #>> '{}') > 120 THEN
+      RAISE EXCEPTION 'unmet keys and reasons must be strings of at most 120 characters' USING ERRCODE = '22023';
+    END IF;
+  END LOOP;
+  UPDATE lane_dispatch.runners SET facts = v_satisfied, unmet = v_unmet, deny = v_deny, facts_at = lane_dispatch.now() WHERE host = v_me.host;
+  IF NOT FOUND THEN RAISE EXCEPTION 'runner % has not registered', v_me.host USING ERRCODE = '55000'; END IF;
+  RETURN jsonb_build_object('host', v_me.host, 'satisfied', cardinality(v_satisfied), 'unmet', (SELECT count(*) FROM jsonb_object_keys(v_unmet)), 'deny', cardinality(v_deny));
+END $$;
+
 -- A ticket's weight for the claim: its header weight (0 when absent or not a number), charged at most p_weight_limit, the most the runner's broker charges one ticket (BRAIN-1106).
 CREATE OR REPLACE FUNCTION lane_dispatch.ticket_weight(p_header jsonb, p_weight_limit real) RETURNS numeric
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, lane_dispatch, pg_temp AS $$
@@ -1226,7 +1277,7 @@ CREATE OR REPLACE FUNCTION lane_dispatch.ld_claim(p_req uuid, p_free_cpu real, p
                                                   p_free_weight real DEFAULT NULL, p_weight_limit real DEFAULT NULL) RETURNS jsonb
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, lane_dispatch, pg_temp AS $$
 DECLARE v_me record; v_out jsonb; v_now timestamptz; v_protocol int; v_held int; v_id uuid; v_epoch int; v_token uuid; v_avoid_grace interval; v_floor_after interval;
-        v_head record; v_t record; v_grant real;
+        v_head record; v_t record; v_grant real; v_deny text[];
 BEGIN
   PERFORM lane_dispatch.ld_entry();
   SELECT p.host, p.tags, p.allowed_repos, p.max_claims, p.repo_mode, p.platform INTO v_me FROM lane_dispatch.principals p WHERE p.login_role = session_user AND p.kind = 'agent' FOR UPDATE;
@@ -1236,7 +1287,7 @@ BEGIN
   PERFORM lane_dispatch.runner_seen(v_me.host);
   v_out := lane_dispatch.claim_replay(p_req);
   IF v_out IS NOT NULL THEN RETURN v_out; END IF;
-  SELECT r.protocol INTO v_protocol FROM lane_dispatch.runners r WHERE r.host = v_me.host;
+  SELECT r.protocol, r.deny INTO v_protocol, v_deny FROM lane_dispatch.runners r WHERE r.host = v_me.host;
   IF NOT FOUND OR v_protocol < lane_dispatch.protocol_min() THEN
     RETURN jsonb_build_object('status', 'upgrade', 'protocol_min', lane_dispatch.protocol_min());
   END IF;
@@ -1252,6 +1303,7 @@ BEGIN
      AND lane_dispatch.claim_need(t.cpu_cores, t.min_cpu_cores, v_now - t.created_at, v_floor_after) <= p_free_cpu AND t.memory_bytes <= p_free_mem
      AND NOT (t.lane_key = ANY (coalesce(p_held_keys, '{}')))
      AND t.requires <@ coalesce(p_has_tools, '{}')
+     AND NOT lane_dispatch.denied(v_deny, lane_dispatch.ticket_repo(t.header), t.lane, t.requires)
      AND lane_dispatch.ticket_weight(t.header, p_weight_limit) <= coalesce(p_free_weight::numeric, 'Infinity'::numeric)
    ORDER BY lane_dispatch.eff_score(t.priority, t.ages, extract(epoch FROM v_now - t.created_at)) DESC,
             CASE WHEN lane_dispatch.eff_score(t.priority, t.ages, extract(epoch FROM v_now - t.created_at)) >= 2.0
@@ -1269,6 +1321,7 @@ BEGIN
      AND lane_dispatch.claim_need(t.cpu_cores, t.min_cpu_cores, v_now - t.created_at, v_floor_after) <= p_capacity_cpu AND t.memory_bytes <= coalesce(p_capacity_mem, p_free_mem)
      AND NOT (t.lane_key = ANY (coalesce(p_held_keys, '{}')))
      AND t.requires <@ coalesce(p_has_tools, '{}')
+     AND NOT lane_dispatch.denied(v_deny, lane_dispatch.ticket_repo(t.header), t.lane, t.requires)
    ORDER BY lane_dispatch.eff_score(t.priority, t.ages, extract(epoch FROM v_now - t.created_at)) DESC,
             CASE WHEN lane_dispatch.eff_score(t.priority, t.ages, extract(epoch FROM v_now - t.created_at)) >= 2.0
                   AND extract(epoch FROM v_now - t.created_at) >= lane_dispatch.age_horizon_s() THEN t.created_at END NULLS LAST,
@@ -1291,16 +1344,18 @@ END $$;
 
 CREATE OR REPLACE FUNCTION lane_dispatch.ld_needed_tools() RETURNS text[]
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, lane_dispatch, pg_temp AS $$
-DECLARE v_me record;
+DECLARE v_me record; v_deny text[];
 BEGIN
   PERFORM lane_dispatch.ld_entry();
   SELECT p.host, p.tags, p.allowed_repos, p.repo_mode, p.platform INTO v_me FROM lane_dispatch.principals p WHERE p.login_role = session_user AND p.kind = 'agent';
   IF NOT FOUND THEN
     RAISE EXCEPTION 'no agent principal for %', session_user USING ERRCODE = '42501';
   END IF;
+  SELECT x.deny INTO v_deny FROM lane_dispatch.runners x WHERE x.host = v_me.host;
   RETURN (SELECT coalesce(array_agg(DISTINCT r.name ORDER BY r.name), '{}') FROM lane_dispatch.tickets t, unnest(t.requires) AS r(name)
            WHERE t.state = 'queued' AND lane_dispatch.eligible(t.requires_tags, lane_dispatch.ticket_repo(t.header), v_me.tags, v_me.allowed_repos, v_me.repo_mode)
-             AND lane_dispatch.placeable_on(t.class_platform, t.avoid_hosts, v_me.host, v_me.platform));
+             AND lane_dispatch.placeable_on(t.class_platform, t.avoid_hosts, v_me.host, v_me.platform)
+             AND NOT lane_dispatch.denied(v_deny, lane_dispatch.ticket_repo(t.header), t.lane, t.requires));
 END $$;
 
 CREATE OR REPLACE FUNCTION lane_dispatch.ld_start(p_id uuid, p_epoch int, p_token uuid) RETURNS boolean
@@ -1478,6 +1533,7 @@ BEGIN
   IF p_snapshot ? 'blobs' AND jsonb_typeof(p_snapshot->'blobs') <> 'array' THEN
     RAISE EXCEPTION 'snapshot.blobs must be an array' USING ERRCODE = '22023';
   END IF;
+  PERFORM lane_dispatch.assert_requires(p_requires);
   SELECT c.timeline::text || '.' || c.incarnation::text INTO v_ref FROM lane_dispatch.cluster c WHERE c.id = 1;
   IF p_expect_ref IS DISTINCT FROM v_ref THEN
     RETURN jsonb_build_object('state', 'stale-queue-ref', 'queue_ref', v_ref);
@@ -1825,7 +1881,7 @@ GRANT EXECUTE ON FUNCTION lane.record_eta(uuid, real, boolean, timestamptz) TO l
 REVOKE ALL ON SCHEMA lane_dispatch FROM PUBLIC;
 REVOKE ALL ON ALL TABLES IN SCHEMA lane_dispatch FROM PUBLIC, lane_agent, lane_submit, lane_admin, lane_reader;
 GRANT USAGE ON SCHEMA lane_dispatch TO lane_agent, lane_submit, lane_admin;
-GRANT EXECUTE ON FUNCTION lane_dispatch.ld_register(text, int, jsonb), lane_dispatch.ld_claim(uuid, real, bigint, text[], text[], real, bigint, real, real), lane_dispatch.ld_needed_tools(), lane_dispatch.ld_start(uuid, int, uuid),
+GRANT EXECUTE ON FUNCTION lane_dispatch.ld_register(text, int, jsonb), lane_dispatch.ld_report_facts(text[], jsonb, text[]), lane_dispatch.ld_claim(uuid, real, bigint, text[], text[], real, bigint, real, real), lane_dispatch.ld_needed_tools(), lane_dispatch.ld_start(uuid, int, uuid),
   lane_dispatch.ld_heartbeat(uuid, int, uuid), lane_dispatch.ld_finish(uuid, int, uuid, jsonb), lane_dispatch.ld_release(uuid, int, uuid, text),
   lane_dispatch.ld_log(uuid, int, uuid, int, bytea) TO lane_agent;
 GRANT EXECUTE ON FUNCTION lane_dispatch.ld_enqueue(uuid, text, text, text, jsonb, jsonb, jsonb, text[], real, bigint, int, int, boolean, text, real, text[], text[], real, text, text, text[]), lane_dispatch.ld_get(uuid), lane_dispatch.ld_ticket_by_key(text),

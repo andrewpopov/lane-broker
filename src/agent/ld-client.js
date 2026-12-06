@@ -193,6 +193,10 @@ export class LdClient {
     return this.#run('ld_needed_tools', [], opts);
   }
 
+  reportFacts(satisfied, unmet, deny, opts) {
+    return this.#run('ld_report_facts', [satisfied, JSON.stringify(unmet), deny], opts);
+  }
+
   start(id, epoch, token, opts) {
     return this.#run('ld_start', [id, epoch, token], opts);
   }
