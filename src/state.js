@@ -88,6 +88,9 @@ export function paths(root = stateHome()) {
     gcLastRun: path.join(root, 'gc-last-run'),
     // BRAIN-515: when the ORPHANED-REMOTE reconcile sweep last claimed a run (src/reconcile-sweep.js).
     reconcileLastRun: path.join(root, 'reconcile-last-run'),
+    reconcileLastSuccess: path.join(root, 'reconcile-last-success'),
+    sweepLast: path.join(root, 'sweep-last.json'),
+    sweepErrorsLog: path.join(root, 'sweep-errors.log'),
     // BRAIN-594: `{ [runner]: firstUnreachableAt }`, persisted because each reconcile runs in its own process (src/remote-reconcile.js).
     runnerUnreachable: path.join(root, 'runner-unreachable.json'),
     // BRAIN-597: guards every read-modify-write of runner-unreachable.json; and the one-tick-at-a-time lock of `lane runner watch`.

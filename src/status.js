@@ -386,6 +386,15 @@ export async function collectStatus({ lockTimeoutMs = 5000, scanExternal = false
       mode: cfg.schedulerMode,
     },
     externalCpu,
+    reconcile: (() => {
+      const sweep = readJsonSafe(paths(root).sweepLast);
+      const safeRead = (file) => {
+        try { return fs.readFileSync(file, 'utf8').trim(); } catch { return null; }
+      };
+      const lastRun = safeRead(paths(root).reconcileLastRun);
+      const lastSuccess = safeRead(paths(root).reconcileLastSuccess);
+      return { lastRun, lastSuccess, errors: sweep?.errors ?? [] };
+    })(),
     paused,
     ...(isDispatchOnly(cfg) ? { localExecution: 'refused' } : {}),
     ...(pullQueueDownSince(root, cfg) === null ? {} : { pullQueue: { downSince: pullQueueDownSince(root, cfg) } }),

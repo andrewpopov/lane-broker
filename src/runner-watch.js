@@ -1,3 +1,4 @@
+import fs from 'node:fs';
 import { paths, ensureStateDirs, withLock, LockTimeoutError } from './state.js';
 import { loadGlobalConfigOrError, noPushRunnersReason } from './config.js';
 import { runWithDeadline, sshArgv } from './remote-client.js';
@@ -22,7 +23,7 @@ async function pingRunner(runner, { sshBin, env }) {
  * (an unreachable one waits `pingIntervalMs`, 1 min doubling to 1 h), whatever its schedule, records the results through the same helper reconcile uses, then runs the ORPHANED-REMOTE reconcile sweep
  * (rate-limited by its own marker, so at most one per SWEEP_INTERVAL_MS however often this runs) so `runnerLostAfterMs` settles on time.
  */
-export async function runnerWatchOnce(root, { cfg, sshBin = 'ssh', env = process.env, now = Date.now() } = {}) {
+export async function runnerWatchOnce(root, { cfg, sshBin = 'ssh', env = process.env, now = Date.now(), reconcileAttempt } = {}) {
   let pings;
   try {
     // The watch lock covers the pings and their record only: the sweep below takes the broker lock, which is never taken while holding it.
@@ -40,7 +41,20 @@ export async function runnerWatchOnce(root, { cfg, sshBin = 'ssh', env = process
     if (err instanceof LockTimeoutError) return { ran: false, reason: 'another tick holds the lock' };
     throw err;
   }
-  const sweep = await sweepOrphans(root, { globalCfg: cfg, now, sshBin, env });
+  const sweep = await sweepOrphans(root, { globalCfg: cfg, now, sshBin, env, ...(reconcileAttempt ? { reconcileAttempt } : {}) });
+  const logPath = paths(root).sweepErrorsLog;
+  for (const error of sweep.errors ?? []) {
+    const ageMs = Math.max(0, now - Date.parse(error.firstSeenAt));
+    try {
+      if (fs.existsSync(logPath) && fs.statSync(logPath).size > 1024 * 1024) {
+        const data = fs.readFileSync(logPath);
+        fs.writeFileSync(logPath, data.subarray(Math.floor(data.length / 2)));
+      }
+      fs.appendFileSync(logPath, `${new Date(now).toISOString()} sweep ${error.id} age=${ageMs}ms reason=${error.reason}\n`);
+    } catch {
+      // the log is diagnostic; a write failure never fails the tick that already swept
+    }
+  }
   return { ran: true, pings, sweep };
 }
 
