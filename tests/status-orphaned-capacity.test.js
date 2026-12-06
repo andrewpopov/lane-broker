@@ -74,19 +74,24 @@ function orphanedRemoteFixture() {
 
 test('lane status --no-reconcile reports a remote orphan without spawning a sweep', async () => {
   const { env, files, id, result } = orphanedRemoteFixture();
+  const spawnLog = path.join(path.dirname(files.reconcileLastRun), 'reconcile-spawn.log');
+  env.LANE_BROKER_TEST_RECONCILE_SPAWN_LOG = spawnLog;
   const out = await laneRun(['status', '--json', '--no-reconcile'], { env });
   assert.equal(out.code, 0, out.stderr);
   assert.equal(JSON.parse(out.stdout).remote.find((row) => row.id === id)?.orphaned, true);
-  await sleep(2500);
-  assert.equal(existsSync(files.reconcileLastRun), false, '--no-reconcile must prevent the sweep from claiming');
+  assert.equal(existsSync(spawnLog), false, '--no-reconcile must not spawn a sweep');
   assert.equal(result(), null);
 });
 
 test('lane status still spawns a sweep for a remote orphan by default', async () => {
-  const { env, id, result } = orphanedRemoteFixture();
+  const { env, files, id, result } = orphanedRemoteFixture();
+  const spawnLog = path.join(path.dirname(files.reconcileLastRun), 'reconcile-spawn.log');
+  env.LANE_BROKER_TEST_RECONCILE_SPAWN_LOG = spawnLog;
   const out = await laneRun(['status', '--json'], { env });
   assert.equal(out.code, 0, out.stderr);
   assert.equal(JSON.parse(out.stdout).remote.find((row) => row.id === id)?.orphaned, true);
+  assert.equal(existsSync(spawnLog), true, 'default status must spawn a sweep');
   await waitFor(() => result() !== null, { timeoutMs: 15_000, intervalMs: 100 });
   assert.equal(result().reconciled, true);
+  assert.equal(existsSync(files.reconcileLastRun), true, 'the sweep must record its claim');
 });
