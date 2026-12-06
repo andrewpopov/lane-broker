@@ -3,10 +3,41 @@ import assert from 'node:assert/strict';
 import path from 'node:path';
 import fs from 'node:fs';
 import { freshEnv, writeGlobalConfig, writeRepoConfig, laneSpawn, laneRun, waitFor } from './helpers.js';
-import { paths, atomicWriteJson, appendHistory } from '../src/state.js';
+import { paths, atomicWriteJson, appendHistory, isCancelled, writeCancelMarkerFile } from '../src/state.js';
 import { readLease, isGroupAlive } from '../src/lease.js';
-import { createAttempt, readAttempt, publishTerminal } from '../src/attempts.js';
+import { createAttempt, readAttempt, publishTerminal, updateAttempt } from '../src/attempts.js';
 import { cancelAttempt } from '../src/cancel.js';
+
+test('lane cancel --force-settle records a lost orphan locally and refuses a live supervisor', async () => {
+  const { state, env } = freshEnv();
+  const live = 'force-live';
+  const push = 'force-push';
+  const pull = 'force-pull';
+  const markerless = 'force-no-marker';
+  await createAttempt(state, live, { runner: 'unconfigured' });
+  const refused = await laneRun(['cancel', '--force-settle', live], { env });
+  assert.equal(refused.code, 1);
+  assert.match(refused.stderr, /supervisor is alive/);
+  assert.ok(readAttempt(state, live));
+  assert.equal(isCancelled(state, live), false);
+  assert.equal(fs.existsSync(path.join(paths(state).results, `${live}.json`)), false);
+
+  for (const [id, transport] of [[push, undefined], [pull, 'pull'], [markerless, undefined]]) {
+    const attempt = await createAttempt(state, id, { runner: 'unconfigured' });
+    await updateAttempt(state, id, attempt.generation, { transport, supervisor: { pid: 2 ** 22 + 7, bootId: 'dead' } });
+    if (id !== markerless) writeCancelMarkerFile(state, id);
+    assert.equal(isCancelled(state, id), id !== markerless);
+    const forced = await laneRun(['cancel', '--force-settle', id], { env });
+    assert.equal(forced.code, 0, forced.stderr);
+    assert.match(forced.stdout, /settled as lost \(force-settled\)/);
+    assert.equal(readAttempt(state, id), null);
+    const result = JSON.parse(fs.readFileSync(path.join(paths(state).results, `${id}.json`), 'utf8'));
+    assert.deepEqual([result.exit, result.reason, result.transport], [75, 'force-settled', transport]);
+  }
+  const history = fs.readFileSync(paths(state).history, 'utf8').trim().split('\n').map(JSON.parse);
+  assert.deepEqual(history.map(({ id, exit, reason }) => [id, exit, reason]), [push, pull, markerless].map((id) => [id, 75, 'force-settled']));
+  assert.match(fs.readFileSync(paths(state).admissionLog, 'utf8'), /lane: cancel: force-no-marker: settled as lost \(force-settled\)/);
+});
 
 test('lane cancel on a lease whose supervisor cannot act (SIGSTOPped) exits non-zero and reports the lease still held', async (t) => {
   const { base, home, state, env } = freshEnv({ LANE_BROKER_TEST_CANCEL_GRACE_MS: '1000' }); // README "Testing hooks": cancel waits 1 s, not 10 s, for a supervisor that never acts

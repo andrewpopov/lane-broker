@@ -7,7 +7,7 @@ import { readAttempt, supervisorAlive, publishTerminal, remoteCancelledResult, c
 import { terminalRowDefaults } from './resources.js';
 import { remoteCancel } from './remote-client.js';
 import { loadGlobalConfigOrError } from './config.js';
-import { loadPullRecovery, reconcileRemoteAttempt } from './remote-reconcile.js';
+import { loadPullRecovery, reconcileRemoteAttempt, settleLostOrphan } from './remote-reconcile.js';
 import { writeBrokerLog } from './admission.js';
 import { stopLeaseCpuScope, CPU_SCOPE_STOP_WAIT_MS } from './cpu-limit.js';
 import { trackerForLease, groupHasLeaseMember, reapLogLine, cancelGraceMs, KILL_WAIT_MS } from './descendants.js';
@@ -185,11 +185,28 @@ export async function cancelAttempt(root, id, attempt, { orphanOnly = false, pul
  * `lane cancel <id>`: cancels a queued ticket or a running/ORPHANED lease. An absolute `deadline` (ms epoch, `lane drain --shutdown`)
  * bounds the lock wait, the supervisor grace loop and the kill waits; what it cannot finish by then is reported as exit 1, never as a cancel.
  */
-export async function cancelCommand(id, { exec, quiet = false, deadline } = {}) {
+export async function cancelCommand(id, { exec, quiet = false, deadline, forceSettle = false } = {}) {
   const root = ensureStateDirs().root;
   const say = (line) => {
     if (!quiet) process.stdout.write(line);
   };
+
+  if (forceSettle) {
+    const attempt = readAttempt(root, id);
+    if (attempt?.executor !== 'remote' || attempt.moving || supervisorAlive(attempt)) {
+      const reason = attempt && supervisorAlive(attempt) ? 'its supervisor is alive' : 'expected an orphaned remote attempt without an interrupted move';
+      process.stderr.write(`lane cancel: cannot force-settle ${id}: ${reason}\n`);
+      return { exitCode: 1 };
+    }
+    const outcome = await settleLostOrphan(root, attempt, 'force-settled', 'operator requested local settlement');
+    if (!outcome.settled) {
+      process.stderr.write(`lane cancel: could not force-settle ${id}: ${outcome.reason ?? outcome.state}\n`);
+      return { exitCode: 1 };
+    }
+    if (outcome.state === 'lost') writeBrokerLog(root, `lane: cancel: ${id}: settled as lost (force-settled)\n`);
+    say(outcome.state === 'lost' ? `lane cancel: ${id} settled as lost (force-settled)\n` : `lane cancel: ${id} was already settled\n`);
+    return { exitCode: 0 };
+  }
 
   // Dequeue and mark cancelled atomically, under the same lock the scheduler
   // uses to move a ticket from queue to lease -- otherwise the supervisor

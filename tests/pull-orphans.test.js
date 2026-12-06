@@ -72,16 +72,17 @@ const SCENARIOS = {
     const lower = await pullFixture(t, w, { load, id: tid(5) });
     const upper = await pullFixture(t, w, { load, id: UPPERCASE_ID, state: lower.state, stub: lower.stub });
     for (const fx of [lower, upper]) {
-      await updateAttempt(fx.state, fx.id, fx.generation, { executor: 'remote', transport: 'pull', phase: 'probe', pull: { stage: 'PREPARING' } });
+      await updateAttempt(fx.state, fx.id, fx.generation, { executor: 'remote', transport: 'pull', phase: 'probe', pull: { stage: 'PREPARING' }, startedAt: Date.now() - 31 * 60_000 });
       await fx.killSupervisor();
     }
-    const swept = await sweepOrphans(lower.state, { globalCfg: GLOBAL_CFG, force: true, pullContext: (ticket) => (ticket.id === upper.id ? upper : lower).ctx({ generation: ticket.generation }) });
+    const swept = await sweepOrphans(lower.state, { globalCfg: GLOBAL_CFG, force: true });
     assert.equal(swept.ran, true, swept.reason);
     const byId = Object.fromEntries(swept.results.map((r) => [r.id, r]));
     assert.deepEqual({ ...byId[upper.id], id: null }, { ...byId[lower.id], id: null }, 'the uppercase record settles like the lowercase one');
     assert.equal(byId[upper.id].state, 'lost');
-    assert.equal(upper.published().reason, 'prepare-interrupted');
-    assert.equal(fs.readdirSync(paths(lower.state).pull).filter((n) => n.toLowerCase() === upper.id.toLowerCase()).length, 1, 'exactly one ticket directory, under the on-disk name');
+    const resultFiles = fs.readdirSync(paths(lower.state).results).filter((n) => n.toLowerCase() === `${upper.id.toLowerCase()}.json`);
+    assert.deepEqual(resultFiles, [`${upper.id}.json`], 'exactly one result, under the on-disk name');
+    assert.equal(JSON.parse(fs.readFileSync(path.join(paths(lower.state).results, resultFiles[0]), 'utf8')).reason, 'prepare-interrupted');
   },
 
   'a supervisor that died after the enqueue committed and before it was recorded is settled by ONE sweep pass, its finished result already in the queue': async (load, w, t) => {
