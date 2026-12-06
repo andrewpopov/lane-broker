@@ -8,10 +8,11 @@ import { tmpDir, setup, resultOf } from './remote-harness.js';
 import { readAttempt } from '../src/attempts.js';
 import { paths, atomicWriteJson, ensureStateDirs, bootId, kernelBootId, tombstonePath } from '../src/state.js';
 import { processStartTime } from '../src/process-liveness.js';
-import { sweepOrphans } from '../src/reconcile-sweep.js';
+import { isTransientReconcileError, sweepOrphans } from '../src/reconcile-sweep.js';
 import { recordPings } from '../src/runner-unreachable.js';
 import { selectRunner } from '../src/remote-client.js';
 import { loadGlobalConfig, ConfigError, DEFAULT_GLOBAL_CONFIG } from '../src/config.js';
+import { envelopeFile } from '../src/pull-envelope.js';
 import { assertCanaryFails } from './helpers/mutant-module.js';
 
 /**
@@ -41,8 +42,7 @@ function addRunner(ctx, name, ssh) {
 const sweep = (ctx, extra = {}) => sweepOrphans(ctx.state, { globalCfg: ctx.globalCfg, env: ctx.env, deadlineMs: 20_000, ...extra });
 
 /** A dead-supervisor bound remote attempt on `runner`, and (optionally) the runner's own record for it. */
-function seedOrphan(ctx, { runner = 'skybox', runnerRoot = ctx.runnerRoot, record, attempt = {} } = {}) {
-  const id = crypto.randomUUID();
+function seedOrphan(ctx, { id = crypto.randomUUID(), runner = 'skybox', runnerRoot = ctx.runnerRoot, record, attempt = {} } = {}) {
   ensureStateDirs(ctx.state);
   atomicWriteJson(path.join(paths(ctx.state).attempts, `${id}.json`), {
     id,
@@ -214,7 +214,7 @@ test('sweep result persists thrown attempt errors and preserves firstSeenAt; suc
   await sweep(ctx, { now: t0, reconcileAttempt: fails });
   const failed = JSON.parse(fs.readFileSync(paths(ctx.state).sweepLast, 'utf8'));
   assert.equal(failed.ok, false);
-  assert.deepEqual(failed.errors[0], { id, reason: 'reconcile exploded', firstSeenAt: new Date(t0).toISOString() });
+  assert.deepEqual(failed.errors[0], { id, state: 'error', reason: 'reconcile exploded', transient: false, firstSeenAt: new Date(t0).toISOString() });
   assert.equal(fs.existsSync(paths(ctx.state).reconcileLastSuccess), false);
   await sweep(ctx, { now: t0 + 1000, force: true, reconcileAttempt: fails });
   const repeated = JSON.parse(fs.readFileSync(paths(ctx.state).sweepLast, 'utf8'));
@@ -240,6 +240,112 @@ test('a thrown reconcile for one attempt does not prevent the next attempt settl
   const byId = Object.fromEntries(out.results.map(({ id, state }) => [id, state]));
   assert.deepEqual(byId, { [a]: 'error', [b]: 'adopted' });
   assert.deepEqual(out.errors.map(({ id }) => id), [a]);
+});
+
+test('only aged pre-dispatch pull orphans settle prepare-interrupted', async () => {
+  const ctx = context();
+  const now = Date.now();
+  const prepare = { transport: 'pull', phase: 'probe', pull: { stage: 'PREPARING' } };
+  const aged = seedOrphan(ctx, { id: crypto.randomUUID().toUpperCase(), attempt: { ...prepare, startedAt: now - HOUR } });
+  fs.mkdirSync(path.dirname(envelopeFile(ctx.state, aged)), { recursive: true });
+  fs.writeFileSync(envelopeFile(ctx.state, aged), '{}');
+  const withoutEnvelope = seedOrphan(ctx, { attempt: { transport: 'pull', startedAt: null, createdAt: now - HOUR } });
+  const fresh = seedOrphan(ctx, { attempt: { ...prepare, startedAt: now - 29 * 60_000 } });
+  const sent = seedOrphan(ctx, { runner: null, attempt: {
+    transport: 'pull', startedAt: now - HOUR, pull: { stage: 'ENQUEUING', enqueue: { attempts: [{ n: 1 }] } },
+  } });
+  const withoutEnqueue = seedOrphan(ctx, { runner: null, attempt: {
+    transport: 'pull', startedAt: now - HOUR, pull: { stage: 'QUEUED' },
+  } });
+  fs.mkdirSync(path.dirname(envelopeFile(ctx.state, withoutEnqueue)), { recursive: true });
+  fs.writeFileSync(envelopeFile(ctx.state, withoutEnqueue), '{}');
+  const asked = [];
+  const out = await sweep(ctx, {
+    now,
+    reconcileAttempt: async (_root, id) => {
+      asked.push(id);
+      return { settled: false, state: 'running' };
+    },
+  });
+  assert.equal(out.ran, true, out.reason);
+  assert.deepEqual(new Set(asked), new Set([sent, withoutEnqueue]));
+  for (const id of [aged, withoutEnvelope]) {
+    assert.equal(readAttempt(ctx.state, id), null);
+    assert.equal(resultOf(ctx.state, id).reason, 'prepare-interrupted');
+    assert.deepEqual(historyRows(ctx, id).map(({ exit, reason }) => ({ exit, reason })), [{ exit: 75, reason: 'prepare-interrupted' }]);
+  }
+  assert.ok(readAttempt(ctx.state, fresh));
+  assert.equal(resultOf(ctx.state, fresh), null);
+  assert.ok(readAttempt(ctx.state, sent));
+  assert.ok(readAttempt(ctx.state, withoutEnqueue));
+  assert.equal(resultOf(ctx.state, withoutEnqueue), null);
+});
+
+test('reconcile gives up only on non-transient errors older than 24 hours', async () => {
+  const ctx = context();
+  const now = Date.now();
+  const terminal = seedOrphan(ctx);
+  const recent = seedOrphan(ctx);
+  const unreachable = seedOrphan(ctx);
+  const skipped = seedOrphan(ctx);
+  const running = seedOrphan(ctx);
+  const firstSeen = (hours) => new Date(now - hours * HOUR).toISOString();
+  atomicWriteJson(paths(ctx.state).sweepLast, { errors: [terminal, recent, unreachable, skipped, running].map((id) => ({
+    id, state: 'error', reason: 'earlier sweep error', transient: false, firstSeenAt: firstSeen(id === recent ? 23 : 25),
+  })) });
+
+  const out = await sweep(ctx, {
+    now,
+    reconcileAttempt: async (_root, id) => {
+      if (id === unreachable) return { settled: false, state: 'unreachable', reason: 'queue unreachable' };
+      if (id === skipped) return { settled: false, state: 'skipped-runner-down' };
+      if (id === running) return { settled: false, state: 'running' };
+      if (id === recent) return { settled: false, state: 'ambiguous', reason: 'invalid binding' };
+      throw new Error('reconcile failed permanently');
+    },
+  });
+  assert.equal(out.ran, true, out.reason);
+  assert.equal(resultOf(ctx.state, terminal).reason, 'reconcile-gave-up');
+  assert.deepEqual(historyRows(ctx, terminal).map(({ exit, reason }) => ({ exit, reason })), [{ exit: 75, reason: 'reconcile-gave-up' }]);
+  assert.deepEqual(new Set(out.errors.map(({ id }) => id)), new Set([recent, unreachable, skipped, running]));
+  for (const id of [recent, unreachable, skipped, running]) {
+    assert.ok(readAttempt(ctx.state, id));
+    assert.equal(resultOf(ctx.state, id), null);
+  }
+});
+
+test('reconcile resets the give-up clock when a runner outage turns into a non-transient error', async () => {
+  const ctx = context();
+  const id = seedOrphan(ctx);
+  const t0 = Date.now();
+  const down = await sweep(ctx, {
+    now: t0,
+    reconcileAttempt: async () => ({ settled: false, state: 'skipped-runner-down' }),
+  });
+  assert.deepEqual(down.errors[0], {
+    id, state: 'skipped-runner-down', reason: 'runner down', transient: true, firstSeenAt: new Date(t0).toISOString(),
+  });
+  const now = t0 + 25 * HOUR;
+  const failed = await sweep(ctx, {
+    now,
+    reconcileAttempt: async () => { throw new Error('invalid binding'); },
+  });
+  assert.equal(resultOf(ctx.state, id), null, 'the first non-transient error must leave the attempt unsettled');
+  assert.deepEqual(failed.errors[0], {
+    id, state: 'error', reason: 'invalid binding', transient: false, firstSeenAt: new Date(now).toISOString(),
+  });
+});
+
+test('reconcile error classification recognizes runner outages and skipped-down runners', () => {
+  for (const outcome of [
+    { state: 'unreachable', reason: 'no usable answer' },
+    { state: 'skipped-runner-down' },
+    { state: 'error', transport: true },
+    { state: 'error', reason: 'runner down' },
+    { reason: 'unreachable' },
+  ]) assert.equal(isTransientReconcileError(outcome), true);
+  assert.equal(isTransientReconcileError({ state: 'error', reason: 'invalid envelope' }), false);
+  assert.equal(isTransientReconcileError({ state: 'ambiguous', reason: 'invalid binding' }), false);
 });
 
 test('sweep persistence failure does not discard completed reconciliation results', async () => {
@@ -326,7 +432,7 @@ test('lane status with an orphan spawns a detached sweep that settles it, and re
   if (out === null) fs.writeFileSync(gate, 'go');
   assert.ok(out, 'status returned while the runner had not answered: it must not wait for the sweep');
   assert.equal(out.code, 0, out.stderr);
-  assert.match(out.stdout, new RegExp(`${id}.*\\[ORPHANED-REMOTE\\] — reconciles automatically when skybox answers \\(or: lane cancel ${id}\\)`));
+  assert.match(out.stdout, new RegExp(`${id}.*\\[ORPHANED-REMOTE\\] — age .*\\(lane cancel ${id}\\)`));
   assert.equal(resultOf(ctx.state, id), null, 'status itself settled nothing');
 
   fs.writeFileSync(gate, 'go');
@@ -542,6 +648,26 @@ test('a successful answer resets firstUnreachableAt: down, then up (adopted), th
 
 const PUSH_ORPHAN = '00000000-0000-4000-8000-0000000000a1';
 const BAD_MARKER = '00000000-0000-4000-8000-0000000000b2';
+
+test('a crash-time owed cancel is included in sweep errors when its remote attempt is still unsettled', async () => {
+  const ctx = context();
+  const id = seedOrphan(ctx, { attempt: { transport: 'pull', pull: { stage: 'QUEUED', enqueue: { seenRowAt: new Date().toISOString() } } } });
+  const { writeOwedCancel } = await import('../src/pull-envelope.js');
+  fs.mkdirSync(path.dirname(envelopeFile(ctx.state, id)), { recursive: true });
+  writeOwedCancel(ctx.state, id, { generation: 0, at: Date.now() });
+  const now = Date.now();
+  const out = await sweep(ctx, {
+    now,
+    reconcileAttempt: async () => ({ settled: false, state: 'ambiguous', reason: 'invalid binding' }),
+    pullContext: () => ({ queue: { cancel: async () => { throw new Error('cancel refused'); } } }),
+  });
+  assert.deepEqual(out.results.map(({ id, state }) => ({ id, state })), [{ id, state: 'ambiguous' }, { id, state: 'failed' }]);
+  const persisted = JSON.parse(fs.readFileSync(paths(ctx.state).sweepLast, 'utf8'));
+  assert.deepEqual(persisted.errors.map(({ id, reason }) => ({ id, reason })), [
+    { id, reason: 'invalid binding' },
+    { id, reason: 'cancel refused' },
+  ]);
+});
 
 async function badMarkerScenario(load) {
   const { sweepOrphans: sweepFrom } = await load('reconcile-sweep.js');

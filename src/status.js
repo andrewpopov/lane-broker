@@ -346,7 +346,7 @@ export async function collectStatus({ lockTimeoutMs = 5000, scanExternal = false
       runner: a.runner,
       ...(a.transport === 'pull' ? { transport: 'pull', pullHost: a.pull?.host ?? null, pullStage: a.pull?.stage ?? null, pullUnplaceable: a.pull?.unplaceable ?? null, ...(a.requiredTags?.length > 0 ? { requiredTags: a.requiredTags } : {}) } : {}),
       phase: a.phase,
-      elapsedMs: a.startedAt ? now - a.startedAt : null,
+      elapsedMs: nonNegative(now - (a.startedAt ?? a.createdAt)),
       key: a.key ?? null,
       unresolved: a.unresolved ?? null,
       runnerPhase: a.runnerPhase ?? null,
@@ -745,8 +745,11 @@ export function renderStatusText(status) {
     if (status.remote.length === 0) {
       lines.push('  (none)');
     } else {
+      const sweepErrors = new Map((status.reconcile?.errors ?? []).map(({ id, reason }) => [id, reason]));
       for (const r of status.remote) {
-        const flag = r.moveInterrupted ? `  [${r.moveInterrupted}] — ${r.reconcilable ? `reconciles automatically once ${r.runner} and the destination answer (or: lane cancel ${r.id})` : `reconcile with: lane cancel ${r.id}`}` : r.awaitingProof ? `  awaiting proof from ${r.awaitingProof.runner} since ${new Date(r.awaitingProof.since).toTimeString().slice(0, 5)} (dropped)` : r.orphaned && r.transport === 'pull' ? `  [ORPHANED-PULL] — recovered by the next reconcile sweep (or: lane cancel ${r.id})` : r.orphaned ? `  [ORPHANED-REMOTE] — ${r.runner ? `reconciles automatically when ${r.runner} answers` : 'no runner recorded; settles on the next reconcile if it never dispatched'} (or: lane cancel ${r.id})` : '';
+        const sweepError = sweepErrors.get(r.id);
+        const orphanDetails = `age ${fmtMs(r.elapsedMs)}${sweepError ? `, last sweep error: ${sweepError}` : ''}`;
+        const flag = r.moveInterrupted ? `  [${r.moveInterrupted}] — ${r.reconcilable ? `reconciles automatically once ${r.runner} and the destination answer (or: lane cancel ${r.id})` : `reconcile with: lane cancel ${r.id}`}` : r.awaitingProof ? `  awaiting proof from ${r.awaitingProof.runner} since ${new Date(r.awaitingProof.since).toTimeString().slice(0, 5)} (dropped)` : r.orphaned ? `  [ORPHANED-${r.transport === 'pull' ? 'PULL' : 'REMOTE'}] — ${orphanDetails} (lane cancel ${r.id})` : '';
         const pullWhere = r.transport === 'pull' ? `pull${r.pullHost ? `@${r.pullHost}` : ''}  stage=${r.pullStage ?? '-'}${r.pullUnplaceable ? ` queued (unplaceable: ${r.pullUnplaceable})` : ''}  phase=${r.phase}  elapsed=${fmtMs(r.elapsedMs)}${r.requiredTags?.length > 0 ? `  tags=[${r.requiredTags.join(', ')}]` : ''}` : null;
         const where = pullWhere ?? (r.runnerPhase ? (r.commandStartedAt ? `running@${r.runner}  run=${fmtMs(r.runMs)}  waited=${fmtMs(r.waitedMs)}` : `queued@${r.runner}  waited=${fmtMs(r.waitedMs)}`) : `runner=${r.runner ?? '-'}  phase=${r.phase}  elapsed=${fmtMs(r.elapsedMs)}`);
         lines.push(`  ${r.id}${r.key ? `  ${r.key}` : ''}  ${where}${flag}`);

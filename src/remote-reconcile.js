@@ -259,6 +259,19 @@ export const lostResult = (id, attempt, reason, lostDetail) => ({
   reconciled: true,
 });
 
+export async function settleLostOrphan(root, attempt, reason, detail, stillEligible = () => true) {
+  const { id } = attempt;
+  const resultPath = path.join(paths(root).results, `${id}.json`);
+  const outcome = await publishSettled(root, id, attempt, resultPath, 'lost', () => ({
+    ...lostResult(id, attempt, reason, detail),
+    ...(attempt.transport === 'pull' ? { transport: 'pull' } : {}),
+  }), {
+    cancelPrecedence: 'decision',
+    stillEligible: (cur) => !cur.moving && cur.transport === attempt.transport && !fs.existsSync(resultPath) && stillEligible(cur),
+  });
+  return outcome.state === 'lost' ? { ...outcome, reason } : outcome;
+}
+
 /** A probe-phase attempt that nothing was ever sent for: the supervisor writes `runner`, `dispatchedRunners` and `binding` to the
  *  attempt BEFORE the ssh submit (supervisor.js `updateAttempt` ahead of `dispatchRemote`, whose `onBinding` precedes its spawn). */
 const neverDispatched = (attempt) => attempt.phase === 'probe' && !attempt.runner && !attempt.binding && !(attempt.dispatchedRunners?.length > 0) && attempt.transport === undefined;
@@ -297,7 +310,7 @@ async function adoptOrAmbiguous(attempt, id, record, publish) {
 
 /** Publish through the shared exactly-once path. The fence ties the publish to the attempt this reconcile read: a record that
  *  changed hands (another runner, a restarted supervisor, a move) meanwhile is left alone. */
-async function publishSettled(root, id, attempt, resultPath, kind, buildResult, { stillEligible = () => true, self = false, boundOnly = false } = {}) {
+async function publishSettled(root, id, attempt, resultPath, kind, buildResult, { stillEligible = () => true, self = false, boundOnly = false, cancelPrecedence } = {}) {
   if (self && kind === 'lost' && !boundOnly) {
     const { reason, lostDetail } = buildResult();
     return { settled: false, state: 'lost', reason, lostDetail };
@@ -321,6 +334,7 @@ async function publishSettled(root, id, attempt, resultPath, kind, buildResult, 
       appendHistory(root, { ...terminalRowDefaults(attempt), ...written, ...(attempt.placement ? { placement: attempt.placement } : {}) });
     },
     {
+      cancelPrecedence,
       expect: (cur) =>
         cur.executor === 'remote' &&
         cur.runner === attempt.runner &&

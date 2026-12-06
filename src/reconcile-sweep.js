@@ -3,8 +3,8 @@ import path from 'node:path';
 import { paths, atomicWriteFile, atomicWriteJson, ensureStateDirs, readJsonSafe, withLock } from './state.js';
 import { loadGlobalConfigOrError } from './config.js';
 import { listAttempts, supervisorAlive, isStrandedWithdrawingMove } from './attempts.js';
-import { loadPullRecovery, reconcileRemoteAttempt } from './remote-reconcile.js';
-import { owedCancelIds } from './pull-envelope.js';
+import { loadPullRecovery, reconcileRemoteAttempt, settleLostOrphan } from './remote-reconcile.js';
+import { envelopeFile, owedCancelIds } from './pull-envelope.js';
 import { heartbeatUpRunners } from './runner-unreachable.js';
 import { settleAbandonedLocalAttempts } from './local-reconcile.js';
 
@@ -21,15 +21,32 @@ import { settleAbandonedLocalAttempts } from './local-reconcile.js';
  */
 export const SWEEP_INTERVAL_MS = 5 * 60_000;
 const CLAIM_LOCK_TIMEOUT_MS = 5000;
+const PRE_DISPATCH_MAX_AGE_MS = 30 * 60_000;
+const RECONCILE_MAX_ERROR_AGE_MS = 24 * 60 * 60_000;
 
-function sweepErrors(root, now, results, unsettledIds) {
-  const previous = readJsonSafe(paths(root).sweepLast);
-  const previousById = new Map((previous?.errors ?? []).map((e) => [e.id, e.firstSeenAt]));
-  return results.filter((r) => r.id && unsettledIds.has(r.id)).map((r) => ({
-    id: r.id,
-    reason: r.state === 'skipped-runner-down' ? 'runner down' : r.state === 'unreachable' ? 'unreachable' : r.reason ?? r.state,
-    firstSeenAt: previousById.get(r.id) ?? new Date(now).toISOString(),
-  }));
+export function isTransientReconcileError({ state, reason, transport }) {
+  return transport === true || state === 'unreachable' || state === 'skipped-runner-down' ||
+    reason === 'runner down' || reason === 'unreachable' || reason === 'skipped-runner-down';
+}
+
+function isPreDispatchPull(root, attempt) {
+  if (attempt.transport !== 'pull' || attempt.moving) return false;
+  const enqueue = attempt.pull?.enqueue;
+  // A pull job can have no runner name even after the queue accepted it.
+  if (enqueue?.seenRowAt || enqueue?.attempts?.length) return false;
+  return attempt.pull?.stage === 'PREPARING' || !fs.existsSync(envelopeFile(root, attempt.id));
+}
+
+const canAgeOut = ({ state, transient }) => !transient && (state === 'error' || state === 'ambiguous');
+
+function sweepErrorReason({ state, reason }) {
+  return state === 'skipped-runner-down' ? 'runner down' : state === 'unreachable' ? 'unreachable' : reason ?? state;
+}
+
+function reconcileError(id, outcome, previous, now) {
+  const row = { id, state: outcome.state, reason: sweepErrorReason(outcome), transient: isTransientReconcileError(outcome) };
+  const sameClass = previous?.transient === row.transient && canAgeOut(previous) === canAgeOut(row);
+  return { ...row, firstSeenAt: (sameClass ? previous.firstSeenAt : null) ?? new Date(now).toISOString() };
 }
 
 function persistSweep(root, now, errors, writer = atomicWriteJson) {
@@ -91,27 +108,46 @@ export async function sweepOrphans(root, { globalCfg, force = false, now = Date.
     const vouchedUp = new Set(heartbeatUpRunners(root, globalCfg, now));
     const downRunners = new Set();
     const results = [];
-    const unsettledIds = new Set();
+    const previous = readJsonSafe(paths(root).sweepLast);
+    const previousById = new Map((previous?.errors ?? []).filter((row) => typeof row.transient === 'boolean').map((row) => [row.id, row]));
+    const errors = [];
     for (const attempt of orphans) {
       const entry = { id: attempt.id, runner: attempt.runner };
       // a runner already found down this sweep is not asked again, but the operator flag and the unreachable bound still settle (BRAIN-594)
       const assumeDown = downRunners.has(attempt.runner);
       // a pull step has no ssh deadline of its own, so the sweep's budget bounds it
       let outcome;
+      const previousError = previousById.get(attempt.id);
+      let error;
       try {
-        outcome = await reconcileAttempt(root, attempt.id, { globalCfg, sshBin, env, deadlineMs, now, assumeDown, pullContext, ...(attempt.transport === 'pull' ? { deadlineAt: Date.now() + deadlineMs } : {}) });
+        if (isPreDispatchPull(root, attempt)) {
+          const age = now - (attempt.startedAt ?? attempt.createdAt);
+          outcome = age > PRE_DISPATCH_MAX_AGE_MS
+            ? await settleLostOrphan(root, attempt, 'prepare-interrupted', 'supervisor died before enqueue', (cur) => isPreDispatchPull(root, cur))
+            : { settled: false, state: 'preparing', reason: 'supervisor died before enqueue' };
+        } else {
+          try {
+            outcome = await reconcileAttempt(root, attempt.id, { globalCfg, sshBin, env, deadlineMs, now, assumeDown, pullContext, ...(attempt.transport === 'pull' ? { deadlineAt: Date.now() + deadlineMs } : {}) });
+            if (assumeDown && !outcome.settled) outcome = { settled: false, state: 'skipped-runner-down' };
+          } catch (err) {
+            outcome = { settled: false, state: 'error', reason: err.message || String(err) };
+          }
+          if (outcome.transport && !vouchedUp.has(attempt.runner)) downRunners.add(attempt.runner);
+          if (!outcome.settled) {
+            error = reconcileError(attempt.id, outcome, previousError, now);
+            if (!assumeDown && !attempt.moving && canAgeOut(error) && now - Date.parse(error.firstSeenAt) > RECONCILE_MAX_ERROR_AGE_MS) {
+              outcome = await settleLostOrphan(root, attempt, 'reconcile-gave-up', error.reason);
+              error = undefined;
+            }
+          }
+        }
       } catch (err) {
-        unsettledIds.add(attempt.id);
-        results.push({ ...entry, state: 'error', reason: err.message || String(err) });
-        continue;
+        outcome = { settled: false, state: 'error', reason: err.message || String(err) };
+        error = undefined;
       }
-      if (assumeDown && !outcome.settled) {
-        unsettledIds.add(attempt.id);
-        results.push({ ...entry, state: 'skipped-runner-down' });
-        continue;
+      if (!outcome.settled) {
+        errors.push(error ?? reconcileError(attempt.id, outcome, previousError, now));
       }
-      if (outcome.transport && !vouchedUp.has(attempt.runner)) downRunners.add(attempt.runner);
-      if (!outcome.settled) unsettledIds.add(attempt.id);
       results.push({
         ...entry,
         state: outcome.state,
@@ -119,9 +155,13 @@ export async function sweepOrphans(root, { globalCfg, force = false, now = Date.
         ...(outcome.reason === undefined ? {} : { reason: outcome.reason }),
       });
     }
-    results.push(...(await sendOwedPullCancels(root, globalCfg, pullContext)));
-    results.push(...(await settleAbandonedLocalAttempts(root)));
-    const errors = sweepErrors(root, now, results, unsettledIds);
+    const unsettledById = new Map(errors.map((row) => [row.id, row]));
+    const followUps = [...await sendOwedPullCancels(root, globalCfg, pullContext), ...await settleAbandonedLocalAttempts(root)];
+    for (const row of followUps) {
+      const unsettled = unsettledById.get(row.id);
+      if (unsettled) errors.push({ id: row.id, reason: sweepErrorReason(row), firstSeenAt: unsettled.firstSeenAt });
+      results.push(row);
+    }
     try {
       persistSweep(root, now, errors, persistSweepWriter);
     } catch {

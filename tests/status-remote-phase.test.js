@@ -5,6 +5,7 @@ import { createAttempt, updateAttempt, readAttempt, runnerPhaseRecorder } from '
 import { collectStatus, renderStatusText } from '../src/status.js';
 import { rebalanceSetup, T } from './remote-harness.js';
 import { waitFor } from './helpers.js';
+import { atomicWriteJson, paths } from '../src/state.js';
 
 // BRAIN-770: a remote attempt waiting in the runner's queue reads queued, not `phase=running`; wait and run time are split.
 
@@ -32,6 +33,20 @@ async function remoteAttempt(state, patch) {
   const status = await collectStatus({});
   return { row: status.remote.find((r) => r.id === 'att-1'), text: renderStatusText(status) };
 }
+
+test('status shows a pull orphan age and only its own persisted sweep error', async () => {
+  await withStatusEnv(async (state) => {
+    const supervisor = { pid: 2 ** 22 + 7, bootId: 'dead' };
+    await createAttempt(state, 'other-orphan', {});
+    await updateAttempt(state, 'other-orphan', 0, { supervisor, transport: 'pull' });
+    atomicWriteJson(paths(state).sweepLast, { errors: [{
+      id: 'att-1', reason: 'invalid envelope', firstSeenAt: new Date().toISOString(),
+    }] });
+    const { text } = await remoteAttempt(state, { supervisor, transport: 'pull' });
+    assert.match(text, /att-1 .*\[ORPHANED-PULL\] — age 10m\d+s, last sweep error: invalid envelope/);
+    assert.match(text, /other-orphan .*\[ORPHANED-PULL\] — age \S+ \(lane cancel other-orphan\)/);
+  });
+});
 
 test('a remote attempt the runner still has queued shows queued@runner with its wait, not phase=running', async () => {
   await withStatusEnv(async (state) => {

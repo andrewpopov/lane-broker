@@ -61,7 +61,7 @@ function usage() {
   lane capabilities --json
   lane suggest [--repo <name>] [--days <n>] [--json]
   lane estimates [--json] [--root <stateHome>]
-  lane cancel <id>
+  lane cancel [--force-settle] <id>
   lane lease-check <id>
   lane priority <id> high|medium|low
   lane wait <id> [--timeout <duration>]
@@ -374,12 +374,18 @@ async function main() {
       return result.exitCode;
     }
     case 'cancel': {
-      const id = canonicalTicketId(rest[0]);
+      const forceSettle = rest.includes('--force-settle');
+      const args = forceSettle ? rest.filter((arg) => arg !== '--force-settle') : rest;
+      const id = canonicalTicketId(args[0]);
       if (!id) {
         process.stderr.write('lane cancel: missing <id>\n');
         return 2;
       }
-      const result = await cancelCommand(id);
+      if (forceSettle && (args.length !== 1 || !isTicketId(id))) {
+        process.stderr.write('usage: lane cancel --force-settle <id>\n');
+        return 2;
+      }
+      const result = await cancelCommand(id, { forceSettle });
       return result.exitCode;
     }
     case 'lease-check':
