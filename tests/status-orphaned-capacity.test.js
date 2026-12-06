@@ -1,9 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { freshEnv, writeGlobalConfig } from './helpers.js';
+import { existsSync } from 'node:fs';
+import path from 'node:path';
+import { freshEnv, laneRun, sleep, waitFor, writeGlobalConfig } from './helpers.js';
 import { writeLease, LEASE_STATE, reapAll } from '../src/lease.js';
-import { bootId } from '../src/state.js';
+import { atomicWriteJson, bootId, paths, readJsonSafe } from '../src/state.js';
 import { collectStatus } from '../src/status.js';
 
 async function deadPid() {
@@ -51,4 +53,40 @@ test('lane status counts an ORPHANED lease against used capacity, same as the sc
       // already gone
     }
   }
+});
+
+function orphanedRemoteFixture() {
+  const { home, state, env } = freshEnv();
+  delete env.LANE_BROKER_TEST_NO_STATUS_RECONCILE;
+  writeGlobalConfig(home, { version: 1, runners: [] });
+  const files = paths(state);
+  const id = 'orphaned-remote';
+  atomicWriteJson(path.join(files.attempts, `${id}.json`), {
+    id,
+    generation: 0,
+    executor: 'remote',
+    phase: 'probe',
+    createdAt: Date.now(),
+  });
+  const result = () => readJsonSafe(path.join(files.results, `${id}.json`));
+  return { env, files, id, result };
+}
+
+test('lane status --no-reconcile reports a remote orphan without spawning a sweep', async () => {
+  const { env, files, id, result } = orphanedRemoteFixture();
+  const out = await laneRun(['status', '--json', '--no-reconcile'], { env });
+  assert.equal(out.code, 0, out.stderr);
+  assert.equal(JSON.parse(out.stdout).remote.find((row) => row.id === id)?.orphaned, true);
+  await sleep(2500);
+  assert.equal(existsSync(files.reconcileLastRun), false, '--no-reconcile must prevent the sweep from claiming');
+  assert.equal(result(), null);
+});
+
+test('lane status still spawns a sweep for a remote orphan by default', async () => {
+  const { env, id, result } = orphanedRemoteFixture();
+  const out = await laneRun(['status', '--json'], { env });
+  assert.equal(out.code, 0, out.stderr);
+  assert.equal(JSON.parse(out.stdout).remote.find((row) => row.id === id)?.orphaned, true);
+  await waitFor(() => result() !== null, { timeoutMs: 15_000, intervalMs: 100 });
+  assert.equal(result().reconciled, true);
 });

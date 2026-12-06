@@ -55,7 +55,7 @@ function usage() {
   lane --version | lane version
   lane run [--repo <name>] [--lane <name>] [--weight <n>] [--cpu <cores>] [--memory <size>] [--priority high|medium|low] [--group <id>] [--exclusive [--exclusive-purpose upgrade|calibration] [--exclusive-deadline <dur>]] [--tag <tag>]... [--runner <name> | --target-host <name>] [--class <platform[+tag...]>] [--avoid-host <host>]... [--deadline <dur>] [--no-cache] [--no-reuse] [--retry "<why>"] [--detach [--id <ticket-id>]] [--dispatch-key <key> [--json]]
            [--timeout <duration>] [--allow-local-sim] [--local] [--log <path>] -- <command...>
-  lane status [--json]
+  lane status [--json] [--no-reconcile]
   lane status --dispatch-key <key> [--json]
            (--dispatch-key idempotency lasts while the queue keeps the ticket row, 7 days by default: use attempt-scoped keys, never resubmit one after that)
   lane capabilities --json
@@ -353,9 +353,10 @@ async function main() {
     }
     case 'status': {
       const json = rest.includes('--json');
+      const reconcile = !rest.includes('--no-reconcile');
       const keyAt = rest.indexOf('--dispatch-key');
       if (keyAt !== -1) return (await ticketByKeyCommand({ dispatchKey: rest[keyAt + 1] ?? '', json })).exitCode;
-      const result = await statusCommand({ json });
+      const result = await statusCommand({ json, reconcile });
       return result.exitCode;
     }
     case 'suggest': {

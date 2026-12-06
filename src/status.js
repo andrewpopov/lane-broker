@@ -792,10 +792,10 @@ function spawnReconcileSweep(status) {
   }
 }
 
-export async function statusCommand({ json } = {}) {
+export async function statusCommand({ json, reconcile = true } = {}) {
   const root = ensureStateDirs().root;
   const status = await collectStatus({ scanExternal: true, sampleDeviceGates: true });
-  spawnReconcileSweep(status);
+  if (reconcile) spawnReconcileSweep(status);
 
   // The lock diagnostic goes to stderr in BOTH modes, before either branch:
   // a --json caller that only reads stdout still gets `lockError` in the

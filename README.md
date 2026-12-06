@@ -40,7 +40,7 @@ lane run --repo rouge --lane default -- npm test
 lane run --repo rouge --lane lint    -- npm run lint
 lane run --exclusive --exclusive-purpose upgrade --exclusive-deadline 20m --lane upgrade -- ./upgrade.sh   # whole-host maintenance (BRAIN-695)
 lane --version | lane version           # prints `lane <version>` from the package's own package.json (BRAIN-1948)
-lane status [--json]
+lane status [--json] [--no-reconcile]
 lane status --dispatch-key <key> [--json]   # the ticket a dispatch key names: id, state, host (PKG-438)
 lane run --repo rouge --lane e2e --class darwin+browser --avoid-host evo-x2 -- npm run e2e   # hard placement constraints, pull queue only (PKG-439)
 lane capabilities --json
@@ -65,6 +65,9 @@ lane runner watch                        # one heartbeat tick (ping every runner
 lane runner offline <name>               # mark a configured runner offline (state file, config untouched); `online <name>` clears it (BRAIN-1057)
 lane runner prewarm [--lane <n>] [--runner <n>] [--dry-run]   # warm a runner's per-machine caches with a lane's remoteSetup (BRAIN-649)
 ```
+
+Monitoring collectors can use `lane status --json --no-reconcile` to report
+orphaned remote attempts without starting a detached reconcile sweep.
 
 `lane status` adds `  log file unchanged for <duration>` to a RUNNING line once the
 lane's log file mtime is 5+ minutes old (`logAgeMs` in `--json`). Report-only: it
@@ -1682,7 +1685,7 @@ launchd job; it adds no second ledger and builds on the BRAIN-594 clock:
 `lane wait` asks the runner inline: it returns the settled exit, keeps waiting while the runner reports the job running (asking
 again every 30 s), and exits `75` ("waited, not failed": it is reconciled automatically once the runner answers) naming the reason otherwise. `--timeout` is an absolute deadline for the reconcile too: its ssh
 calls never run past it, and out of time `lane wait` exits `75`, not `1`. A signal during the wait asks the runner to cancel; one it
-cannot confirm makes `lane wait` exit `1` (`cancel of <id> not confirmed (attempt kept)`) rather than poll on. `lane status` starts `lane reconcile` detached whenever it lists an orphan and never waits on ssh itself.
+cannot confirm makes `lane wait` exit `1` (`cancel of <id> not confirmed (attempt kept)`) rather than poll on. By default, `lane status` starts `lane reconcile` detached whenever it lists an orphan and never waits on ssh itself. Pass `--no-reconcile` to skip the sweep.
 `lane reconcile [--now] [--json]` runs the sweep by hand: one sweep per 5 minutes per broker (claimed under the broker lock;
 `--now` skips the interval), oldest attempt first, and a runner whose first answer is a transport failure (or whose cancel it cannot confirm) is skipped for the rest
 of that sweep, unless the heartbeat (`lane runner watch`) vouches for the runner (pinged OK within 5 minutes): then one attempt it cannot
