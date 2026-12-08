@@ -36,7 +36,7 @@ import { reloadGlobalConfig, isDispatchOnly, pushRunners, pullRunners, pullQueue
 import { evaluateSync } from './agent/facts.js';
 import { localFallbackActive } from './queue-health.js';
 import { enforceCpuLimitStartup, CpuLimitUnavailableError, resolveExecutionCpuCores, CPU_LIMIT_CAPABILITY, spawnInCpuScope, stopLeaseCpuScope, scopeMemoryPeakReader, scopeMemoryPeakTracker, enforcementLabel } from './cpu-limit.js';
-import { stateHome, RUNNER_SHUTDOWN_REASON, LOST_REASONS } from './state.js';
+import { stateHome, kernelBootId, RUNNER_SHUTDOWN_REASON, LOST_REASONS } from './state.js';
 import { childExitSafeFlags } from './node-exit-safe.js';
 import { LOCAL_SETUP_FAILED_EXIT_CODE } from './remote-pipeline.js';
 import { readHistoryRows, readRecentHistoryRows } from './suggest.js';
@@ -2068,6 +2068,7 @@ async function main() {
     supervisorPid: process.pid,
     supervisorStart: supervisorStart === undefined ? null : supervisorStart,
     bootId: bootId(),
+    ...(kernelBootId() ? { kernelBootId: kernelBootId() } : {}),
   };
 
   // BRAIN-651 L1: "require" on a host that cannot enforce a CPU quota refuses the ticket by name before it is ever queued;

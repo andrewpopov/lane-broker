@@ -113,13 +113,13 @@ test('a live pid with a mismatched start time counts as dead', async () => {
   }
 });
 
-test('a differing stored bootId counts as dead even with a live matching pid', async () => {
+test('a differing btime bootId with a live matching pid is not reaped (btime drift)', async () => {
   const fx = setup();
   try {
     const start = processStartTime(process.pid);
     await enqueue(fx.state, fx.ticket('rebooted', { supervisorPid: process.pid, supervisorStart: start, bootId: 'some-old-boot' }));
     await laneRun(['status', '--json'], { env: fx.env });
-    assertReaped(fx, 'rebooted');
+    assert.ok(listQueue(fx.state).find((t) => t && t.id === 'rebooted'), 'btime drift alone must not dequeue a live supervisor');
   } finally {
     fx.restore();
   }
@@ -164,11 +164,11 @@ test('a just-enqueued ticket with no recorded supervisor identity is not reaped 
   }
 });
 
-test('a differing bootId is dead only when the current bootId is known too', () => {
-  const t = { supervisorPid: process.pid, supervisorStart: processStartTime(process.pid), bootId: 'old' };
-  assert.equal(isQueuedSupervisorGone(t, 'new'), true);
-  assert.equal(isQueuedSupervisorGone(t, ''), false, 'unknown current boot is indeterminate');
-  assert.equal(isQueuedSupervisorGone(t, undefined === null ? 'x' : null), false);
+test('a differing kernel boot id is dead only when the current kernel boot id is known too', () => {
+  const t = { supervisorPid: process.pid, supervisorStart: processStartTime(process.pid), bootId: 'b', kernelBootId: 'old' };
+  assert.equal(isQueuedSupervisorGone(t, 'b', 'new'), true);
+  assert.equal(isQueuedSupervisorGone(t, 'b', null), false, 'unknown current kernel boot is indeterminate');
+  assert.equal(isQueuedSupervisorGone(t, 'other', 'old'), false, 'btime drift alone is not proof');
 });
 
 test('a result that cannot be published leaves the ticket queued for a retry', async () => {
