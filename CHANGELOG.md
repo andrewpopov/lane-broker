@@ -8,6 +8,10 @@ reference restates it as of the installed 0.34.0.** Its release commits
 (`lane-broker <version> (...)`) are the other release-by-release source; this
 changelog keeps the fleet-specific incidents and install notes that are not there.
 
+## 0.138.1
+
+- A queued lane is no longer settled as `supervisor-died-while-queued` (exit 75) when only the `/proc/stat` btime boot id drifted (WSL2): a boot change now needs the kernel boot id, otherwise the supervisor liveness check decides (PKG-513). (#374)
+
 ## 0.138.0
 
 - Add `lane status --no-reconcile` for monitoring collectors to report orphaned remote attempts without launching a detached reconcile sweep. (#372)
