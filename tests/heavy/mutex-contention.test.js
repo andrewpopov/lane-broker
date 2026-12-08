@@ -10,6 +10,9 @@ const stateJsPath = fileURLToPath(new URL('../../src/state.js', import.meta.url)
 
 const WORKERS = 8;
 const ITERATIONS = 200;
+// The test asserts mutual exclusion, not acquisition latency: withLock has no fairness, and on a loaded 2-cpu host a
+// worker can starve past the 15s default and throw LANE_LOCK_TIMEOUT (reproduced on evo-x2-fleet, zero overlaps).
+const LOCK_TIMEOUT_MS = 10 * 60_000;
 
 function workerSource(root, resultFile) {
   return `
@@ -27,7 +30,7 @@ for (let i = 0; i < ${ITERATIONS}; i++) {
       fs.writeFileSync(marker, String(process.pid));
       await new Promise((r) => setTimeout(r, 1));
       fs.unlinkSync(marker);
-    });
+    }, { timeoutMs: ${LOCK_TIMEOUT_MS} });
   } catch (err) {
     escaped += 1;
     process.stderr.write('ESCAPED: ' + ((err && err.stack) || err) + '\\n');
