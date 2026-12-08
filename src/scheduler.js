@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { paths, atomicWriteJson, readJsonSafe, withLock, bootId, isCancelled, isExpired, writeExpireMarkerFile, writeCancelMarkerFile, writeSupersededMarkerFile, readSupersededBy, withSupersession, removeSupersededMarker, removeReleasedMarker, isWithdrawn, DEAD_QUEUED_SUPERVISOR_REASON, appendHistory, assertNotMigrating, listJsonRecordsStrict, MigrationInProgressError } from './state.js';
+import { paths, atomicWriteJson, readJsonSafe, withLock, bootId, kernelBootId, isCancelled, isExpired, writeExpireMarkerFile, writeCancelMarkerFile, writeSupersededMarkerFile, readSupersededBy, withSupersession, removeSupersededMarker, removeReleasedMarker, isWithdrawn, DEAD_QUEUED_SUPERVISOR_REASON, appendHistory, assertNotMigrating, listJsonRecordsStrict, MigrationInProgressError } from './state.js';
 import { sampleAndUpdateGate, readGateState } from './load.js';
 import { readMemoryGate, sampleMemoryGate } from './device-gates.js';
 import { patchAttemptLocked, readAttempt } from './attempts.js';
@@ -477,14 +477,19 @@ export function reapStale(root, keepTicketId) {
 }
 
 /**
- * BRAIN-457: is the supervisor that queued this ticket provably gone? Same rule as a lease (`isSupervisorAlive`: pid absent, or
- * its start time differs from the recorded one; an unreadable probe counts as alive), plus the boot id when the record stores
- * one -- a different boot means the supervisor died with the old one. Anything indeterminate is NOT gone.
+ * BRAIN-457: is the supervisor that queued this ticket provably gone? A boot change is proof only from the kernel boot id
+ * (a wall-clock step moves the btime `bootId` without a reboot); a host with no kernel id on either side falls back to a
+ * differing btime `bootId` with no recorded start time. Everything else is `isSupervisorAlive`: pid absent, or its start
+ * time differs from the recorded one; an unreadable probe counts as alive. Anything indeterminate is NOT gone.
  */
-export function isQueuedSupervisorGone(t, currentBootId = bootId()) {
+export function isQueuedSupervisorGone(t, currentBootId = bootId(), currentKernelBootId = kernelBootId()) {
   // No recorded identity (e.g. mid-handoff, before the supervisor wrote it) is never evidence of death.
   if (!Number.isInteger(t.supervisorPid)) return false;
-  if (t.bootId && currentBootId && t.bootId !== currentBootId) return true;
+  if (t.kernelBootId && currentKernelBootId) {
+    if (t.kernelBootId !== currentKernelBootId) return true;
+  } else if (!t.kernelBootId && !currentKernelBootId && t.bootId && currentBootId && t.bootId !== currentBootId && t.supervisorStart == null) {
+    return true;
+  }
   return !isSupervisorAlive({ supervisorPid: t.supervisorPid, supervisorStart: t.supervisorStart });
 }
 
@@ -559,8 +564,9 @@ export { DEAD_QUEUED_SUPERVISOR_REASON };
  */
 export function reapOrphanedQueue(root, keepTicketId) {
   const current = bootId();
+  const currentKernel = kernelBootId();
   for (const t of listQueue(root)) {
-    if (!t || t.id === keepTicketId || !isQueuedSupervisorGone(t, current)) continue;
+    if (!t || t.id === keepTicketId || !isQueuedSupervisorGone(t, current, currentKernel)) continue;
     const endedAt = Date.now();
     const superseded = readSupersededBy(root, t.id) !== null;
     const outcome = superseded ? { exit: 130, cancelled: true } : { exit: 75, cancelled: false, reason: DEAD_QUEUED_SUPERVISOR_REASON };
