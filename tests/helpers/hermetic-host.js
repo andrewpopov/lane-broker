@@ -1,5 +1,7 @@
 import os from 'node:os';
+import path from 'node:path';
 import { INHERITED_BROKER_VARS } from '../helpers.js';
+import './tmp.js';
 
 // BRAIN-860: the suite runs inside a 1-core runner lane; capacity must be the machine's, as on a bare host.
 process.env.LANE_BROKER_TEST_HOST_CORES ??= String(os.cpus().length);
@@ -12,5 +14,8 @@ process.env.LANE_BROKER_TEST_MEMORY_PRESSURE ??= ',,';
 
 // A runner lane exports its own LOCAL/EXECUTOR/RUNNER vars; in-process runCommand tests must not inherit them.
 for (const key of INHERITED_BROKER_VARS) delete process.env[key];
+
+// In-process config loads use this state for the classes fence. The temp base owns its cleanup.
+process.env.LANE_BROKER_STATE ??= path.join(process.env.LANE_BROKER_TMP_BASE, 'state');
 
 for (const key of Object.keys(process.env)) if (key.startsWith('BOSUN_')) delete process.env[key];
