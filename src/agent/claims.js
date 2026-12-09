@@ -127,6 +127,17 @@ export function claimCapacity(offered, records, registered) {
   return { cpu: Math.min(offered.budgetCpu, offered.freeCpu + heldCpu), mem: clampMem(offered.freeMem + heldMem), ...weight };
 }
 
+/** PKG-529: the lane keys this runner's live claims have filled to their ceiling (the header's `maxConcurrent`, else 1), the keys `ld_claim` must not offer again. */
+export function saturatedKeys(records) {
+  const held = new Map();
+  for (const { claim } of records.filter((r) => r.subphase !== 'DONE')) {
+    const ceiling = Number.isInteger(claim.header?.maxConcurrent) && claim.header.maxConcurrent >= 1 ? claim.header.maxConcurrent : 1;
+    const entry = held.get(claim.laneKey) ?? { count: 0, ceiling };
+    held.set(claim.laneKey, { count: entry.count + 1, ceiling: Math.min(entry.ceiling, ceiling) });
+  }
+  return [...held].filter(([, { count, ceiling }]) => count >= ceiling).map(([key]) => key);
+}
+
 const UNDEFINED_FUNCTION = '42883';
 
 /** The names in `names` that the readiness `tools` check finds on `envPath`: the one answer to "does this runner have the tool", push or pull. */
@@ -206,7 +217,7 @@ export async function claimOnce({ core, remoteRoot, figures = claimFigures, bloc
   const pending = readPendingClaim(remoteRoot);
   const req = pending?.req ?? randomUUID();
   if (!pending) writePendingClaim(remoteRoot, req);
-  const heldKeys = core.table.all().filter((r) => r.subphase !== 'DONE').map((r) => r.claim.laneKey);
+  const heldKeys = saturatedKeys(core.table.all());
   let execId;
   const capacity = claimCapacity(offered, core.table.all(), core.ld.registered);
   const answer = await core.ld.claim(req, offered.freeCpu, offered.freeMem, heldKeys, hasTools, {
