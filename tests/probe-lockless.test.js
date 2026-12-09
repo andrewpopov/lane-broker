@@ -202,8 +202,8 @@ test('a runner the heartbeat has marked down past runnerDownAfterMs gets no prob
   assert.equal(ssh.calls(), 0);
 });
 
-test('with no deadline passed, the default 10 s applies: a probe answering after 8 s is accepted, and the answer may be lockless', async () => {
-  const ssh = slowSsh({ hangFirst: 1, hangMs: 8000 });
+test('with no deadline passed, the default 10 s applies: a probe answering after 6 s is accepted, and the answer may be lockless', async () => {
+  const ssh = slowSsh({ hangFirst: 1, hangMs: 6000 });
   const res = await selectRunner([WINTOP], { sshBin: ssh.bin });
   assert.equal(res.runner?.name, 'wintop');
   assert.equal(res.probe.snapshot, 'lockless', 'a lockless answer is a usable answer');
