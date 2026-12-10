@@ -120,6 +120,7 @@ export const PLATFORMS = ['darwin', 'linux', 'win32'];
 // a queue below migration 015 has no platform column; to_jsonb reads it when it is there, so one query serves both
 export const statusPrincipalSql = (role) => `SELECT login_role, host, kind, tags, allowed_repos, max_claims, coalesce(to_jsonb(p) ->> 'repo_mode', 'open'), CASE WHEN to_jsonb(p) ? 'platform' THEN coalesce(to_jsonb(p) ->> 'platform', '-') ELSE 'n/a (queue pre-015)' END FROM lane_dispatch.principals p WHERE login_role = ${sqlLit(role)};\n`;
 export const principalSql = (host) => `SELECT tags, allowed_repos, max_claims, coalesce(platform, '-') FROM lane_dispatch.principals WHERE host = ${sqlLit(host)} AND kind = 'agent';\n`;
+export const repoModeSql = (host) => `SELECT coalesce(to_jsonb(p) ->> 'repo_mode', 'open') AS repo_mode FROM lane_dispatch.principals p WHERE host = ${sqlLit(host)};\n`;
 export const policyMatchSql = (host, { tags, repos, maxClaims, platform }) => `SELECT array_remove(tags, 'host:' || host) = ${sqlTextArray(tags)} AND allowed_repos = ${sqlTextArray(repos)} AND max_claims = ${Number(maxClaims)} AND platform IS NOT DISTINCT FROM ${sqlLit(platform)} AS policy_matches FROM lane_dispatch.principals WHERE host = ${sqlLit(host)} AND kind = 'agent';\n`;
 export const setPlatformSql = (host, platform) => ['BEGIN;', `SELECT lane_dispatch.ld_set_platform(${sqlLit(host)}, ${platform === null ? 'NULL' : sqlLit(platform)});`, 'COMMIT;', ''].join('\n');
 
@@ -806,7 +807,7 @@ const roleExistsOf = (ctx, role) => async () => Number((await ctx.psql(roleExist
 
 const guarded = (step, precondition) => ({ ...step, async apply() { await precondition(); return step.apply(); } });
 
-function buildAddPlan(ctx) {
+function buildAddPlan(ctx, err) {
   const { host, ip, out } = ctx.opts;
   const role = pgRole(host);
   const principal = { role, host, tags: ctx.opts.tags, repos: ctx.opts.repos, maxClaims: ctx.opts.maxClaims, platform: ctx.opts.platform };
@@ -818,22 +819,35 @@ function buildAddPlan(ctx) {
     const existing = ctx.opts.platform ? (await ctx.psqlRows(policyMatchSql(host, ctx.opts), 'compare principal policy'))[0] : undefined;
     if (existing !== undefined && existing[0] !== 't') throw new Error(`principal ${host} already exists with another policy: add --platform would reset its tags, repos and max_claims; change only the platform with: lane-runner-admin set-platform ${host} ${ctx.opts.platform}`);
   };
+  const refuseStarForEnforcing = async () => {
+    if (!ctx.opts.repos.includes('*')) return;
+    const [row] = await ctx.psqlRows(repoModeSql(host), 'read principal repo mode');
+    if (row?.[0] === 'enforce') {
+      const error = new Error(`principal ${host} enforces repo authorization, so allowed_repos cannot hold *; pass --repos owner/repo,... (or adhoc)`);
+      err(error.message);
+      throw error;
+    }
+  };
+  const checkPolicy = async () => {
+    await refuseStarForEnforcing();
+    await refuseExistingForPlatform();
+  };
   const steps = [
     {
       title: `1Password: item "${opItemTitle(host)}" in the bot vault (password, rustfs_access_key, rustfs_secret_key)`,
       kind: 'secrets',
-      async preview() { await refuseExistingForPlatform(); return (await ctx.getItem()) ? 'item exists: its values will be reused' : 'item absent: would generate a 32-byte password, a 20-char access key and a 40-char secret and create it'; },
-      async apply() { await refuseExistingForPlatform(); return ctx.ensureSecrets(); },
+      async preview() { await checkPolicy(); return (await ctx.getItem()) ? 'item exists: its values will be reused' : 'item absent: would generate a 32-byte password, a 20-char access key and a 40-char secret and create it'; },
+      async apply() { await checkPolicy(); return ctx.ensureSecrets(); },
     },
     {
       title: `postgres: role ${role} and principal row (via ssh ${DB_HOST}, sudo -u postgres psql, SQL on stdin)`,
       kind: 'postgres',
       async preview() {
-        await refuseExistingForPlatform();
+        await checkPolicy();
         return roleSql({ ...principal, password: REDACTED, roleExists: await roleExists() });
       },
       async apply() {
-        await refuseExistingForPlatform();
+        await checkPolicy();
         await ctx.psql(roleSql({ ...principal, password: ctx.secrets.password, roleExists: await roleExists() }), { label: 'create role and principal', quiet: true });
         return `role ${role} and its principal row are in place`;
       },
@@ -1258,7 +1272,7 @@ export async function runCli(argv, { exec, out = (text) => process.stdout.write(
   try {
     if (opts.command === 'status') return (await statusReport(ctx, out)).length ? 1 : 0;
     if (opts.apply && env[LOCK_ENV] !== opts.host) throw new Error(`--apply must run under the per-host lock; run it as node ${scriptPath} …`);
-    const steps = { add: buildAddPlan, remove: buildRemovePlan, 'set-platform': buildSetPlatformPlan, 'add-submit': buildAddSubmitPlan, 'remove-submit': buildRemoveSubmitPlan }[opts.command](ctx);
+    const steps = { add: buildAddPlan, remove: buildRemovePlan, 'set-platform': buildSetPlatformPlan, 'add-submit': buildAddSubmitPlan, 'remove-submit': buildRemoveSubmitPlan }[opts.command](ctx, err);
     const relative = path.relative(cwd, path.resolve(cwd, scriptPath));
     const script = relative.startsWith('..') || path.isAbsolute(relative) ? path.resolve(cwd, scriptPath) : relative;
     const resume = ['node', script, ...argv.filter((arg) => arg !== '--apply'), '--apply'].map(shellQuote).join(' ');
