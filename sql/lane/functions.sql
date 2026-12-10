@@ -1284,11 +1284,11 @@ BEGIN
   IF NOT FOUND THEN
     RAISE EXCEPTION 'no agent principal for %', session_user USING ERRCODE = '42501';
   END IF;
-  PERFORM lane_dispatch.runner_seen(v_me.host);
   IF p_capacity_cpu IS NOT NULL OR p_capacity_mem IS NOT NULL THEN
     UPDATE lane_dispatch.runners SET budget_cpu = coalesce(p_capacity_cpu, budget_cpu), budget_mem = coalesce(p_capacity_mem, budget_mem), budget_at = lane_dispatch.now()
      WHERE host = v_me.host AND (budget_cpu IS DISTINCT FROM p_capacity_cpu OR budget_mem IS DISTINCT FROM p_capacity_mem);
   END IF;
+  PERFORM lane_dispatch.runner_seen(v_me.host);
   v_out := lane_dispatch.claim_replay(p_req);
   IF v_out IS NOT NULL THEN RETURN v_out; END IF;
   SELECT r.protocol, r.deny INTO v_protocol, v_deny FROM lane_dispatch.runners r WHERE r.host = v_me.host;
