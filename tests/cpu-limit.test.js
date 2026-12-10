@@ -303,8 +303,8 @@ test('probe: a systemd that accepts --expand-environment probes once and keeps t
   assert.equal(seen.length, 1);
   assert.ok(seen[0].includes(FLAG));
   assert.equal(expandFlagOf(probed), true);
-  assert.ok(cpuLimitArgv(1, ['x'], { expandFlag: expandFlagOf(probed) }).includes(FLAG));
-  assert.ok(supervisorLaunch('e1', ['x'], { available: true, reason: 'ok' }).args.includes(FLAG));
+  assert.deepEqual(cpuLimitArgv(1, ['x'], { expandFlag: expandFlagOf(probed) }), ['systemd-run', '--user', '--scope', FLAG, '-p', 'CPUQuota=100%', '--quiet', '--collect', '--', 'x']);
+  assert.deepEqual(supervisorLaunch('e1', ['x'], { available: true, reason: 'ok' }).args, ['--user', '--scope', FLAG, '--unit=lane-exec-e1', '--quiet', '--collect', '--', 'x']);
 });
 
 test('probe: any other systemd-run failure stays unavailable and is not retried', () => {

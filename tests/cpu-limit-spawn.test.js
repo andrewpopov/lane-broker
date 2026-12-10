@@ -36,6 +36,12 @@ test('CPU_GRANT_WRAPPED: grants 2 and 4 spawn systemd-run with CPUQuota = 100% p
   }
 });
 
+test('EXPAND_FLAG_REJECTED: a resolved cpuLimit carrying expandFlag:false spawns the lease scope without --expand-environment=no', () => {
+  const { fn, calls } = recordingSpawn();
+  run(fn, { resolved: { ...ON, expandFlag: false } });
+  assert.deepEqual(calls[0].args, ['--user', '--scope', `--unit=lane-${LEASE}.scope`, '-p', 'CPUQuota=200%', '--quiet', '--collect', '--', '/usr/bin/nice', '-n', '5', 'npm', 'test']);
+});
+
 test('EXECUTION_CEILING: quota and worker budget use min(actual grant, ceiling) without changing the reservation', () => {
   for (const [grant, cap, expected] of [[14.4, 6, 6], [2, 6, 2], [1.5, 6, 1.5]]) {
     const lease = { id: LEASE, key: 'r:release', exclusive: true, resources: { cpuCores: grant }, grantedCpuCores: grant };
