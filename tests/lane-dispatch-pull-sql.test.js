@@ -85,10 +85,12 @@ const BUDGET_GUARDS = {
     const [s1, a1] = [await w.as(logins.s1), await w.as(logins.a1)];
     await enqueue(s1, tid(1), { cpu: 2 });
     await claim(a1, { cpu: 1, capacity: 1 });
-    assert.equal((await budgetOf(w, logins.a1)).budget_cpu, 1, 'the claim stored its capacity');
+    assert.deepEqual(await budgetOf(w, logins.a1), { budget_cpu: 1, budget_mem: '10000000000' }, 'the claim stored its capacity');
     assert.equal(await call(a1, 'ld_claimable_count'), 0, 'a 2-core ticket does not fit a budget of 1');
     await claim(a1, { cpu: 1, capacity: 2 });
     assert.equal(await call(a1, 'ld_claimable_count'), 1, 'it fits a budget of 2');
+    await claim(a1, { cpu: 1, capacity: 2, capacityMem: 500 });
+    assert.equal(await call(a1, 'ld_claimable_count'), 0, 'the cpu fits but a 1000-byte ticket does not fit 500 bytes of memory');
   },
 
   'BRAIN-3410: a claim without capacity leaves the budget NULL, and ld_claimable_count counts that runner as fitting': async (w) => {
@@ -98,12 +100,18 @@ const BUDGET_GUARDS = {
     assert.deepEqual(await budgetOf(w, logins.a1), { budget_cpu: null, budget_mem: null });
     assert.equal(await call(a1, 'ld_claimable_count'), 1);
   },
+  'BRAIN-3410: a caller with no runners row counts 0 claimable tickets': async (w) => {
+    await enqueue(await w.as(logins.s1), tid(1));
+    await (await w.su()).query('DELETE FROM lane_dispatch.runners');
+    assert.equal(await call(await w.as(logins.a1), 'ld_claimable_count'), 0);
+  },
 };
 
 const TERMINAL_PREDICATE = "t.state IN ('finished','cancelled','withdrawn','lost') AND t.finished_at < v_now - interval '24 hours'";
 const ALL_GUARDS = { ...GUARDS, ...BUDGET_GUARDS };
 const CANARIES = [
-  ['BRAIN-3410: a claim with capacity stores the runner budget, and ld_claimable_count counts only tickets that fit it', '<= v_r.budget_cpu))', '<= v_r.budget_cpu OR true))'],
+  ['BRAIN-3410: a claim with capacity stores the runner budget, and ld_claimable_count counts only tickets that fit it', '<= v_r.budget_cpu)', '<= v_r.budget_cpu OR true)'],
+  ['BRAIN-3410: a claim with capacity stores the runner budget, and ld_claimable_count counts only tickets that fit it', 't.memory_bytes <= v_r.budget_mem', 'true'],
   ['a terminal ticket mapping younger than 24 hours is never touched, so the prune stays off the tickets table scan', "c.created_at < v_now - interval '24 hours' AND t.state", 't.state'],
   ['a claimed mapping of a non-terminal ticket survives pruning at any age', TERMINAL_PREDICATE, 'true'],
   ['a terminal ticket mapping is pruned only after 24 hours', "t.finished_at < v_now - interval '24 hours'", "t.finished_at < v_now - interval '0 hours'"],

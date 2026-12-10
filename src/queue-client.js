@@ -179,9 +179,6 @@ export function createQueueClient({
         /** Every host id the queue knows: current runners, and hosts on retained tickets and attempts. */
         knownHosts: (options) => invoke('ld_known_hosts', [], options),
 
-        /** BRAIN-3410: how many queued tickets this runner could claim within its stored budget. */
-        claimableCount: (options) => invoke('ld_claimable_count', [], options),
-
         get: (id) => invoke('ld_get', [id]),
 
         listMine: ({ states = null, limit = 100 } = {}) => invoke('ld_list_mine', [states, limit]),

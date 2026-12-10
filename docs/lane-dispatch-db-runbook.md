@@ -1,6 +1,6 @@
 # lane_dispatch database setup (cluster level)
 
-`sql/lane/migrations/005-lane-dispatch.sql`, `006-pull-simplify.sql`, `007-avoid-tags.sql`, `008-requires.sql`, `009-elastic-head-reserve.sql`, `010-claim-weight.sql`, `011-ticket-status.sql`, `012-host-identity-tag.sql`, `013-repo-authz.sql`, `014-dispatch-key.sql`, `015-placement-constraints.sql`, `016-runner-facts.sql` and `sql/lane/functions.sql` create the `lane_dispatch` schema, its functions and every
+`sql/lane/migrations/005-lane-dispatch.sql`, `006-pull-simplify.sql`, `007-avoid-tags.sql`, `008-requires.sql`, `009-elastic-head-reserve.sql`, `010-claim-weight.sql`, `011-ticket-status.sql`, `012-host-identity-tag.sql`, `013-repo-authz.sql`, `014-dispatch-key.sql`, `015-placement-constraints.sql`, `016-runner-facts.sql`, `017-runner-budget.sql` and `sql/lane/functions.sql` create the `lane_dispatch` schema, its functions and every
 grant that lives inside the database. `applyDatabaseAcls` (`src/lane-db.js`) revokes CONNECT, CREATE and TEMP on the current
 database from PUBLIC and grants CONNECT to the lane group roles (`lane_admin`, `lane_agent`, `lane_submit`, `lane_reader`, `train_reader`). It is opt-in (`applyMigrations(client, { databaseAcls: true })`
 or a direct call), and it throws before revoking anything when the database holds a schema other than `lane`, `lane_dispatch`
@@ -289,3 +289,7 @@ PGHOST=<host or socket dir> PGUSER=<owner> PGDATABASE=<db> node --input-type=mod
 ```
 
 It prints `{ version: 10, applied: [...] }` and is safe to repeat. An agent that reaches a queue below 010 claims without weights, logs it once and reports `fallback: true`; that fallback is removed once every agent and queue is on schema 10.
+
+## Runner budget (migration 017, BRAIN-3410)
+
+`017-runner-budget.sql` adds nullable `runners.budget_cpu real`, `budget_mem bigint` and `budget_at`. `ld_claim` (signature unchanged) stores its `p_capacity_cpu` and `p_capacity_mem` there when they are given and differ from the stored figures; a runner that never sends them keeps a NULL budget. `ld_claimable_count()` (granted to `lane_agent`, resolved from `session_user`) counts the queued tickets the caller passes `eligible`, `placeable_on`, `denied` and the avoid grace for, whose cpu need and memory fit the budget; a NULL budget fits everything, and a caller with no runners row or below `protocol_min()` gets 0. It is an upper bound: it leaves out `ld_claim`'s tools, held-key, weight, `max_claims` and `reserved_for` gates, so it can overcount and never undercounts. Rollout: apply 017, then upgrade agents; nothing calls the count yet.
