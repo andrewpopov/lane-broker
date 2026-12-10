@@ -16,6 +16,8 @@ import {
   ENFORCED_LEASES_CAPABILITY,
   ENFORCEMENT_UNKNOWN,
   cpuLimitArgv,
+  expandFlagOf,
+  supervisorLaunch,
   resolveCpuLimit,
   enforceCpuLimitStartup,
   CpuLimitUnavailableError,
@@ -277,3 +279,46 @@ for (const mode of ['off', 'prefer']) {
     assert.deepEqual(listQueue(state), [], 'refusal removed the queued ticket');
   });
 }
+
+const FLAG = '--expand-environment=no';
+const flagRejection = { status: 1, stdout: '', stderr: "systemd-run: unrecognized option '--expand-environment=no'\n" };
+const recordingExec = (answer) => { const seen = []; return { seen, exec: (file, args) => { seen.push(args); return answer(args); } }; };
+
+test('probe: a systemd that rejects --expand-environment retries without it, is available, and the argv drops the flag', () => {
+  const { seen, exec } = recordingExec((args) => (args.includes(FLAG) ? flagRejection : { status: 0, stdout: '100000 100000\n4096\n', stderr: '' }));
+  const probed = probeCgroupControllers({ platform: 'linux', exec });
+  assert.equal(seen.length, 2);
+  assert.ok(!seen[1].includes(FLAG));
+  assert.deepEqual(probed, { cpu: { available: true, reason: 'ok' }, memory: { available: true, reason: 'ok' }, expandFlag: false });
+  assert.ok(!cpuLimitArgv(1, ['x'], { expandFlag: expandFlagOf(probed) }).includes(FLAG));
+  assert.ok(!supervisorLaunch('e1', ['x'], probeCpuLimit({ platform: 'linux', exec })).args.includes(FLAG));
+  const resolved = resolveCpuLimit({ cpuLimit: 'prefer' }, { platform: 'linux', exec });
+  assert.equal(resolved.available, true);
+  assert.equal(resolved.expandFlag, false);
+});
+
+test('probe: a systemd that accepts --expand-environment probes once and keeps the flag in every argv', () => {
+  const { seen, exec } = recordingExec(() => ({ status: 0, stdout: '100000 100000\n4096\n', stderr: '' }));
+  const probed = probeCgroupControllers({ platform: 'linux', exec });
+  assert.equal(seen.length, 1);
+  assert.ok(seen[0].includes(FLAG));
+  assert.equal(expandFlagOf(probed), true);
+  assert.deepEqual(cpuLimitArgv(1, ['x'], { expandFlag: expandFlagOf(probed) }), ['systemd-run', '--user', '--scope', FLAG, '-p', 'CPUQuota=100%', '--quiet', '--collect', '--', 'x']);
+  assert.deepEqual(supervisorLaunch('e1', ['x'], { available: true, reason: 'ok' }).args, ['--user', '--scope', FLAG, '--unit=lane-exec-e1', '--quiet', '--collect', '--', 'x']);
+});
+
+test('probe: any other systemd-run failure stays unavailable and is not retried', () => {
+  const { seen, exec } = recordingExec(() => ({ status: 1, stdout: '', stderr: "systemd-run: unrecognized option '--bogus'\n" }));
+  const probed = probeCgroupControllers({ platform: 'linux', exec });
+  assert.equal(seen.length, 1);
+  assert.equal(probed.cpu.available, false);
+  assert.match(probed.cpu.reason, /^systemd-run-exit-1: systemd-run: unrecognized option '--bogus'$/);
+  assert.equal(expandFlagOf(probed), true);
+});
+
+test('probe: a retry that also fails reports the second failure and unavailable', () => {
+  const { seen, exec } = recordingExec((args) => (args.includes(FLAG) ? flagRejection : { status: 1, stdout: '', stderr: 'Failed to connect to bus\n' }));
+  const probed = probeCgroupControllers({ platform: 'linux', exec });
+  assert.equal(seen.length, 2);
+  assert.equal(probed.cpu.reason, 'systemd-run-exit-1: Failed to connect to bus');
+});

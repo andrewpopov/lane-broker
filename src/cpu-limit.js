@@ -16,8 +16,15 @@ const PROBE_TIMEOUT_MS = 10_000;
 // The same scope reads back the memory controller too (line 2): CPU and memory resolve independently, so a host that delegates only
 // `cpu` (pitelite) still enforces CPU. A memory file that cannot be read prints "none".
 const READBACK = 'cg="/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)"; cat "$cg/cpu.max" 2>/dev/null || echo none; cat "$cg/memory.peak" 2>/dev/null || cat "$cg/memory.current" 2>/dev/null || echo none';
-// systemd >= 259 expands $VAR in scope command arguments; --expand-environment=no keeps lane argv byte-for-byte (a host that rejects the flag fails the probe and runs unwrapped).
-const PROBE_ARGV = ['systemd-run', '--user', '--scope', '--expand-environment=no', '-p', 'CPUQuota=100%', '-p', 'MemoryAccounting=yes', '--quiet', 'sh', '-c', READBACK];
+// systemd >= 259 expands $VAR in scope command arguments; --expand-environment=no keeps lane argv byte-for-byte. A systemd that does not know the flag
+// (< 254) never expands either, so the probe retries without it when systemd-run rejects exactly that option, and callers then omit it. Probe results
+// carry `expandFlag: false` only in that case; absent means "pass the flag".
+const EXPAND_FLAG = '--expand-environment=no';
+const REJECTED_EXPAND_FLAG = /unrecognized option '--expand-environment/;
+const PROBE_ARGV = (expandFlag) => ['systemd-run', '--user', '--scope', ...(expandFlag ? [EXPAND_FLAG] : []), '-p', 'CPUQuota=100%', '-p', 'MemoryAccounting=yes', '--quiet', 'sh', '-c', READBACK];
+const rejectsExpandFlag = (res) => res.status !== 0 && REJECTED_EXPAND_FLAG.test(String(res.stderr ?? ''));
+/** Whether a probe result says to pass `--expand-environment=no`: yes unless the probe saw the host reject it. */
+export const expandFlagOf = (probe) => probe?.expandFlag !== false;
 
 export class CpuLimitUnavailableError extends Error {
   constructor(reason, requirement = 'cpuLimit is "require"') {
@@ -32,14 +39,17 @@ const defaultExec = (file, args) => spawnSync(file, args, { encoding: 'utf8', ti
 
 /**
  * Can the broker's own user create a transient systemd scope with CPUQuota, and does the cgroup show it applied? Independently, can that
- * scope's memory accounting be read? Returns `{cpu: {available, reason}, memory: {available, reason}}`.
+ * scope's memory accounting be read? Returns `{cpu: {available, reason}, memory: {available, reason}}`, plus `expandFlag: false` when the host rejects `--expand-environment=no`.
  * The readback runs INSIDE the scope (it is gone once its process exits). `exec(file, args)` returns spawnSync's shape.
  */
 export function probeCgroupControllers({ platform = process.platform, exec = defaultExec } = {}) {
   const both = (reason) => ({ cpu: { available: false, reason }, memory: { available: false, reason } });
   if (platform !== 'linux') return both('unsupported-platform');
-  const [file, ...args] = PROBE_ARGV;
-  const res = exec(file, args);
+  let [file, ...args] = PROBE_ARGV(true);
+  let res = exec(file, args);
+  const expandFlag = !rejectsExpandFlag(res);
+  if (!expandFlag) [file, ...args] = PROBE_ARGV(false), res = exec(file, args);
+  const flagged = expandFlag ? {} : { expandFlag: false };
   if (res.error) return both(res.error.code === 'ENOENT' ? 'systemd-run-missing' : `systemd-run-failed: ${res.error.message}`);
   if (res.status !== 0) {
     const detail = String(res.stderr ?? '').trim().split('\n')[0];
@@ -50,11 +60,15 @@ export function probeCgroupControllers({ platform = process.platform, exec = def
   return {
     cpu: !match || match[1] !== match[2] ? { available: false, reason: `cpu-max-not-applied: ${cpuLine || 'empty readback'}` } : { available: true, reason: 'ok' },
     memory: /^\d+$/.test(memoryLine) ? { available: true, reason: 'ok' } : { available: false, reason: `memory-not-readable: ${memoryLine || 'empty readback'}` },
+    ...flagged,
   };
 }
 
-/** The CPU half of `probeCgroupControllers`: `{available, reason}`. */
-export const probeCpuLimit = (deps = {}) => probeCgroupControllers(deps).cpu;
+/** The CPU half of `probeCgroupControllers`: `{available, reason}` (plus `expandFlag: false` when the host rejects the flag). */
+export const probeCpuLimit = (deps = {}) => {
+  const { cpu, expandFlag } = probeCgroupControllers(deps);
+  return expandFlag === false ? { ...cpu, expandFlag } : cpu;
+};
 
 /** The transient scope's unit name for a lease: deterministic, so a later stop (BRAIN-651 L3) never has to discover it. */
 export const cpuScopeUnit = (leaseId) => `lane-${leaseId}.scope`;
@@ -69,24 +83,24 @@ export function cpuQuotaPercent(cores) {
   return percent;
 }
 
-/** The argv that runs `argv` in its own scope capped at `grantCores` cores (named `unit` when given; `measureMemory` turns memory accounting on, with no cap). A `null` grant makes a scope for lifetime only, with no quota. Spawns nothing. */
-export function cpuLimitArgv(grantCores, argv, { unit, measureMemory = false } = {}) {
+/** The argv that runs `argv` in its own scope capped at `grantCores` cores (named `unit` when given; `measureMemory` turns memory accounting on, with no cap). A `null` grant makes a scope for lifetime only, with no quota. `expandFlag: false` (a host that rejects the flag) omits `--expand-environment=no`. Spawns nothing. */
+export function cpuLimitArgv(grantCores, argv, { unit, measureMemory = false, expandFlag = true } = {}) {
   const uncapped = grantCores === null;
   if (!uncapped && (!Number.isFinite(grantCores) || grantCores <= 0)) throw new Error(`cpuLimitArgv: grantCores must be positive and finite, got ${grantCores}`);
-  return ['systemd-run', '--user', '--scope', '--expand-environment=no', ...(unit ? [`--unit=${unit}`] : []), ...(uncapped ? [] : ['-p', `CPUQuota=${cpuQuotaPercent(grantCores)}%`]), ...(measureMemory ? ['-p', 'MemoryAccounting=yes'] : []), '--quiet', '--collect', '--', ...argv];
+  return ['systemd-run', '--user', '--scope', ...(expandFlag ? [EXPAND_FLAG] : []), ...(unit ? [`--unit=${unit}`] : []), ...(uncapped ? [] : ['-p', `CPUQuota=${cpuQuotaPercent(grantCores)}%`]), ...(measureMemory ? ['-p', 'MemoryAccounting=yes'] : []), '--quiet', '--collect', '--', ...argv];
 }
 
 /** A pull agent's `remote-exec` supervisor scope: deterministic per execution, and a name systemd accepts. */
 export const supervisorScopeUnit = (execId) => `lane-exec-${execId.replace(/[^A-Za-z0-9:_.-]/g, '-')}`;
 
 /**
- * What to spawn for a pull agent's `remote-exec` supervisor. When `scope.available` (a `probeCpuLimit` result) it runs in its own transient user scope with
+ * What to spawn for a pull agent's `remote-exec` supervisor. When `scope.available` (a `probeCpuLimit` or `probeLifetimeScope` result) it runs in its own transient user scope with
  * no quota, so it lives under `user@UID.service` and outlives the agent's cgroup; `systemd-run --scope` execs in place, so the spawned pid is the supervisor's.
  * Otherwise the bare command. Returns `{cmd, args, scoped}`.
  */
 export function supervisorLaunch(execId, argv, scope) {
   if (!scope.available) return { cmd: argv[0], args: argv.slice(1), scoped: false };
-  const [cmd, ...args] = cpuLimitArgv(null, argv, { unit: supervisorScopeUnit(execId) });
+  const [cmd, ...args] = cpuLimitArgv(null, argv, { unit: supervisorScopeUnit(execId), expandFlag: expandFlagOf(scope) });
   return { cmd, args, scoped: true };
 }
 
@@ -105,13 +119,16 @@ const defaultAsyncExec = (file, args, options) => new Promise((resolve) => {
  */
 export async function probeLifetimeScope({ platform = process.platform, exec = defaultAsyncExec, env = { ...process.env, ...userManagerEnv(process.env, { platform }) } } = {}) {
   if (platform !== 'linux') return { available: false, reason: 'unsupported-platform' };
-  const [file, ...args] = cpuLimitArgv(null, ['sh', '-c', 'cat /proc/self/cgroup']);
-  const res = await exec(file, args, { env });
+  const launch = (expandFlag) => { const [file, ...args] = cpuLimitArgv(null, ['sh', '-c', 'cat /proc/self/cgroup'], { expandFlag }); return exec(file, args, { env }); };
+  let res = await launch(true);
+  const expandFlag = !rejectsExpandFlag(res);
+  if (!expandFlag) res = await launch(false);
+  const flagged = expandFlag ? {} : { expandFlag: false };
   const detail = String(res.stderr ?? '').trim().split('\n')[0];
   if (res.error && res.status === null) return { available: false, reason: res.error.code === 'ENOENT' ? 'systemd-run-missing' : `systemd-run-failed: ${res.error.message}` };
   if (res.status !== 0) return { available: false, reason: `systemd-run-exit-${res.status}${detail ? `: ${detail}` : ''}` };
   const path = String(res.stdout ?? '').split('\n').find((line) => line.startsWith('0::'))?.slice(3).trim() ?? '';
-  return /\/user@\d+\.service\//.test(path) ? { available: true, reason: 'ok' } : { available: false, reason: `scope-not-under-user-manager: ${path || 'empty readback'}` };
+  return /\/user@\d+\.service\//.test(path) ? { available: true, reason: 'ok', ...flagged } : { available: false, reason: `scope-not-under-user-manager: ${path || 'empty readback'}` };
 }
 
 /** Execution is distinct from admission: an exclusive reservation is never reduced by this ceiling. */
@@ -136,7 +153,7 @@ export function spawnInCpuScope(spawnFn, { resolved, platform = process.platform
   if (grantTooSmall && resolved?.mode === 'require') throw unenforceable();
   if (!enforce) return { child: spawnFn(cmd, args, options), unit: null };
   const unit = cpuScopeUnit(leaseId);
-  const [file, ...wrapped] = cpuLimitArgv(grantCores, [cmd, ...args], { unit, measureMemory: resolved.memory?.available === true });
+  const [file, ...wrapped] = cpuLimitArgv(grantCores, [cmd, ...args], { unit, measureMemory: resolved.memory?.available === true, expandFlag: expandFlagOf(resolved) });
   return { child: spawnFn(file, wrapped, options), unit };
 }
 
@@ -148,8 +165,8 @@ export function resolveCpuLimit(cfg, deps = {}) {
   const mode = cfg.cpuLimit;
   const memoryMode = cfg.memoryLimit ?? 'off';
   if (mode === 'off') return { mode, available: false, reason: 'off', memory: { mode: memoryMode, available: false, reason: 'off' } };
-  const { cpu, memory } = probeCgroupControllers(deps);
-  return { mode, ...cpu, memory: { mode: memoryMode, ...(memoryMode === 'off' ? { available: false, reason: 'off' } : memory) } };
+  const { cpu, memory, expandFlag } = probeCgroupControllers(deps);
+  return { mode, ...cpu, ...(expandFlag === false ? { expandFlag } : {}), memory: { mode: memoryMode, ...(memoryMode === 'off' ? { available: false, reason: 'off' } : memory) } };
 }
 
 /** BRAIN-695: what a lease on this host is held to: `{cpu: "enforced"|"unenforced", memory: "measured"|"off"|"unavailable", reason}`. */
