@@ -8,6 +8,10 @@ reference restates it as of the installed 0.34.0.** Its release commits
 (`lane-broker <version> (...)`) are the other release-by-release source; this
 changelog keeps the fleet-specific incidents and install notes that are not there.
 
+## 0.139.1
+
+- lane-broker no longer pauses claims on systemd older than 254. The scope probe retries without `--expand-environment=no` when `systemd-run` rejects that option (such a systemd never expands `$VAR` in scope argv), and lease and supervisor scopes then omit the flag. Every other probe failure still fails closed. (#380)
+
 ## 0.139.0
 
 - A pull runner admits more than one claim for the same lane key, up to that lane's `maxConcurrent`, which the pull header now carries when it is above 1 (PKG-529). Before this, a runner took only one ticket per lane key, so a repo's sharded PR checks ran one shard per host. Releases #378. (#379)
