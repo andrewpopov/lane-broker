@@ -239,10 +239,11 @@ const FAKE_VAULT = 'fakevault0000000000000000zz';
 const HBA_STAT = 'postgres:postgres 640';
 const TRAIN_STAT = 'train:train 644';
 
-function fakeWorld({ hba = HBA, train = TRAIN, held = [], hbaErrors = 0, item = null, roleExists = false, mcInfo = null, principalRow = null, roleComment = '', statusRow = null } = {}) {
+function fakeWorld({ hba = HBA, train = TRAIN, held = [], hbaErrors = 0, item = null, roleExists = false, mcInfo = null, principalRow = null, roleComment = '', statusRow = null, repoMode } = {}) {
   const world = {
     principalRow, roleComment, statusRow, pgOrder: [], archived: null, calls: [], hba, train, held, heldInTx: [], hbaErrors, item, roleExists, templates: [], mcEnvs: [], policyFile: null, mcInfo,
     fail: {}, scripts: [], reloads: 0, principalExists: false, roleLogin: true, afterRole: null, extraItems: [], backup: null, principalDeleted: false, beforeScript: null,
+    repoMode,
   };
   const ok = (stdout = '') => ({ code: 0, stdout, stderr: '' });
   const bad = (stderr, code = 1) => ({ code, stdout: '', stderr });
@@ -369,6 +370,7 @@ function fakeWorld({ hba = HBA, train = TRAIN, held = [], hbaErrors = 0, item = 
         return ok(`${tags === asked('tags') && repos === asked('allowed_repos') && max === /max_claims = (\d+)/.exec(input)[1] && platform === /platform IS NOT DISTINCT FROM '(\w+)'/.exec(input)[1] ? 't' : 'f'}\n`);
       }
       if (input.includes('FROM lane_dispatch.principals p WHERE login_role =')) return ok(world.statusRow ? `${world.statusRow.join('|')}\n` : '');
+      if (input.includes('AS repo_mode')) return ok(world.repoMode === undefined ? '' : `${world.repoMode}\n`);
       if (input.includes('FROM lane_dispatch.principals WHERE host =')) return ok(world.principalRow ? `${world.principalRow.join('|')}\n` : '');
       if (input.includes('ld_set_platform')) {
         const platform = /ld_set_platform\('[^']+', (?:'(\w+)'|NULL)\)/.exec(input)[1] ?? '-';
@@ -965,6 +967,51 @@ test('add --platform on a runner whose principal exists is refused before anythi
   }
   const plain = fakeWorld({ principalRow: [...RESTRICTED] });
   assert.equal((await cli(plain, [...ADD, '--apply'])).code, 0, 'add without --platform is the existing re-run, unchanged');
+});
+
+test('add without --repos on an enforcing principal is refused in the dry run and in --apply, and writes nothing', async (t) => {
+  const assertRefused = ({ code, errs }) => {
+    assert.notEqual(code, 0, 'add must refuse the enforcing principal');
+    assert.match(errs, /enforces repo authorization.*--repos/);
+  };
+  for (const argv of [ADD, [...ADD, '--apply']]) {
+    const world = fakeWorld({ repoMode: 'enforce' });
+    const fsImpl = { writeFileSync: () => assert.fail('a secret file was written') };
+    assertRefused(await cli(world, argv, lib, { fsImpl }));
+    assert.ok(!world.calls.some((c) => /ld_set_principal|(?:CREATE|ALTER) ROLE/.test(c.input ?? '')));
+    assert.equal(world.item, null);
+    assert.deepEqual(world.templates, []);
+  }
+
+  await t.test('canary: a broken enforce comparison lets the dry run succeed', async () => {
+    const mutant = await importMutant(LIB_FILE, ["row?.[0] === 'enforce'", "row?.[0] === 'never'"]);
+    const result = await cli(fakeWorld({ repoMode: 'enforce' }), ADD, mutant);
+    assert.equal(result.code, 0);
+    assert.throws(() => assertRefused(result), /add must refuse the enforcing principal/);
+  });
+});
+
+test('add with an explicit --repos on an enforcing principal plans as before', async () => {
+  const world = fakeWorld({ repoMode: 'enforce' });
+  const { code, text } = await cli(world, [...ADD, '--repos', 'popovlabs/rouge']);
+  assert.equal(code, 0);
+  assert.match(text, /ld_set_principal.*ARRAY\['popovlabs\/rouge'\]/);
+  assert.ok(!world.calls.some((c) => c.input?.includes('AS repo_mode')));
+});
+
+test('add without --repos on an open or absent principal plans as before', async () => {
+  for (const repoMode of ['open', undefined]) {
+    const { code, text } = await cli(fakeWorld({ repoMode }), ADD);
+    assert.equal(code, 0);
+    assert.match(text, /ld_set_principal.*ARRAY\['\*'\]/);
+    assert.match(text, /dry run: 5 steps shown, nothing changed/);
+  }
+});
+
+test("--repos '*,popovlabs/rouge' on an enforcing principal is refused", async () => {
+  const { code, errs } = await cli(fakeWorld({ repoMode: 'enforce' }), [...ADD, '--repos', '*,popovlabs/rouge']);
+  assert.notEqual(code, 0);
+  assert.match(errs, /enforces repo authorization.*--repos/);
 });
 
 test('the add transaction itself refuses an existing principal when --platform is given, so a race cannot reset it', () => {
