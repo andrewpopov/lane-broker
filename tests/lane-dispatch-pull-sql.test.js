@@ -78,8 +78,32 @@ const GUARDS = {
   },
 };
 
+const budgetOf = async (w, login) => (await (await w.su()).query('SELECT budget_cpu, budget_mem FROM lane_dispatch.runners r JOIN lane_dispatch.principals p ON p.host = r.host WHERE p.login_role = $1', [login])).rows[0];
+
+const BUDGET_GUARDS = {
+  'BRAIN-3410: a claim with capacity stores the runner budget, and ld_claimable_count counts only tickets that fit it': async (w) => {
+    const [s1, a1] = [await w.as(logins.s1), await w.as(logins.a1)];
+    await enqueue(s1, tid(1), { cpu: 2 });
+    await claim(a1, { cpu: 1, capacity: 1 });
+    assert.equal((await budgetOf(w, logins.a1)).budget_cpu, 1, 'the claim stored its capacity');
+    assert.equal(await call(a1, 'ld_claimable_count'), 0, 'a 2-core ticket does not fit a budget of 1');
+    await claim(a1, { cpu: 1, capacity: 2 });
+    assert.equal(await call(a1, 'ld_claimable_count'), 1, 'it fits a budget of 2');
+  },
+
+  'BRAIN-3410: a claim without capacity leaves the budget NULL, and ld_claimable_count counts that runner as fitting': async (w) => {
+    const [s1, a1] = [await w.as(logins.s1), await w.as(logins.a1)];
+    await enqueue(s1, tid(1), { cpu: 64 });
+    await claim(a1, { cpu: 1 });
+    assert.deepEqual(await budgetOf(w, logins.a1), { budget_cpu: null, budget_mem: null });
+    assert.equal(await call(a1, 'ld_claimable_count'), 1);
+  },
+};
+
 const TERMINAL_PREDICATE = "t.state IN ('finished','cancelled','withdrawn','lost') AND t.finished_at < v_now - interval '24 hours'";
+const ALL_GUARDS = { ...GUARDS, ...BUDGET_GUARDS };
 const CANARIES = [
+  ['BRAIN-3410: a claim with capacity stores the runner budget, and ld_claimable_count counts only tickets that fit it', '<= v_r.budget_cpu))', '<= v_r.budget_cpu OR true))'],
   ['a terminal ticket mapping younger than 24 hours is never touched, so the prune stays off the tickets table scan', "c.created_at < v_now - interval '24 hours' AND t.state", 't.state'],
   ['a claimed mapping of a non-terminal ticket survives pruning at any age', TERMINAL_PREDICATE, 'true'],
   ['a terminal ticket mapping is pruned only after 24 hours', "t.finished_at < v_now - interval '24 hours'", "t.finished_at < v_now - interval '0 hours'"],
@@ -93,7 +117,7 @@ describe('lane_dispatch claim-request pruning on a disposable Postgres', { skip:
   after(async () => { await cluster?.closeClients(); cluster?.stop(); });
   afterEach(() => cluster.closeClients());
 
-  for (const [name, scenario] of Object.entries(GUARDS)) {
+  for (const [name, scenario] of Object.entries(ALL_GUARDS)) {
     test(name, async () => scenario(await World.create(cluster)));
   }
 
@@ -101,7 +125,7 @@ describe('lane_dispatch claim-request pruning on a disposable Postgres', { skip:
     test(`canary: with the guard removed, "${name}" fails (${from.slice(0, 40).replaceAll('\n', ' ')})`, async (t) => {
       const world = await World.create(cluster, { mutate: [from, to] });
       let failure;
-      await GUARDS[name](world).catch((err) => { failure = err; });
+      await ALL_GUARDS[name](world).catch((err) => { failure = err; });
       assert.ok(failure, `"${name}" still passed with the guard removed, so it proves nothing`);
       t.diagnostic(`failed as expected: ${String(failure.message).split('\n')[0]}`);
     });

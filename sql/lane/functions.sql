@@ -1285,6 +1285,9 @@ BEGIN
     RAISE EXCEPTION 'no agent principal for %', session_user USING ERRCODE = '42501';
   END IF;
   PERFORM lane_dispatch.runner_seen(v_me.host);
+  IF p_capacity_cpu IS NOT NULL OR p_capacity_mem IS NOT NULL THEN
+    UPDATE lane_dispatch.runners SET budget_cpu = coalesce(p_capacity_cpu, budget_cpu), budget_mem = coalesce(p_capacity_mem, budget_mem), budget_at = lane_dispatch.now() WHERE host = v_me.host;
+  END IF;
   v_out := lane_dispatch.claim_replay(p_req);
   IF v_out IS NOT NULL THEN RETURN v_out; END IF;
   SELECT r.protocol, r.deny INTO v_protocol, v_deny FROM lane_dispatch.runners r WHERE r.host = v_me.host;
@@ -1356,6 +1359,29 @@ BEGIN
            WHERE t.state = 'queued' AND lane_dispatch.eligible(t.requires_tags, lane_dispatch.ticket_repo(t.header), v_me.tags, v_me.allowed_repos, v_me.repo_mode)
              AND lane_dispatch.placeable_on(t.class_platform, t.avoid_hosts, v_me.host, v_me.platform)
              AND NOT lane_dispatch.denied(v_deny, lane_dispatch.ticket_repo(t.header), t.lane, t.requires));
+END $$;
+
+-- BRAIN-3410: the queued tickets this runner could claim: those ld_claim's candidate query passes (eligible, placeable_on, denied, the avoid grace), whose claim size fits the budget the
+-- runner last stored in ld_claim. A runner that has stored none counts every such ticket as fitting.
+CREATE OR REPLACE FUNCTION lane_dispatch.ld_claimable_count() RETURNS int
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, lane_dispatch, pg_temp AS $$
+DECLARE v_me record; v_r record; v_now timestamptz; v_avoid_grace interval; v_floor_after interval;
+BEGIN
+  PERFORM lane_dispatch.ld_entry();
+  SELECT p.host, p.tags, p.allowed_repos, p.repo_mode, p.platform INTO v_me FROM lane_dispatch.principals p WHERE p.login_role = session_user AND p.kind = 'agent';
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'no agent principal for %', session_user USING ERRCODE = '42501';
+  END IF;
+  SELECT x.protocol, x.deny, x.budget_cpu INTO v_r FROM lane_dispatch.runners x WHERE x.host = v_me.host;
+  v_now := lane_dispatch.now();
+  SELECT make_interval(secs => c.avoid_grace_s), make_interval(secs => c.elastic_floor_after_s) INTO v_avoid_grace, v_floor_after FROM lane_dispatch.cluster c WHERE c.id = 1;
+  RETURN (SELECT count(*)::int FROM lane_dispatch.tickets t
+           WHERE t.state = 'queued' AND NOT t.cancel_requested AND t.min_protocol <= coalesce(v_r.protocol, 0) AND t.not_before <= v_now
+             AND lane_dispatch.eligible(t.requires_tags, lane_dispatch.ticket_repo(t.header), v_me.tags, v_me.allowed_repos, v_me.repo_mode)
+             AND lane_dispatch.placeable_on(t.class_platform, t.avoid_hosts, v_me.host, v_me.platform)
+             AND (NOT t.avoid_tags && v_me.tags OR v_now - t.created_at >= v_avoid_grace)
+             AND NOT lane_dispatch.denied(coalesce(v_r.deny, '{}'), lane_dispatch.ticket_repo(t.header), t.lane, t.requires)
+             AND (v_r.budget_cpu IS NULL OR lane_dispatch.claim_need(t.cpu_cores, t.min_cpu_cores, v_now - t.created_at, v_floor_after) <= v_r.budget_cpu));
 END $$;
 
 CREATE OR REPLACE FUNCTION lane_dispatch.ld_start(p_id uuid, p_epoch int, p_token uuid) RETURNS boolean
@@ -1881,7 +1907,7 @@ GRANT EXECUTE ON FUNCTION lane.record_eta(uuid, real, boolean, timestamptz) TO l
 REVOKE ALL ON SCHEMA lane_dispatch FROM PUBLIC;
 REVOKE ALL ON ALL TABLES IN SCHEMA lane_dispatch FROM PUBLIC, lane_agent, lane_submit, lane_admin, lane_reader;
 GRANT USAGE ON SCHEMA lane_dispatch TO lane_agent, lane_submit, lane_admin;
-GRANT EXECUTE ON FUNCTION lane_dispatch.ld_register(text, int, jsonb), lane_dispatch.ld_report_facts(text[], jsonb, text[]), lane_dispatch.ld_claim(uuid, real, bigint, text[], text[], real, bigint, real, real), lane_dispatch.ld_needed_tools(), lane_dispatch.ld_start(uuid, int, uuid),
+GRANT EXECUTE ON FUNCTION lane_dispatch.ld_register(text, int, jsonb), lane_dispatch.ld_report_facts(text[], jsonb, text[]), lane_dispatch.ld_claim(uuid, real, bigint, text[], text[], real, bigint, real, real), lane_dispatch.ld_needed_tools(), lane_dispatch.ld_claimable_count(), lane_dispatch.ld_start(uuid, int, uuid),
   lane_dispatch.ld_heartbeat(uuid, int, uuid), lane_dispatch.ld_finish(uuid, int, uuid, jsonb), lane_dispatch.ld_release(uuid, int, uuid, text),
   lane_dispatch.ld_log(uuid, int, uuid, int, bytea) TO lane_agent;
 GRANT EXECUTE ON FUNCTION lane_dispatch.ld_enqueue(uuid, text, text, text, jsonb, jsonb, jsonb, text[], real, bigint, int, int, boolean, text, real, text[], text[], real, text, text, text[]), lane_dispatch.ld_get(uuid), lane_dispatch.ld_ticket_by_key(text),
