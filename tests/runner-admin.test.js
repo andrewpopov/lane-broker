@@ -239,9 +239,9 @@ const FAKE_VAULT = 'fakevault0000000000000000zz';
 const HBA_STAT = 'postgres:postgres 640';
 const TRAIN_STAT = 'train:train 644';
 
-function fakeWorld({ hba = HBA, train = TRAIN, held = [], hbaErrors = 0, item = null, roleExists = false, mcInfo = null, principalRow = null, roleComment = '' } = {}) {
+function fakeWorld({ hba = HBA, train = TRAIN, held = [], hbaErrors = 0, item = null, roleExists = false, mcInfo = null, principalRow = null, roleComment = '', statusRow = null } = {}) {
   const world = {
-    principalRow, roleComment, pgOrder: [], archived: null, calls: [], hba, train, held, heldInTx: [], hbaErrors, item, roleExists, templates: [], mcEnvs: [], policyFile: null, mcInfo,
+    principalRow, roleComment, statusRow, pgOrder: [], archived: null, calls: [], hba, train, held, heldInTx: [], hbaErrors, item, roleExists, templates: [], mcEnvs: [], policyFile: null, mcInfo,
     fail: {}, scripts: [], reloads: 0, principalExists: false, roleLogin: true, afterRole: null, extraItems: [], backup: null, principalDeleted: false, beforeScript: null,
   };
   const ok = (stdout = '') => ({ code: 0, stdout, stderr: '' });
@@ -368,6 +368,7 @@ function fakeWorld({ hba = HBA, train = TRAIN, held = [], hbaErrors = 0, item = 
         if (!world.principalRow) return ok('');
         return ok(`${tags === asked('tags') && repos === asked('allowed_repos') && max === /max_claims = (\d+)/.exec(input)[1] && platform === /platform IS NOT DISTINCT FROM '(\w+)'/.exec(input)[1] ? 't' : 'f'}\n`);
       }
+      if (input.includes('FROM lane_dispatch.principals p WHERE login_role =')) return ok(world.statusRow ? `${world.statusRow.join('|')}\n` : '');
       if (input.includes('FROM lane_dispatch.principals WHERE host =')) return ok(world.principalRow ? `${world.principalRow.join('|')}\n` : '');
       if (input.includes('ld_set_platform')) {
         const platform = /ld_set_platform\('[^']+', (?:'(\w+)'|NULL)\)/.exec(input)[1] ?? '-';
@@ -1805,4 +1806,24 @@ test('canary: with BEGIN removed from the record-and-disable SQL, the atomicity 
 test('canary: with the principal condition removed from the restore, the no-principal check fails', { skip: pgSkip }, async (t) => {
   const mutant = await importMutant(LIB_FILE, ['IF EXISTS (SELECT 1 FROM lane_dispatch.principals WHERE login_role = ${sqlLit(role)}) THEN ALTER ROLE ${sqlIdent(role)} LOGIN;', 'IF true THEN ALTER ROLE ${sqlIdent(role)} LOGIN;']);
   await assert.rejects(submitPgScenario(t, mutant, 55438), (err) => err.code === 'ERR_ASSERTION');
+});
+
+test('add refuses a bare repo name, which can never match a ticket repoName under repo_mode=enforce', () => {
+  const add = (repos) => lib.parseCli(['add', 'x', '--ip', '100.80.0.1', '--repos', repos]);
+  assert.deepEqual(add('andrewpopov/agent_fleet,popovlabs/cairn').repos, ['andrewpopov/agent_fleet', 'popovlabs/cairn']);
+  assert.deepEqual(add('*').repos, ['*']);
+  assert.deepEqual(add('adhoc,andrewpopov/rouge').repos, ['adhoc', 'andrewpopov/rouge']);
+  assert.throws(() => add('andrewpopov/agent_brain,agent_fleet'), /repo "agent_fleet" must be owner\/repo/);
+  assert.deepEqual(lib.unmatchableRepos(['*', 'adhoc', 'a/b', 'bosun', 'cairn']), ['bosun', 'cairn']);
+});
+
+test('status flags a principal whose allowed repos hold a bare name, and exits 1', async () => {
+  const row = (repos) => ['lane_agent_evo_x2', 'evo-x2', 'agent', '{host:evo-x2}', repos, '1', 'linux'];
+  const bare = await cli(fakeWorld({ item: heldItem, statusRow: row('{andrewpopov/agent_brain,bosun}') }), ['status', 'evo-x2']);
+  assert.match(bare.text, /principal row +host=evo-x2 .*repos=\{andrewpopov\/agent_brain,bosun\}/);
+  assert.match(bare.text, /allowed_repos +PROBLEM: bosun can never match/);
+  assert.equal(bare.code, 1);
+  const qualified = await cli(fakeWorld({ item: heldItem, statusRow: row('{andrewpopov/agent_brain,*}') }), ['status', 'evo-x2']);
+  assert.doesNotMatch(qualified.text, /allowed_repos/);
+  assert.equal(qualified.code, 0);
 });

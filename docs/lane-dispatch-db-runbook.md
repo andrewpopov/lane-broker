@@ -65,7 +65,7 @@ SELECT lane_dispatch.ld_set_principal('lane_submit_train', 'submit', NULL, '{}',
 `ops/runner/lane-runner-admin.js` (logic in `ops/runner/runner-admin-lib.js`) registers a pull runner on pitelite from the admin's Mac. It reaches pitelite with `ssh pitelite sudo -n` and runs `mc` and `op-bot` locally. The default is a dry run that prints every action (the SQL with the password as `'<redacted>'`, a unified diff of each file it would edit); `--apply` performs the steps in order and stops at the first failure, printing what succeeded and the command to resume. Every step converges, so re-running `add` after a partial failure finishes the job.
 
 ```sh
-node ops/runner/lane-runner-admin.js add <host> --ip <tailnet IPv4> [--tags a,b] [--repos '*'|a,b] [--max-claims N] [--platform darwin|linux|win32] [--out <dir>] [--note <text>] [--apply]
+node ops/runner/lane-runner-admin.js add <host> --ip <tailnet IPv4> [--tags a,b] [--repos '*'|owner/repo,...] [--max-claims N] [--platform darwin|linux|win32] [--out <dir>] [--note <text>] [--apply]
 node ops/runner/lane-runner-admin.js set-platform <host> darwin|linux|win32|none [--apply]
 node ops/runner/lane-runner-admin.js remove <host> [--force] [--apply]
 node ops/runner/lane-runner-admin.js status <host>
