@@ -8,6 +8,10 @@ reference restates it as of the installed 0.34.0.** Its release commits
 (`lane-broker <version> (...)`) are the other release-by-release source; this
 changelog keeps the fleet-specific incidents and install notes that are not there.
 
+## 0.140.0
+
+- The queue stores each runner's cpu and memory budget when it claims (migration 017), and `ld_claimable_count` reports how many queued tickets fit that budget, so placement and idle-stop can see it. (#382)
+
 ## 0.139.2
 
 - `lane-runner-admin add --repos` refuses a repo that is not a lowercase `owner/repo`, `*` or `adhoc` (the forms tickets carry), and `status` shows `repo_mode` and, for an enforcing principal holding such a name, prints a PROBLEM line and exits 1. (#381)
