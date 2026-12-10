@@ -50,6 +50,20 @@ const launchScenarios = {
     assert.equal((await run({ status: null, error: Object.assign(new Error('x'), { code: 'ENOENT' }) })).reason, 'systemd-run-missing');
     assert.deepEqual(await probeLifetimeScope({ platform: 'darwin', exec: answer({}) }), { available: false, reason: 'unsupported-platform' });
   },
+  'the lifetime-scope probe retries without --expand-environment when systemd-run rejects it, and the supervisor launch then omits it': async (load) => {
+    const { probeLifetimeScope, supervisorLaunch } = await load('cpu-limit.js');
+    const calls = [];
+    const exec = async (file, args) => {
+      calls.push(args);
+      return args.includes('--expand-environment=no')
+        ? { error: Object.assign(new Error('x'), { code: 1 }), status: 1, stdout: '', stderr: "systemd-run: unrecognized option '--expand-environment=no'\n" }
+        : { error: null, status: 0, stdout: '0::/user.slice/user-1001.slice/user@1001.service/app.slice/run-r1.scope\n', stderr: '' };
+    };
+    const scope = await probeLifetimeScope({ platform: 'linux', env: {}, exec });
+    assert.deepEqual(scope, { available: true, reason: 'ok', expandFlag: false });
+    assert.equal(calls.length, 2);
+    assert.deepEqual(supervisorLaunch(EXEC_ID, ARGV, scope).args, ['--user', '--scope', `--unit=lane-exec-${EXEC_ID}`, '--quiet', '--collect', '--', ...ARGV]);
+  },
 };
 const LIMIT = 'cpu-limit.js';
 const launchCanaries = [
