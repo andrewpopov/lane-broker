@@ -1232,7 +1232,7 @@ export async function dispatchRemote(opts) {
 export function buildExecHeader({
   runner, ticketId, generation, repoKey, lane, weight, cpuCores, memoryBytes, argv, relCwd, remoteDeps, remoteSetup, remoteDepsCache,
   remoteDepsCacheRootScriptsSafe, remoteDepsCacheKeyFiles, remoteDepsCacheKeyFilesCoverInstallScripts, remoteArtifacts, remoteArtifactsOn, minCpuCores,
-  maxExecutionCpuCores, queueTimeoutMs, noProgressTimeoutMs, silenceTimeoutMs, laneClass, classEnforcement, priorityRequested, priorityAccruedMs, group,
+  maxExecutionCpuCores, queueTimeoutMs, noProgressTimeoutMs, silenceTimeoutMs, laneClass, classEnforcement, priorityRequested, priorityAccruedMs, group, maxConcurrent,
 }) {
   // BRAIN-320 S1c (1d): the protocol this dispatch speaks is derived here,
   // from `needsProtocol2`, and nowhere else -- `header.protocol` is the
@@ -1273,6 +1273,8 @@ export function buildExecHeader({
   if (isPriorityTier(priorityRequested)) header.priorityRequested = priorityRequested;
   if (Number.isInteger(priorityAccruedMs) && priorityAccruedMs >= 0) header.priorityAccruedMs = priorityAccruedMs;
   if (isValidGroupId(group)) header.group = group;
+  // PKG-529: the lane's same-key ceiling, so a pull runner admits same-key claims as local admission does; absent means 1
+  if (Number.isInteger(maxConcurrent) && maxConcurrent > 1) header.maxConcurrent = maxConcurrent;
   return header;
 }
 
@@ -1299,6 +1301,7 @@ async function dispatchOnce(opts) {
     cpuCores,
     minCpuCores,
     maxExecutionCpuCores,
+    maxConcurrent,
     memoryBytes,
     argv,
     ticketId,
@@ -1411,7 +1414,7 @@ async function dispatchOnce(opts) {
   const header = buildExecHeader({
     runner, ticketId, generation, repoKey, lane, weight, cpuCores, memoryBytes, argv, relCwd, remoteDeps, remoteSetup, remoteDepsCache,
     remoteDepsCacheRootScriptsSafe, remoteDepsCacheKeyFiles, remoteDepsCacheKeyFilesCoverInstallScripts, remoteArtifacts, remoteArtifactsOn, minCpuCores,
-    maxExecutionCpuCores, queueTimeoutMs, noProgressTimeoutMs, silenceTimeoutMs, laneClass, classEnforcement, priorityRequested, priorityAccruedMs, group,
+    maxExecutionCpuCores, queueTimeoutMs, noProgressTimeoutMs, silenceTimeoutMs, laneClass, classEnforcement, priorityRequested, priorityAccruedMs, group, maxConcurrent,
   });
   const { protocol } = header;
 

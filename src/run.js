@@ -1103,6 +1103,7 @@ export async function runCommand({
       weight,
       cpuCores: resources.cpuCores,
       ...(maxExecutionCpuCores !== undefined ? { maxExecutionCpuCores } : {}),
+      maxConcurrent: resolved.maxConcurrent,
       // BRAIN-360: elastic lanes only. BRAIN-675: an explicit fixed minimum (floor == claim) resolves to no floor locally, but
       // is sent as the claim itself so the runner's own lane default cannot lower it; no declared floor still sends nothing.
       ...(remoteMinCpuCores(resources, cappedMinCpuCores) !== undefined ? { minCpuCores: remoteMinCpuCores(resources, cappedMinCpuCores) } : {}),
