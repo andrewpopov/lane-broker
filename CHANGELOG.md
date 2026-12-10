@@ -8,6 +8,10 @@ reference restates it as of the installed 0.34.0.** Its release commits
 (`lane-broker <version> (...)`) are the other release-by-release source; this
 changelog keeps the fleet-specific incidents and install notes that are not there.
 
+## 0.139.2
+
+- `lane-runner-admin add --repos` refuses a repo that is not a lowercase `owner/repo`, `*` or `adhoc` (the forms tickets carry), and `status` shows `repo_mode` and, for an enforcing principal holding such a name, prints a PROBLEM line and exits 1. (#381)
+
 ## 0.139.1
 
 - lane-broker no longer pauses claims on systemd older than 254. The scope probe retries without `--expand-environment=no` when `systemd-run` rejects that option (such a systemd never expands `$VAR` in scope argv), and lease and supervisor scopes then omit the flag. Every other probe failure still fails closed. (#380)
