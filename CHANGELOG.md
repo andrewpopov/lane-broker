@@ -8,6 +8,10 @@ reference restates it as of the installed 0.34.0.** Its release commits
 (`lane-broker <version> (...)`) are the other release-by-release source; this
 changelog keeps the fleet-specific incidents and install notes that are not there.
 
+## 0.140.1
+
+- `lane-runner-admin add` now refuses wildcard repository access for an enforcing principal during both dry run and apply, and prompts for an explicit `--repos` list. (#383)
+
 ## 0.140.0
 
 - The queue stores each runner's cpu and memory budget when it claims (migration 017), and `ld_claimable_count` reports how many queued tickets fit that budget, so placement and idle-stop can see it. (#382)
