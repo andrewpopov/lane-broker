@@ -17,6 +17,10 @@ const MC_ALIAS = 'pl';
 const HOST_RE = /^[a-z][a-z0-9-]{0,30}$/;
 const NOTE_RE = /^[A-Za-z0-9 .,:;()~#+_/-]{0,120}$/;
 const LIST_ITEM_RE = /^[\w.*:/@+-]+$/;
+// Tickets carry repoName as a lowercase owner/repo slug (src/repo-name.js), or 'adhoc' outside a repo; eligibility compares by equality, so any other form never matches.
+const REPO_SPECIALS = new Set(['*', 'adhoc']);
+const REPO_SLUG_RE = /^[a-z0-9][a-z0-9._-]*\/[a-z0-9][a-z0-9._-]*$/;
+export const unmatchableRepos = (repos) => repos.filter((repo) => !REPO_SPECIALS.has(repo) && !REPO_SLUG_RE.test(repo));
 const BROKER_HOME_RE = /^\/[A-Za-z0-9._/-]*$/;
 
 export const pgRole = (host) => `lane_agent_${host.replaceAll('-', '_')}`;
@@ -114,7 +118,7 @@ export const submitRoleSql = ({ role, node, password, roleExists }) => [
 
 export const PLATFORMS = ['darwin', 'linux', 'win32'];
 // a queue below migration 015 has no platform column; to_jsonb reads it when it is there, so one query serves both
-export const statusPrincipalSql = (role) => `SELECT login_role, host, kind, tags, allowed_repos, max_claims, CASE WHEN to_jsonb(p) ? 'platform' THEN coalesce(to_jsonb(p) ->> 'platform', '-') ELSE 'n/a (queue pre-015)' END FROM lane_dispatch.principals p WHERE login_role = ${sqlLit(role)};\n`;
+export const statusPrincipalSql = (role) => `SELECT login_role, host, kind, tags, allowed_repos, max_claims, coalesce(to_jsonb(p) ->> 'repo_mode', 'open'), CASE WHEN to_jsonb(p) ? 'platform' THEN coalesce(to_jsonb(p) ->> 'platform', '-') ELSE 'n/a (queue pre-015)' END FROM lane_dispatch.principals p WHERE login_role = ${sqlLit(role)};\n`;
 export const principalSql = (host) => `SELECT tags, allowed_repos, max_claims, coalesce(platform, '-') FROM lane_dispatch.principals WHERE host = ${sqlLit(host)} AND kind = 'agent';\n`;
 export const policyMatchSql = (host, { tags, repos, maxClaims, platform }) => `SELECT array_remove(tags, 'host:' || host) = ${sqlTextArray(tags)} AND allowed_repos = ${sqlTextArray(repos)} AND max_claims = ${Number(maxClaims)} AND platform IS NOT DISTINCT FROM ${sqlLit(platform)} AS policy_matches FROM lane_dispatch.principals WHERE host = ${sqlLit(host)} AND kind = 'agent';\n`;
 export const setPlatformSql = (host, platform) => ['BEGIN;', `SELECT lane_dispatch.ld_set_platform(${sqlLit(host)}, ${platform === null ? 'NULL' : sqlLit(platform)});`, 'COMMIT;', ''].join('\n');
@@ -1154,7 +1158,12 @@ async function statusReport(ctx, out) {
   const failures = [];
   line('postgres role', Number((await ctx.psql(roleExistsSql(role), { query: true, label: 'check role' })).stdout.trim()) > 0 ? `present (${role})` : `absent (${role})`);
   const principal = (await ctx.psqlRows(statusPrincipalSql(role), 'read principal'))[0];
-  line('principal row', principal ? `host=${principal[1]} kind=${principal[2]} tags=${principal[3]} repos=${principal[4]} max_claims=${principal[5]} platform=${principal[6]}` : 'absent');
+  line('principal row', principal ? `host=${principal[1]} kind=${principal[2]} tags=${principal[3]} repos=${principal[4]} max_claims=${principal[5]} repo_mode=${principal[6]} platform=${principal[7]}` : 'absent');
+  const bareRepos = principal?.[6] === 'enforce' ? unmatchableRepos(String(principal[4]).replace(/^\{|\}$/g, '').split(',').filter(Boolean)) : [];
+  if (bareRepos.length) {
+    line('allowed_repos', `PROBLEM: ${bareRepos.join(', ')} can never match a ticket under repo_mode=enforce; use owner/repo`);
+    failures.push('allowed_repos');
+  }
   const runner = (await ctx.psqlRows(`SELECT host, version, last_seen FROM lane_dispatch.runners WHERE host = ${sqlLit(host)};\n`, 'read runner'))[0];
   line('runners row', runner ? `version=${runner[1]} last_seen=${runner[2]}` : 'absent');
   const hba = hbaState((await ctx.remote(['sudo', '-n', 'cat', HBA_PATH], { label: 'read pg_hba.conf' })).stdout, { role, host });
@@ -1233,6 +1242,8 @@ export function parseCli(argv) {
   const tags = csv(values.tags, []);
   const repos = csv(values.repos, ['*']);
   for (const item of [...tags, ...repos]) if (!LIST_ITEM_RE.test(item)) throw new Error(`invalid tag or repo ${JSON.stringify(item)}`);
+  const [bare] = unmatchableRepos(repos);
+  if (bare !== undefined) throw new Error(`repo ${JSON.stringify(bare)} must be a lowercase owner/repo (as in the ticket header repoName), '*' or 'adhoc'`);
   const maxClaims = values['max-claims'] === undefined ? 1 : Number(values['max-claims']);
   if (!Number.isInteger(maxClaims) || maxClaims < 0) throw new Error(`--max-claims must be a non-negative integer, not ${values['max-claims']}`);
   validateNote(values.note ?? '');
