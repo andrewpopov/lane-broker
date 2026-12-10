@@ -150,7 +150,9 @@ export async function downgradeToV14(world) {
   await su.query('ALTER TABLE lane_dispatch.tickets DROP COLUMN capability_class, DROP COLUMN class_platform, DROP COLUMN avoid_hosts');
   await su.query('ALTER TABLE lane_dispatch.principals DROP COLUMN platform');
   await su.query('ALTER TABLE lane_dispatch.runners DROP COLUMN facts, DROP COLUMN unmet, DROP COLUMN deny, DROP COLUMN facts_at');
-  await su.query('DELETE FROM lane.schema_version WHERE version IN (15, 16)');
+  await su.query('DROP FUNCTION lane_dispatch.ld_claimable_count()');
+  await su.query('ALTER TABLE lane_dispatch.runners DROP COLUMN budget_cpu, DROP COLUMN budget_mem, DROP COLUMN budget_at');
+  await su.query('DELETE FROM lane.schema_version WHERE version IN (15, 16, 17)');
   await su.query(fs.readFileSync(new URL('./fixtures/lane-v14-functions.sql', import.meta.url), 'utf8'));
 }
 

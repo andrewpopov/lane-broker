@@ -163,7 +163,7 @@ const GUARDS = {
     assert.deepEqual(await placementColumns(), ['avoid_hosts', 'capability_class', 'class_platform', 'platform']);
     await downgradeToV14(w);
     assert.deepEqual(await placementColumns(), [], 'a v14 schema has no placement column');
-    assert.deepEqual((await applyMigrations(su)).applied, ['015-placement-constraints.sql', '016-runner-facts.sql']);
+    assert.deepEqual((await applyMigrations(su)).applied, ['015-placement-constraints.sql', '016-runner-facts.sql', '017-runner-budget.sql']);
     assert.deepEqual(await placementColumns(), ['avoid_hosts', 'capability_class', 'class_platform', 'platform']);
     await call(await w.as(logins.admin), 'ld_set_platform', 'a1', 'linux');
     await enqueue(await submit(w), tid(1), { capabilityClass: 'linux' });
