@@ -1274,7 +1274,7 @@ export function buildExecHeader({
   if (Number.isInteger(priorityAccruedMs) && priorityAccruedMs >= 0) header.priorityAccruedMs = priorityAccruedMs;
   if (isValidGroupId(group)) header.group = group;
   // PKG-529: the lane's same-key ceiling, so a pull runner admits same-key claims as local admission does; absent means 1
-  if (Number.isInteger(maxConcurrent) && maxConcurrent >= 1) header.maxConcurrent = maxConcurrent;
+  if (Number.isInteger(maxConcurrent) && maxConcurrent > 1) header.maxConcurrent = maxConcurrent;
   return header;
 }
 

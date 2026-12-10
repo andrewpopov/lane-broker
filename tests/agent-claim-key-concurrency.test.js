@@ -40,8 +40,8 @@ test('claimOnce offers ld_claim only the saturated keys', async () => {
   assert.deepEqual(calls[0][3], ['full']);
 });
 
-test('the exec header carries maxConcurrent only when it is an integer >= 1', () => {
+test('the exec header carries maxConcurrent only when it is an integer above 1', () => {
   const base = { runner: { name: 'pull' }, ticketId: 't', generation: 1, repoKey: 'r', lane: 'l', weight: 1, cpuCores: 1, memoryBytes: 0, argv: ['true'], relCwd: '' };
   assert.equal(buildExecHeader({ ...base, maxConcurrent: 14 }).maxConcurrent, 14);
-  for (const bad of [undefined, 0, -1, 1.5, '2']) assert.equal('maxConcurrent' in buildExecHeader({ ...base, maxConcurrent: bad }), false);
+  for (const bad of [undefined, 0, 1, -1, 1.5, '2']) assert.equal('maxConcurrent' in buildExecHeader({ ...base, maxConcurrent: bad }), false);
 });
