@@ -969,10 +969,11 @@ test('add --platform on a runner whose principal exists is refused before anythi
   assert.equal((await cli(plain, [...ADD, '--apply'])).code, 0, 'add without --platform is the existing re-run, unchanged');
 });
 
-test('add without --repos on an enforcing principal is refused in the dry run and in --apply, and writes nothing', async (t) => {
-  const assertRefused = ({ code, errs }) => {
+test('add with the default wildcard repos on an enforcing principal is refused in the dry run and in --apply, and writes nothing', async (t) => {
+  const assertRefused = ({ code, text, errs }) => {
     assert.notEqual(code, 0, 'add must refuse the enforcing principal');
     assert.match(errs, /enforces repo authorization.*--repos/);
+    assert.equal(`${text}\n${errs}`.match(/enforces repo authorization/g)?.length, 1);
   };
   for (const argv of [ADD, [...ADD, '--apply']]) {
     const world = fakeWorld({ repoMode: 'enforce' });
@@ -991,6 +992,19 @@ test('add without --repos on an enforcing principal is refused in the dry run an
   });
 });
 
+test('add --repos * refuses apply when repo mode flips from open to enforce after preview', async () => {
+  const world = fakeWorld({ repoMode: 'open' });
+  const argv = [...ADD, '--repos', '*'];
+  assert.equal((await cli(world, argv)).code, 0);
+
+  world.repoMode = 'enforce';
+  const { code, errs } = await cli(world, [...argv, '--apply']);
+  assert.equal(code, 1);
+  assert.match(errs, /enforces repo authorization.*--repos/);
+  assert.ok(world.calls.some((c) => /AS repo_mode.*AND kind = 'agent'/.test(c.input ?? '')));
+  assert.ok(!world.calls.some((c) => /ld_set_principal|(?:CREATE|ALTER) ROLE/.test(c.input ?? '')));
+});
+
 test('add with an explicit --repos on an enforcing principal plans as before', async () => {
   const world = fakeWorld({ repoMode: 'enforce' });
   const { code, text } = await cli(world, [...ADD, '--repos', 'popovlabs/rouge']);
@@ -999,7 +1013,7 @@ test('add with an explicit --repos on an enforcing principal plans as before', a
   assert.ok(!world.calls.some((c) => c.input?.includes('AS repo_mode')));
 });
 
-test('add without --repos on an open or absent principal plans as before', async () => {
+test('add with the default wildcard repos on an open or absent principal plans as before', async () => {
   for (const repoMode of ['open', undefined]) {
     const { code, text } = await cli(fakeWorld({ repoMode }), ADD);
     assert.equal(code, 0);

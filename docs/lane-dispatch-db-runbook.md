@@ -64,7 +64,7 @@ SELECT lane_dispatch.ld_set_principal('lane_submit_train', 'submit', NULL, '{}',
 
 `ops/runner/lane-runner-admin.js` (logic in `ops/runner/runner-admin-lib.js`) registers a pull runner on pitelite from the admin's Mac. It reaches pitelite with `ssh pitelite sudo -n` and runs `mc` and `op-bot` locally. The default is a dry run that prints every action (the SQL with the password as `'<redacted>'`, a unified diff of each file it would edit); `--apply` performs the steps in order and stops at the first failure, printing what succeeded and the command to resume. Every step converges, so re-running `add` after a partial failure finishes the job.
 
-Re-running `add` on an enforcing principal requires an explicit `--repos` list, and the dry run refuses any list containing `*`.
+Any `add` on an enforcing principal requires an explicit `--repos` list. Both preview and apply refuse any list containing `*`.
 
 ```sh
 node ops/runner/lane-runner-admin.js add <host> --ip <tailnet IPv4> [--tags a,b] [--repos '*'|owner/repo,...] [--max-claims N] [--platform darwin|linux|win32] [--out <dir>] [--note <text>] [--apply]
