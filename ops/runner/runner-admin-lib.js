@@ -120,7 +120,7 @@ export const PLATFORMS = ['darwin', 'linux', 'win32'];
 // a queue below migration 015 has no platform column; to_jsonb reads it when it is there, so one query serves both
 export const statusPrincipalSql = (role) => `SELECT login_role, host, kind, tags, allowed_repos, max_claims, coalesce(to_jsonb(p) ->> 'repo_mode', 'open'), CASE WHEN to_jsonb(p) ? 'platform' THEN coalesce(to_jsonb(p) ->> 'platform', '-') ELSE 'n/a (queue pre-015)' END FROM lane_dispatch.principals p WHERE login_role = ${sqlLit(role)};\n`;
 export const principalSql = (host) => `SELECT tags, allowed_repos, max_claims, coalesce(platform, '-') FROM lane_dispatch.principals WHERE host = ${sqlLit(host)} AND kind = 'agent';\n`;
-export const repoModeSql = (host) => `SELECT coalesce(to_jsonb(p) ->> 'repo_mode', 'open') AS repo_mode FROM lane_dispatch.principals p WHERE host = ${sqlLit(host)};\n`;
+export const repoModeSql = (host) => `SELECT coalesce(to_jsonb(p) ->> 'repo_mode', 'open') AS repo_mode FROM lane_dispatch.principals p WHERE host = ${sqlLit(host)} AND kind = 'agent';\n`;
 export const policyMatchSql = (host, { tags, repos, maxClaims, platform }) => `SELECT array_remove(tags, 'host:' || host) = ${sqlTextArray(tags)} AND allowed_repos = ${sqlTextArray(repos)} AND max_claims = ${Number(maxClaims)} AND platform IS NOT DISTINCT FROM ${sqlLit(platform)} AS policy_matches FROM lane_dispatch.principals WHERE host = ${sqlLit(host)} AND kind = 'agent';\n`;
 export const setPlatformSql = (host, platform) => ['BEGIN;', `SELECT lane_dispatch.ld_set_platform(${sqlLit(host)}, ${platform === null ? 'NULL' : sqlLit(platform)});`, 'COMMIT;', ''].join('\n');
 
@@ -807,7 +807,9 @@ const roleExistsOf = (ctx, role) => async () => Number((await ctx.psql(roleExist
 
 const guarded = (step, precondition) => ({ ...step, async apply() { await precondition(); return step.apply(); } });
 
-function buildAddPlan(ctx, err) {
+class RepoModeError extends Error {}
+
+function buildAddPlan(ctx) {
   const { host, ip, out } = ctx.opts;
   const role = pgRole(host);
   const principal = { role, host, tags: ctx.opts.tags, repos: ctx.opts.repos, maxClaims: ctx.opts.maxClaims, platform: ctx.opts.platform };
@@ -823,9 +825,7 @@ function buildAddPlan(ctx, err) {
     if (!ctx.opts.repos.includes('*')) return;
     const [row] = await ctx.psqlRows(repoModeSql(host), 'read principal repo mode');
     if (row?.[0] === 'enforce') {
-      const error = new Error(`principal ${host} enforces repo authorization, so allowed_repos cannot hold *; pass --repos owner/repo,... (or adhoc)`);
-      err(error.message);
-      throw error;
+      throw new RepoModeError(`principal ${host} enforces repo authorization, so allowed_repos cannot hold *; pass --repos owner/repo,... (or adhoc)`);
     }
   };
   const checkPolicy = async () => {
@@ -1145,7 +1145,7 @@ function buildRemoveSubmitPlan(ctx) {
   ];
 }
 
-export async function runPlan(steps, { apply, out, resume }) {
+export async function runPlan(steps, { apply, out, stderr = out, resume }) {
   const done = [];
   for (const step of steps) {
     out(`[${step.kind}] ${step.title}`);
@@ -1154,7 +1154,8 @@ export async function runPlan(steps, { apply, out, resume }) {
       if (detail) out(String(detail).split('\n').map((line) => `    ${line}`).join('\n'));
       done.push(step.title);
     } catch (err) {
-      out(`    FAILED: ${err.message}`);
+      if (err instanceof RepoModeError) stderr(err.message);
+      else out(`    FAILED: ${err.message}`);
       out(`\n${apply ? 'completed' : 'previewed'} ${done.length} of ${steps.length} steps before the failure:`);
       for (const title of done) out(`  ok  ${title}`);
       if (apply) out(`resume (every step converges): ${resume}`);
@@ -1272,12 +1273,12 @@ export async function runCli(argv, { exec, out = (text) => process.stdout.write(
   try {
     if (opts.command === 'status') return (await statusReport(ctx, out)).length ? 1 : 0;
     if (opts.apply && env[LOCK_ENV] !== opts.host) throw new Error(`--apply must run under the per-host lock; run it as node ${scriptPath} …`);
-    const steps = { add: buildAddPlan, remove: buildRemovePlan, 'set-platform': buildSetPlatformPlan, 'add-submit': buildAddSubmitPlan, 'remove-submit': buildRemoveSubmitPlan }[opts.command](ctx, err);
+    const steps = { add: buildAddPlan, remove: buildRemovePlan, 'set-platform': buildSetPlatformPlan, 'add-submit': buildAddSubmitPlan, 'remove-submit': buildRemoveSubmitPlan }[opts.command](ctx);
     const relative = path.relative(cwd, path.resolve(cwd, scriptPath));
     const script = relative.startsWith('..') || path.isAbsolute(relative) ? path.resolve(cwd, scriptPath) : relative;
     const resume = ['node', script, ...argv.filter((arg) => arg !== '--apply'), '--apply'].map(shellQuote).join(' ');
     out(`${opts.command} ${opts.host}: ${opts.apply ? 'APPLY' : 'dry run'}`);
-    const { ok } = await runPlan(steps, { apply: opts.apply, out: (text) => out(ctx.scrub(text)), resume });
+    const { ok } = await runPlan(steps, { apply: opts.apply, out: (text) => out(ctx.scrub(text)), stderr: (text) => err(ctx.scrub(text)), resume });
     return ok ? 0 : 1;
   } catch (e) {
     err(ctx.scrub(e.message));
