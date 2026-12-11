@@ -164,7 +164,7 @@ describe('lane schema versioning', { skip: pgSkipOption, timeout: 120000 }, () =
                    VALUES ($1, 'lane_old_submit', 'repoA', 'test', 'lk', '{}', '{}', '{}', 1, 1000, 0)`, [old]);
     assert.deepEqual((await applyMigrations(c)).applied, ['015-placement-constraints.sql', '016-runner-facts.sql', '017-runner-budget.sql']);
     const args = async (name) => (await c.query("SELECT pronargs::int AS n FROM pg_proc WHERE proname = $1 AND pronamespace = 'lane_dispatch'::regnamespace ORDER BY 1", [name])).rows.map((r) => r.n);
-    assert.deepEqual([await args('ld_enqueue'), await args('ld_enqueue_fenced'), await args('scarcity'), await args('ld_placeable'), await args('ld_placeable_detail'), await args('ld_ticket_by_key'), await args('ld_set_principal')], [[21], [22], [4], [2, 3, 5], [2, 3, 5], [1, 2], [6, 7]]);
+    assert.deepEqual([await args('ld_enqueue'), await args('ld_enqueue_fenced'), await args('scarcity'), await args('ld_placeable'), await args('ld_placeable_detail'), await args('ld_ticket_by_key'), await args('ld_set_principal')], [[21], [22], [4, 5], [2, 3, 5], [2, 3, 5, 6], [1, 2], [6, 7]]);
     const view = (await c.query('SELECT lane_dispatch.ticket_view($1, $2) AS v', [old, 'lane_old_submit'])).rows[0].v;
     assert.deepEqual([view.capability_class, view.avoid_hosts, view.unplaceable], [null, [], 'no-runner']);
     assert.deepEqual((await c.query("SELECT column_name FROM information_schema.columns WHERE table_schema = 'lane' AND table_name = 'pull_tickets' AND column_name IN ('capability_class', 'avoid_hosts') ORDER BY 1")).rows.map((r) => r.column_name), ['avoid_hosts', 'capability_class']);

@@ -14,7 +14,7 @@ const ADMIN_FUNCTIONS = ['ld_set_principal', 'ld_set_platform', 'ld_set_repo_mod
 const GRANTED = { agent: AGENT_FUNCTIONS, submit: SUBMIT_FUNCTIONS, admin: [...ADMIN_FUNCTIONS, 'ticket_repo'], reader: ['ticket_repo'] };   // the audit view's readers call ticket_repo; it reads only its argument
 const CALLERS = { agent: logins.a1, submit: logins.s1, admin: logins.admin, reader: logins.reader, legacy: logins.legacy };
 
-/** Every function by its full signature: ld_placeable and ld_placeable_detail have three overloads, ld_ticket_by_key and ld_set_principal two, and each is granted (or refused) on its own. */
+/** Every function by its full signature: Overloads are granted (or refused) by signature. */
 const ARG_TYPES = "(SELECT coalesce(array_agg(format_type(u.t, NULL) ORDER BY u.ord), '{}') FROM unnest(p.proargtypes) WITH ORDINALITY AS u(t, ord))";
 
 async function functionAclMatrix(w) {
@@ -22,7 +22,7 @@ async function functionAclMatrix(w) {
   const { rows: functions } = await su.query(`SELECT p.oid, p.proname, p.oid::regprocedure::text AS signature, ${ARG_TYPES} AS argtypes FROM pg_proc p WHERE p.pronamespace = 'lane_dispatch'::regnamespace ORDER BY p.oid::regprocedure::text`);
   const unclassified = functions.map((f) => f.proname).filter((n) => !n.startsWith('ld_') && !['ld_entry'].includes(n));
   assert.ok(unclassified.length > 0, 'internal helpers exist and must be refused to every caller');
-  for (const [overloaded, arities] of Object.entries({ ld_placeable: 3, ld_placeable_detail: 3, ld_ticket_by_key: 2, ld_set_principal: 2 })) assert.equal(functions.filter((f) => f.proname === overloaded).length, arities, `${overloaded} has its ${arities} overloads`);
+  for (const [overloaded, arities] of Object.entries({ ld_placeable: 3, ld_placeable_detail: 4, ld_ticket_by_key: 2, ld_set_principal: 2 })) assert.equal(functions.filter((f) => f.proname === overloaded).length, arities, `${overloaded} has its ${arities} overloads`);
   for (const [kind, login] of Object.entries(CALLERS)) {
     const c = await w.as(login);
     const group = kind === 'legacy' ? 'agent' : kind;
@@ -204,7 +204,7 @@ describe('lane_dispatch schema and ACLs', { skip: pgSkipOption, timeout: 180000 
     t.diagnostic(`failed as expected: ${String(failure.message).split('\n')[0]}`);
   });
 
-  for (const [what, grant] of [['ld_restore_reset to an agent login', 'ld_restore_reset() TO lane_agent'], ['the re-signed ld_register to a submit login', 'ld_register(text, int, jsonb) TO lane_submit'], ['ld_set_platform to a submit login', 'ld_set_platform(text, text) TO lane_submit'], ['the placement ld_placeable to an agent login', 'ld_placeable(text, text[], text, text, text[]) TO lane_agent'], ['the placement ld_placeable_detail to an agent login', 'ld_placeable_detail(text, text[], text, text, text[]) TO lane_agent'], ['the placement ld_ticket_by_key to an agent login', 'ld_ticket_by_key(text, jsonb) TO lane_agent']]) {
+  for (const [what, grant] of [['ld_restore_reset to an agent login', 'ld_restore_reset() TO lane_agent'], ['the re-signed ld_register to a submit login', 'ld_register(text, int, jsonb) TO lane_submit'], ['ld_set_platform to a submit login', 'ld_set_platform(text, text) TO lane_submit'], ['the placement ld_placeable to an agent login', 'ld_placeable(text, text[], text, text, text[]) TO lane_agent'], ['the placement ld_placeable_detail to an agent login', 'ld_placeable_detail(text, text[], text, text, text[]) TO lane_agent'], ['the CPU-aware ld_placeable_detail to an agent login', 'ld_placeable_detail(text, text[], text, text, text[], real) TO lane_agent'], ['the placement ld_ticket_by_key to an agent login', 'ld_ticket_by_key(text, jsonb) TO lane_agent']]) {
     test(`canary: with ${what} granted, the function ACL matrix fails`, async (t) => {
       const mutated = await World.create(cluster, { mutate: ['GRANT EXECUTE ON FUNCTION lane_dispatch.ld_set_principal(', `GRANT EXECUTE ON FUNCTION lane_dispatch.${grant};\nGRANT EXECUTE ON FUNCTION lane_dispatch.ld_set_principal(`] });
       let failure;

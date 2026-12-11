@@ -746,26 +746,40 @@ END $$;
 
 -- The agent principals (max_claims > 0) that could ever run the ticket: the one eligibility predicate, shared by scarcity (the count) and ld_placeable_detail (the list).
 -- It applies repo authorization (eligible) and the placement (placeable_on) together, so a class or an avoid list can never count a runner the repo mode refuses.
-CREATE OR REPLACE FUNCTION lane_dispatch.placeable_hosts(p_requires_tags text[], p_repo_name text, p_class_platform text, p_avoid_hosts text[]) RETURNS SETOF text
-LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, lane_dispatch, pg_temp AS $$
+CREATE OR REPLACE FUNCTION lane_dispatch.placeable_hosts(p_requires_tags text[], p_repo_name text, p_class_platform text, p_avoid_hosts text[], p_cpu_cores real) RETURNS SETOF text
+LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path = pg_catalog, lane_dispatch, pg_temp AS $$
 BEGIN
   RETURN QUERY SELECT p.host FROM lane_dispatch.principals p
+                LEFT JOIN lane_dispatch.runners r ON r.host = p.host
                 WHERE p.kind = 'agent' AND p.max_claims > 0
+                  AND (p_cpu_cores IS NULL OR r.budget_cpu IS NULL OR p_cpu_cores <= r.budget_cpu)
                   AND lane_dispatch.eligible(coalesce(p_requires_tags, '{}'), p_repo_name, p.tags, p.allowed_repos, p.repo_mode)
                   AND lane_dispatch.placeable_on(p_class_platform, p_avoid_hosts, p.host, p.platform);
 END $$;
 
+CREATE OR REPLACE FUNCTION lane_dispatch.placeable_hosts(p_requires_tags text[], p_repo_name text, p_class_platform text, p_avoid_hosts text[]) RETURNS SETOF text
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, lane_dispatch, pg_temp AS $$
+BEGIN
+  RETURN QUERY SELECT * FROM lane_dispatch.placeable_hosts(p_requires_tags, p_repo_name, p_class_platform, p_avoid_hosts, NULL);
+END $$;
+
 -- Agent principals that could ever run the ticket: the order key that lets a host take what few hosts can run first, and what ld_placeable reports.
 -- The placement arguments default to "unconstrained", so an unconstrained ticket orders exactly as before PKG-439.
+CREATE OR REPLACE FUNCTION lane_dispatch.scarcity(p_requires_tags text[], p_repo_name text, p_class_platform text, p_avoid_hosts text[], p_cpu_cores real) RETURNS int
+LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path = pg_catalog, lane_dispatch, pg_temp AS $$
+BEGIN
+  RETURN (SELECT count(*)::int FROM lane_dispatch.placeable_hosts(p_requires_tags, p_repo_name, p_class_platform, p_avoid_hosts, p_cpu_cores));
+END $$;
+
 CREATE OR REPLACE FUNCTION lane_dispatch.scarcity(p_requires_tags text[], p_repo_name text, p_class_platform text DEFAULT NULL, p_avoid_hosts text[] DEFAULT '{}') RETURNS int
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, lane_dispatch, pg_temp AS $$
 BEGIN
-  RETURN (SELECT count(*)::int FROM lane_dispatch.placeable_hosts(p_requires_tags, p_repo_name, p_class_platform, p_avoid_hosts));
+  RETURN lane_dispatch.scarcity(p_requires_tags, p_repo_name, p_class_platform, p_avoid_hosts, NULL);
 END $$;
 
 -- Why a queued ticket can run on no agent principal now, or NULL: the scarcity principal set (agent, max_claims > 0), narrowed one test at a time in this order:
--- no-runner (none allows the repo), tags, class, avoid. The same eligible and placeable_on tests as scarcity, so it is non-NULL exactly when scarcity is 0.
-CREATE OR REPLACE FUNCTION lane_dispatch.unplaceable_reason(p_state text, p_requires_tags text[], p_repo_name text, p_class_platform text, p_avoid_hosts text[]) RETURNS text
+-- no-runner (none allows the repo), tags, class, avoid, cpu. For queued tickets the reason is non-NULL exactly when CPU-aware scarcity is 0.
+CREATE OR REPLACE FUNCTION lane_dispatch.unplaceable_reason(p_state text, p_requires_tags text[], p_repo_name text, p_class_platform text, p_avoid_hosts text[], p_cpu_cores real) RETURNS text
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, lane_dispatch, pg_temp AS $$
 DECLARE v_repo int; v_tags int; v_class int; v_avoid int;
 BEGIN
@@ -776,7 +790,14 @@ BEGIN
     FROM (SELECT lane_dispatch.eligible('{}', p_repo_name, p.tags, p.allowed_repos, p.repo_mode) AS r, coalesce(p_requires_tags, '{}') <@ p.tags AS t,
                  (p_class_platform IS NULL OR coalesce(p_class_platform = p.platform, false)) AS c, p.host AS h, p.platform AS pf
             FROM lane_dispatch.principals p WHERE p.kind = 'agent' AND p.max_claims > 0) x;
-  RETURN CASE WHEN v_repo = 0 THEN 'no-runner' WHEN v_tags = 0 THEN 'tags' WHEN v_class = 0 THEN 'class' WHEN v_avoid = 0 THEN 'avoid' END;
+  RETURN CASE WHEN v_repo = 0 THEN 'no-runner' WHEN v_tags = 0 THEN 'tags' WHEN v_class = 0 THEN 'class' WHEN v_avoid = 0 THEN 'avoid'
+              WHEN p_cpu_cores IS NOT NULL AND lane_dispatch.scarcity(p_requires_tags, p_repo_name, p_class_platform, p_avoid_hosts, p_cpu_cores) = 0 THEN 'cpu' END;
+END $$;
+
+CREATE OR REPLACE FUNCTION lane_dispatch.unplaceable_reason(p_state text, p_requires_tags text[], p_repo_name text, p_class_platform text, p_avoid_hosts text[]) RETURNS text
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, lane_dispatch, pg_temp AS $$
+BEGIN
+  RETURN lane_dispatch.unplaceable_reason(p_state, p_requires_tags, p_repo_name, p_class_platform, p_avoid_hosts, NULL);
 END $$;
 
 -- Seconds a non-high must wait before it ties a high (3 x the 20 minute age window); eff_score and the claim order share it.
@@ -808,7 +829,8 @@ BEGIN
                                     'attempt_ref', CASE WHEN t.claim_token IS NULL THEN NULL
                                                         ELSE encode(sha256(convert_to('lane-attempt-ref:' || t.claim_token::text, 'UTF8')), 'hex') END,
                                     'capability_class', t.capability_class, 'avoid_hosts', to_jsonb(t.avoid_hosts),
-                                    'unplaceable', lane_dispatch.unplaceable_reason(t.state, t.requires_tags, lane_dispatch.ticket_repo(t.header), t.class_platform, t.avoid_hosts))
+                                    'unplaceable', lane_dispatch.unplaceable_reason(t.state, t.requires_tags, lane_dispatch.ticket_repo(t.header), t.class_platform, t.avoid_hosts,
+                                                                                     CASE WHEN t.min_cpu_cores IS NOT NULL THEN least(ceil(t.min_cpu_cores), t.cpu_cores)::real ELSE t.cpu_cores END))
             FROM lane_dispatch.tickets t WHERE t.id = p_id AND t.owner = p_owner);
 END $$;
 
@@ -1630,6 +1652,24 @@ BEGIN
   RETURN jsonb_build_object('eligible', jsonb_array_length(v_runners), 'runners', v_runners);
 END $$;
 
+CREATE OR REPLACE FUNCTION lane_dispatch.ld_placeable_detail(p_repo_key text, p_requires_tags text[], p_repo_name text, p_class_platform text, p_avoid_hosts text[], p_cpu_cores real) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, lane_dispatch, pg_temp AS $$
+DECLARE v_me record; v_avoid text[]; v_detail jsonb; v_repo text := coalesce(nullif(p_repo_name, ''), 'adhoc');
+BEGIN
+  PERFORM lane_dispatch.ld_entry();
+  SELECT * INTO v_me FROM lane_dispatch.me('submit');
+  v_avoid := lane_dispatch.canonical_hosts(p_avoid_hosts);
+  PERFORM lane_dispatch.check_placement_hosts(v_avoid);
+  SELECT jsonb_build_object(
+    'eligible', lane_dispatch.scarcity(p_requires_tags, v_repo, p_class_platform, v_avoid, p_cpu_cores),
+    'runners', coalesce(jsonb_agg(jsonb_build_object('host', h.host, 'seenAgoS', floor(extract(epoch FROM lane_dispatch.now() - r.last_seen)),
+                                                    'budgetCpu', r.budget_cpu) ORDER BY h.host), '[]'::jsonb))
+    INTO v_detail
+    FROM lane_dispatch.placeable_hosts(p_requires_tags, v_repo, p_class_platform, v_avoid, NULL) AS h(host)
+    LEFT JOIN lane_dispatch.runners r ON r.host = h.host;
+  RETURN v_detail;
+END $$;
+
 CREATE OR REPLACE FUNCTION lane_dispatch.ld_prune_candidates(p_objects_after interval, p_rows_after interval, p_after_finished timestamptz DEFAULT NULL,
                                                              p_after_id uuid DEFAULT NULL, p_limit int DEFAULT 200) RETURNS jsonb
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, lane_dispatch, pg_temp AS $$
@@ -1920,7 +1960,8 @@ GRANT EXECUTE ON FUNCTION lane_dispatch.ld_enqueue(uuid, text, text, text, jsonb
   lane_dispatch.ld_log_read(uuid, int, int), lane_dispatch.ld_log_ack(uuid, int, int), lane_dispatch.ld_queue_ref(),
   lane_dispatch.ld_enqueue_fenced(text, uuid, text, text, text, jsonb, jsonb, jsonb, text[], real, bigint, int, int, boolean, text, real, text[], text[], real, text, text, text[]), lane_dispatch.ld_placeable(text, text[]), lane_dispatch.ld_placeable_detail(text, text[]),
   lane_dispatch.ld_placeable(text, text[], text), lane_dispatch.ld_placeable_detail(text, text[], text),
-  lane_dispatch.ld_placeable(text, text[], text, text, text[]), lane_dispatch.ld_placeable_detail(text, text[], text, text, text[]) TO lane_submit;
+  lane_dispatch.ld_placeable(text, text[], text, text, text[]), lane_dispatch.ld_placeable_detail(text, text[], text, text, text[]),
+  lane_dispatch.ld_placeable_detail(text, text[], text, text, text[], real) TO lane_submit;
 GRANT EXECUTE ON FUNCTION lane_dispatch.ld_set_principal(text, text, text, text[], text[], int), lane_dispatch.ld_set_principal(text, text, text, text[], text[], int, text), lane_dispatch.ld_set_platform(text, text),
   lane_dispatch.ld_set_repo_mode(text, text), lane_dispatch.ld_reap(interval, interval, interval),
   lane_dispatch.ld_restore_reset(), lane_dispatch.ld_guard(interval), lane_dispatch.ld_prune_candidates(interval, interval, timestamptz, uuid, int),

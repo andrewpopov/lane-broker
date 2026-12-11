@@ -200,13 +200,73 @@ const GUARDS = {
     assert.equal((await view(tid(1))).unplaceable, 'no-runner');
   },
 
-  'the unplaceable reason is each failing test in turn: tags, class, avoid': async (w) => {
+  'the unplaceable reason is each failing test in turn: tags, class, avoid, cpu': async (w) => {
     const s1 = await submit(w);
-    await enqueue(s1, tid(1), { tags: ['gpu'] });
-    await enqueue(s1, tid(2), { capabilityClass: 'win32' });
-    await enqueue(s1, tid(3), { repo: 'repoA', avoidHosts: ['a1', 'a2', 'x'] });
-    const reasons = Object.fromEntries(await Promise.all([1, 2, 3].map(async (n) => [n, (await call(s1, 'ld_get', tid(n))).unplaceable])));
-    assert.deepEqual(reasons, { 1: 'tags', 2: 'class', 3: 'avoid' });
+    await claimAs(w, logins.a1, { cpu: 1, capacity: 1 });
+    await enqueue(s1, tid(1), { tags: ['gpu'], cpu: 2 });
+    await enqueue(s1, tid(2), { capabilityClass: 'win32', cpu: 2 });
+    await enqueue(s1, tid(3), { repo: 'repoA', avoidHosts: ['a1', 'a2', 'x'], cpu: 2 });
+    await enqueue(s1, tid(4), { tags: ['host:a1'], cpu: 2 });
+    const reasons = Object.fromEntries(await Promise.all([1, 2, 3, 4].map(async (n) => [n, (await call(s1, 'ld_get', tid(n))).unplaceable])));
+    assert.deepEqual(reasons, { 1: 'tags', 2: 'class', 3: 'avoid', 4: 'cpu' });
+  },
+
+  "a ticket that needs more cores than every eligible runner's budget is unplaceable: cpu": async (w) => {
+    const s1 = await submit(w);
+    await claimAs(w, logins.a1, { cpu: 1, capacity: 1 });
+    await enqueue(s1, tid(1), { tags: ['host:a1'], cpu: 2 });
+    assert.equal((await call(s1, 'ld_get', tid(1))).unplaceable, 'cpu');
+    assert.deepEqual(await claimAs(w, logins.a1, { cpu: 1, capacity: 2 }), none);
+    const ticket = await call(s1, 'ld_get', tid(1));
+    assert.equal(ticket.state, 'queued');
+    assert.equal(ticket.unplaceable, null);
+  },
+
+  'a runner with no stored budget is placeable for any cpu': async (w) => {
+    const s1 = await submit(w);
+    await enqueue(s1, tid(1), { tags: ['host:a1'], cpu: 64 });
+    assert.equal((await call(s1, 'ld_get', tid(1))).unplaceable, null);
+    const detail = await call(s1, 'ld_placeable_detail', 'repoA', ['host:a1'], 'repoA', null, [], 64);
+    assert.equal(detail.eligible, 1);
+    assert.deepEqual(detail.runners.map(({ host, budgetCpu }) => ({ host, budgetCpu })), [{ host: 'a1', budgetCpu: null }]);
+  },
+
+  'the elastic floor decides, not the full claim': async (w) => {
+    const s1 = await submit(w);
+    await claimAs(w, logins.a1, { cpu: 1, capacity: 1 });
+    await enqueue(s1, tid(1), { tags: ['host:a1'], cpu: 4, minCpu: 1 });
+    assert.equal((await call(s1, 'ld_get', tid(1))).unplaceable, null);
+  },
+
+  "ld_placeable_detail with a cpu lists each eligible runner's budget and counts only those that fit": async (w) => {
+    const s1 = await submit(w);
+    await claimAs(w, logins.a1, { cpu: 1, capacity: 1 });
+    await claimAs(w, logins.a2, { cpu: 2, capacity: 2 });
+    const detail = await call(s1, 'ld_placeable_detail', 'repoA', [], 'repoA', null, ['x'], 2);
+    assert.equal(detail.eligible, 1);
+    assert.deepEqual(detail.runners.map(({ host, budgetCpu }) => ({ host, budgetCpu })), [
+      { host: 'a1', budgetCpu: 1 }, { host: 'a2', budgetCpu: 2 },
+    ]);
+    await claimAs(w, logins.a2, { cpu: 2.5, capacity: 2.5 });
+    const fractional = await call(s1, 'ld_placeable_detail', 'repoA', ['host:a2'], 'repoA', null, [], 2.1);
+    assert.equal(fractional.eligible, 1);
+    const over = await call(s1, 'ld_placeable_detail', 'repoA', ['host:a2'], 'repoA', null, [], 2.6);
+    assert.equal(over.eligible, 0);
+  },
+
+  'the 5-argument ld_placeable_detail and the 4-argument scarcity answer as before': async (w) => {
+    await setNow(w, at(0));
+    const s1 = await submit(w);
+    const su = await w.su();
+    await claimAs(w, logins.a1, { cpu: 1, capacity: 1 });
+    const args = ['repoA', ['host:a1'], 'repoA', null, []];
+    const legacy = await call(s1, 'ld_placeable_detail', ...args);
+    const detail = await call(s1, 'ld_placeable_detail', ...args, null);
+    assert.equal(legacy.eligible, 1);
+    assert.deepEqual(legacy, { ...detail, runners: detail.runners.map(({ host, seenAgoS }) => ({ host, seenAgoS })) });
+    const scarcity = await call(su, 'scarcity', ...args.slice(1));
+    assert.equal(scarcity, legacy.eligible);
+    assert.equal(scarcity, await call(su, 'scarcity', ...args.slice(1), null));
   },
 
   'a repeat of a committed avoiding enqueue is answered after the avoided runner is removed, keyed or not, and a new one is refused': async (w) => {
@@ -366,6 +426,8 @@ const GUARDS = {
 
 /** The guard each one proves, then the text that disables it. A canary that does not make its guard fail proves nothing. */
 const SQL_CANARIES = [
+  ['CPU budgets ignored', "a ticket that needs more cores than every eligible runner's budget is unplaceable: cpu",
+    '<= r.budget_cpu)', '<= r.budget_cpu OR true)'],
   ['an avoided host never claims: ld_claim candidate query', 'a ticket that avoids a host is never claimed by it and is claimed by another eligible host',
     'AND lane_dispatch.placeable_on(t.class_platform, t.avoid_hosts, v_me.host, v_me.platform)\n     AND (NOT t.avoid_tags', 'AND (NOT t.avoid_tags'],
   ['a class never claimed by another platform: placeable_on platform test', 'a capability class of one platform is claimed only by a principal of that platform, never by another or one with none recorded',
