@@ -249,7 +249,9 @@ const GUARDS = {
     ]);
     await claimAs(w, logins.a2, { cpu: 2.5, capacity: 2.5 });
     const fractional = await call(s1, 'ld_placeable_detail', 'repoA', ['host:a2'], 'repoA', null, [], 2.1);
-    assert.equal(fractional.eligible, 0);
+    assert.equal(fractional.eligible, 1);
+    const over = await call(s1, 'ld_placeable_detail', 'repoA', ['host:a2'], 'repoA', null, [], 2.6);
+    assert.equal(over.eligible, 0);
   },
 
   'the 5-argument ld_placeable_detail and the 4-argument scarcity answer as before': async (w) => {

@@ -72,6 +72,7 @@ function entryCalls(t1) {
     'ld_placeable_detail/2': [logins.s1, ['repoA', []]],
     'ld_placeable_detail/3': [logins.s1, ['repoA', [], 'repoA']],
     'ld_placeable_detail/5': [logins.s1, ['repoA', [], 'repoA', 'linux', []]],
+    'ld_placeable_detail/6': [logins.s1, ['repoA', [], 'repoA', 'linux', [], 1]],
     'ld_ticket_by_key/1': [logins.s1, ['k']],
     'ld_ticket_by_key/2': [logins.s1, ['k', { capability_class: 'linux' }]],
     ld_known_hosts: [logins.s1, []],
@@ -105,7 +106,7 @@ const GUARDS = {
       const t1 = await heldAndQueued(world);
       await simulateRestore(world);
       const [login, args] = entryCalls(t1)[probeName(r)];
-      const fromClient = QUEUE_FUNCTIONS[r.proname] !== undefined;
+      const fromClient = QUEUE_FUNCTIONS[r.proname] !== undefined && QUEUE_FUNCTIONS[r.proname].types.length >= args.length; // an overload wider than the client's own signature is probed with its declared types
       const casts = (fromClient ? QUEUE_FUNCTIONS[r.proname].types : r.types).slice(0, args.length);
       await (await world.as(login)).query(`SELECT lane_dispatch.${r.proname}(${casts.map((type, i) => `$${i + 1}::${type}`).join(', ')})`, args)
         .catch((err) => { if (fromClient && err.code === '42883') throw new Error(`${r.signature}: the queue client's own casts (${casts.join(', ')}) find no such function`); });

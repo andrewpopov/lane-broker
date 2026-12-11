@@ -752,7 +752,7 @@ BEGIN
   RETURN QUERY SELECT p.host FROM lane_dispatch.principals p
                 LEFT JOIN lane_dispatch.runners r ON r.host = p.host
                 WHERE p.kind = 'agent' AND p.max_claims > 0
-                  AND (p_cpu_cores IS NULL OR r.budget_cpu IS NULL OR ceil(p_cpu_cores) <= r.budget_cpu)
+                  AND (p_cpu_cores IS NULL OR r.budget_cpu IS NULL OR p_cpu_cores <= r.budget_cpu)
                   AND lane_dispatch.eligible(coalesce(p_requires_tags, '{}'), p_repo_name, p.tags, p.allowed_repos, p.repo_mode)
                   AND lane_dispatch.placeable_on(p_class_platform, p_avoid_hosts, p.host, p.platform);
 END $$;
@@ -830,7 +830,7 @@ BEGIN
                                                         ELSE encode(sha256(convert_to('lane-attempt-ref:' || t.claim_token::text, 'UTF8')), 'hex') END,
                                     'capability_class', t.capability_class, 'avoid_hosts', to_jsonb(t.avoid_hosts),
                                     'unplaceable', lane_dispatch.unplaceable_reason(t.state, t.requires_tags, lane_dispatch.ticket_repo(t.header), t.class_platform, t.avoid_hosts,
-                                                                                     coalesce(t.min_cpu_cores, t.cpu_cores)))
+                                                                                     CASE WHEN t.min_cpu_cores IS NOT NULL THEN least(ceil(t.min_cpu_cores), t.cpu_cores)::real ELSE t.cpu_cores END))
             FROM lane_dispatch.tickets t WHERE t.id = p_id AND t.owner = p_owner);
 END $$;
 
