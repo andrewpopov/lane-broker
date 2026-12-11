@@ -191,15 +191,15 @@ export function createQueueClient({
         placeable: (repoKey, requiresTags, repoName, options, placement) => placedCall('ld_placeable', repoKey, requiresTags, repoName, options, placement),
 
         placeableDetail: async (repoKey, requiresTags, repoName, options, placement, cpuCores) => {
-      if (Number.isFinite(cpuCores)) {
-        try {
-          return await invoke('ld_placeable_detail', [repoKey, requiresTags, repoName ?? null, placement?.classPlatform ?? null, placement?.avoidHosts ?? [], cpuCores], options);
-        } catch (error) {
-          if (error.code !== UNDEFINED_FUNCTION) throw error;
-        }
-      }
-      return placedCall('ld_placeable_detail', repoKey, requiresTags, repoName, options, placement);
-    },
+          if (Number.isFinite(cpuCores)) {
+            try {
+              return await invoke('ld_placeable_detail', [repoKey, requiresTags, repoName ?? null, placement?.classPlatform ?? null, placement?.avoidHosts ?? [], cpuCores], options);
+            } catch (error) {
+              if (error.code !== UNDEFINED_FUNCTION) throw error;
+            }
+          }
+          return placedCall('ld_placeable_detail', repoKey, requiresTags, repoName, options, placement);
+        },
 
         pruneCandidates: ({ objectsAfterMs, rowsAfterMs, after = null, limit = 200 }) =>
       invoke('ld_prune_candidates', [intervalOf(objectsAfterMs), intervalOf(rowsAfterMs), after?.finished_at ?? null, after?.id ?? null, limit]),
