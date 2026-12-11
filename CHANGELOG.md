@@ -8,6 +8,10 @@ reference restates it as of the installed 0.34.0.** Its release commits
 (`lane-broker <version> (...)`) are the other release-by-release source; this
 changelog keeps the fleet-specific incidents and install notes that are not there.
 
+## 0.141.0
+
+- Add `lane agent --claimable` to print the runner's claimable ticket count without registering with the queue. (#384)
+
 ## 0.140.1
 
 - `lane-runner-admin add` now refuses wildcard repository access for an enforcing principal during both dry run and apply, and prompts for an explicit `--repos` list. (#383)
