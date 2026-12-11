@@ -198,10 +198,14 @@ export function buildSuggestions(rows, { repo, days = 7, now = Date.now() } = {}
   const since = now - days * 24 * 3600 * 1000;
   const byLane = new Map();
   let skippedNoObservation = 0;
+  const memoryRowsByKey = new Map();
   for (const row of rows) {
     if (!row || typeof row !== 'object' || (repo && row.repo !== repo) || !row.lane) continue;
     if (Number.isFinite(row.endedAt) && row.endedAt < since) continue;
     if (!Number.isFinite(row.startedAt)) continue; // never ran (refusal, queue timeout)
+    const memoryKey = `${row.repo}\u0000${row.configLane ?? row.lane}`;
+    if (!memoryRowsByKey.has(memoryKey)) memoryRowsByKey.set(memoryKey, []);
+    memoryRowsByKey.get(memoryKey).push(row);
     if (!Number.isFinite(row.observedCpu?.peak) || !Number.isFinite(row.observedCpu?.mean)) {
       skippedNoObservation += 1;
       continue;
@@ -231,6 +235,8 @@ export function buildSuggestions(rows, { repo, days = 7, now = Date.now() } = {}
   }
   const groups = [];
   const tooFewRuns = [];
+  const pooledKeys = new Set([...buckets.values()].filter((b) => b.grouping === 'resources').flatMap((b) => b.rows.map((r) => `${r.repo}\u0000${r.configLane ?? r.lane}`)));
+  const groupedKeys = new Set();
   for (const g of buckets.values()) {
     if (g.rows.length < MIN_RUNS) {
       tooFewRuns.push({ repo: g.repo, lane: g.lane, runs: g.rows.length });
@@ -240,7 +246,9 @@ export function buildSuggestions(rows, { repo, days = 7, now = Date.now() } = {}
     // mean understates need: scale it back to declared-equivalent. Peak stays raw (information only).
     const rowDeclared = (r) => r.resources?.cpuCores ?? r.weight;
     const isElastic = (r) => Number.isFinite(r.grantedCpuCores) && r.grantedCpuCores > 0;
-    const memory = summarizeMemory(g.rows);
+    const laneKey = `${g.repo}\u0000${g.lane}`;
+    const memory = summarizeMemory(g.grouping === 'lane' ? (memoryRowsByKey.get(laneKey) ?? g.rows) : g.rows);
+    if (g.grouping === 'lane') groupedKeys.add(laneKey);
     const finished = g.rows.filter((r) => Number.isFinite(r.startedAt) && Number.isFinite(r.endedAt));
     const unfinishedRuns = g.rows.length - finished.length;
     // an elastic row with no usable declaration cannot be scaled; counting it raw would be wrong, scaling it NaN
@@ -274,30 +282,42 @@ export function buildSuggestions(rows, { repo, days = 7, now = Date.now() } = {}
   }
   const order = { 'under-booked': 0, 'over-booked': 1, ok: 2, insufficient: 3 };
   groups.sort((a, b) => order[a.verdict] - order[b.verdict] || a.repo.localeCompare(b.repo) || a.lane.localeCompare(b.lane));
-  return { days, minRuns: MIN_RUNS, groups, tooFewRuns, skippedNoObservation };
+  const memoryGroups = [...memoryRowsByKey]
+    .filter(([key]) => !groupedKeys.has(key) && !pooledKeys.has(key))
+    .map(([key, memRows]) => ({ repo: memRows[0].repo, lane: memRows[0].configLane ?? memRows[0].lane, ...summarizeMemory(memRows) }))
+    .filter((m) => m.memoryVerdict !== 'insufficient-data')
+    .sort((a, b) => a.repo.localeCompare(b.repo) || a.lane.localeCompare(b.lane));
+  return { days, minRuns: MIN_RUNS, groups, tooFewRuns, skippedNoObservation, memoryGroups };
 }
 
 const gib = (bytes) => `${Math.round((bytes / GIB) * 100) / 100}G`;
 
-function memoryColumn(g) {
-  if (g.memoryVerdict === 'insufficient-data') return `  mem ${g.declaredMemoryBytes === null ? '?' : gib(g.declaredMemoryBytes)} insufficient-data (n=${g.memoryRuns})`;
-  return `  mem ${g.declaredMemoryBytes === null ? '?' : gib(g.declaredMemoryBytes)}→${gib(g.suggestedMemoryBytes)}${g.memoryOutlier ? '!' : ''} (${gib(g.memoryP90Bytes)}/${gib(g.memoryMaxBytes)}, n=${g.memoryRuns}) ${g.memoryVerdict}`;
+function memoryLines(g) {
+  if (g.memoryRuns === 0) return [];
+  return [`    ${memoryText(g)}`];
+}
+
+function memoryText(g) {
+  if (g.memoryVerdict === 'insufficient-data') return `mem ${g.declaredMemoryBytes === null ? '?' : gib(g.declaredMemoryBytes)} insufficient-data (n=${g.memoryRuns})`;
+  return `mem ${g.declaredMemoryBytes === null ? '?' : gib(g.declaredMemoryBytes)}→${gib(g.suggestedMemoryBytes)}${g.memoryOutlier ? '!' : ''} (${gib(g.memoryP90Bytes)}/${gib(g.memoryMaxBytes)}, n=${g.memoryRuns}) ${g.memoryVerdict}`;
 }
 
 export function renderSuggestText(report) {
-  const lines = [`lane suggest: last ${report.days}d, groups with >= ${report.minRuns} observed runs (suggested = ceil(p90 mean) over runs >= 2 min; peak is informational; mem decl→sugg (p90/max, n), ! = outlier max > 2x p90)`];
+  const lines = [`lane suggest: last ${report.days}d, groups with >= ${report.minRuns} observed runs (suggested = ceil(p90 mean) over runs >= 2 min; peak is informational)`];
   if (report.groups.length === 0) lines.push('  (no lane has enough observed runs yet)');
   for (const g of report.groups) {
     if (g.verdict === 'insufficient') {
-      lines.push(`  ${g.repo}:${g.lane}  declared=${g.declaredCpuCores}  insufficient sustained runs (${g.shortRunsExcluded} short excluded)${g.unfinishedRuns + g.malformedRuns > 0 ? `, ${g.unfinishedRuns + g.malformedRuns} unusable` : ''}${memoryColumn(g)}`);
+      lines.push(`  ${g.repo}:${g.lane}  declared=${g.declaredCpuCores}  insufficient sustained runs (${g.shortRunsExcluded} short excluded)${g.unfinishedRuns + g.malformedRuns > 0 ? `, ${g.unfinishedRuns + g.malformedRuns} unusable` : ''}`, ...memoryLines(g));
       continue;
     }
     const elasticNote = g.grantedBelowDeclaredPct > 0 ? `  elastic: ${g.grantedBelowDeclaredPct}% of runs granted below declared` : '';
     const note = g.verdict === 'under-booked' ? '  UNDER-BOOKED' : g.verdict === 'over-booked' ? '  over-booked (wastes capacity)' : '';
     lines.push(
-      `  ${g.repo}:${g.lane}  runs=${g.runs}${g.foldedLaneNames > 0 ? ` (${g.foldedLaneNames} ad-hoc lane names folded)` : ''}  declared=${g.declaredCpuCores}  mean p50/p90=${g.meanP50}/${g.meanP90}  peak p50/p90=${g.p50Peak}/${g.p90Peak}  suggested=${g.suggestedCpuCores}${note}${elasticNote}${memoryColumn(g)}`,
+      `  ${g.repo}:${g.lane}  runs=${g.runs}${g.foldedLaneNames > 0 ? ` (${g.foldedLaneNames} ad-hoc lane names folded)` : ''}  declared=${g.declaredCpuCores}  mean p50/p90=${g.meanP50}/${g.meanP90}  peak p50/p90=${g.p50Peak}/${g.p90Peak}  suggested=${g.suggestedCpuCores}${note}${elasticNote}`,
+      ...memoryLines(g),
     );
   }
+  for (const m of report.memoryGroups ?? []) lines.push(`  ${m.repo}:${m.lane}  (memory only, no observed CPU)`, `    ${memoryText(m)}`);
   lines.push(`skipped: ${report.skippedNoObservation} finished run(s) without observedCpu; ${report.tooFewRuns.length} lane(s) with < ${report.minRuns} observed runs`);
   return lines.join('\n');
 }

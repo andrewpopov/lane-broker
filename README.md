@@ -2610,7 +2610,12 @@ things are now kept from it, report-only: **nothing here is read by admission**.
   0.25 GiB; when max > 2 x p90 the outlier is not floored and `memoryOutlier` is true
   (text marks it `!`). `under-booked`/`over-booked` need the suggestion to differ from
   declared by >= 25% and >= 0.5 GiB; fewer than 5 such runs is `insufficient-data`
-  with no suggestion. Lane memory is retuned by hand in config; this is the report.
+  with no suggestion. Memory peaks are grouped by the same lane key but independently
+  of `observedCpu` (a run that ends before its first heartbeat still counts); a lane
+  with memory peaks and no CPU group is listed in `memoryGroups` in `--json`. The text
+  output prints each group's memory as its own `mem declared→suggested (p90/max, n)
+  verdict` line after the unchanged CPU line (`!` marks an outlier), and memory-only
+  lanes after the groups. Lane memory is retuned by hand in config; this is the report.
   An ad-hoc lane name that inherits a declared lane (`undeclaredLanes: {"as": ...}`)
   records `configLane` on its history row (only when it differs from `lane`), and
   `lane suggest` groups by `configLane ?? lane`, reporting how many ad-hoc names were

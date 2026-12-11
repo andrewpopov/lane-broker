@@ -100,3 +100,34 @@ test('declared memory is the newest row\'s', () => {
   assert.equal(g.declaredMemoryBytes, 2 * GIB);
   assert.equal(g.memoryVerdict, 'over-booked');
 });
+
+test('under-booked needs the 25% guard: 0.5 GiB over declared 4 GiB is ok', () => {
+  assert.equal(memoryVerdict(4 * GIB, 4.5 * GIB), 'ok');
+});
+
+test('over-booked needs the 0.5 GiB guard: 25% under declared 1 GiB is ok', () => {
+  assert.equal(memoryVerdict(GIB, 0.75 * GIB), 'ok');
+});
+
+test('a run with a cgroup peak but no observedCpu still counts toward its lane\'s memory', () => {
+  const noCpu = (peak) => ({ ...row(peak), observedCpu: undefined });
+  const g = group([...five(GIB), ...[3, 3, 3, 3, 3].map((p) => noCpu(p * GIB))]);
+  assert.equal(g.memoryRuns, 10);
+  assert.equal(g.memoryMaxBytes, 3 * GIB);
+});
+
+test('a lane with memory samples but no observed CPU gets a memory-only entry and a text line', () => {
+  const rows = [...Array(5)].map(() => ({ ...row(2 * GIB), observedCpu: undefined }));
+  const report = buildSuggestions(rows, { repo: 'r', days: 7, now: NOW });
+  assert.deepEqual(report.groups, []);
+  assert.equal(report.memoryGroups.length, 1);
+  assert.equal(report.memoryGroups[0].suggestedMemoryBytes, 3 * GIB);
+  assert.match(renderSuggestText(report), /r:l {2}\(memory only, no observed CPU\)\n {4}mem 1G→3G \(2G\/2G, n=5\) under-booked/);
+});
+
+test('memory text goes on its own line after the unchanged CPU line', () => {
+  const lines = renderSuggestText(buildSuggestions(five(GIB), { repo: 'r', days: 7, now: NOW })).split('\n');
+  assert.match(lines[0], /peak is informational\)$/);
+  assert.match(lines[1], /suggested=1 {2}over-booked \(wastes capacity\)$/);
+  assert.match(lines[2], /^ {4}mem 1G→1\.5G \(1G\/1G, n=5\) under-booked$/);
+});

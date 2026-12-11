@@ -318,7 +318,7 @@ test('suggest: sizes from the sustained MEAN, not brief peaks (jun prepush shape
   assert.equal(g.suggestedCpuCores, 3);
   assert.equal(g.verdict, 'ok', 'ceil(p90 mean) 3 > 0.5 x 4, so not over-booked, and 3 <= 4 so not under-booked; on peak it was under-booked at 9');
   assert.ok(g.p90Peak > 8, 'the peak is still reported');
-  assert.match(renderSuggestText({ days: 7, minRuns: 5, groups: [g], tooFewRuns: [], skippedNoObservation: 0 }), /suggested=3 {2}mem /m);
+  assert.match(renderSuggestText({ days: 7, minRuns: 5, groups: [g], tooFewRuns: [], skippedNoObservation: 0 }), /suggested=3$/m);
 });
 
 test('suggest: ad-hoc lanes group under the configLane they inherited and report how many names were folded', () => {
@@ -484,7 +484,7 @@ test('lane suggest CLI: reads history.jsonl, --json shape, --repo / --days', () 
   const res = run('--json', '--days', '100000');
   assert.equal(res.status, 0, res.stderr);
   const report = JSON.parse(res.stdout);
-  assert.deepEqual(Object.keys(report).sort(), ['days', 'groups', 'minRuns', 'skippedNoObservation', 'tooFewRuns']);
+  assert.deepEqual(Object.keys(report).sort(), ['days', 'groups', 'memoryGroups', 'minRuns', 'skippedNoObservation', 'tooFewRuns']);
   assert.deepEqual(Object.keys(report.groups[0]).sort(), ['declaredCpuCores', 'declaredMemoryBytes', 'elasticRuns', 'foldedLaneNames', 'grantedBelowDeclaredPct', 'grouping', 'lane', 'malformedRuns', 'meanP50', 'meanP90', 'memoryMaxBytes', 'memoryOutlier', 'memoryP90Bytes', 'memoryRuns', 'memoryVerdict', 'p50Peak', 'p90Peak', 'repo', 'runs', 'shortRunsExcluded', 'suggestedCpuCores', 'suggestedMemoryBytes', 'unfinishedRuns', 'verdict']);
   assert.equal(run('--repo', 'nonexistent').stdout.includes('no lane has enough observed runs'), true);
   assert.equal(run('--days', 'x').status, 2);
