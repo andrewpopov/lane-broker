@@ -2,7 +2,7 @@
 import test, { describe, before, after } from 'node:test';
 import fs from 'node:fs';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { BIN } from './helpers.js';
 import { makeTmpDir } from './helpers/tmp.js';
 import assert from 'node:assert/strict';
@@ -163,14 +163,51 @@ test('claimableCount rejects for a port nothing listens on, within its timeout',
   await assert.rejects(claimableCount({ host: '127.0.0.1', port: 1, user: 'u', database: 'd' }, { timeoutMs: 2000 }), (e) => e.code === 'ECONNREFUSED');
 });
 
-describe('lane agent --check pg probe on a disposable Postgres', { skip: pgSkipOption, timeout: 300000 }, () => {
+test('lane agent --claimable exits 1 with empty stdout for an invalid queue URL', () => {
+  const dir = makeTmpDir('agent-cfg-');
+  const brokerHome = path.join(dir, '.config', 'lane-broker');
+  fs.mkdirSync(brokerHome, { recursive: true });
+  fs.writeFileSync(path.join(brokerHome, 'config.json'), JSON.stringify({ remoteBlobCache: true }));
+  fs.writeFileSync(path.join(dir, 'config.json'), JSON.stringify({ laneQueueUrl: 'invalid' }), { mode: 0o600 });
+  const result = spawnSync(process.execPath, [BIN, 'agent', '--claimable', '--config', dir], {
+    encoding: 'utf8',
+    env: { PATH: process.env.PATH, HOME: dir },
+    timeout: 10000,
+  });
+  assert.ifError(result.error);
+  assert.equal(result.status, 1, result.stderr);
+  assert.equal(result.stdout, '');
+  assert.match(result.stderr, /^lane agent --claimable: .*laneQueueUrl/m);
+});
+
+describe('lane agent on a disposable Postgres', { skip: pgSkipOption, timeout: 300000 }, () => {
   let cluster;
-  before(async () => { cluster = await startDispatchCluster(); });
+  let pgConfig;
+  before(async () => {
+    cluster = await startDispatchCluster();
+    // Each World keeps a registration connection open against the agent role's cluster-wide limit.
+    pgConfig = agentPg(await World.create(cluster));
+  });
   after(async () => { await cluster?.closeClients(); cluster?.stop(); });
   test('reachPg logs in as the agent and refuses an unknown role', async () => {
-    const w = await World.create(cluster);
-    await reachPg(agentPg(w));
-    await assert.rejects(reachPg({ ...agentPg(w), user: 'no_such_role' }));
+    await reachPg(pgConfig);
+    await assert.rejects(reachPg({ ...pgConfig, user: 'no_such_role' }));
+  });
+
+  const claimablePgName = '--claimable returns a non-negative integer as the lane_agent login';
+  async function assertClaimableOnPg(run) {
+    const out = capture();
+    const err = capture();
+    const { exitCode } = await run(['--claimable'], { loadConfig: () => ({ pg: pgConfig }), out, err });
+    assert.equal(exitCode, 0, `${claimablePgName}: ${err.text()}`);
+    assert.match(out.text(), /^\d+\n$/);
+  }
+
+  test(claimablePgName, () => assertClaimableOnPg(agentCommand));
+  test(`canary: a missing SQL function breaks "${claimablePgName}"`, async () => {
+    await assertCanaryFails(CLI, ['ld_claimable_count()', 'ld_claimable_count_missing()'],
+      async (load) => assertClaimableOnPg((await load(CLI)).agentCommand),
+      null, /returns a non-negative integer as the lane_agent login: .*ld_claimable_count_missing\(\) does not exist/);
   });
 });
 
