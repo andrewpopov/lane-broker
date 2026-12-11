@@ -8,6 +8,10 @@ reference restates it as of the installed 0.34.0.** Its release commits
 (`lane-broker <version> (...)`) are the other release-by-release source; this
 changelog keeps the fleet-specific incidents and install notes that are not there.
 
+## 0.143.0
+
+- `lane run --runner` and `--tag` refuse to enqueue when all matching runners report CPU budgets below the run's minimum claim. The refusal names the largest budget and its runner. (#389)
+
 ## 0.142.0
 
 - Queued tickets report `unplaceable: cpu` when their minimum CPU need exceeds every eligible runner's stored budget. CPU-aware placement detail includes each eligible runner's budget.
