@@ -6,7 +6,7 @@ import { spawn } from 'node:child_process';
 import { BIN } from './helpers.js';
 import { makeTmpDir } from './helpers/tmp.js';
 import assert from 'node:assert/strict';
-import { checkAgent, agentCommand, reachPg } from '../src/agent/cli.js';
+import { checkAgent, agentCommand, claimableCount, reachPg } from '../src/agent/cli.js';
 import { AgentConfigError } from '../src/agent/config.js';
 import { createS3Client } from '../src/s3-client.js';
 import { startS3Stub, STUB_CREDS, STUB_REGION } from './helpers/s3-stub.js';
@@ -99,6 +99,68 @@ test('--check on a config that does not load prints the reason and exits 1; an u
 
 test('reachPg rejects for a port nothing listens on', async () => {
   await assert.rejects(reachPg({ host: '127.0.0.1', port: 1, user: 'u', database: 'd', connectionTimeoutMillis: 2000 }), (e) => e.code === 'ECONNREFUSED');
+});
+
+async function runClaimable({ run = agentCommand, args = ['--claimable'], loadConfig = () => ({ pg: {} }), query } = {}) {
+  const out = capture();
+  const err = capture();
+  const calls = [];
+  class Client {
+    on() {}
+    async connect() { calls.push('connect'); }
+    async query(sql) { calls.push(sql); return query(); }
+    async end() { calls.push('end'); }
+  }
+  const { exitCode } = await run(args, { loadConfig, out, err, Client });
+  return { exitCode, stdout: out.text(), stderr: err.text(), calls };
+}
+
+test('--claimable prints the count and exits 0', async () => {
+  for (const n of [3, 0]) {
+    assert.deepEqual(await runClaimable({ query: () => ({ rows: [{ n }] }) }), {
+      exitCode: 0, stdout: `${n}\n`, stderr: '',
+      calls: ['connect', 'SELECT lane_dispatch.ld_claimable_count() AS n', 'end'],
+    });
+  }
+});
+
+const queryFailureName = '--claimable exits 1 with the reason and an empty stdout when the query fails';
+async function assertClaimableQueryFailure(run) {
+  const result = await runClaimable({ run, query: () => { throw Object.assign(new Error('permission denied'), { code: '42501' }); } });
+  assert.equal(result.stdout, '', queryFailureName);
+  assert.equal(result.exitCode, 1);
+  assert.equal(result.stderr, 'lane agent --claimable: permission denied\n');
+  assert.equal(result.calls.at(-1), 'end');
+}
+test(queryFailureName, () => assertClaimableQueryFailure(agentCommand));
+
+test(`canary: printing zero on query failure breaks "${queryFailureName}"`, async () => {
+  await assertCanaryFails(CLI, [
+    'err.write(`lane agent --claimable: ${error.message}\\n`);\n      return { exitCode: 1 };',
+    "out.write('0\\n');\n      return { exitCode: 0 };",
+  ], async (load) => assertClaimableQueryFailure((await load(CLI)).agentCommand), null, /when the query fails/);
+});
+
+test('--claimable exits 1 with empty stdout when configuration fails or the count is invalid', async () => {
+  const missing = await runClaimable({ loadConfig: () => { throw new AgentConfigError('no config here'); } });
+  assert.deepEqual(missing, { exitCode: 1, stdout: '', stderr: 'lane agent --claimable: no config here\n', calls: [] });
+  for (const n of [null, '', 1.5]) {
+    const result = await runClaimable({ query: () => ({ rows: [{ n }] }) });
+    assert.equal(result.exitCode, 1);
+    assert.equal(result.stdout, '');
+    assert.match(result.stderr, /^lane agent --claimable: .*invalid claimable count/);
+  }
+});
+
+test('--claimable with --check is a usage error (exit 2)', async () => {
+  const result = await runClaimable({ args: ['--claimable', '--check'], loadConfig: () => assert.fail('loaded config') });
+  assert.equal(result.exitCode, 2);
+  assert.equal(result.stdout, '');
+  assert.match(result.stderr, /mutually exclusive/);
+});
+
+test('claimableCount rejects for a port nothing listens on, within its timeout', { timeout: 3000 }, async () => {
+  await assert.rejects(claimableCount({ host: '127.0.0.1', port: 1, user: 'u', database: 'd' }, { timeoutMs: 2000 }), (e) => e.code === 'ECONNREFUSED');
 });
 
 describe('lane agent --check pg probe on a disposable Postgres', { skip: pgSkipOption, timeout: 300000 }, () => {

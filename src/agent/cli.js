@@ -27,6 +27,23 @@ export async function reachPg(pgConfig) {
   }
 }
 
+export async function claimableCount(pgConfig, { timeoutMs = 5000, Client = pg.Client } = {}) {
+  const client = new Client({ ...pgConfig, connectionTimeoutMillis: timeoutMs, query_timeout: timeoutMs });
+  client.on('error', () => {});
+  try {
+    await client.connect();
+    const { rows } = await client.query('SELECT lane_dispatch.ld_claimable_count() AS n');
+    const value = rows[0]?.n;
+    const count = Number(value);
+    if ((typeof value !== 'number' && !(typeof value === 'string' && /^\d+$/.test(value))) || !Number.isSafeInteger(count) || count < 0) {
+      throw new Error('queue returned an invalid claimable count');
+    }
+    return count;
+  } finally {
+    await client.end();
+  }
+}
+
 /**
  * The RustFS permissions a runner key must have: a GET of the known readable object (which also proves the key authenticates) and a PUT
  * then HEAD of its own probe under its host prefix. Each step is `[label, error|null]`.
@@ -71,16 +88,30 @@ export const EXIT_DEADLINE_MS = 55_000;
 
 const FLAGS_WITH_VALUE = new Set(['--root', '--config']);
 
-/** `lane agent [--check] [--root <remoteRoot>] [--config <dir>]`. Without `--check` it runs until SIGTERM or SIGINT, then ends the process through `exit` (when given) after the stop or `exitDeadlineMs`, so no leftover handle outlives bosun's deadline. Every credential comes from files under the config dir (default `~/.config/lane-agent`), never from the environment. */
-export async function agentCommand(args, { remoteRoot, configDir = flagValue(args, '--config') ?? AGENT_CONFIG_DIR, loadConfig = () => loadAgentConfig({ file: path.join(configDir, 'config.json') }), signals = process, err = process.stderr, start = startAgent, exitDeadlineMs = EXIT_DEADLINE_MS, exit, ...checkOptions } = {}) {
-  const known = new Set(['--check', ...FLAGS_WITH_VALUE]);
+/** The daemon runs until SIGTERM or SIGINT, then ends through `exit` (when given) after the stop or `exitDeadlineMs`. Credentials come from files under the config dir (default `~/.config/lane-agent`). */
+export async function agentCommand(args, { remoteRoot, configDir = flagValue(args, '--config') ?? AGENT_CONFIG_DIR, loadConfig = () => loadAgentConfig({ file: path.join(configDir, 'config.json') }), signals = process, out = process.stdout, err = process.stderr, start = startAgent, exitDeadlineMs = EXIT_DEADLINE_MS, exit, Client, ...checkOptions } = {}) {
+  const known = new Set(['--check', '--claimable', ...FLAGS_WITH_VALUE]);
   const unknown = args.find((a, i) => a.startsWith('--') && !known.has(a) && !FLAGS_WITH_VALUE.has(args[i - 1]));
   if (unknown !== undefined) {
     err.write(`lane agent: unknown flag "${unknown}"\n`);
     return { exitCode: 2 };
   }
+  if (args.includes('--claimable')) {
+    if (args.includes('--check')) {
+      err.write('lane agent: --claimable and --check are mutually exclusive\n');
+      return { exitCode: 2 };
+    }
+    try {
+      const count = await claimableCount(loadConfig().pg, { Client });
+      out.write(`${count}\n`);
+      return { exitCode: 0 };
+    } catch (error) {
+      err.write(`lane agent --claimable: ${error.message}\n`);
+      return { exitCode: 1 };
+    }
+  }
   try {
-    if (args.includes('--check')) return await checkAgent({ loadConfig, ...checkOptions });
+    if (args.includes('--check')) return await checkAgent({ loadConfig, out, ...checkOptions });
     const agent = await start({ remoteRoot, config: loadConfig(), version: pkgVersion() });
     await new Promise((resolve) => {
       for (const signal of ['SIGTERM', 'SIGINT']) signals.once(signal, resolve);
