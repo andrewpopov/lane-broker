@@ -77,7 +77,7 @@ function usage() {
   lane reconcile [--now] [--json]
   lane pull check [--json]
   lane doctor --dispatch-only [--node <runner>] [--repo <owner/name>]
-  lane agent [--check] [--root <remoteRoot>] [--config <dir>]
+  lane agent [--check | --claimable] [--root <remoteRoot>] [--config <dir>]
   lane drain-hook --apply|--lift|--status [--root <remoteRoot>] [--config <dir>]
   lane node-setup (--check | --dry-run | --apply) [--queue-url <url>] [--runner-name <host>] [--rustfs-endpoint <url>] [--repos <a,b>] [--path <dirs>] [--browsers true|false]
   lane pull gc --queue-url <admin url> [--password-file <file>] [--ca-file <file>] [--rows-after <dur>] [--budget <dur>]
