@@ -24,6 +24,11 @@ const terminateBackend = async (world, client) => {
 
 const holdConnections = (world, n) => Promise.all(Array.from({ length: n }, () => world.cluster.client(world.db, logins.s1)));
 
+const captureQueries = (sent) => (client) => {
+  const query = client.query.bind(client);
+  client.query = (sql, values) => { sent.push([sql, values]); return query(sql, values); };
+};
+
 const SCENARIOS = {
   'a svc: or pg-primary host, a second host and another database are refused at construction': async (_w, t) => {
     const files = secretFiles(t);
@@ -120,6 +125,36 @@ const SCENARIOS = {
     assert.equal((await queue.placeableDetail('repoA', [], 'repoA')).eligible, 3, 'a1 lists repoA, a2 and x are open');
     assert.equal((await queue.placeableDetail('repoA', [], 'other/repo')).eligible, 2, 'a1 is enforce and does not list it');
     assert.equal((await queue.placeableDetail('repoA', [])).eligible, 2, 'no name scores as adhoc');
+  },
+
+  'placeableDetail with a CPU sends the 6-argument call and returns runner budgets': async (w, t, createClient) => {
+    await claim(await w.as(logins.a1), { cpu: 1, capacity: 1 });
+    const sent = [];
+    const { queue } = harnessClient(t, w, { createClient, onConnect: captureQueries(sent) });
+    const detail = await queue.placeableDetail('repoA', ['fast'], 'repoA', undefined, undefined, 2);
+    assert.deepEqual(sent.map(([sql]) => sql.match(/ld_placeable_detail\((.*)\)/)[1]), [
+      '$1::text, $2::text[], $3::text, $4::text, $5::text[], $6::real',
+    ]);
+    assert.deepEqual(sent.map(([, values]) => values), [['repoA', ['fast'], 'repoA', null, [], 2]]);
+    assert.equal(detail.eligible, 0);
+    assert.deepEqual(detail.runners.map(({ host, budgetCpu }) => [host, budgetCpu]), [['a1', 1]]);
+  },
+
+  'a queue without the 6-argument ld_placeable_detail answers the 5-argument call': async (w, t, createClient) => {
+    await (await w.su()).query('DROP FUNCTION lane_dispatch.ld_placeable_detail(text, text[], text, text, text[], real)');
+    const sent = [];
+    const { queue } = harnessClient(t, w, { createClient, onConnect: captureQueries(sent) });
+    const placement = { constrained: true, classPlatform: null, avoidHosts: ['a2'] };
+    const detail = await queue.placeableDetail('repoA', ['fast'], 'repoA', undefined, placement, 2);
+    assert.equal(detail.eligible, 1);
+    assert.deepEqual(sent.map(([sql]) => sql.match(/ld_placeable_detail\((.*)\)/)[1]), [
+      '$1::text, $2::text[], $3::text, $4::text, $5::text[], $6::real',
+      '$1::text, $2::text[], $3::text, $4::text, $5::text[]',
+    ]);
+    assert.deepEqual(sent.map(([, values]) => values), [
+      ['repoA', ['fast'], 'repoA', null, ['a2'], 2],
+      ['repoA', ['fast'], 'repoA', null, ['a2']],
+    ]);
   },
 
   'a queue from before the 3-argument ld_placeable_detail answers the 2-argument call, which still sends the repo key': async (w, t, createClient) => {

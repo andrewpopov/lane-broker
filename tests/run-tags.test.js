@@ -20,14 +20,19 @@ const PULL_CFG = {
   runners: [{ name: 'pullbox', ssh: 'x', transport: 'pull' }],
 };
 const probeOptions = [];
-const servicesAnswering = (answer, { count, probed } = {}) => () => ({
+const servicesAnswering = (answer, { count, probed, cpuClaims } = {}) => () => ({
   available: true,
   queue: {
-    placeableDetail: async (repoKey, _tags, repoName, options) => { probed?.push(['detail', repoKey, repoName]); probeOptions.push(options); return answer instanceof Error ? Promise.reject(answer) : answer; },
+    placeableDetail: async (repoKey, _tags, repoName, options, _placement, cpuCores) => {
+      probed?.push(['detail', repoKey, repoName]);
+      cpuClaims?.push(cpuCores);
+      probeOptions.push(options);
+      return answer instanceof Error ? Promise.reject(answer) : answer;
+    },
     placeable: async (repoKey, _tags, repoName, options) => { probed?.push(['placeable', repoKey, repoName]); probeOptions.push(options); return count instanceof Error ? Promise.reject(count) : count; },
   },
 });
-const checkWith = (answer, tags = [hostTag('evo-x2')], cfg = PULL_CFG, opts, options) => checkRunnable({ cfg, root: '/r', repoKey: 'rouge', repoName: 'popovlabs/rouge', tags, ...(options === undefined ? {} : { options }), servicesFor: servicesAnswering(answer, opts) });
+const checkWith = (answer, tags = [hostTag('evo-x2')], cfg = PULL_CFG, opts, options) => checkRunnable({ cfg, root: '/r', repoKey: 'rouge', repoName: 'popovlabs/rouge', tags, cpuCores: opts?.cpuCores, ...(options === undefined ? {} : { options }), servicesFor: servicesAnswering(answer, opts) });
 
 test('--runner is shorthand for --tag host:<name>; --tag takes plain and host: tags and refuses a malformed one', () => {
   assert.equal(runTagFromFlag('--runner', 'evo-x2'), 'host:evo-x2');
@@ -95,6 +100,55 @@ test('checkRunnable refuses from the queue answer, and never blocks a run when t
   assert.deepEqual(await checkWith(offline, ['browser'], noPull), { ok: true }, 'a plain tag is not blocked');
 });
 
+const cpuRefusalName = 'a run that needs more cores than the largest eligible budget is refused at submit with the budget and its host';
+const cpuRefusalScenario = async (load) => {
+  const { checkRunnable: check } = await load('run-tags.js');
+  const answer = { eligible: 0, runners: [{ host: 'aws', seenAgoS: 1, budgetCpu: 1 }] };
+  const result = await check({ cfg: PULL_CFG, root: '/r', repoKey: 'rouge', tags: [hostTag('aws')], cpuCores: 2, servicesFor: servicesAnswering(answer) });
+  assert.deepEqual(result, { ok: false, message: 'needs 2 cores; largest eligible budget is 1 (aws)' }, cpuRefusalName);
+};
+
+test(cpuRefusalName, () => cpuRefusalScenario(realSrc));
+
+test('canary: removing the CPU comparison loses the submit refusal', async () => {
+  await assertCanaryFails('run-tags.js', ['> largest', '> Infinity'], cpuRefusalScenario, null, new RegExp(cpuRefusalName));
+});
+
+test('the largest budget is named when runners differ, with ties resolved by host', async () => {
+  const runners = [
+    { host: 'small', seenAgoS: 1, budgetCpu: 1 },
+    { host: 'z', seenAgoS: 1, budgetCpu: 3 },
+  ];
+  const check = () => checkWith({ eligible: 0, runners }, ['browser'], undefined, { cpuCores: 4 });
+  assert.equal((await check()).message, 'needs 4 cores; largest eligible budget is 3 (z)');
+  runners.push({ host: 'a', seenAgoS: 1, budgetCpu: 3 });
+  assert.equal((await check()).message, 'needs 4 cores; largest eligible budget is 3 (a)');
+});
+
+test('a runner with an unknown budget is never refused for CPU', async () => {
+  for (const budget of [{ budgetCpu: null }, {}]) {
+    const unknown = { host: 'unknown', seenAgoS: 1, ...budget };
+    const small = { host: 'small', seenAgoS: 1, budgetCpu: 1 };
+    for (const runners of [[unknown], [small, unknown]]) {
+      assert.deepEqual(await checkWith({ eligible: 1, runners }, ['browser'], undefined, { cpuCores: 2 }), { ok: true });
+    }
+  }
+});
+
+test('a fractional claim is rounded up', async () => {
+  const runner = { host: 'aws', seenAgoS: 1, budgetCpu: 1 };
+  const check = () => checkWith({ eligible: 1, runners: [runner] }, undefined, undefined, { cpuCores: 1.5 });
+  assert.deepEqual(await check(), { ok: false, message: 'needs 2 cores; largest eligible budget is 1 (aws)' });
+  runner.budgetCpu = 2;
+  assert.deepEqual(await check(), { ok: true });
+});
+
+test('the CPU claim reaches the detail probe', async () => {
+  const cpuClaims = [];
+  await checkWith({ eligible: 1, runners: [{ host: 'aws', seenAgoS: 1 }] }, undefined, undefined, { cpuClaims, cpuCores: 1.5 });
+  assert.deepEqual(cpuClaims, [1.5]);
+});
+
 const NAME_SCENARIO = async (load) => {
   const { checkRunnable: check } = await load('run-tags.js');
   const probed = [];
@@ -106,7 +160,7 @@ const NAME_SCENARIO = async (load) => {
 
 test('the ticket\'s repo name reaches the detail probe and the placeable fallback, so an enforce runner is judged on the repo', async () => {
   await NAME_SCENARIO(realSrc);
-  await assertCanaryFails('run-tags.js', ['placeableDetail(repoKey, queryTags, repoName, options, placement)', 'placeableDetail(repoKey, queryTags, undefined, options, placement)'], NAME_SCENARIO);
+  await assertCanaryFails('run-tags.js', ['placeableDetail(repoKey, queryTags, repoName, options, placement, cpuCores)', 'placeableDetail(repoKey, queryTags, undefined, options, placement, cpuCores)'], NAME_SCENARIO);
   await assertCanaryFails('run-tags.js', ['placeable(repoKey, queryTags, repoName, options, placement)', 'placeable(repoKey, queryTags, undefined, options, placement)'], NAME_SCENARIO);
 });
 

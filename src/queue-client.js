@@ -38,7 +38,7 @@ export const FUNCTIONS = {
   ld_withdraw: { types: ['uuid'], idempotent: false },
   ld_cancel: { types: ['uuid'], idempotent: false },
   ld_placeable: { types: ['text', 'text[]', 'text', 'text', 'text[]'], idempotent: true },
-  ld_placeable_detail: { types: ['text', 'text[]', 'text', 'text', 'text[]'], idempotent: true },
+  ld_placeable_detail: { types: ['text', 'text[]', 'text', 'text', 'text[]', 'real'], idempotent: true },
   ld_known_hosts: { types: [], idempotent: true },
   // lane_admin only (`lane pull gc`); every one is safe to send again
   ld_prune_candidates: { types: ['interval', 'interval', 'timestamptz', 'uuid', 'int'], idempotent: true },
@@ -190,7 +190,16 @@ export function createQueueClient({
         /** `placement` is a resolvedPlacement: the longer call carries the class platform and avoided hosts; an unconstrained ticket keeps the three-argument call, which an older queue answers too. */
         placeable: (repoKey, requiresTags, repoName, options, placement) => placedCall('ld_placeable', repoKey, requiresTags, repoName, options, placement),
 
-        placeableDetail: (repoKey, requiresTags, repoName, options, placement) => placedCall('ld_placeable_detail', repoKey, requiresTags, repoName, options, placement),
+        placeableDetail: async (repoKey, requiresTags, repoName, options, placement, cpuCores) => {
+      if (Number.isFinite(cpuCores)) {
+        try {
+          return await invoke('ld_placeable_detail', [repoKey, requiresTags, repoName ?? null, placement?.classPlatform ?? null, placement?.avoidHosts ?? [], cpuCores], options);
+        } catch (error) {
+          if (error.code !== UNDEFINED_FUNCTION) throw error;
+        }
+      }
+      return placedCall('ld_placeable_detail', repoKey, requiresTags, repoName, options, placement);
+    },
 
         pruneCandidates: ({ objectsAfterMs, rowsAfterMs, after = null, limit = 200 }) =>
       invoke('ld_prune_candidates', [intervalOf(objectsAfterMs), intervalOf(rowsAfterMs), after?.finished_at ?? null, after?.id ?? null, limit]),
