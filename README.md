@@ -2602,6 +2602,15 @@ things are now kept from it, report-only: **nothing here is read by admission**.
   of 4.15 on a booking of 4, is `ok` though `suggested` still shows 5);
   `over-booked` means suggested <= 0.5 x declared. Rows without `observedCpu`
   (older history, sub-heartbeat runs) are skipped and counted in the last line.
+  **Memory drift (BRAIN-3504).** Each group also reports the declared `memoryBytes`
+  (newest row's) against the cgroup peaks (`observedCgroupMemoryPeakBytes`) of its
+  succeeded (`exit` 0) runs: `memoryRuns`, `memoryP90Bytes`, `memoryMaxBytes`,
+  `suggestedMemoryBytes`, `memoryOutlier` and `memoryVerdict`. `suggestedMemoryBytes` =
+  max(p90 x 1.5, 256 MiB), raised to max + 15% when max <= 2 x p90, rounded up to
+  0.25 GiB; when max > 2 x p90 the outlier is not floored and `memoryOutlier` is true
+  (text marks it `!`). `under-booked`/`over-booked` need the suggestion to differ from
+  declared by >= 25% and >= 0.5 GiB; fewer than 5 such runs is `insufficient-data`
+  with no suggestion. Lane memory is retuned by hand in config; this is the report.
   An ad-hoc lane name that inherits a declared lane (`undeclaredLanes: {"as": ...}`)
   records `configLane` on its history row (only when it differs from `lane`), and
   `lane suggest` groups by `configLane ?? lane`, reporting how many ad-hoc names were

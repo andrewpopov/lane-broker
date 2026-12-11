@@ -13,6 +13,44 @@ export const OVERBOOKED_FRACTION = 0.5;
 const foldedNames = (g) => new Set(g.rows.map((r) => r.lane).filter((l) => l !== g.lane)).size;
 const rowTime = (r) => (Number.isFinite(r.endedAt) ? r.endedAt : r.startedAt);
 
+const MIB = 1024 ** 2;
+const GIB = 1024 ** 3;
+export const MEMORY_FLOOR_BYTES = 256 * MIB;
+export const MEMORY_ROUND_BYTES = GIB / 4;
+export const MEMORY_MARGIN_FRACTION = 0.25;
+export const MEMORY_MARGIN_BYTES = GIB / 2;
+
+/** Pure: p90 x 1.5 floored at 256 MiB, raised to max + 15% unless max > 2 x p90 (an outlier, never floored), rounded up to 0.25 GiB. */
+export function suggestMemoryBytes(p90Bytes, maxBytes) {
+  const outlier = maxBytes > 2 * p90Bytes;
+  const base = Math.max(p90Bytes * 1.5, MEMORY_FLOOR_BYTES);
+  const raw = outlier ? base : Math.max(base, maxBytes * 1.15);
+  return { suggestedMemoryBytes: Math.ceil(raw / MEMORY_ROUND_BYTES) * MEMORY_ROUND_BYTES, memoryOutlier: outlier };
+}
+
+/** Pure: declared vs suggested memory, with a margin of both MEMORY_MARGIN_FRACTION and MEMORY_MARGIN_BYTES. */
+export function memoryVerdict(declaredBytes, suggestedBytes) {
+  const gap = suggestedBytes - declaredBytes;
+  if (gap >= MEMORY_MARGIN_BYTES && suggestedBytes >= declaredBytes * (1 + MEMORY_MARGIN_FRACTION)) return 'under-booked';
+  if (-gap >= MEMORY_MARGIN_BYTES && suggestedBytes <= declaredBytes * (1 - MEMORY_MARGIN_FRACTION)) return 'over-booked';
+  return 'ok';
+}
+
+/** Pure: a group's rows -> its memory fields. Peaks come from succeeded (exit 0) rows that carry a cgroup peak. */
+export function summarizeMemory(rows) {
+  const peaks = rows.filter((r) => r.exit === 0 && Number.isFinite(r.observedCgroupMemoryPeakBytes) && r.observedCgroupMemoryPeakBytes >= 0).map((r) => r.observedCgroupMemoryPeakBytes).sort((a, b) => a - b);
+  const declaredRows = rows.filter((r) => Number.isFinite(r.resources?.memoryBytes) && r.resources.memoryBytes > 0);
+  const newest = declaredRows.length > 0 ? declaredRows.reduce((a, r) => (rowTime(r) >= rowTime(a) ? r : a)) : null;
+  const declaredMemoryBytes = newest ? newest.resources.memoryBytes : null;
+  const none = { declaredMemoryBytes, memoryRuns: peaks.length, memoryP90Bytes: null, memoryMaxBytes: null, suggestedMemoryBytes: null, memoryOutlier: false };
+  if (peaks.length < MIN_RUNS) return { ...none, memoryVerdict: 'insufficient-data' };
+  const memoryP90Bytes = percentile(peaks, 0.9);
+  const memoryMaxBytes = peaks[peaks.length - 1];
+  const { suggestedMemoryBytes, memoryOutlier } = suggestMemoryBytes(memoryP90Bytes, memoryMaxBytes);
+  const verdict = declaredMemoryBytes === null ? 'insufficient-data' : memoryVerdict(declaredMemoryBytes, suggestedMemoryBytes);
+  return { ...none, memoryP90Bytes, memoryMaxBytes, suggestedMemoryBytes, memoryOutlier, memoryVerdict: verdict };
+}
+
 /** Nearest-rank percentile of an ascending-sorted array. */
 function percentile(sorted, p) {
   return sorted[Math.max(0, Math.ceil(p * sorted.length) - 1)];
@@ -202,6 +240,7 @@ export function buildSuggestions(rows, { repo, days = 7, now = Date.now() } = {}
     // mean understates need: scale it back to declared-equivalent. Peak stays raw (information only).
     const rowDeclared = (r) => r.resources?.cpuCores ?? r.weight;
     const isElastic = (r) => Number.isFinite(r.grantedCpuCores) && r.grantedCpuCores > 0;
+    const memory = summarizeMemory(g.rows);
     const finished = g.rows.filter((r) => Number.isFinite(r.startedAt) && Number.isFinite(r.endedAt));
     const unfinishedRuns = g.rows.length - finished.length;
     // an elastic row with no usable declaration cannot be scaled; counting it raw would be wrong, scaling it NaN
@@ -219,7 +258,7 @@ export function buildSuggestions(rows, { repo, days = 7, now = Date.now() } = {}
     const newest = declaredRows.length > 0 ? declaredRows.reduce((a, r) => (rowTime(r) >= rowTime(a) ? r : a)) : null;
     const declared = newest ? rowDeclared(newest) : null;
     if (declared === null || sustained.length < MIN_RUNS) {
-      groups.push({ repo: g.repo, lane: g.lane, grouping: g.grouping, runs: sustained.length, shortRunsExcluded, unfinishedRuns, malformedRuns, foldedLaneNames: foldedNames(g), declaredCpuCores: declared, meanP50: null, meanP90: null, p50Peak: null, p90Peak: null, elasticRuns: elastic.length, grantedBelowDeclaredPct, suggestedCpuCores: null, verdict: 'insufficient' });
+      groups.push({ repo: g.repo, lane: g.lane, grouping: g.grouping, runs: sustained.length, shortRunsExcluded, unfinishedRuns, malformedRuns, foldedLaneNames: foldedNames(g), declaredCpuCores: declared, meanP50: null, meanP90: null, p50Peak: null, p90Peak: null, elasticRuns: elastic.length, grantedBelowDeclaredPct, suggestedCpuCores: null, verdict: 'insufficient', ...memory });
       continue;
     }
     const need = (r) => (isElastic(r) ? (r.observedCpu.mean / r.grantedCpuCores) * rowDeclared(r) : r.observedCpu.mean);
@@ -231,25 +270,32 @@ export function buildSuggestions(rows, { repo, days = 7, now = Date.now() } = {}
     const suggested = Math.max(1, needed);
     // Same tolerance as overrun detection: ceil rounding alone (p90 4.15 on a booking of 4) is not under-booking.
     const verdict = percentile(means, 0.9) > OVERRUN_FACTOR * declared ? 'under-booked' : needed <= OVERBOOKED_FRACTION * declared ? 'over-booked' : 'ok';
-    groups.push({ repo: g.repo, lane: g.lane, grouping: g.grouping, runs: means.length, shortRunsExcluded, unfinishedRuns, malformedRuns, foldedLaneNames: foldedNames(g), elasticRuns: elastic.length, grantedBelowDeclaredPct, declaredCpuCores: declared, meanP50: percentile(means, 0.5), meanP90: percentile(means, 0.9), p50Peak: percentile(peaks, 0.5), p90Peak: percentile(peaks, 0.9), suggestedCpuCores: suggested, verdict });
+    groups.push({ repo: g.repo, lane: g.lane, grouping: g.grouping, runs: means.length, shortRunsExcluded, unfinishedRuns, malformedRuns, foldedLaneNames: foldedNames(g), elasticRuns: elastic.length, grantedBelowDeclaredPct, declaredCpuCores: declared, meanP50: percentile(means, 0.5), meanP90: percentile(means, 0.9), p50Peak: percentile(peaks, 0.5), p90Peak: percentile(peaks, 0.9), suggestedCpuCores: suggested, verdict, ...memory });
   }
   const order = { 'under-booked': 0, 'over-booked': 1, ok: 2, insufficient: 3 };
   groups.sort((a, b) => order[a.verdict] - order[b.verdict] || a.repo.localeCompare(b.repo) || a.lane.localeCompare(b.lane));
   return { days, minRuns: MIN_RUNS, groups, tooFewRuns, skippedNoObservation };
 }
 
+const gib = (bytes) => `${Math.round((bytes / GIB) * 100) / 100}G`;
+
+function memoryColumn(g) {
+  if (g.memoryVerdict === 'insufficient-data') return `  mem ${g.declaredMemoryBytes === null ? '?' : gib(g.declaredMemoryBytes)} insufficient-data (n=${g.memoryRuns})`;
+  return `  mem ${g.declaredMemoryBytes === null ? '?' : gib(g.declaredMemoryBytes)}→${gib(g.suggestedMemoryBytes)}${g.memoryOutlier ? '!' : ''} (${gib(g.memoryP90Bytes)}/${gib(g.memoryMaxBytes)}, n=${g.memoryRuns}) ${g.memoryVerdict}`;
+}
+
 export function renderSuggestText(report) {
-  const lines = [`lane suggest: last ${report.days}d, groups with >= ${report.minRuns} observed runs (suggested = ceil(p90 mean) over runs >= 2 min; peak is informational)`];
+  const lines = [`lane suggest: last ${report.days}d, groups with >= ${report.minRuns} observed runs (suggested = ceil(p90 mean) over runs >= 2 min; peak is informational; mem decl→sugg (p90/max, n), ! = outlier max > 2x p90)`];
   if (report.groups.length === 0) lines.push('  (no lane has enough observed runs yet)');
   for (const g of report.groups) {
     if (g.verdict === 'insufficient') {
-      lines.push(`  ${g.repo}:${g.lane}  declared=${g.declaredCpuCores}  insufficient sustained runs (${g.shortRunsExcluded} short excluded)${g.unfinishedRuns + g.malformedRuns > 0 ? `, ${g.unfinishedRuns + g.malformedRuns} unusable` : ''}`);
+      lines.push(`  ${g.repo}:${g.lane}  declared=${g.declaredCpuCores}  insufficient sustained runs (${g.shortRunsExcluded} short excluded)${g.unfinishedRuns + g.malformedRuns > 0 ? `, ${g.unfinishedRuns + g.malformedRuns} unusable` : ''}${memoryColumn(g)}`);
       continue;
     }
     const elasticNote = g.grantedBelowDeclaredPct > 0 ? `  elastic: ${g.grantedBelowDeclaredPct}% of runs granted below declared` : '';
     const note = g.verdict === 'under-booked' ? '  UNDER-BOOKED' : g.verdict === 'over-booked' ? '  over-booked (wastes capacity)' : '';
     lines.push(
-      `  ${g.repo}:${g.lane}  runs=${g.runs}${g.foldedLaneNames > 0 ? ` (${g.foldedLaneNames} ad-hoc lane names folded)` : ''}  declared=${g.declaredCpuCores}  mean p50/p90=${g.meanP50}/${g.meanP90}  peak p50/p90=${g.p50Peak}/${g.p90Peak}  suggested=${g.suggestedCpuCores}${note}${elasticNote}`,
+      `  ${g.repo}:${g.lane}  runs=${g.runs}${g.foldedLaneNames > 0 ? ` (${g.foldedLaneNames} ad-hoc lane names folded)` : ''}  declared=${g.declaredCpuCores}  mean p50/p90=${g.meanP50}/${g.meanP90}  peak p50/p90=${g.p50Peak}/${g.p90Peak}  suggested=${g.suggestedCpuCores}${note}${elasticNote}${memoryColumn(g)}`,
     );
   }
   lines.push(`skipped: ${report.skippedNoObservation} finished run(s) without observedCpu; ${report.tooFewRuns.length} lane(s) with < ${report.minRuns} observed runs`);
