@@ -282,7 +282,7 @@ function fixtureRows() {
 test('suggest math: p50/p90 of MEAN (peak shown), ceil, under/over-booked, too-few-runs, and missing observedCpu counted', () => {
   const report = buildSuggestions(fixtureRows(), { repo: 'r', days: 7, now: NOW });
   const by = Object.fromEntries(report.groups.map((g) => [g.lane, g]));
-  assert.deepEqual(by.hot, { repo: 'r', lane: 'hot', grouping: 'lane', foldedLaneNames: 0, shortRunsExcluded: 0, unfinishedRuns: 0, malformedRuns: 0, elasticRuns: 0, grantedBelowDeclaredPct: 0, runs: 10, declaredCpuCores: 3, meanP50: 2.5, meanP90: 4.5, p50Peak: 5, p90Peak: 9, suggestedCpuCores: 5, verdict: 'under-booked' });
+  assert.deepEqual(by.hot, { repo: 'r', lane: 'hot', grouping: 'lane', foldedLaneNames: 0, shortRunsExcluded: 0, unfinishedRuns: 0, malformedRuns: 0, elasticRuns: 0, grantedBelowDeclaredPct: 0, runs: 10, declaredCpuCores: 3, meanP50: 2.5, meanP90: 4.5, p50Peak: 5, p90Peak: 9, suggestedCpuCores: 5, verdict: 'under-booked', declaredMemoryBytes: GIB, memoryRuns: 0, memoryP90Bytes: null, memoryMaxBytes: null, suggestedMemoryBytes: null, memoryOutlier: false, memoryVerdict: 'insufficient-data' });
   assert.equal(by.idle.suggestedCpuCores, 1);
   assert.equal(by.idle.verdict, 'over-booked');
   assert.equal(by.ok.suggestedCpuCores, 4);
@@ -329,7 +329,7 @@ test('suggest: ad-hoc lanes group under the configLane they inherited and report
   ];
   const report = buildSuggestions(rows, { repo: 'r', days: 7, now: NOW });
   assert.equal(report.groups.length, 1, `grouped by literal lane name this would be 13 groups of 1-2: ${JSON.stringify(report.groups)}`);
-  assert.deepEqual(report.groups[0], { repo: 'r', lane: 'default', grouping: 'lane', runs: 14, shortRunsExcluded: 0, unfinishedRuns: 0, malformedRuns: 0, elasticRuns: 0, grantedBelowDeclaredPct: 0, foldedLaneNames: 12, declaredCpuCores: 4, meanP50: 3.5, meanP90: 3.5, p50Peak: 7, p90Peak: 7, suggestedCpuCores: 4, verdict: 'ok' });
+  assert.deepEqual(report.groups[0], { repo: 'r', lane: 'default', grouping: 'lane', runs: 14, shortRunsExcluded: 0, unfinishedRuns: 0, malformedRuns: 0, elasticRuns: 0, grantedBelowDeclaredPct: 0, foldedLaneNames: 12, declaredCpuCores: 4, meanP50: 3.5, meanP90: 3.5, p50Peak: 7, p90Peak: 7, suggestedCpuCores: 4, verdict: 'ok', declaredMemoryBytes: GIB, memoryRuns: 0, memoryP90Bytes: null, memoryMaxBytes: null, suggestedMemoryBytes: null, memoryOutlier: false, memoryVerdict: 'insufficient-data' });
   assert.match(renderSuggestText(report), /runs=14 \(12 ad-hoc lane names folded\)/);
 });
 
@@ -342,7 +342,7 @@ test('suggest: rows from before configLane existed pool by identical resources, 
   ];
   const report = buildSuggestions(rows, { days: 7, now: NOW });
   assert.equal(report.groups.length, 1);
-  assert.deepEqual(report.groups[0], { repo: 'r', lane: '(by resources)', grouping: 'resources', runs: 6, shortRunsExcluded: 0, unfinishedRuns: 0, malformedRuns: 0, elasticRuns: 0, grantedBelowDeclaredPct: 0, foldedLaneNames: 6, declaredCpuCores: 2, meanP50: 1.5, meanP90: 1.5, p50Peak: 3, p90Peak: 3, suggestedCpuCores: 2, verdict: 'ok' });
+  assert.deepEqual(report.groups[0], { repo: 'r', lane: '(by resources)', grouping: 'resources', runs: 6, shortRunsExcluded: 0, unfinishedRuns: 0, malformedRuns: 0, elasticRuns: 0, grantedBelowDeclaredPct: 0, foldedLaneNames: 6, declaredCpuCores: 2, meanP50: 1.5, meanP90: 1.5, p50Peak: 3, p90Peak: 3, suggestedCpuCores: 2, verdict: 'ok', declaredMemoryBytes: GIB, memoryRuns: 0, memoryP90Bytes: null, memoryMaxBytes: null, suggestedMemoryBytes: null, memoryOutlier: false, memoryVerdict: 'insufficient-data' });
   assert.equal(report.tooFewRuns.length, 2);
   assert.match(renderSuggestText(report), /r:\(by resources\) /);
 });
@@ -428,7 +428,7 @@ test('suggest: malformed rows are excluded and counted separately; no NaN or nul
   for (const f of [g, fewG]) {
     for (const k of ['runs', 'shortRunsExcluded', 'unfinishedRuns', 'malformedRuns', 'elasticRuns', 'grantedBelowDeclaredPct', 'declaredCpuCores']) assert.ok(Number.isFinite(f[k]), `${k} is finite`);
   }
-  assert.doesNotMatch(JSON.stringify(g), /null|NaN/);
+  assert.doesNotMatch(JSON.stringify(Object.fromEntries(Object.entries(g).filter(([k]) => !/^(memory|suggestedMemory)/.test(k)))), /null|NaN/);
 });
 
 test('suggest: the declaration comes from the newest row with a usable one; none usable means insufficient', () => {
@@ -484,8 +484,8 @@ test('lane suggest CLI: reads history.jsonl, --json shape, --repo / --days', () 
   const res = run('--json', '--days', '100000');
   assert.equal(res.status, 0, res.stderr);
   const report = JSON.parse(res.stdout);
-  assert.deepEqual(Object.keys(report).sort(), ['days', 'groups', 'minRuns', 'skippedNoObservation', 'tooFewRuns']);
-  assert.deepEqual(Object.keys(report.groups[0]).sort(), ['declaredCpuCores', 'elasticRuns', 'foldedLaneNames', 'grantedBelowDeclaredPct', 'grouping', 'lane', 'malformedRuns', 'meanP50', 'meanP90', 'p50Peak', 'p90Peak', 'repo', 'runs', 'shortRunsExcluded', 'suggestedCpuCores', 'unfinishedRuns', 'verdict']);
+  assert.deepEqual(Object.keys(report).sort(), ['days', 'groups', 'memoryGroups', 'minRuns', 'skippedNoObservation', 'tooFewRuns']);
+  assert.deepEqual(Object.keys(report.groups[0]).sort(), ['declaredCpuCores', 'declaredMemoryBytes', 'elasticRuns', 'foldedLaneNames', 'grantedBelowDeclaredPct', 'grouping', 'lane', 'malformedRuns', 'meanP50', 'meanP90', 'memoryMaxBytes', 'memoryOutlier', 'memoryP90Bytes', 'memoryRuns', 'memoryVerdict', 'p50Peak', 'p90Peak', 'repo', 'runs', 'shortRunsExcluded', 'suggestedCpuCores', 'suggestedMemoryBytes', 'unfinishedRuns', 'verdict']);
   assert.equal(run('--repo', 'nonexistent').stdout.includes('no lane has enough observed runs'), true);
   assert.equal(run('--days', 'x').status, 2);
 });
