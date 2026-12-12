@@ -16,6 +16,6 @@ process.env.LANE_BROKER_TEST_MEMORY_PRESSURE ??= ',,';
 for (const key of INHERITED_BROKER_VARS) delete process.env[key];
 
 // In-process config loads use this state for the classes fence. The temp base owns its cleanup.
-process.env.LANE_BROKER_STATE ??= path.join(process.env.LANE_BROKER_TMP_BASE, 'state');
+process.env.LANE_BROKER_STATE = path.join(process.env.LANE_BROKER_TMP_BASE, 'state');
 
 for (const key of Object.keys(process.env)) if (key.startsWith('BOSUN_')) delete process.env[key];

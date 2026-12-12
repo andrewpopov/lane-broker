@@ -8,7 +8,7 @@ import { effectiveWeightCapacity, checkResourceBudget } from '../src/resources.j
 import { resolveLaneNice } from '../src/priority.js';
 import { claimFigures, brokerConfigReader } from '../src/agent/claims.js';
 import { noteOverlayWarnings } from '../src/supervisor.js';
-import { defaultStateHome, paths } from '../src/state.js';
+import { defaultStateHome, paths, stateHome } from '../src/state.js';
 import { freshEnv, writeGlobalConfig, laneRun } from './helpers.js';
 
 /** BRAIN-1141: `<home>/config.d/*.json` overlays, `lane config effective`, and the live-reload contract bosun relies on. */
@@ -59,6 +59,8 @@ test('a nested object in a later file replaces the earlier one whole, with no de
 
 test('overlays apply with no config.json at all, and a missing or empty config.d is fine', (t) => {
   const env = freshEnv();
+  assert.equal(stateHome(), path.join(process.env.LANE_BROKER_TMP_BASE, 'state'),
+    'the preload must put broker state under LANE_BROKER_TMP_BASE');
   t.mock.method(os, 'homedir', () => env.base);
   const hostState = defaultStateHome();
   fs.mkdirSync(hostState, { recursive: true });
