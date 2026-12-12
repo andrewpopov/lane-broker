@@ -1,13 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { loadGlobalConfig, loadEffectiveGlobalConfig, reloadGlobalConfig, isDispatchOnly, ConfigError, DEFAULT_GLOBAL_CONFIG, LIVE_RELOAD_KEYS, CONFIG_OVERLAY_DIR } from '../src/config.js';
 import { effectiveWeightCapacity, checkResourceBudget } from '../src/resources.js';
 import { resolveLaneNice } from '../src/priority.js';
 import { claimFigures, brokerConfigReader } from '../src/agent/claims.js';
 import { noteOverlayWarnings } from '../src/supervisor.js';
-import { paths } from '../src/state.js';
+import { defaultStateHome, paths, stateHome } from '../src/state.js';
 import { freshEnv, writeGlobalConfig, laneRun } from './helpers.js';
 
 /** BRAIN-1141: `<home>/config.d/*.json` overlays, `lane config effective`, and the live-reload contract bosun relies on. */
@@ -56,8 +57,15 @@ test('a nested object in a later file replaces the earlier one whole, with no de
   assert.deepEqual(loadGlobalConfig({ home: env.home }).deviceGates, { thermal: { maxPressureLevel: 2 } });
 });
 
-test('overlays apply with no config.json at all, and a missing or empty config.d is fine', () => {
+test('overlays apply with no config.json at all, and a missing or empty config.d is fine', (t) => {
   const env = freshEnv();
+  assert.equal(stateHome(), path.join(process.env.LANE_BROKER_TMP_BASE, 'state'),
+    'the preload must put broker state under LANE_BROKER_TMP_BASE');
+  t.mock.method(os, 'homedir', () => env.base);
+  const hostState = defaultStateHome();
+  fs.mkdirSync(hostState, { recursive: true });
+  fs.writeFileSync(paths(hostState).classesConfigured, 'configured\n');
+
   assert.deepEqual(loadGlobalConfig({ home: env.home }), DEFAULT_GLOBAL_CONFIG);
   fs.mkdirSync(path.join(env.home, CONFIG_OVERLAY_DIR));
   assert.deepEqual(loadGlobalConfig({ home: env.home }), DEFAULT_GLOBAL_CONFIG);
