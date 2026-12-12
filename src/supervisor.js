@@ -1434,16 +1434,19 @@ async function dispatchRemoteAttempt(root, enriched, globalCfg, abortSignal, reb
       locallyIneligible: () => localIneligibility() || isDispatchOnly(globalCfg),
       couldRunLocally: async () => (await couldAdmitNow(root, globalCfg, enriched)).admit || (await couldBypassNow(root, globalCfg, enriched)).admit,
     });
+    // a placed ticket that cannot be queued is refused whole: 76 when the queue decided (no runner fits, an unknown host, a queue too old), 75 when it was not reached, so nothing was enqueued and retrying is safe
+    if (pullOnlyPlacement && route.route !== 'pull') {
+      return route.route === 'refuse' ? refusePullOnly(route.reason, { exitCode: route.exitCode ?? PLACEMENT_REFUSED_EXIT })
+        : refusePullOnly(`${route.reason ?? `route ${route.route}`}; nothing was enqueued, retry`, { exitCode: PLACEMENT_UNREACHABLE_EXIT });
+    }
+    if (route.reason && route.route === 'legacy' && pushRunners(globalCfg).length === 0) {
+      return fallbackOrRefuse(null, route.reason, { rebindable: true, noRunner: true, retryable: true });
+    }
     if (route.reason && route.route === 'legacy') {
       pullUnavailable = true;
       const line = `lane: pull-dispatch: ${route.reason}; using the push flow\n`;
       process.stderr.write(line);
       writeBrokerLog(root, line);
-    }
-    // a placed ticket that cannot be queued is refused whole: 76 when the queue decided (no runner fits, an unknown host, a queue too old), 75 when it was not reached, so nothing was enqueued and retrying is safe
-    if (pullOnlyPlacement && route.route !== 'pull') {
-      return route.route === 'refuse' ? refusePullOnly(route.reason, { exitCode: route.exitCode ?? PLACEMENT_REFUSED_EXIT })
-        : refusePullOnly(`${route.reason ?? `route ${route.route}`}; nothing was enqueued, retry`, { exitCode: PLACEMENT_UNREACHABLE_EXIT });
     }
     // a keyed ticket that is not queued for pull (a push runner, local, legacy) would run where its key cannot find it
     if (enriched.dispatchKey && route.route !== 'pull') return fallbackOrRefuse(null, route.reason ?? `route ${route.route}`, { noRunner: true });
