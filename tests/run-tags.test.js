@@ -135,11 +135,11 @@ test('a runner with an unknown budget is never refused for CPU', async () => {
   }
 });
 
-test('a fractional claim is rounded up', async () => {
+test('a fractional claim without a floor is used as declared', async () => {
   const runner = { host: 'aws', seenAgoS: 1, budgetCpu: 1 };
   const check = () => checkWith({ eligible: 1, runners: [runner] }, undefined, undefined, { cpuCores: 1.5 });
-  assert.deepEqual(await check(), { ok: false, message: 'needs 2 cores; largest eligible budget is 1 (aws)' });
-  runner.budgetCpu = 2;
+  assert.deepEqual(await check(), { ok: false, message: 'needs 1.5 cores; largest eligible budget is 1 (aws)' });
+  runner.budgetCpu = 1.5;
   assert.deepEqual(await check(), { ok: true });
 });
 
@@ -147,6 +147,29 @@ test('the CPU claim reaches the detail probe', async () => {
   const cpuClaims = [];
   await checkWith({ eligible: 1, runners: [{ host: 'aws', seenAgoS: 1 }] }, undefined, undefined, { cpuClaims, cpuCores: 1.5 });
   assert.deepEqual(cpuClaims, [1.5]);
+});
+
+const fractionalFloorName = 'a fractional floor is rounded up the way the ticket view rounds it';
+const fractionalFloorScenario = async (load) => {
+  const { checkRunnable: check } = await load('run-tags.js');
+  const runner = { host: 'aws', seenAgoS: 1, budgetCpu: 1.5 };
+  const cpuClaims = [];
+  const result = await check({
+    cfg: PULL_CFG, root: '/r', repoKey: 'rouge', tags: [hostTag('aws')],
+    cpuCores: 4, minCpuCores: 1.5,
+    servicesFor: servicesAnswering({ eligible: 0, runners: [runner] }, { cpuClaims }),
+  });
+  assert.deepEqual(cpuClaims, [2], fractionalFloorName);
+  assert.deepEqual(result, { ok: false, message: 'needs 2 cores; largest eligible budget is 1.5 (aws)' });
+};
+
+test(fractionalFloorName, () => fractionalFloorScenario(realSrc));
+
+test('canary: a raw fractional floor is sent to the probe', async () => {
+  await assertCanaryFails('run-tags.js', [
+    'placement, need).catch',
+    'placement, minCpuCores ?? cpuCores).catch',
+  ], fractionalFloorScenario, null, new RegExp(fractionalFloorName));
 });
 
 const NAME_SCENARIO = async (load) => {
@@ -160,7 +183,7 @@ const NAME_SCENARIO = async (load) => {
 
 test('the ticket\'s repo name reaches the detail probe and the placeable fallback, so an enforce runner is judged on the repo', async () => {
   await NAME_SCENARIO(realSrc);
-  await assertCanaryFails('run-tags.js', ['placeableDetail(repoKey, queryTags, repoName, options, placement, cpuCores)', 'placeableDetail(repoKey, queryTags, undefined, options, placement, cpuCores)'], NAME_SCENARIO);
+  await assertCanaryFails('run-tags.js', ['placeableDetail(repoKey, queryTags, repoName, options, placement, need)', 'placeableDetail(repoKey, queryTags, undefined, options, placement, need)'], NAME_SCENARIO);
   await assertCanaryFails('run-tags.js', ['placeable(repoKey, queryTags, repoName, options, placement)', 'placeable(repoKey, queryTags, undefined, options, placement)'], NAME_SCENARIO);
 });
 

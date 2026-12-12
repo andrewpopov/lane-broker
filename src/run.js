@@ -937,7 +937,7 @@ export async function runCommand({
   // can be BEHIND the mark, which would back-date the origin and invent age. The origin is left null instead, and
   // `enqueue` assigns `nowEff` under the lock, so the ticket starts with zero age. `lane run` must not fail here.
   if (perRunTags.length > 0) {
-    const runnable = await checkRunnable({ cfg: globalCfg, root, repoKey: resolved.repoId, repoName: submitRepoName, tags: resolved.requiresTags, placement: resolvedPlacement(resolved.requiresTags, placement), cpuCores: resources.minCpuCores ?? resources.cpuCores, options: budget.limits(QUEUE_PROBE.connectTimeoutMs, QUEUE_PROBE.queryTimeoutMs) });
+    const runnable = await checkRunnable({ cfg: globalCfg, root, repoKey: resolved.repoId, repoName: submitRepoName, tags: resolved.requiresTags, placement: resolvedPlacement(resolved.requiresTags, placement), cpuCores: resources.cpuCores, minCpuCores: resources.minCpuCores, options: budget.limits(QUEUE_PROBE.connectTimeoutMs, QUEUE_PROBE.queryTimeoutMs) });
     if (budget.expired()) return timedOut('nothing was submitted');
     if (!runnable.ok) {
       process.stderr.write(`lane run: ${runnable.message}\n`);

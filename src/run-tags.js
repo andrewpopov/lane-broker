@@ -35,16 +35,15 @@ export function noOnlineRunnerMessage(detail, tags, placement) {
 }
 
 /** The CPU refusal when every candidate has a known budget and none can fit the claim. */
-export function cpuBudgetMessage(detail, cpuCores) {
+export function cpuBudgetMessage(detail, need) {
   const runners = detail?.runners;
-  if (!Number.isFinite(cpuCores) || !Array.isArray(runners) || runners.length === 0) return null;
+  if (!Number.isFinite(need) || !Array.isArray(runners) || runners.length === 0) return null;
   let best = runners[0];
   for (const runner of runners) {
     if (runner.budgetCpu == null) return null;
     if (runner.budgetCpu > best.budgetCpu || (runner.budgetCpu === best.budgetCpu && runner.host < best.host)) best = runner;
   }
   const { budgetCpu: largest, host } = best;
-  const need = Math.ceil(cpuCores);
   return need > largest ? `needs ${need} cores; largest eligible budget is ${largest} (${host})` : null;
 }
 
@@ -53,15 +52,16 @@ export function cpuBudgetMessage(detail, cpuCores) {
  * A queue without `ld_placeable_detail` (migration 012 not applied) is asked `ld_placeable` instead, which still catches "no runner has the tag".
  * Best effort beyond that: pull not configured or a queue that cannot be reached never blocks the run.
  */
-export async function checkRunnable({ cfg, root, repoKey, repoName, tags, placement, cpuCores, options = QUEUE_PROBE, servicesFor = pullServices }) {
+export async function checkRunnable({ cfg, root, repoKey, repoName, tags, placement, cpuCores, minCpuCores, options = QUEUE_PROBE, servicesFor = pullServices }) {
   if (!pullConfigured(cfg)) return isPinnedToHost(tags) ? { ok: false, message: `no runner can claim [${tags.join(', ')}]: this host does not use pull dispatch, and a run pinned to a runner never runs here` } : { ok: true };
   try {
     const services = servicesFor(cfg, root);
     if (!services.available) return { ok: true };
     const queryTags = placement?.constrained ? placement.requiresTags : tags;
-    const detail = await services.queue.placeableDetail(repoKey, queryTags, repoName, options, placement, cpuCores).catch(async () => ({ eligible: await services.queue.placeable(repoKey, queryTags, repoName, options, placement), runners: null }));
+    const need = minCpuCores != null ? Math.min(Math.ceil(minCpuCores), cpuCores) : cpuCores;
+    const detail = await services.queue.placeableDetail(repoKey, queryTags, repoName, options, placement, need).catch(async () => ({ eligible: await services.queue.placeable(repoKey, queryTags, repoName, options, placement), runners: null }));
     const onlineMessage = detail.runners === null ? (detail.eligible === 0 ? noOnlineRunnerMessage({ runners: [] }, tags, placement) : null) : noOnlineRunnerMessage(detail, tags, placement);
-    const message = onlineMessage ?? cpuBudgetMessage(detail, cpuCores);
+    const message = onlineMessage ?? cpuBudgetMessage(detail, need);
     return message === null ? { ok: true } : { ok: false, message };
   } catch {
     return { ok: true };

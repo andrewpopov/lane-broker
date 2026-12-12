@@ -7,9 +7,9 @@ import { after as afterAll, afterEach, before, describe, test } from 'node:test'
 import { assertCanaryFails, realSrc } from './helpers/mutant-module.js';
 import { pullE2E } from './helpers/pull-e2e.js';
 import { pgSkipOption } from './lane-db-harness.js';
-import { startDispatchCluster, World, downgradeToV14 } from './lane-dispatch-fixture.js';
+import { startDispatchCluster, World, downgradeToV14, claim } from './lane-dispatch-fixture.js';
 import { paths } from '../src/state.js';
-import { gitFixture, scaledMs } from './helpers.js';
+import { gitFixture, scaledMs, writeRepoConfig } from './helpers.js';
 
 /** PKG-439: `lane run --class / --avoid-host`, and a host pin (`--runner`, its alias `--target-host`), through a real supervisor against a disposable queue. */
 
@@ -70,6 +70,16 @@ const SCENARIOS = {
       assert.match(res.stderr, pattern);
       await nothingRan(fx, w);
     }
+  },
+
+  'a pin whose rounded elastic CPU floor exceeds the runner budget is refused 76 before enqueue': async (load, w, t) => {
+    const fx = await pullE2E(t, w, { load });
+    writeRepoConfig(fx.repoDir, { version: 1, lanes: { default: { weight: 1, cpuCores: 4, minCpuCores: 1.5, remote: true, remotePolicy: 'remote-first' } } });
+    await claim(await fx.runner.client(), { cpu: 1.5, capacity: 1.5 });
+    const res = await fx.run(fx.markLocalRun, ['--runner', 'a2', '--timeout', '15s']);
+    assert.equal(res.code, 76, res.stderr);
+    assert.match(res.stderr, /needs 2 cores; largest eligible budget is 1\.5 \(a2\)/);
+    await nothingRan(fx, w);
   },
 
   'a malformed placement is a usage error, exit 64, before any supervisor starts': async (load, w, t) => {
@@ -339,6 +349,7 @@ const BUDGET = 'an alias probe that stalls is held to the --timeout budget, the 
 const HOSTPIN = '--target-host is --runner by another name, a host pin: both enqueue the same host: requires tag (alias-mapped), are never run here, run on the named runner, and keep the result cache that a placement skips';
 const PINALIAS = 'a pin spelled by an alias on a queue that cannot check aliases is refused 76 with nothing queued or run, while a pin with no alias still queues there';
 const CANARIES = [
+  ['a pin whose rounded elastic CPU floor exceeds the runner budget is refused 76 before enqueue', ...run('cpuCores: resources.cpuCores, minCpuCores: resources.minCpuCores, options:', 'cpuCores: resources.minCpuCores ?? resources.cpuCores, options:')],
   [PINALIAS, ...supervisor('aliasesApplied: enriched.aliasesApplied,', 'aliasesApplied: enriched.placementRequest?.aliasesApplied,')],
   [HOSTPIN, 'run-tags.js', ["if (flag === '--runner' || flag === '--target-host') {", "if (flag === '--runner') {"]],
   [NOID, ...run('if (ticketId !== undefined && (capabilityClass !== undefined', 'if (false && (capabilityClass !== undefined')],
