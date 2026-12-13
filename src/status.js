@@ -201,26 +201,54 @@ async function liveStatusGates(deviceGates, root, remoteRoot, sampleGates) {
   return { deviceGates: liveDeviceGates(deviceGates, await sampleGates(deviceGates, { cpuLoad }), { memory: readMemoryGate(root, deviceGates).reading }, { load: recorded?.load }) };
 }
 
-export async function collectStatus({ lockTimeoutMs = 5000, scanExternal = false, scan = scanProcWindow, remoteRoot = defaultRemoteRoot(), sampleDeviceGates = false, sampleGates = sampleDevice } = {}) {
-  const root = ensureStateDirs().root;
+/** `{ writable, code }`: access(2) names a read-only mount EROFS and a permission or ownership problem EACCES/EPERM. */
+export function stateRootAccess(root) {
+  try {
+    fs.accessSync(root, fs.constants.W_OK);
+    return { writable: true, code: null };
+  } catch (err) {
+    return { writable: false, code: err.code ?? 'UNKNOWN' };
+  }
+}
+
+export async function collectStatus({ lockTimeoutMs = 5000, scanExternal = false, scan = scanProcWindow, remoteRoot = defaultRemoteRoot(), sampleDeviceGates = false, sampleGates = sampleDevice, rootAccess = stateRootAccess } = {}) {
+  const root = paths().root;
+  let access = rootAccess(root);
+  // A root that does not exist yet (a fresh host before any `lane run`) is created, as it always was, then judged again.
+  if (access.code === 'ENOENT') {
+    try {
+      ensureStateDirs();
+      access = rootAccess(root);
+    } catch (err) {
+      access = { writable: false, code: err.code ?? 'UNKNOWN' };
+    }
+  }
+  // Only EROFS is a sandbox's deliberate read-only mount; any other refusal (EACCES from a wrong owner) is a fault and stays loud.
+  const readOnly = access.code === 'EROFS';
+  if (access.writable) ensureStateDirs();
   const { config: cfg, error: configError } = loadGlobalConfigOrError();
   refreshCpuEstimates(cfg);
   let lockError = null;
-  try {
-    await withLock(
-      root,
-      () => {
-        reapAll(root, bootId());
-        reapOrphanedQueue(root);
-        pruneExpiredDrains(root);
-      },
-      { timeoutMs: lockTimeoutMs },
-    );
-  } catch (err) {
-    // The lock is only needed to reap stale leases before reporting; the
-    // leases/queue/gate files underneath are readable without it. A timeout
-    // here must be surfaced, never swallowed into a silent blank report.
-    lockError = { message: err.message, holderPid: currentLockHolderPid(root) };
+  // BRAIN-4080: a read-only state root can never take the lock, so waiting out the timeout would only delay a report
+  // built from files that are readable as they are (a missing subdir reads as empty).
+  if (!access.writable && !readOnly) lockError = { message: `state root ${root} is not writable (${access.code})`, code: access.code, holderPid: null };
+  if (access.writable) {
+    try {
+      await withLock(
+        root,
+        () => {
+          reapAll(root, bootId());
+          reapOrphanedQueue(root);
+          pruneExpiredDrains(root);
+        },
+        { timeoutMs: lockTimeoutMs },
+      );
+    } catch (err) {
+      // The lock is only needed to reap stale leases before reporting; the
+      // leases/queue/gate files underneath are readable without it. A timeout
+      // here must be surfaced, never swallowed into a silent blank report.
+      lockError = { message: err.message, holderPid: currentLockHolderPid(root) };
+    }
   }
 
   const leases = listLeases(root);
@@ -442,6 +470,7 @@ export async function collectStatus({ lockTimeoutMs = 5000, scanExternal = false
     remote,
     runners: collectRunnerStates(root, cfg, now),
     lockError,
+    readOnly,
   };
 }
 
@@ -795,15 +824,21 @@ function spawnReconcileSweep(status) {
   }
 }
 
-export async function statusCommand({ json, reconcile = true } = {}) {
-  const root = ensureStateDirs().root;
-  const status = await collectStatus({ scanExternal: true, sampleDeviceGates: true });
-  if (reconcile) spawnReconcileSweep(status);
+export async function statusCommand({ json, reconcile = true, rootAccess } = {}) {
+  const root = paths().root;
+  const status = await collectStatus({ scanExternal: true, sampleDeviceGates: true, ...(rootAccess ? { rootAccess } : {}) });
+  if (reconcile && !status.readOnly) spawnReconcileSweep(status);
+
+  if (status.readOnly) {
+    process.stderr.write(`lane status: state root ${root} is read-only; showing the persisted state without reaping stale leases\n`);
+  }
 
   // The lock diagnostic goes to stderr in BOTH modes, before either branch:
   // a --json caller that only reads stdout still gets `lockError` in the
   // payload, but a human watching the terminal must see the warning too.
-  if (status.lockError) {
+  if (status.lockError?.code) {
+    process.stderr.write(`lane status: ${status.lockError.message}; showing the persisted state\n`);
+  } else if (status.lockError) {
     process.stderr.write(
       `lane status: could not take the broker lock within 5s (held by pid ${status.lockError.holderPid ?? 'unknown'}); ` +
         `showing the last persisted state, which may be stale\n`,
