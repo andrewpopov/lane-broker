@@ -69,11 +69,12 @@ lane runner prewarm [--lane <n>] [--runner <n>] [--dry-run]   # warm a runner's 
 Monitoring collectors can use `lane status --json --no-reconcile` to report
 orphaned remote attempts without starting a detached reconcile sweep.
 
-When the state root is not writable (a read-only sandbox mount), `lane status` skips
-the stale-lease reap and the reconcile sweep rather than waiting out the 5 s lock
-timeout, reports from the persisted files, sets `readOnly: true` in `--json`, notes it
-on stderr and exits 0. A lock timeout behind a live holder on a writable root still
-sets `lockError` and exits 1.
+When the state root is a read-only mount (EROFS, e.g. a sandbox), `lane status` skips the
+stale-lease reap and the reconcile sweep rather than waiting out the 5 s lock timeout,
+reads a missing subdir as empty, reports from the persisted files, sets `readOnly: true`
+in `--json`, notes it on stderr and exits 0. Any other refusal to write (EACCES from a
+wrong owner) and a lock timeout behind a live holder set `lockError` (with `code` for the
+former) and exit 1. `lane remote-probe` marks a read-only snapshot `stale`.
 
 `lane status` adds `  log file unchanged for <duration>` to a RUNNING line once the
 lane's log file mtime is 5+ minutes old (`logAgeMs` in `--json`). Report-only: it

@@ -952,9 +952,9 @@ export const PROBE_LOCK_WAIT_MS = 500;
  *  BRAIN-602: the lock is only taken to reap stale leases, so a busy runner whose lock is held answers after PROBE_LOCK_WAIT_MS from
  *  the lease/queue/gate files as they are (each written by atomic rename, so each file is consistent but the set may be a moment
  *  apart, and dead leases are not reaped) and says so with `stale: true, snapshot: "lockless"`. */
-export async function remoteProbeCommand({ root = defaultRemoteRoot(), measure, needs = {} } = {}) {
+export async function remoteProbeCommand({ root = defaultRemoteRoot(), measure, needs = {}, rootAccess } = {}) {
   pruneStaleArtifacts(path.join(path.resolve(root), 'tickets'));
-  const status = await collectStatus({ lockTimeoutMs: PROBE_LOCK_WAIT_MS });
+  const status = await collectStatus({ lockTimeoutMs: PROBE_LOCK_WAIT_MS, ...(rootAccess ? { rootAccess } : {}) });
   const pkgPath = fileURLToPath(new URL('../package.json', import.meta.url));
   const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
   // BRAIN-320 S1a (1d/1e): `protocols` is the new negotiation field ([1, 2]
@@ -974,12 +974,12 @@ export async function remoteProbeCommand({ root = defaultRemoteRoot(), measure, 
   const remoteDrain = status.remoteDrain ? { reason: status.remoteDrain.reason, since: status.remoteDrain.since } : null;
   const draining = drainBlocksIntake(status.draining) || remoteDrain !== null;
   // BRAIN-506: measured after the lock wait inside collectStatus (which the probe always paid), plus one ~250 ms window only when the stored sample is stale
-  const brokerRoot = ensureStateDirs().root;
+  const brokerRoot = paths().root;
   const cpuHeadroom = enforced ? await probeCpuHeadroom(brokerRoot, globalCfg, listLeases(brokerRoot).filter((l) => HELD_STATES.has(l.state)), measure ? { measure } : {}) : null;
   const payload = {
     protocol: 1,
     protocols: [1, 2],
-    ...(status.lockError ? { stale: true, snapshot: 'lockless' } : {}),
+    ...(status.lockError || status.readOnly ? { stale: true, snapshot: 'lockless' } : {}),
     // BRAIN-360: this runner resolves minCpuCores itself, so a submitter may judge fit by the floor
     capabilities: advertisedCapabilities(globalCfg, status.cpuLimit),
     cpuLimit: status.cpuLimit,
