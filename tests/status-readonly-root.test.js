@@ -95,3 +95,17 @@ test('a live lock holder on a writable root still times out, exits 1 and is not 
   assert.equal(payload.readOnly, false);
   assert.match(payload.lockError.message, /timed out/);
 });
+
+test('a state root that does not exist yet is created and status exits 0', async () => {
+  const { home, state, env } = stateWithSubdirs();
+  fs.rmSync(state, { recursive: true });
+
+  const result = await laneRun(['status', '--json', '--no-reconcile'], { env });
+
+  assert.equal(result.code, 0, `expected exit 0; got ${result.code}, stderr: ${result.stderr}`);
+  assert.equal(fs.existsSync(path.join(state, 'leases')), true, 'the root and its subdirs are created');
+  const payload = JSON.parse(result.stdout);
+  assert.equal(payload.readOnly, false);
+  assert.equal(payload.lockError, null);
+  assert.ok(home);
+});

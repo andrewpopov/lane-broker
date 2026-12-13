@@ -213,7 +213,16 @@ export function stateRootAccess(root) {
 
 export async function collectStatus({ lockTimeoutMs = 5000, scanExternal = false, scan = scanProcWindow, remoteRoot = defaultRemoteRoot(), sampleDeviceGates = false, sampleGates = sampleDevice, rootAccess = stateRootAccess } = {}) {
   const root = paths().root;
-  const access = rootAccess(root);
+  let access = rootAccess(root);
+  // A root that does not exist yet (a fresh host before any `lane run`) is created, as it always was, then judged again.
+  if (access.code === 'ENOENT') {
+    try {
+      ensureStateDirs();
+      access = rootAccess(root);
+    } catch (err) {
+      access = { writable: false, code: err.code ?? 'UNKNOWN' };
+    }
+  }
   // Only EROFS is a sandbox's deliberate read-only mount; any other refusal (EACCES from a wrong owner) is a fault and stays loud.
   const readOnly = access.code === 'EROFS';
   if (access.writable) ensureStateDirs();
