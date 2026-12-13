@@ -201,26 +201,41 @@ async function liveStatusGates(deviceGates, root, remoteRoot, sampleGates) {
   return { deviceGates: liveDeviceGates(deviceGates, await sampleGates(deviceGates, { cpuLoad }), { memory: readMemoryGate(root, deviceGates).reading }, { load: recorded?.load }) };
 }
 
+/** access(2) reports EROFS for a read-only mount as well as EACCES for a mode, so one check covers both. */
+function isWritable(dir) {
+  try {
+    fs.accessSync(dir, fs.constants.W_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export async function collectStatus({ lockTimeoutMs = 5000, scanExternal = false, scan = scanProcWindow, remoteRoot = defaultRemoteRoot(), sampleDeviceGates = false, sampleGates = sampleDevice } = {}) {
   const root = ensureStateDirs().root;
   const { config: cfg, error: configError } = loadGlobalConfigOrError();
   refreshCpuEstimates(cfg);
   let lockError = null;
-  try {
-    await withLock(
-      root,
-      () => {
-        reapAll(root, bootId());
-        reapOrphanedQueue(root);
-        pruneExpiredDrains(root);
-      },
-      { timeoutMs: lockTimeoutMs },
-    );
-  } catch (err) {
-    // The lock is only needed to reap stale leases before reporting; the
-    // leases/queue/gate files underneath are readable without it. A timeout
-    // here must be surfaced, never swallowed into a silent blank report.
-    lockError = { message: err.message, holderPid: currentLockHolderPid(root) };
+  // BRAIN-4080: a read-only state root (a sandbox mount) can never take the lock, so waiting out the timeout would only
+  // delay a report built from files that are readable as they are.
+  const readOnly = !isWritable(root);
+  if (!readOnly) {
+    try {
+      await withLock(
+        root,
+        () => {
+          reapAll(root, bootId());
+          reapOrphanedQueue(root);
+          pruneExpiredDrains(root);
+        },
+        { timeoutMs: lockTimeoutMs },
+      );
+    } catch (err) {
+      // The lock is only needed to reap stale leases before reporting; the
+      // leases/queue/gate files underneath are readable without it. A timeout
+      // here must be surfaced, never swallowed into a silent blank report.
+      lockError = { message: err.message, holderPid: currentLockHolderPid(root) };
+    }
   }
 
   const leases = listLeases(root);
@@ -442,6 +457,7 @@ export async function collectStatus({ lockTimeoutMs = 5000, scanExternal = false
     remote,
     runners: collectRunnerStates(root, cfg, now),
     lockError,
+    readOnly,
   };
 }
 
@@ -798,7 +814,11 @@ function spawnReconcileSweep(status) {
 export async function statusCommand({ json, reconcile = true } = {}) {
   const root = ensureStateDirs().root;
   const status = await collectStatus({ scanExternal: true, sampleDeviceGates: true });
-  if (reconcile) spawnReconcileSweep(status);
+  if (reconcile && !status.readOnly) spawnReconcileSweep(status);
+
+  if (status.readOnly) {
+    process.stderr.write(`lane status: state root ${root} is read-only; showing the persisted state without reaping stale leases\n`);
+  }
 
   // The lock diagnostic goes to stderr in BOTH modes, before either branch:
   // a --json caller that only reads stdout still gets `lockError` in the

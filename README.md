@@ -69,6 +69,12 @@ lane runner prewarm [--lane <n>] [--runner <n>] [--dry-run]   # warm a runner's 
 Monitoring collectors can use `lane status --json --no-reconcile` to report
 orphaned remote attempts without starting a detached reconcile sweep.
 
+When the state root is not writable (a read-only sandbox mount), `lane status` skips
+the stale-lease reap and the reconcile sweep rather than waiting out the 5 s lock
+timeout, reports from the persisted files, sets `readOnly: true` in `--json`, notes it
+on stderr and exits 0. A lock timeout behind a live holder on a writable root still
+sets `lockError` and exits 1.
+
 `lane status` adds `  log file unchanged for <duration>` to a RUNNING line once the
 lane's log file mtime is 5+ minutes old (`logAgeMs` in `--json`). Report-only: it
 describes the file, not the child (a capped log stops changing while the child
