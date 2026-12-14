@@ -162,8 +162,10 @@ const GUARDS = {
     const placementColumns = async () => (await su.query("SELECT column_name FROM information_schema.columns WHERE table_schema = 'lane_dispatch' AND column_name IN ('platform', 'capability_class', 'class_platform', 'avoid_hosts') ORDER BY 1")).rows.map((r) => r.column_name);
     assert.deepEqual(await placementColumns(), ['avoid_hosts', 'capability_class', 'class_platform', 'platform']);
     await downgradeToV14(w);
+    await su.query('DROP TABLE lane_dispatch.receipts CASCADE');
+    await su.query('DELETE FROM lane.schema_version WHERE version = 18');
     assert.deepEqual(await placementColumns(), [], 'a v14 schema has no placement column');
-    assert.deepEqual((await applyMigrations(su)).applied, ['015-placement-constraints.sql', '016-runner-facts.sql', '017-runner-budget.sql']);
+    assert.deepEqual((await applyMigrations(su)).applied, ['015-placement-constraints.sql', '016-runner-facts.sql', '017-runner-budget.sql', '018-receipts.sql']);
     assert.deepEqual(await placementColumns(), ['avoid_hosts', 'capability_class', 'class_platform', 'platform']);
     await call(await w.as(logins.admin), 'ld_set_platform', 'a1', 'linux');
     await enqueue(await submit(w), tid(1), { capabilityClass: 'linux' });
