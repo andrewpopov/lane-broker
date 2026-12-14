@@ -81,6 +81,7 @@ function entryCalls(t1) {
     ld_prune: [logins.admin, [[id], '7 days']],
     ld_prune_chunks: [logins.admin, ['1 hour', 10]],
     ld_blobs_live: [logins.admin, ['[]']],
+    ld_publish_receipt: [logins.s1, ['rcpt-1', 'repoA', 'test', 'a'.repeat(40), null, true, JSON.stringify(['npm', 'test']), 'fp1', 'ck1', 0, 'host1', null, '2030-01-01T00:00:00Z']],
   };
 }
 
