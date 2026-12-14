@@ -1709,7 +1709,26 @@ BEGIN
   DELETE FROM lane_dispatch.claim_requests WHERE ticket = ANY (v_due);
   DELETE FROM lane_dispatch.tickets WHERE id = ANY (v_due);
   GET DIAGNOSTICS v_deleted = ROW_COUNT;
+  -- PKG-562: receipts age out after 45 days by published_at, in the same call (ticket rows keep 7 days by default; a run that is called with no ids still prunes them).
+  IF to_regclass('lane_dispatch.receipts') IS NOT NULL THEN
+    DELETE FROM lane_dispatch.receipts WHERE published_at < lane_dispatch.now() - interval '45 days';
+  END IF;
   RETURN v_deleted;
+END $$;
+
+-- PKG-562: a submitter publishes one receipt per run; a repeat of the same run id is a no-op (false). published_by is the caller's login, never an argument.
+CREATE OR REPLACE FUNCTION lane_dispatch.ld_publish_receipt(p_id text, p_repo_key text, p_lane text, p_head_sha text, p_head_tree text, p_tree_clean boolean, p_argv jsonb,
+  p_cmd_fingerprint text, p_content_key text, p_exit int, p_ran_on text, p_cached_from text, p_ran_at timestamptz) RETURNS boolean
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, lane_dispatch, pg_temp AS $$
+DECLARE v_rows int;
+BEGIN
+  PERFORM lane_dispatch.ld_entry();
+  PERFORM lane_dispatch.me('submit');
+  INSERT INTO lane_dispatch.receipts (id, repo_key, lane, head_sha, head_tree, tree_clean, argv, cmd_fingerprint, content_key, exit, ran_on, cached_from, ran_at, published_at, published_by)
+  VALUES (p_id, p_repo_key, p_lane, p_head_sha, p_head_tree, p_tree_clean, p_argv, p_cmd_fingerprint, p_content_key, p_exit, p_ran_on, p_cached_from, p_ran_at, lane_dispatch.now(), session_user)
+  ON CONFLICT (id) DO NOTHING;
+  GET DIAGNOSTICS v_rows = ROW_COUNT;
+  RETURN v_rows = 1;
 END $$;
 
 CREATE OR REPLACE FUNCTION lane_dispatch.ld_prune_chunks(p_terminal_after interval DEFAULT interval '1 hour', p_limit int DEFAULT 10000) RETURNS int
@@ -1881,6 +1900,12 @@ BEGIN
              greatest(t.status_changed_at, t.late_result_at) AS updated_at
         FROM lane_dispatch.tickets t;
   END IF;
+  -- PKG-562: merge-train's read contract for test receipts. The _v1 column list is final; a change is a new view.
+  IF to_regclass('lane_dispatch.receipts') IS NOT NULL THEN
+    CREATE OR REPLACE VIEW lane.receipt_v1 AS
+      SELECT id, repo_key, lane, head_sha, head_tree, tree_clean, argv, cmd_fingerprint, content_key, exit, ran_on, cached_from, ran_at, published_at, published_by
+        FROM lane_dispatch.receipts;
+  END IF;
 END $$;
 
 -- Ownership and grants for everything in the schema. Re-applied on every run so drift is corrected.
@@ -1920,7 +1945,7 @@ END $$;
 DO $$
 DECLARE v text;
 BEGIN
-  FOREACH v IN ARRAY ARRAY['pull_tickets', 'pull_principals', 'pull_runners', 'pull_repo_audit', 'ticket_status_v1'] LOOP
+  FOREACH v IN ARRAY ARRAY['pull_tickets', 'pull_principals', 'pull_runners', 'pull_repo_audit', 'ticket_status_v1', 'receipt_v1'] LOOP
     IF to_regclass('lane.' || v) IS NOT NULL THEN
       EXECUTE format('REVOKE ALL ON lane.%I FROM lane_admin', v);
       EXECUTE format('GRANT SELECT ON lane.%I TO lane_admin', v);
@@ -1938,6 +1963,9 @@ BEGIN
     GRANT USAGE ON SCHEMA lane TO train_reader;
     IF to_regclass('lane.ticket_status_v1') IS NOT NULL THEN
       GRANT SELECT ON lane.ticket_status_v1 TO train_reader;
+    END IF;
+    IF to_regclass('lane.receipt_v1') IS NOT NULL THEN
+      GRANT SELECT ON lane.receipt_v1 TO train_reader;
     END IF;
   END IF;
 END $$;
@@ -1962,6 +1990,7 @@ GRANT EXECUTE ON FUNCTION lane_dispatch.ld_enqueue(uuid, text, text, text, jsonb
   lane_dispatch.ld_placeable(text, text[], text), lane_dispatch.ld_placeable_detail(text, text[], text),
   lane_dispatch.ld_placeable(text, text[], text, text, text[]), lane_dispatch.ld_placeable_detail(text, text[], text, text, text[]),
   lane_dispatch.ld_placeable_detail(text, text[], text, text, text[], real) TO lane_submit;
+GRANT EXECUTE ON FUNCTION lane_dispatch.ld_publish_receipt(text, text, text, text, text, boolean, jsonb, text, text, int, text, text, timestamptz) TO lane_submit;
 GRANT EXECUTE ON FUNCTION lane_dispatch.ld_set_principal(text, text, text, text[], text[], int), lane_dispatch.ld_set_principal(text, text, text, text[], text[], int, text), lane_dispatch.ld_set_platform(text, text),
   lane_dispatch.ld_set_repo_mode(text, text), lane_dispatch.ld_reap(interval, interval, interval),
   lane_dispatch.ld_restore_reset(), lane_dispatch.ld_guard(interval), lane_dispatch.ld_prune_candidates(interval, interval, timestamptz, uuid, int),
