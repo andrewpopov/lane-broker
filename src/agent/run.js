@@ -132,6 +132,7 @@ export async function startAgent({ remoteRoot, config, version, log = (line) => 
   const done = (async () => {
     let pollAt = now();
     let pingAt = 0;
+    let pinging = false;
     while (!stopped) {
       if (poked || now() >= pollAt) {
         poked = false;
@@ -147,9 +148,10 @@ export async function startAgent({ remoteRoot, config, version, log = (line) => 
         budget.heartbeat();
       }
       const lastSignOfLife = () => Math.max(lastLivenessAt, pingAt);
-      if (!stopped && now() - lastSignOfLife() >= config.pollMs) {
+      if (!stopped && !pinging && now() - lastSignOfLife() >= config.pollMs) {
         pingAt = now();
-        await core.ld.register().catch((err) => log(`register ping: ${err.code ?? ''} ${err.message}`));
+        pinging = true;
+        core.ld.register().catch((err) => log(`register ping: ${err.code ?? ''} ${err.message}`)).finally(() => { pinging = false; });
       }
       if (!stopped && !poked) await waker.wait(Math.max(0, Math.min(pollAt, lastSignOfLife() + config.pollMs) - now()));
     }

@@ -64,8 +64,55 @@ const drainAckSurvivesListenFailure = async (load) => {
 
 test('a failed listen keeps the last tick\'s drain acknowledgement in the agent status', () => drainAckSurvivesListenFailure(realSrc));
 
+/** A claim that was sent and then lost its connection may have been granted: it keeps retrying even after claiming is blocked. */
+const sentClaimIsNeverDropped = async (load) => {
+  const { LdClient } = await load('agent/ld-client.js');
+  let connects = 0;
+  const connect = async () => {
+    connects += 1;
+    if (connects > 1) throw tooManyConnections();
+    const client = fakeClient();
+    client.query = async (sql) => {
+      if (sql.includes('ld_claim')) throw Object.assign(new Error('connection terminated'), { code: '08006' });
+      return { rows: [{ v: { host: 'h' } }] };
+    };
+    return client;
+  };
+  const ld = new LdClient({ pg: {}, version: 't', backoff: BACKOFF, connect });
+  let live = true;
+  const claim = ld.claim('req', 1, 1, [], null, { live: () => live });
+  await sleep(50);
+  live = false;
+  const outcome = await Promise.race([claim.then((answer) => answer, () => 'rejected'), sleep(300).then(() => 'still-retrying')]);
+  await ld.close();
+  assert.equal(outcome, 'still-retrying', 'a claim that reached the queue is not reported as never sent');
+};
+
+test('a claim that was already sent keeps retrying after claiming is blocked', () => sentClaimIsNeverDropped(realSrc));
+
+/** `onSend` fires when a call goes to the queue, never for a call that only retried a refused connection. */
+const onSendMeansSent = async (load) => {
+  const { LdClient } = await load('agent/ld-client.js');
+  const refused = new LdClient({ pg: {}, version: 't', backoff: BACKOFF, connect: async () => { throw tooManyConnections(); } });
+  let refusedSends = 0;
+  const pending = refused.start('id', 1, 'tok', { live: () => true, onSend: () => { refusedSends += 1; } });
+  await sleep(50);
+  await refused.close();
+  await pending.catch(() => {});
+  const open = new LdClient({ pg: {}, version: 't', backoff: BACKOFF, connect: async () => fakeClient() });
+  let sends = 0;
+  await open.start('id', 1, 'tok', { live: () => true, onSend: () => { sends += 1; } });
+  await open.close();
+  assert.equal(refusedSends, 0, 'a refused connect is not a send');
+  assert.equal(sends, 1, 'a delivered call is a send');
+};
+
+test('onSend fires for a delivered call and not for a refused connect', () => onSendMeansSent(realSrc));
+
 for (const [file, mutation, scenario, label] of [
   ['agent/ld-client.js', ['      if (job.skip?.()) return NOT_LIVE;\n', ''], claimBlockedByDrainWhileRefused, 'the pre-connect liveness check removed'],
+  ['agent/ld-client.js', ['(!sent || dropWhenNotLive)', 'true'], sentClaimIsNeverDropped, 'a sent claim dropped once not live'],
+  ['agent/ld-client.js', ['      onSend?.();\n', ''], onSendMeansSent, 'onSend never called'],
   ['agent/agent.js', ['const status = (extra = lastTick) =>', 'const status = (extra = {}) =>'], drainAckSurvivesListenFailure, 'the status write dropping the last tick'],
 ]) {
   test(`canary (${file}): with ${label}, the scenario fails on its own assertion`, async (t) => {

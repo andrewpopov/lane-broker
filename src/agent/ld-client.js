@@ -135,12 +135,13 @@ export class LdClient {
    * `live()` is asked before the first send, so a NOT_LIVE answer always means "never sent"; only a caller that declares its call dispensable (`dropWhenNotLive`) has it asked again before every retry too.
    * It is asked before each connect attempt as well as before the send: a queue that refuses the connection (53300) would otherwise hold a claim in its retry loop for good, and the agent's drain acknowledgement behind it.
    */
-  #run(name, args, { persist, live, dropWhenNotLive = false } = {}) {
+  #run(name, args, { persist, live, onSend, dropWhenNotLive = false } = {}) {
     let sent = false;
     const notLive = () => live && !live() && (!sent || dropWhenNotLive);
     return this.#submit(() => {
       if (notLive()) return NOT_LIVE;
       sent = true;
+      onSend?.();
       return this.#sql(name, args);
     }, persist, notLive);
   }
