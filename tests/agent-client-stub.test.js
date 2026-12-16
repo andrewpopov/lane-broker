@@ -114,7 +114,7 @@ async function claimKeptToAnswer(Client) {
 test(KEEP_CLAIM, () => claimKeptToAnswer(LdClient));
 
 test(`canary: with every call dropped on retry, "${KEEP_CLAIM}" fails on its own assertion`, async () => {
-  const mutant = await importMutant(LD_CLIENT, [LIVE_CHECK, 'if (live && !live()) return NOT_LIVE;']);
+  const mutant = await importMutant(LD_CLIENT, [LIVE_CHECK, 'const notLive = () => live && !live();']);
   const failure = await claimKeptToAnswer(mutant.LdClient).then(() => null, (err) => err);
   assert.ok(failure, 'the scenario still passed without its guard, so it proves nothing');
   assert.equal(failure.code, 'ERR_ASSERTION', failure.stack);
@@ -137,7 +137,7 @@ async function droppedOnRetry(Client) {
 test(RETRY_DROP, () => droppedOnRetry(LdClient));
 
 test(`canary: with live() asked only before the first send, "${RETRY_DROP}" fails on its own assertion`, async () => {
-  const mutant = await importMutant(LD_CLIENT, [LIVE_CHECK, 'if (live && !live() && !sent) return NOT_LIVE;']);
+  const mutant = await importMutant(LD_CLIENT, [LIVE_CHECK, 'const notLive = () => live && !live() && !sent;']);
   const failure = await droppedOnRetry(mutant.LdClient).then(() => null, (err) => err);
   assert.ok(failure, 'the scenario still passed without its guard, so it proves nothing');
   assert.equal(failure.code, 'ERR_ASSERTION', failure.stack);
@@ -301,7 +301,7 @@ test(`canary: with the null-client guard removed, "${RACE}" fails on its own ass
 });
 
 const LIVE_RACE = 'a live()-guarded call whose connection dies right after register is not sent once live() turns false';
-const LIVE_CHECK = 'if (live && !live() && (!sent || dropWhenNotLive)) return NOT_LIVE;';
+const LIVE_CHECK = 'const notLive = () => live && !live() && (!sent || dropWhenNotLive);';
 
 async function liveRechecked(Client) {
   let registers = 0;
@@ -324,7 +324,7 @@ async function liveRechecked(Client) {
 test(LIVE_RACE, () => liveRechecked(LdClient));
 
 test(`canary: with live() ignored, "${LIVE_RACE}" fails on its own assertion`, async () => {
-  const mutant = await importMutant(LD_CLIENT, [LIVE_CHECK, 'if (false) return NOT_LIVE;']);
+  const mutant = await importMutant(LD_CLIENT, [LIVE_CHECK, 'const notLive = () => false;']);
   const failure = await liveRechecked(mutant.LdClient).then(() => null, (err) => err);
   assert.ok(failure, 'the scenario still passed without its guard, so it proves nothing');
   assert.equal(failure.code, 'ERR_ASSERTION', failure.stack);
