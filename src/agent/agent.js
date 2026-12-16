@@ -7,7 +7,8 @@ export async function openAgentCore({ remoteRoot, config, version, log = (line) 
   await claimOwner(remoteRoot);
   const table = new ExecutionTable(remoteRoot);
   let listenError = null;
-  const status = (extra = {}) => ({
+  let lastTick = {};
+  const status = (extra = lastTick) => ({
     host: ld.registered?.host, executions: table.all().map((r) => ({ execId: r.execId, subphase: r.subphase })), listenError, ...extra,
   });
   const wake = (event) => {
@@ -30,7 +31,10 @@ export async function openAgentCore({ remoteRoot, config, version, log = (line) 
   }
   return {
     paths, table, ld,
-    tick: (extra = {}) => writeStatus(remoteRoot, status(extra)),
+    tick: (extra = {}) => {
+      lastTick = extra;
+      writeStatus(remoteRoot, status(extra));
+    },
     close: () => ld.close(),
   };
 }

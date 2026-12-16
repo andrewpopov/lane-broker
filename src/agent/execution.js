@@ -317,11 +317,8 @@ export class ExecutionDriver {
       }
     }
     await this.ld.start(record.id, record.epoch, record.token, {
-      live: () => {
-        const live = this.table.get(execId)?.subphase === 'STARTING';
-        context.startSent ||= live;
-        return live;
-      },
+      live: () => this.table.get(execId)?.subphase === 'STARTING',
+      onSend: () => { context.startSent = true; },
       persist: (started) => this.#applyStart(execId, context, started),
     });
   }

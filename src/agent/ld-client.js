@@ -95,6 +95,7 @@ export class LdClient {
   async #turn(job, call) {
     for (let attempt = 0; attempt < TURN_ATTEMPTS; attempt++) {
       this.#assertOpen();
+      if (job.skip?.()) return NOT_LIVE;
       try {
         await this.#connected();
         if (!this.#client) throw new Error('Connection ended before the call was sent');
@@ -109,9 +110,9 @@ export class LdClient {
     return YIELD;
   }
 
-  #submit(call, persist) {
+  #submit(call, persist, skip) {
     return new Promise((resolve, reject) => {
-      const job = { failures: 0 };
+      const job = { failures: 0, skip };
       const turn = async () => {
         try {
           const answer = await this.#turn(job, call);
@@ -130,14 +131,19 @@ export class LdClient {
     this.#tail = this.#tail.then(turn);
   }
 
-  /** `live()` is asked before the first send, so a NOT_LIVE answer always means "never sent"; only a caller that declares its call dispensable (`dropWhenNotLive`) has it asked again before every retry too. */
-  #run(name, args, { persist, live, dropWhenNotLive = false } = {}) {
+  /**
+   * `live()` is asked before the first send, so a NOT_LIVE answer always means "never sent"; only a caller that declares its call dispensable (`dropWhenNotLive`) has it asked again before every retry too.
+   * It is asked before each connect attempt as well as before the send: a queue that refuses the connection (53300) would otherwise hold a claim in its retry loop for good, and the agent's drain acknowledgement behind it.
+   */
+  #run(name, args, { persist, live, onSend, dropWhenNotLive = false } = {}) {
     let sent = false;
+    const notLive = () => live && !live() && (!sent || dropWhenNotLive);
     return this.#submit(() => {
-      if (live && !live() && (!sent || dropWhenNotLive)) return NOT_LIVE;
+      if (notLive()) return NOT_LIVE;
       sent = true;
+      onSend?.();
       return this.#sql(name, args);
-    }, persist);
+    }, persist, notLive);
   }
 
   async open() {
