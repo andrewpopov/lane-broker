@@ -83,7 +83,7 @@ export const expandSelf = (text, self, node, params = {}) => text.replace(/\$\{(
 const PINNED_KEYS = ['manifest', 'params', 'envFile', 'limits', 'enabled'];
 const PINNED_MANIFEST_KEYS = ['package', 'version', 'path'];
 
-/** A `modules.children.<name>` entry in bosun's pinned form (bosun docs/daemon.md, "Child modules"), judged against the manifest it pins. */
+/** A `modules.children.<name>` entry in bosun's pinned form (bosun docs/reference/daemon.md, "Child modules"), judged against the manifest it pins. */
 export function validatePinnedChild(child, { name: packageName, manifest }) {
   const problems = [];
   const refuse = (message) => problems.push(message);
