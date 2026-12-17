@@ -378,7 +378,7 @@ const CANARIES = [
     "IF NOT (v_t.cancel_requested AND p_proof = 'cancel-confirmed') THEN RETURN jsonb_build_object('refused', 'started'); END IF;", ''],
   ['a release of a running row is refused and changes nothing, unless a cancel was requested',
     "IF NOT (v_t.cancel_requested AND p_proof = 'cancel-confirmed') THEN", "IF NOT v_t.cancel_requested THEN"],
-  ['the sixth requeue settles lost with release-cap, and each requeue backs off 5, 10, 20, 40 and 60 s', "WHEN v_t.requeues >= 5 THEN 'lost'", "WHEN v_t.requeues >= 500 THEN 'lost'"],
+  ['the sixth requeue settles lost with release-cap, and each requeue backs off 5, 10, 20, 40 and 60 s', "WHEN v_t.requeues >= 5 AND NOT v_stalled THEN 'lost'", "WHEN v_t.requeues >= 500 AND NOT v_stalled THEN 'lost'"],
   ['the sixth requeue settles lost with release-cap, and each requeue backs off 5, 10, 20, 40 and 60 s', "interval '5 seconds' * 2 ^ requeues", "interval '5 seconds'"],
   ['the sixth requeue settles lost with release-cap, and each requeue backs off 5, 10, 20, 40 and 60 s', "THEN lane_dispatch.lost_result('release-cap', epoch)", 'THEN NULL'],
   ['a lease expiry returns a claimed ticket to the queue with the same requeue count and backoff as a release',
