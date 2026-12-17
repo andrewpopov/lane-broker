@@ -12,6 +12,9 @@ import { atomicWriteJson, paths, readJsonSafe } from './state.js';
 export const PULL_READY_TTL_MS = 5 * 60_000;
 export const PULL_PROBE_DEADLINE_MS = 3_000;
 export const PULL_DOWN_NEGATIVE_TTL_MS = 30_000;
+export const QUIET_RUNNER_WAIT_MS = 30_000;
+export const QUIET_RUNNER_POLL_MS = 5_000;
+const sleepMs = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 const readinessFile = (root) => path.join(paths(root).pull, 'readiness.json');
 function fileStamp(file) {
@@ -59,7 +62,7 @@ export function createPullReadiness({ root, ttlMs = PULL_READY_TTL_MS, now = Dat
 // a chosen push runner returns before any pull config, file or network is read; an unreachable pull side is `legacy`, never a half-placed enqueue
 // a placed ticket (`placement.constrained`, or pinned to a runner by a `host:` tag) is never routed local or push: the queue refuses it (`refuse`, with the exit its answer calls for) or it is queued
 export async function placeForPull({
-  root, pushChosen, cfg, repoKey, repoName, requiresTags = [], placement, aliasesApplied = [], locallyIneligible, couldRunLocally, servicesFor = pullServices, readiness = createPullReadiness({ root }),
+  root, pushChosen, cfg, repoKey, repoName, requiresTags = [], placement, aliasesApplied = [], locallyIneligible, couldRunLocally, servicesFor = pullServices, readiness = createPullReadiness({ root }), sleep = sleepMs, quietWaitMs = QUIET_RUNNER_WAIT_MS,
 }) {
   if (pushChosen) return { route: 'push' };
   if (!pullConfigured(cfg)) return { route: 'legacy' };
@@ -75,6 +78,7 @@ export async function placeForPull({
   let placeable;
   try {
     placeable = await services.queue.placeable(repoKey, placed ? placement.requiresTags : requiresTags, repoName, QUEUE_PROBE, placement);
+    if (placeable === 0) placeable = await awaitQuietRunners(services, [repoKey, placed ? placement.requiresTags : requiresTags, repoName, QUEUE_PROBE, placement], sleep, quietWaitMs);
   } catch (err) {
     const refusal = constrained ? placementRefusal(err) : null;
     if (refusal !== null) return { route: 'refuse', ...refusal };
@@ -84,6 +88,22 @@ export async function placeForPull({
   if (constrained) return { route: 'pull', services };
   if (locallyIneligible()) return { route: 'pull', services };
   return (await couldRunLocally()) ? { route: 'local' } : { route: 'pull', services };
+}
+
+// runners are registered but none polled within the online window (a queue outage or reconnect backoff): ask again for a bounded time before refusing; none registered refuses at once
+async function awaitQuietRunners(services, args, sleep, waitMs) {
+  let registered = 0;
+  try {
+    registered = (await services.queue.placeableDetail(...args)).eligible;
+  } catch {
+    return 0;
+  }
+  for (let waited = 0; registered > 0 && waited < waitMs; waited += QUIET_RUNNER_POLL_MS) {
+    await sleep(QUIET_RUNNER_POLL_MS);
+    const live = await services.queue.placeable(...args);
+    if (live > 0) return live;
+  }
+  return 0;
 }
 
 // an alias that is itself a runner id would silently send a request for one real host to another

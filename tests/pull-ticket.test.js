@@ -131,6 +131,17 @@ const SCENARIOS = {
     assert.equal((await queuedFx.row()).state, 'queued');
   },
 
+  'PKG-600: a ticket a runner claimed and then requeued shows no holder host, so lane status never reads pull@<host> stage=QUEUED': async (load, w, t) => {
+    const fx = await pullFixture(t, w, { load });
+    await fx.enqueue();
+    await fx.runner.claim();
+    await fx.step();
+    assert.ok(fx.pull().host, 'the claimed row names its holder');
+    await fx.setRow("state = 'queued', host = NULL, claim_token = NULL, lease_until = NULL, started_at = NULL");
+    assert.equal((await fx.step()).state, 'queued');
+    assert.equal(fx.pull().host, null);
+  },
+
   'T12: a row that vanished after the enqueue settles lost 75 queue-row-missing; with an acceptance the accepted result is published': async (load, w, t) => {
     const gone = await pullFixture(t, w, { load });
     await gone.enqueue();
@@ -678,6 +689,7 @@ SCENARIOS['T16: cancel outcomes: queued, released, runner-confirmed and a normal
 
 
 const CANARIES = [
+  ['PKG-600: a ticket a runner claimed and then requeued shows no holder host, so lane status never reads pull@<host> stage=QUEUED', 'pull-ticket.js', ["row.state === 'queued' ? null : row.host", 'row.host']],
   ['runPullTicket ends the run when a step is unresolved instead of looping on a renewed lease', 'pull-ticket.js', ["    if (step.state === 'unresolved') return { outcome: 'unresolved', reason: step.reason, exitCode: step.exitCode };\n", '']],
   ['a transient failure is waited out; any other server error or a store 4xx ends the run unresolved, neither lost nor green', 'queue-client.js', ["['53300', '57P01', '57P02', '57P03', '57014', '55P03', '40P01', '40001']", "['53300', '57P01']"]],
   ['a transient failure is waited out; any other server error or a store 4xx ends the run unresolved, neither lost nor green', 'pull-ticket.js', ['  if (tlsFailure(err)) return false;\n', '']],
@@ -693,7 +705,7 @@ const CANARIES = [
   ['T5: a log object that does not match its hash is not used: nothing is written, a warning is recorded, the exit is unchanged', 'pull-ticket.js', ['if (got.tooLarge || got.sha256 !== expected.sha256 || got.size !== expected.bytes) {', 'if (false) {']],
   ['T6: an artifacts object that does not match its hash installs nothing and records a warning', 'pull-ticket.js', ['if (got.tooLarge || got.sha256 !== expected.sha256 || got.size !== expected.bytes) {', 'if (false) {']],
   ['T8: a running row the reaper marks lost settles 75 runner-lost, while a queued row of the same age is untouched however long it waits', 'pull-ticket.js', ["expireQueued(run, attempt) : { state: 'queued', next: run.cfg.pollMs };", "expireQueued(run, attempt) : settle(run, entryFor(run, row, lost('runner-lost')));"]],
-  ['T12: a row that vanished after the enqueue settles lost 75 queue-row-missing; with an acceptance the accepted result is published', 'pull-ticket.js', ["  if (row === null) return settle(run, entryFor(run, null, lost('queue-row-missing')));\n", ''], /reading 'host'/],
+  ['T12: a row that vanished after the enqueue settles lost 75 queue-row-missing; with an acceptance the accepted result is published', 'pull-ticket.js', ["  if (row === null) return settle(run, entryFor(run, null, lost('queue-row-missing')));\n", ''], /reading 'state'/],
   ['T23: an enqueue that committed, a restore, and a restart settle lost 75 enqueue-crossed-restore and insert nothing', 'pull-ticket.js', ["if (sent.outcome === 'lost') return", "if (false) return"]],
   ['T27: output keys are derived from the row, never sent: a reclaimed ticket reads only its current epoch and its own host, whatever else sits in the bucket', 'pull-ticket.js', ['key: outKey(row.host, run.id, row.epoch, name)', "key: outKey('a2', run.id, row.epoch, name)"]],
   ['T27: output keys are derived from the row, never sent: a reclaimed ticket reads only its current epoch and its own host, whatever else sits in the bucket', 'pull-ticket.js', ['`${host}/${id}/e${epoch}/${name}`', '`${id}/e${epoch}/${name}`']],

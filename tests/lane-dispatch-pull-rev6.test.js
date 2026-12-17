@@ -365,8 +365,22 @@ const GUARDS = {
   'ld_placeable counts a runner the lane avoids, since it can take the ticket after the grace period': async (w) => {
     await setNow(w, at(0));
     const s1 = await w.as(logins.s1);
+    await call(await w.as(logins.a1), 'ld_register', 'test', 1, null);
     await enqueue(s1, tid(1), { tags: ['fast'], avoidTags: ['fast'] });
     assert.equal(await call(s1, 'ld_placeable', 'repoA', ['fast'], 'repoA'), 1);
+  },
+
+  'ld_placeable counts only runners that polled within 120 s, for an unpinned run': async (w) => {
+    await setNow(w, at(0));
+    const [s1, a1, a2] = [await w.as(logins.s1), await w.as(logins.a1), await w.as(logins.a2)];
+    await call(a1, 'ld_register', 'test', 1, null);
+    await call(a2, 'ld_register', 'test', 1, null);
+    assert.equal(await call(s1, 'ld_placeable', 'repoA', [], 'repoA', null, []), 2, 'both just polled');
+    await setNow(w, at(2 * MINUTE + 1000));
+    await call(await w.as(logins.a1), 'ld_register', 'test', 1, null);
+    assert.equal(await call(await w.as(logins.s1), 'ld_placeable', 'repoA', [], 'repoA', null, []), 1, 'a2 went quiet for over 120 s');
+    assert.equal(await call(await w.as(logins.s1), 'ld_placeable', 'repoA', [], 'repoA'), 1, 'the 3-argument form agrees');
+    assert.equal(await call(await w.as(logins.s1), 'ld_placeable', 'repoA', ['host:a2'], 'repoA', null, []), 0, 'a pinned run to the quiet runner has no live runner');
   },
 };
 
@@ -431,6 +445,7 @@ const CANARIES = [
   ['a runner without an avoided tag claims at once even when the avoided runner asked first, and the avoided runner still takes other tickets', 'NOT t.avoid_tags && v_me.tags OR', 'false OR'],
   ['a ticket stores its avoid_tags from ld_enqueue and ld_enqueue_fenced, and an old call without them avoids nothing', "coalesce(p_avoid_tags, '{}'), coalesce(p_requires", "'{}', coalesce(p_requires"],
   ['a ticket stores its avoid_tags from ld_enqueue and ld_enqueue_fenced, and an old call without them avoids nothing', 'p_est_run_s, p_avoid_tags, p_requires, p_min_cpu_cores, p_dispatch_key,', 'p_est_run_s, NULL, p_requires, p_min_cpu_cores, p_dispatch_key,'],
+  ['ld_placeable counts only runners that polled within 120 s, for an unpinned run', "WHERE r.last_seen >= lane_dispatch.now() - interval '120 seconds'", 'WHERE true'],
 ];
 
 describe('lane_dispatch pull dispatch queue SQL (rev 6) on a disposable Postgres', { skip: pgSkipOption, timeout: 900000 }, () => {

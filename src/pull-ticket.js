@@ -449,7 +449,9 @@ async function observe(run) {
   await cancelIfRequested(run, attempt.pull);
   const row = await run.queue.get(run.id);
   if (row === null) return settle(run, entryFor(run, null, lost('queue-row-missing')));
-  if (row.host && row.host !== attempt.pull.host) await persistPull(run, { host: row.host });
+  // a ticket a runner claimed and then requeued has no holder: keep the stale host off `lane status`
+  const rowHost = row.state === 'queued' ? null : row.host || attempt.pull.host || null;
+  if (rowHost !== (attempt.pull.host ?? null)) await persistPull(run, { host: rowHost });
   // PKG-439: why no runner can take the ticket now (class, avoid, target, tags, no-runner), which `lane status` shows beside the stage
   const unplaceable = row.state === 'queued' ? row.unplaceable ?? null : null;
   if (unplaceable !== (attempt.pull.unplaceable ?? null)) await persistPull(run, { unplaceable });

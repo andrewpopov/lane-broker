@@ -22,7 +22,7 @@ const CFG = {
 };
 
 /** Services and callbacks that record every touch, so a test can say "nothing was called". */
-function spies({ placeable = 2, ready = { ready: true }, lifecycleRules = [], queueRef = 'ref' } = {}) {
+function spies({ placeable = 2, registered = 0, ready = { ready: true }, lifecycleRules = [], queueRef = 'ref' } = {}) {
   const calls = [];
   const probes = { lifecycleDeadlines: [], queueRef: [], placeable: [], placeableArgs: [] };
   const services = {
@@ -30,7 +30,14 @@ function spies({ placeable = 2, ready = { ready: true }, lifecycleRules = [], qu
     s3: { getBucketLifecycle: async (bucket, options) => { calls.push(`lifecycle ${bucket}`); probes.lifecycleDeadlines.push(options?.deadlineMs); return { rules: lifecycleRules }; } },
     queue: {
       queueRef: async (options) => { calls.push('queueRef'); probes.queueRef.push(options); if (queueRef instanceof Error) throw queueRef; return queueRef; },
-      placeable: async (repoKey, tags, repoName, options) => { calls.push('placeable'); probes.placeable.push(options); probes.placeableArgs.push([repoKey, tags, repoName]); if (placeable instanceof Error) throw placeable; return placeable; },
+      placeable: async (repoKey, tags, repoName, options) => {
+        calls.push('placeable');
+        probes.placeable.push(options);
+        probes.placeableArgs.push([repoKey, tags, repoName]);
+        if (placeable instanceof Error) throw placeable;
+        return Array.isArray(placeable) ? placeable[Math.min(probes.placeable.length - 1, placeable.length - 1)] : placeable;
+      },
+      placeableDetail: async () => { calls.push('placeableDetail'); return { eligible: registered, runners: [] }; },
     },
   };
   return {
@@ -93,6 +100,23 @@ const PLACEMENT = {
     s.input.couldRunLocally = async () => true;
     assert.equal((await placeForPull({ ...s.input, pushChosen: false })).route, 'refuse');
     assert.ok(!s.calls.includes('locallyIneligible'));
+  },
+
+  'PKG-600: runners registered but quiet are waited for up to the bounded window: back within it is placed, never back is refused after it, none registered is refused at once': async (load) => {
+    const { placeForPull, QUIET_RUNNER_WAIT_MS, QUIET_RUNNER_POLL_MS } = await load('pull-placement.js');
+    const waits = [];
+    const sleep = async (ms) => { waits.push(ms); };
+    const back = spies({ placeable: [0, 0, 1], registered: 2 });
+    assert.equal((await placeForPull({ ...back.input, sleep, pushChosen: false })).route, 'pull');
+    assert.deepEqual(waits, [QUIET_RUNNER_POLL_MS, QUIET_RUNNER_POLL_MS]);
+    waits.length = 0;
+    const never = spies({ placeable: 0, registered: 2 });
+    assert.equal((await placeForPull({ ...never.input, sleep, pushChosen: false })).route, 'refuse');
+    assert.equal(waits.length, QUIET_RUNNER_WAIT_MS / QUIET_RUNNER_POLL_MS);
+    waits.length = 0;
+    const none = spies({ placeable: 0, registered: 0 });
+    assert.equal((await placeForPull({ ...none.input, sleep, pushChosen: false })).route, 'refuse');
+    assert.deepEqual(waits, []);
   },
 
   'a ticket this machine could never run is enqueued without asking whether it could run now': async (load) => {
@@ -439,6 +463,7 @@ const SPAWN_DEADLINE_SETTLEMENT = {
 const ALL = { ...SPAWN_DEADLINE_SETTLEMENT, ...PLACEMENT, ...EXIT_MAPPING, ...GUARD, ...HISTORY, ...TIMEOUT, ...PRIORITY, ...PUBLICATION, ...SETTLEMENT };
 
 const CANARIES = [
+  ['PKG-600: runners registered but quiet are waited for up to the bounded window: back within it is placed, never back is refused after it, none registered is refused at once', 'pull-placement.js', ['    if (placeable === 0) placeable = await awaitQuietRunners(services, [repoKey, placed ? placement.requiresTags : requiresTags, repoName, QUEUE_PROBE, placement], sleep, quietWaitMs);\n'.replace('    if', '    if'), '']],
   ['a TLS certificate failure on connect is attempted exactly once, since waiting never fixes an expired or mismatched certificate (BRAIN-1275)', 'queue-client.js', ['!(err instanceof QueueError) && !tlsFailure(err);', '!(err instanceof QueueError);']],
   [SPAWN_DEADLINE, 'pull-ticket.js', ['if (isSpawnDeadlineRecord(result, expected)) return', 'if (false) return']],
   [SPAWN_DEADLINE, 'agent/run-guard.js', ["guardKill.reason === SPAWN_DEADLINE_REASON ? { kind: 'unfinished', exit: null }", "false ? { kind: 'unfinished', exit: null }"]],
