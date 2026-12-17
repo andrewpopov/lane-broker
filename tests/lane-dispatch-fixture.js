@@ -10,7 +10,7 @@ export const logins = {
 
 const NEW_LOGINS = [[logins.a1, 'lane_agent'], [logins.a2, 'lane_agent'], [logins.x, 'lane_agent'], [logins.s1, 'lane_submit'], [logins.s2, 'lane_submit']];
 
-/** Cluster-level setup the SQL files deliberately leave out (docs/lane-dispatch-db-runbook.md). */
+/** Cluster-level setup the SQL files deliberately leave out (docs/guides/lane-dispatch-db-runbook.md). */
 async function setUpClusterRoles(cluster) {
   const su = await cluster.admin();
   for (const [login, group] of NEW_LOGINS) {
