@@ -8,6 +8,10 @@ reference restates it as of the installed 0.34.0.** Its release commits
 (`lane-broker <version> (...)`) are the other release-by-release source; this
 changelog keeps the fleet-specific incidents and install notes that are not there.
 
+## 0.143.4
+
+- A pull agent whose local admission keeps refusing a claimed ticket for memory (60 consecutive polls, about 5 minutes) now returns it to the shared queue as `admission-memory-stalled` instead of holding it until cancelled by hand. The queue requeues it without counting a failure and holds it 60 seconds; the lease is checked under the broker lock that writes the cancel marker. `functions.sql` changes: apply the queue before moving agent pins. (#395)
+
 ## 0.143.3
 
 - `ld_placeable` counts only runners that polled within the 120 s online window, so pull work is never placed on a runner that stopped polling; when runners are registered but quiet the run waits up to 30 s for one to return, then is refused. A requeued ticket no longer shows its previous runner in `lane status`. (#394)
