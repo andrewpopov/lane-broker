@@ -777,6 +777,16 @@ BEGIN
   RETURN lane_dispatch.scarcity(p_requires_tags, p_repo_name, p_class_platform, p_avoid_hosts, NULL);
 END $$;
 
+-- PKG-600: the placeable principals that polled within the online window (src/run-tags.js RUNNER_ONLINE_WITHIN_S); what ld_placeable answers, so a runner that stopped polling is never placed on.
+-- scarcity stays the all-principals count: it orders claims and must not shift when a runner goes quiet.
+CREATE OR REPLACE FUNCTION lane_dispatch.live_placeable_count(p_requires_tags text[], p_repo_name text, p_class_platform text, p_avoid_hosts text[]) RETURNS int
+LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path = pg_catalog, lane_dispatch, pg_temp AS $$
+BEGIN
+  RETURN (SELECT count(*)::int FROM lane_dispatch.placeable_hosts(p_requires_tags, p_repo_name, p_class_platform, p_avoid_hosts, NULL) AS h(host)
+            JOIN lane_dispatch.runners r ON r.host = h.host
+           WHERE r.last_seen >= lane_dispatch.now() - interval '120 seconds');
+END $$;
+
 -- Why a queued ticket can run on no agent principal now, or NULL: the scarcity principal set (agent, max_claims > 0), narrowed one test at a time in this order:
 -- no-runner (none allows the repo), tags, class, avoid, cpu. For queued tickets the reason is non-NULL exactly when CPU-aware scarcity is 0.
 CREATE OR REPLACE FUNCTION lane_dispatch.unplaceable_reason(p_state text, p_requires_tags text[], p_repo_name text, p_class_platform text, p_avoid_hosts text[], p_cpu_cores real) RETURNS text
@@ -1602,7 +1612,7 @@ DECLARE v_me record;
 BEGIN
   PERFORM lane_dispatch.ld_entry();
   SELECT * INTO v_me FROM lane_dispatch.me('submit');
-  RETURN lane_dispatch.scarcity(p_requires_tags, coalesce(nullif(p_repo_name, ''), 'adhoc'));
+  RETURN lane_dispatch.live_placeable_count(p_requires_tags, coalesce(nullif(p_repo_name, ''), 'adhoc'), NULL, '{}');
 END $$;
 
 CREATE OR REPLACE FUNCTION lane_dispatch.ld_placeable(p_repo_key text, p_requires_tags text[]) RETURNS int
@@ -1621,7 +1631,7 @@ BEGIN
   SELECT * INTO v_me FROM lane_dispatch.me('submit');
   v_avoid := lane_dispatch.canonical_hosts(p_avoid_hosts);
   PERFORM lane_dispatch.check_placement_hosts(v_avoid);
-  RETURN lane_dispatch.scarcity(p_requires_tags, coalesce(nullif(p_repo_name, ''), 'adhoc'), p_class_platform, v_avoid);
+  RETURN lane_dispatch.live_placeable_count(p_requires_tags, coalesce(nullif(p_repo_name, ''), 'adhoc'), p_class_platform, v_avoid);
 END $$;
 
 -- PKG-468: who could claim a ticket with these tags, and when each last polled the queue (NULL = never registered), so `lane run --runner x` can say why nothing will take it.
