@@ -281,7 +281,7 @@ const SCENARIOS = {
     const [stubAfterFirst, queueAfterFirst] = [fx.stub.requests.length, fx.queueCalls()];
     assert.ok(stubAfterFirst >= 2, 'the first supervisor read both buckets\' lifecycle');
     assert.equal((await fx.run()).code, 76);
-    assert.deepEqual([fx.stub.requests.length, fx.queueCalls() - queueAfterFirst], [stubAfterFirst, 1], 'the second supervisor asked only ld_placeable');
+    assert.deepEqual([fx.stub.requests.length, fx.queueCalls() - queueAfterFirst], [stubAfterFirst, 2], 'the second supervisor asked only ld_placeable and ld_placeable_detail');
   },
 
   'a snapshot upload that fails permanently before anything is enqueued is the never-started path: nothing is queued, a dispatch-only host exits 76, another runs it locally': async (load, w, t) => {
