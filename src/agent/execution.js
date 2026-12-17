@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { probeLifetimeScope, supervisorLaunch } from '../cpu-limit.js';
-import { ensureStateDirs, kernelBootId, processStartTime, readJsonSafe } from '../state.js';
+import { DEAD_QUEUED_SUPERVISOR_REASON, ensureStateDirs, kernelBootId, processStartTime, readJsonSafe } from '../state.js';
 import { readProcCpuRows } from '../preemptible.js';
 import { isProcessAlive } from '../process-liveness.js';
 import { childExitSafeFlags } from '../node-exit-safe.js';
@@ -13,6 +13,7 @@ import { publishBlob } from '../remote-blobs.js';
 import { BlobLease, VerdictError, bindingProblem, downloadVerified, hashFile, prefetchBlobs, readSnapshotHeader } from './fetch.js';
 import { artifactsDirOf, uploadOutputs } from './upload.js';
 import { stopEvidence } from './stop-proof.js';
+import { DenialStreak, heldLaneIds, memoryDeniedNow } from './admission-stall.js';
 import { isDraining, readLaneId, toolsOnPath } from './claims.js';
 import { isBareRequirement } from './facts.js';
 import { Waker } from './waker.js';
@@ -62,8 +63,8 @@ export class ExecutionDriver {
 
   constructor({ core, remoteRoot, config, s3, timing = {}, waker = new Waker(), log = () => {}, spawnEnv = process.env, laneBin = laneBinPath, draining = isDraining,
     cancelExecution = cancelRemoteExecution, readResult = readRemoteResultRecord, now = Date.now, publish = publishBlob, makeLease = (root, hashes) => new BlobLease(root, hashes),
-    probeScope = probeLifetimeScope, readRows = readProcCpuRows, readTable = readProcessTable, forceStop = forceStopRun, spawnProcess = spawn, scopeRequired = process.platform === 'linux', scopeRetryMs = 60_000, onScopeChange = () => {} }) {
-    Object.assign(this, { core, remoteRoot: path.resolve(remoteRoot), config, s3, waker, log, spawnEnv, laneBin, draining, cancelExecution, readResult, now, publish, makeLease, probeScope, readRows, readTable, forceStop, spawnProcess, scopeRequired, scopeRetryMs, onScopeChange });
+    probeScope = probeLifetimeScope, memoryDenied = memoryDeniedNow, heldLanes = heldLaneIds, denials = new DenialStreak(), readRows = readProcCpuRows, readTable = readProcessTable, forceStop = forceStopRun, spawnProcess = spawn, scopeRequired = process.platform === 'linux', scopeRetryMs = 60_000, onScopeChange = () => {} }) {
+    Object.assign(this, { core, remoteRoot: path.resolve(remoteRoot), config, s3, waker, log, spawnEnv, laneBin, draining, cancelExecution, readResult, now, publish, makeLease, probeScope, memoryDenied, heldLanes, denials, readRows, readTable, forceStop, spawnProcess, scopeRequired, scopeRetryMs, onScopeChange });
     this.timing = { ...DEFAULT_TIMING, ...timing };
     this.ld = core.ld;
     this.table = core.table;
@@ -382,9 +383,27 @@ export class ExecutionDriver {
       context.lastCancelAt = this.now();
       await this.cancelExecution(execId, { root: this.remoteRoot });
     }
+    if (await this.#releaseStalled(current)) return;
     if (context.escalating || (current.guardStop?.unproven && !this.#resultExists(execId))) return this.waker.wait(this.timing.tickMs);
     if (this.#resultExists(execId) || !this.#childAlive(current)) return this.#cas(execId, ['RUNNING'], { subphase: 'SETTLING' });
     await this.waker.wait(this.timing.tickMs);
+  }
+
+  /**
+   * PKG-601: a claim local admission keeps refusing for memory goes back to the shared queue. Only a ticket that never leased in the local broker is returned,
+   * through the finish the queue already requeues (with its not_before backoff and requeue cap); anything else keeps running or settles as before.
+   */
+  async #releaseStalled(record) {
+    const { execId } = record;
+    const laneId = readLaneId(this.remoteRoot, execId);
+    const unleased = laneId !== null && !this.heldLanes().has(laneId);
+    if (!this.denials.observe(execId, unleased && this.memoryDenied(laneId, { now: this.now() }), this.now())) return false;
+    this.denials.forget(execId);
+    const cancel = await this.cancelExecution(execId, { root: this.remoteRoot });
+    if (!cancel.cancelConfirmed || this.heldLanes().has(laneId) || this.#resultExists(execId)) return false;
+    this.log(`${execId}: local admission refused it for memory for ${Math.round(this.denials.releaseMs / 60_000)} min; returning it to the queue`);
+    const result = buildResult(headerOf(record), this.#ticketDir(execId), { kind: 'unfinished', reason: DEAD_QUEUED_SUPERVISOR_REASON, remoteLaneId: laneId, neverStarted: true });
+    return this.#finishing(record, ['RUNNING'], result) !== null;
   }
 
   // ---- guard (PKG-397): its own timer, so lost queue connectivity never stops local enforcement ----
