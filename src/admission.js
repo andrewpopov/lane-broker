@@ -610,7 +610,14 @@ const LAST_DECISION_MAX_ENTRIES = 256;
 
 /** The (decision, reason) pair a candidate's log line reports, current rule and phase-1 predicate both. */
 function decisionSignature(f) {
-  return `${f.currentDecision}:${f.currentReason}|${f.admit ? 'admit' : 'deny'}:${f.reason}${f.classCap ? `|${f.classCap}` : ''}`;
+  return `${f.currentDecision}:${f.currentReason}|${f.admit ? 'admit' : 'deny'}:${f.reason}${f.classCap ? `|${f.classCap}` : ''}${memoryDenial(f) ? '|memory-denied' : ''}`;
+}
+
+const isMemoryReason = (reason) => typeof reason === 'string' && reason.startsWith('memory-');
+
+/** PKG-601: whether this decision held the candidate back for memory: the current rule's memory gates, the phase-1 memory reasons, and a CPU denial that memory also made (`memoryReason`). A pull agent reads it to return a stalled claim. */
+export function memoryDenial(f) {
+  return (f.currentDecision === 'deny' && isMemoryReason(f.currentReason)) || (!f.admit && (isMemoryReason(f.reason) || isMemoryReason(f.memoryReason)));
 }
 
 /**
@@ -630,7 +637,7 @@ export function logAdmissionDecision(root, fields, now = Date.now()) {
   writeBrokerLog(root, `${formatAdmissionLog(fields)}\n`, now);
   try {
     delete last[fields.candidateId];
-    if (!fields.admit) last[fields.candidateId] = { signature, at: now };
+    if (!fields.admit || memoryDenial(fields)) last[fields.candidateId] = { signature, at: now, memoryDenied: memoryDenial(fields) };
     const ids = Object.keys(last);
     for (const id of ids.slice(0, Math.max(0, ids.length - LAST_DECISION_MAX_ENTRIES))) delete last[id];
     atomicWriteJson(file, last);

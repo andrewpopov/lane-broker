@@ -13,7 +13,7 @@ import { isPriorityTier, isValidGroupId } from './priority.js';
 import { SPAWN_DEADLINE_REASON } from './reasons.js';
 import { runnerAvailability } from './runner-schedule.js';
 import { runnerWaitMs, probeQueued, RANKED_WAIT_RESIDUAL, DEFAULT_REMOTE_OVERHEAD_MS } from './speed-placement.js';
-import { sanitizeDrainReason, RUNNER_SHUTDOWN_REASON, DEAD_QUEUED_SUPERVISOR_REASON } from './state.js';
+import { sanitizeDrainReason, RUNNER_SHUTDOWN_REASON, DEAD_QUEUED_SUPERVISOR_REASON, MEMORY_STALLED_REASON } from './state.js';
 import { readinessProbeArgs, readinessGap, avoidedTagsOf } from './runner-readiness.js';
 import { remoteCancelDeadlineMs, POST_ABORT_JOIN_MS } from './attempts.js';
 
@@ -972,7 +972,7 @@ export function provesNeverStarted(record, expected) {
   return (
     matchesTicket(record, expected) &&
     (record.kind === 'rejected' ||
-      (record.kind === 'unfinished' && (record.reason === 'queue-timeout' || record.reason === 'withdrawn' || record.reason === DEAD_QUEUED_SUPERVISOR_REASON)) ||
+      (record.kind === 'unfinished' && (record.reason === 'queue-timeout' || record.reason === 'withdrawn' || record.reason === DEAD_QUEUED_SUPERVISOR_REASON || record.reason === MEMORY_STALLED_REASON)) ||
       isLegacyDeadQueuedRecord(record))
   );
 }

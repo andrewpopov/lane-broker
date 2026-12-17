@@ -11,7 +11,7 @@ import { sleep } from './helpers.js';
 const RELEASE_MS = 300_000;
 const LANE_ID = randomUUID();
 
-async function stalledDriver(load, { denied = () => true, held = () => new Set(), confirmed = true, tickMs = 5 } = {}) {
+async function stalledDriver(load, { denied = () => true, answer = { cancelConfirmed: true }, tickMs = 5 } = {}) {
   const { ExecutionDriver } = await load('agent/execution.js');
   const { ensureAgentDirs, ExecutionTable, newExecutionRecord } = await load('agent/store.js');
   const { DenialStreak, RESOURCE_DENIAL_RELEASE_MS } = await load('agent/admission-stall.js');
@@ -31,7 +31,7 @@ async function stalledDriver(load, { denied = () => true, held = () => new Set()
   const ld = { registered: { host: 'h' }, heartbeat: async () => ({ fenced: false, cancel: false }), finish: async () => ({ fenced: false, state: 'queued' }), release: async () => ({}) };
   const driver = new ExecutionDriver({
     core: { ld, table }, remoteRoot, config: {}, s3: null, now: () => clock.at, timing: { tickMs, heartbeatMs: 3_600_000, guardMs: 3_600_000 },
-    memoryDenied: () => denied(clock), heldLanes: held, denials: new DenialStreak(), cancelExecution: async (...args) => { cancels.push(args); return { cancelConfirmed: confirmed }; },
+    memoryDenied: () => denied(clock), denials: new DenialStreak(), cancelExecution: async (...args) => { cancels.push(args); return answer; },
   });
   driver.adopt(execId);
   const outcome = () => table.get(execId);
@@ -52,8 +52,9 @@ async function releaseScenario(load) {
     assert.equal(run.outcome().subphase, 'RUNNING', 'one millisecond short of the window: still held');
     await settle(run, 1);
     const { subphase, outbox } = run.outcome();
-    assert.deepEqual([subphase, outbox?.kind, outbox?.result.kind, outbox?.result.reason, outbox?.result.neverStarted], ['OUTBOX', 'finish', 'unfinished', 'supervisor-died-while-queued', true]);
+    assert.deepEqual([subphase, outbox?.kind, outbox?.result.kind, outbox?.result.reason, outbox?.result.neverStarted], ['OUTBOX', 'finish', 'unfinished', 'admission-memory-stalled', true]);
     assert.equal(run.cancels.length, 1, 'the local queue entry is cancelled exactly once');
+    assert.equal(run.cancels[0][1].unlessLeased, true, 'and only if the lease check under the broker lock finds no lease');
   } finally {
     await run.close();
   }
@@ -62,12 +63,12 @@ async function releaseScenario(load) {
 test('a claim denied for memory across the whole window is finished as requeueable, once', () => releaseScenario(realSrc));
 
 test('canary: with the streak never reaching the window, the release scenario fails', () => assertCanaryFails('agent/admission-stall.js',
-  ['return now - this.#since.get(execId) >= this.releaseMs;', 'return false;'], releaseScenario, null, /supervisor-died-while-queued|OUTBOX/));
+  ['return now - this.#since.get(execId) >= this.releaseMs;', 'return false;'], releaseScenario, null, /admission-memory-stalled|OUTBOX/));
 
 async function keptScenario(load) {
   const interrupted = await stalledDriver(load, { denied: (clock) => clock.at !== 1_000_000 + RELEASE_MS - 5 });
-  const leased = await stalledDriver(load, { held: () => new Set([LANE_ID]) });
-  const unconfirmed = await stalledDriver(load, { confirmed: false });
+  const leased = await stalledDriver(load, { answer: { leased: true, cancelConfirmed: false } });
+  const unconfirmed = await stalledDriver(load, { answer: { cancelConfirmed: false } });
   try {
     for (const run of [interrupted, leased, unconfirmed]) {
       await settle(run, 0);
@@ -77,7 +78,7 @@ async function keptScenario(load) {
     }
     assert.equal(interrupted.outcome().subphase === 'OUTBOX', true, 'a streak broken once starts over, then completes in the next full window');
     assert.equal(leased.outcome().subphase, 'RUNNING', 'a ticket the local broker leased is never returned');
-    assert.equal(leased.cancels.length, 0, 'a leased ticket is never cancelled');
+    assert.equal(leased.outcome().subphase === 'RUNNING' && leased.cancels.every((c) => c[1].unlessLeased), true, 'a leased ticket is never cancelled');
     assert.equal(unconfirmed.outcome().subphase, 'RUNNING', 'a cancel that does not confirm releases nothing');
   } finally {
     await Promise.all([interrupted.close(), leased.close(), unconfirmed.close()]);
@@ -86,18 +87,73 @@ async function keptScenario(load) {
 
 test('a broken streak starts over, a leased ticket and an unconfirmed cancel are never returned', () => keptScenario(realSrc));
 
-test('canary: without the lease check a leased ticket is returned', () => assertCanaryFails('agent/execution.js',
-  ['const unleased = laneId !== null && !this.heldLanes().has(laneId);', 'const unleased = laneId !== null;'], keptScenario, null, /never (returned|cancelled)/));
+test('canary: asking for the lease check is what keeps a leased ticket', () => assertCanaryFails('agent/execution.js',
+  ['{ root: this.remoteRoot, unlessLeased: true }', '{ root: this.remoteRoot }'], releaseScenario, null, /lease check/));
 
-test('memoryDeniedNow reads a fresh memory denial of that ticket only', async () => {
+async function cancelUnderLock(load) {
+  const { cancelRemoteExecution } = await load('remote-runner.js');
+  const { writeLease, LEASE_STATE } = await load('lease.js');
+  const { bootId, ensureStateDirs, executionIdOf } = await load('state.js');
+  const state = makeTmpDir('agent-memory-cancel-state-');
+  const remoteRoot = makeTmpDir('agent-memory-cancel-root-');
+  const saved = process.env.LANE_BROKER_STATE;
+  process.env.LANE_BROKER_STATE = state;
+  try {
+    const exec = (leased) => {
+      const execId = executionIdOf(randomUUID(), 1);
+      const laneId = randomUUID();
+      fs.mkdirSync(path.join(remoteRoot, 'tickets', execId), { recursive: true });
+      fs.writeFileSync(path.join(remoteRoot, 'tickets', execId, 'remote-id'), laneId);
+      if (leased) writeLease(ensureStateDirs().root, { id: laneId, key: `r:${laneId}`, bootId: bootId(), supervisorPid: process.pid, supervisorStart: null, childPgid: null, heartbeatAt: Date.now(), weight: 1, state: LEASE_STATE.RUNNING, resources: { cpuCores: 1, memoryBytes: 1 } });
+      return execId;
+    };
+    const leasedExec = exec(true);
+    const answer = await cancelRemoteExecution(leasedExec, { root: remoteRoot, unlessLeased: true });
+    assert.equal(answer.leased, true, 'a leased ticket is reported leased');
+    assert.equal(fs.existsSync(path.join(remoteRoot, 'tickets', leasedExec, 'cancelled')), false, 'and no lease check cancel marker lands on it');
+    const queuedExec = exec(false);
+    const queued = await cancelRemoteExecution(queuedExec, { root: remoteRoot, unlessLeased: true });
+    assert.deepEqual([queued.leased, queued.cancelConfirmed], [undefined, true], 'an unleased ticket is cancelled and confirmed');
+    assert.equal(fs.existsSync(path.join(remoteRoot, 'tickets', queuedExec, 'cancelled')), true);
+  } finally {
+    if (saved === undefined) delete process.env.LANE_BROKER_STATE;
+    else process.env.LANE_BROKER_STATE = saved;
+  }
+}
+
+test('a ticket admitted before the cancel takes the broker lock is reported leased and keeps its lane', () => cancelUnderLock(realSrc));
+
+test('canary: without the lease read under the lock, a leased ticket is cancelled', () => assertCanaryFails('remote-runner.js',
+  ['      if (leased) return;\n', ''], cancelUnderLock, null, /cancel marker/));
+
+test('memoryDeniedNow follows the lines the real admission writer stores, for every memory reason and only those', async () => {
   const { memoryDeniedNow } = await realSrc('agent/admission-stall.js');
-  const { paths } = await realSrc('state.js');
+  const { logAdmissionDecision } = await realSrc('admission.js');
   const root = makeTmpDir('agent-memory-denied-');
-  const other = randomUUID();
-  const signature = (reason) => `start:ok|deny:${reason}`;
-  fs.writeFileSync(paths(root).admissionLast, JSON.stringify({ [LANE_ID]: { signature: signature('memory-headroom'), at: 1000 }, [other]: { signature: signature('cpu-budget'), at: 1000 } }));
-  assert.equal(memoryDeniedNow(LANE_ID, { root, now: 1000 + 119_000 }), true);
-  assert.equal(memoryDeniedNow(LANE_ID, { root, now: 1000 + 121_000 }), false, 'a stale entry is no denial');
-  assert.equal(memoryDeniedNow(other, { root, now: 2000 }), false, 'a cpu denial is not a memory one');
-  assert.equal(memoryDeniedNow(randomUUID(), { root, now: 2000 }), false);
+  const base = { mode: 'active', currentDecision: 'start', currentReason: 'ok', admit: false, reason: 'ok' };
+  const cases = [
+    ['phase-1 memory-headroom', { reason: 'memory-headroom' }, true],
+    ['phase-1 memory-reservations', { reason: 'memory-reservations' }, true],
+    ['current-rule memory-critical with phase 1 admitting', { currentDecision: 'deny', currentReason: 'memory-critical', admit: true }, true],
+    ['current-rule memory-pressure with phase 1 admitting', { currentDecision: 'deny', currentReason: 'memory-pressure', admit: true }, true],
+    ['joint cpu and memory', { reason: 'projected-over-budget', memoryReason: 'memory-headroom' }, true],
+    ['cpu only', { reason: 'projected-over-budget', memoryReason: 'ok' }, false],
+    ['admitted', { admit: true }, false],
+  ];
+  const NOW = 5_000_000;
+  for (const [name, fields, expected] of cases) {
+    const candidateId = randomUUID();
+    logAdmissionDecision(root, { ...base, ...fields, candidateId }, NOW);
+    assert.equal(memoryDeniedNow(candidateId, { root, now: NOW + 119_000 }), expected, name);
+    if (expected) assert.equal(memoryDeniedNow(candidateId, { root, now: NOW + 121_000 }), false, `${name}: a stale entry is no denial`);
+  }
 });
+
+test('canary: a decision log that stores only phase-1 denials loses the current-rule memory gates', () => assertCanaryFails('admission.js',
+  ['if (!fields.admit || memoryDenial(fields))', 'if (!fields.admit)'], async (load) => {
+    const { memoryDeniedNow } = await load('agent/admission-stall.js');
+    const { logAdmissionDecision } = await load('admission.js');
+    const root = makeTmpDir('agent-memory-denied-canary-');
+    logAdmissionDecision(root, { mode: 'active', candidateId: LANE_ID, currentDecision: 'deny', currentReason: 'memory-critical', admit: true, reason: 'ok' }, 1000);
+    assert.equal(memoryDeniedNow(LANE_ID, { root, now: 2000 }), true, 'memory-critical is a memory denial');
+  }, null, /memory-critical/));
