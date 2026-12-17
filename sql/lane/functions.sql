@@ -686,7 +686,7 @@ BEGIN
   RETURN false;
 END $$;
 
--- A restore that keeps the timeline (docs/lane-dispatch-db-runbook.md): the same settling, unconditional. Returns the number of tickets settled.
+-- A restore that keeps the timeline (docs/guides/lane-dispatch-db-runbook.md): the same settling, unconditional. Returns the number of tickets settled.
 CREATE OR REPLACE FUNCTION lane_dispatch.ld_restore_reset() RETURNS int
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, lane_dispatch, pg_temp AS $$
 BEGIN
@@ -1805,7 +1805,7 @@ BEGIN
 END $$;
 
 -- The backend guard (design section 2 item 4). SECURITY INVOKER on purpose: it runs as the lane_admin login, whose cluster-level grants
--- (docs/lane-dispatch-db-runbook.md) let it see and signal other roles' backends. Transaction age, not query age, whatever the state.
+-- (docs/guides/lane-dispatch-db-runbook.md) let it see and signal other roles' backends. Transaction age, not query age, whatever the state.
 CREATE OR REPLACE FUNCTION lane_dispatch.ld_guard(p_max_age interval DEFAULT interval '5 seconds') RETURNS int
 LANGUAGE plpgsql SECURITY INVOKER SET search_path = pg_catalog, pg_temp AS $$
 DECLARE v_killed int;
@@ -1953,7 +1953,7 @@ BEGIN
   END LOOP;
 END $$;
 -- PKG-437: train_reader is created by migration 011 only when the applier may create roles (a superuser, or CREATEROLE); otherwise a superuser creates it once
--- (docs/lane-dispatch-db-runbook.md) and the next apply grants it. SELECT on the one view and USAGE on schema lane, nothing else.
+-- (docs/guides/lane-dispatch-db-runbook.md) and the next apply grants it. SELECT on the one view and USAGE on schema lane, nothing else.
 DO $$
 BEGIN
   IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'train_reader') THEN

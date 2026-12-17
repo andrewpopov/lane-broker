@@ -1,3 +1,7 @@
+---
+kind: guide
+summary: How to set up, migrate, restore and operate the lane_dispatch queue database, its timers, runner and node logins, and what each migration adds
+---
 # lane_dispatch database setup (cluster level)
 
 `sql/lane/migrations/005-lane-dispatch.sql`, `006-pull-simplify.sql`, `007-avoid-tags.sql`, `008-requires.sql`, `009-elastic-head-reserve.sql`, `010-claim-weight.sql`, `011-ticket-status.sql`, `012-host-identity-tag.sql`, `013-repo-authz.sql`, `014-dispatch-key.sql`, `015-placement-constraints.sql`, `016-runner-facts.sql`, `017-runner-budget.sql`, `018-receipts.sql` and `sql/lane/functions.sql` create the `lane_dispatch` schema, its functions and every

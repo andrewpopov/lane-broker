@@ -1,0 +1,9 @@
+# Guides
+
+How-to docs for operating lane-broker.
+
+<!-- doc-index:begin -->
+| Doc | Kind | Summary |
+|---|---|---|
+| [lane-dispatch-db-runbook.md](lane-dispatch-db-runbook.md) | guide | How to set up, migrate, restore and operate the lane_dispatch queue database, its timers, runner and node logins, and what each migration adds |
+<!-- doc-index:end -->

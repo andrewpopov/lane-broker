@@ -214,7 +214,7 @@ describe('lane_dispatch schema and ACLs', { skip: pgSkipOption, timeout: 180000 
     });
   }
 
-  test('cluster-level privileges stay out of the migration and functions SQL (they need a superuser; docs/lane-dispatch-db-runbook.md)', () => {
+  test('cluster-level privileges stay out of the migration and functions SQL (they need a superuser; docs/guides/lane-dispatch-db-runbook.md)', () => {
     const files = [path.join(LANE_SQL_DIR, 'functions.sql'), ...fs.readdirSync(path.join(LANE_SQL_DIR, 'migrations')).map((f) => path.join(LANE_SQL_DIR, 'migrations', f))];
     for (const file of files) {
       assert.doesNotMatch(fs.readFileSync(file, 'utf8'), /pg_signal_backend|pg_read_all_stats|CONNECTION LIMIT|ALTER ROLE\s+\S+\s+SET|ALTER ROLE ALL/i, file);

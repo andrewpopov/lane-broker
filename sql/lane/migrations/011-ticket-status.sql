@@ -1,7 +1,7 @@
 -- PKG-437: merge-train's read contract for lane ticket status. A result that arrives after the ticket settled is kept, not applied; a finished ticket whose log never arrived is marked.
 -- The view lane.ticket_status_v1, the lane_ticket_events notifications and the grants are in ../functions.sql.
 -- train_reader is created here only when the applier can: lane_migrate on pitelite is NOCREATEROLE, and a failed CREATE ROLE would roll the columns back with it.
--- Otherwise a superuser creates the role once and the next apply of functions.sql grants it (docs/lane-dispatch-db-runbook.md).
+-- Otherwise a superuser creates the role once and the next apply of functions.sql grants it (docs/guides/lane-dispatch-db-runbook.md).
 DO $$
 BEGIN
   IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'train_reader') THEN
