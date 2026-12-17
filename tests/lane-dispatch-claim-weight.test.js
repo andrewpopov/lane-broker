@@ -179,8 +179,8 @@ const GUARDS = {
     }
     const row = await w.ticket(tid(1));
     assert.deepEqual([row.state, row.requeues], ['queued', 5], 'three stalls on a ticket already at the cap, none counted');
-    const { rows } = await su.query("SELECT not_before - lane_dispatch.now() >= interval '9 minutes' AS cooled FROM lane_dispatch.tickets WHERE id = $1", [tid(1)]);
-    assert.equal(rows[0].cooled, true, 'the ticket waits ten minutes before anyone claims it');
+    const { rows } = await su.query("SELECT not_before - lane_dispatch.now() >= interval '55 seconds' AS cooled FROM lane_dispatch.tickets WHERE id = $1", [tid(1)]);
+    assert.equal(rows[0].cooled, true, 'the ticket waits a minute before anyone claims it');
     assert.deepEqual(await claim(a1), NONE);
     await liftBackoff(w);
     const unproven = await claim(a1);
@@ -256,7 +256,7 @@ const CANARIES = [
   [STALL, 'IF v_t.requeues < 3 OR p_result->>\'reason\' = \'admission-memory-stalled\' THEN', 'IF v_t.requeues < 3 THEN'],
   [STALL, "WHEN v_t.requeues >= 5 AND NOT v_stalled THEN 'lost'", "WHEN v_t.requeues >= 5 THEN 'lost'"],
   [STALL, "requeues = requeues + CASE WHEN v_state = 'queued' AND NOT v_stalled THEN 1 ELSE 0 END", "requeues = requeues + CASE WHEN v_state = 'queued' THEN 1 ELSE 0 END"],
-  [STALL, "WHEN v_state = 'queued' AND v_stalled THEN p_now + interval '10 minutes'", "WHEN v_state = 'queued' AND v_stalled THEN p_now"],
+  [STALL, "WHEN v_state = 'queued' AND v_stalled THEN p_now + interval '60 seconds'", "WHEN v_state = 'queued' AND v_stalled THEN p_now"],
   [STALL, " AND p_result->>'neverStarted' = 'true', false)", ', false)'],
   ['only a dead supervisor that proves nothing ran is requeued: every other result finishes the ticket', "coalesce(p_result->>'kind' = 'unfinished' AND ", 'coalesce('],
   ['a ticket with a cancel requested finishes unfinished even when its supervisor died unstarted', 'IF v_dead AND NOT v_t.cancel_requested THEN', 'IF v_dead THEN'],

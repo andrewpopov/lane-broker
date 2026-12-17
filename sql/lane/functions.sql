@@ -1484,7 +1484,7 @@ END $$;
 
 -- A claimed ticket that goes back to the queue (release or lease expiry), the one place the requeue cap and backoff live. The caller holds the row lock.
 -- Sends the queued / cancelled / lost event, p_reason saying why the claim ended. Returns the state it settled: cancelled when a cancel was requested, lost (release-cap) on the sixth return, otherwise queued with a not_before backoff.
--- PKG-601: reason admission-memory-stalled (the runner's own memory kept the local broker from admitting it) is not a return: no requeue counted, no cap, not_before 10 minutes out.
+-- PKG-601: reason admission-memory-stalled (the runner's own memory kept the local broker from admitting it) is not a return: no requeue counted, no cap, not_before 60 seconds out.
 CREATE OR REPLACE FUNCTION lane_dispatch.return_to_queue(p_id uuid, p_now timestamptz, p_reason text DEFAULT NULL) RETURNS text
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, lane_dispatch, pg_temp AS $$
 DECLARE v_t record; v_state text; v_stalled boolean;
@@ -1494,7 +1494,7 @@ BEGIN
   v_state := CASE WHEN v_t.cancel_requested THEN 'cancelled' WHEN v_t.requeues >= 5 AND NOT v_stalled THEN 'lost' ELSE 'queued' END;
   UPDATE lane_dispatch.tickets SET state = v_state, status_changed_at = p_now, claim_token = NULL, host = NULL, lease_until = NULL, started_at = NULL, claimed_cpu_cores = NULL,
          requeues = requeues + CASE WHEN v_state = 'queued' AND NOT v_stalled THEN 1 ELSE 0 END,
-         not_before = CASE WHEN v_state = 'queued' AND v_stalled THEN p_now + interval '10 minutes'
+         not_before = CASE WHEN v_state = 'queued' AND v_stalled THEN p_now + interval '60 seconds'
                            WHEN v_state = 'queued' THEN p_now + least(interval '5 seconds' * 2 ^ requeues, interval '60 seconds') ELSE not_before END,
          finished_at = CASE WHEN v_state = 'queued' THEN NULL ELSE p_now END,
          result = CASE WHEN v_state = 'lost' THEN lane_dispatch.lost_result('release-cap', epoch) ELSE result END
