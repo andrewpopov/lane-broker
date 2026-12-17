@@ -13,6 +13,7 @@ const MINUTE = 60_000;
 const AGED = 61 * MINUTE;
 const NONE = { status: 'none' };
 const DEAD = { kind: 'unfinished', reason: 'supervisor-died-while-queued', neverStarted: true };
+const STALLED = { ...DEAD, reason: 'admission-memory-stalled' };
 
 /**
  * a1 holds ticket 1 (2 cores). Ticket 2 is the big one (7 cores), enqueued a second earlier so it is the oldest, and ticket 3 the small one (4 cores).
@@ -165,6 +166,28 @@ const GUARDS = {
     }
   },
 
+  'a memory-stalled finish requeues without counting a failure, waits out a cooldown, and never exhausts the cap': async (w) => {
+    await enqueue(await w.as(logins.s1), tid(1));
+    const a1 = await w.as(logins.a1);
+    const su = await w.su();
+    await su.query('UPDATE lane_dispatch.tickets SET requeues = 5 WHERE id = $1', [tid(1)]);
+    for (let n = 1; n <= 3; n += 1) {
+      await liftBackoff(w);
+      const got = await claim(a1);
+      await start(a1, got);
+      assert.deepEqual(await finish(a1, got, STALLED), { fenced: false, state: 'queued' }, `stall ${n}`);
+    }
+    const row = await w.ticket(tid(1));
+    assert.deepEqual([row.state, row.requeues], ['queued', 5], 'three stalls on a ticket already at the cap, none counted');
+    const { rows } = await su.query("SELECT not_before - lane_dispatch.now() >= interval '55 seconds' AS cooled FROM lane_dispatch.tickets WHERE id = $1", [tid(1)]);
+    assert.equal(rows[0].cooled, true, 'the ticket waits a minute before anyone claims it');
+    assert.deepEqual(await claim(a1), NONE);
+    await liftBackoff(w);
+    const unproven = await claim(a1);
+    await start(a1, unproven);
+    assert.deepEqual(await finish(a1, unproven, { ...STALLED, neverStarted: false }), { fenced: false, state: 'finished' }, 'without the proof it finishes as any other result');
+  },
+
   'a ticket with a cancel requested finishes unfinished even when its supervisor died unstarted': async (w) => {
     const s1 = await w.as(logins.s1);
     await enqueue(s1, tid(1));
@@ -211,6 +234,7 @@ const HEAVIER = 'a ticket heavier than the free weight is not claimed, and one t
 const LIMIT = 'a ticket over the broker weight limit is charged at the limit, so it fits when that much is free';
 const OLD = 'an agent that sends no weight claims a heavy ticket as before';
 const ELASTIC = 'an elastic ticket at its floor must also fit the free weight, and is granted the free cores once it does';
+const STALL = 'a memory-stalled finish requeues without counting a failure, waits out a cooldown, and never exhausts the cap';
 const CANARIES = [
   [HEAD_FITS, HEAD_WEIGHT_FIT, ''],
   [FRESH, HEAD_ORDER, "AND NOT (t.lane_key = ANY (coalesce(p_held_keys, '{}')))\n     AND t.requires <@ coalesce(p_has_tools, '{}')\n     AND NOT lane_dispatch.denied(v_deny, lane_dispatch.ticket_repo(t.header), t.lane, t.requires)\n   ORDER BY t.created_at, t.id LIMIT 1;"],
@@ -223,12 +247,17 @@ const CANARIES = [
   [ELASTIC, WEIGHT_FIT, ''],
   ['an elastic head too heavy to fit now is reserved at its floor: the weight it needs is the clamped weight', "coalesce(p_weight_limit::numeric, 'Infinity'::numeric)", "'Infinity'::numeric"],
   ['ld_register tells an agent the queue takes weight figures', "'claim_weight', true", "'claim_weight', false"],
-  ['an unstarted ticket whose supervisor died goes back to the queue instead of finishing unfinished, and a replayed finish is fenced', 'IF v_t.requeues < 3 THEN\n        v_state := lane_dispatch.return_to_queue(p_id, lane_dispatch.now(), \'supervisor-died-while-queued\');', "IF false THEN\n        v_state := lane_dispatch.return_to_queue(p_id, lane_dispatch.now(), 'supervisor-died-while-queued');"],
-  ['an unstarted ticket whose supervisor died goes back to the queue instead of finishing unfinished, and a replayed finish is fenced', 'v_state := lane_dispatch.return_to_queue(p_id, lane_dispatch.now(), \'supervisor-died-while-queued\');\n        PERFORM pg_notify', "v_state := 'queued';\n        PERFORM pg_notify"],
-  ['the third requeue is the last: a fourth dead supervisor finishes the ticket unfinished', 'IF v_t.requeues < 3 THEN\n        v_state', 'IF v_t.requeues < 300 THEN\n        v_state'],
+  ['an unstarted ticket whose supervisor died goes back to the queue instead of finishing unfinished, and a replayed finish is fenced', 'IF v_t.requeues < 3 OR p_result->>\'reason\' = \'admission-memory-stalled\' THEN\n        v_state := lane_dispatch.return_to_queue(p_id, lane_dispatch.now(), p_result->>\'reason\');', "IF false THEN\n        v_state := lane_dispatch.return_to_queue(p_id, lane_dispatch.now(), p_result->>'reason');"],
+  ['an unstarted ticket whose supervisor died goes back to the queue instead of finishing unfinished, and a replayed finish is fenced', 'v_state := lane_dispatch.return_to_queue(p_id, lane_dispatch.now(), p_result->>\'reason\');\n        PERFORM pg_notify', "v_state := 'queued';\n        PERFORM pg_notify"],
+  ['the third requeue is the last: a fourth dead supervisor finishes the ticket unfinished', 'IF v_t.requeues < 3 OR', 'IF v_t.requeues < 300 OR'],
   ['the third requeue is the last: a fourth dead supervisor finishes the ticket unfinished', "p_result := p_result || jsonb_build_object('requeuesExhausted', true, 'requeues', v_t.requeues);", ''],
   ['only a dead supervisor that proves nothing ran is requeued: every other result finishes the ticket', " AND p_result->>'neverStarted' = 'true', false)", ', false)'],
-  ['only a dead supervisor that proves nothing ran is requeued: every other result finishes the ticket', " AND p_result->>'reason' = 'supervisor-died-while-queued'", ''],
+  ['only a dead supervisor that proves nothing ran is requeued: every other result finishes the ticket', " AND p_result->>'reason' IN ('supervisor-died-while-queued', 'admission-memory-stalled')", ''],
+  [STALL, 'IF v_t.requeues < 3 OR p_result->>\'reason\' = \'admission-memory-stalled\' THEN', 'IF v_t.requeues < 3 THEN'],
+  [STALL, "WHEN v_t.requeues >= 5 AND NOT v_stalled THEN 'lost'", "WHEN v_t.requeues >= 5 THEN 'lost'"],
+  [STALL, "requeues = requeues + CASE WHEN v_state = 'queued' AND NOT v_stalled THEN 1 ELSE 0 END", "requeues = requeues + CASE WHEN v_state = 'queued' THEN 1 ELSE 0 END"],
+  [STALL, "WHEN v_state = 'queued' AND v_stalled THEN p_now + interval '60 seconds'", "WHEN v_state = 'queued' AND v_stalled THEN p_now"],
+  [STALL, " AND p_result->>'neverStarted' = 'true', false)", ', false)'],
   ['only a dead supervisor that proves nothing ran is requeued: every other result finishes the ticket', "coalesce(p_result->>'kind' = 'unfinished' AND ", 'coalesce('],
   ['a ticket with a cancel requested finishes unfinished even when its supervisor died unstarted', 'IF v_dead AND NOT v_t.cancel_requested THEN', 'IF v_dead THEN'],
   ['a late finish, start or heartbeat from the old attempt is fenced after a supervisor-died requeue, and never overwrites the newer claim',

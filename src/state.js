@@ -610,6 +610,8 @@ const DEFAULT_DRAIN_REASON = 'drained by operator';
 export const RUNNER_SHUTDOWN_REASON = 'runner-shutdown';
 /** The reason on every result settled because a queued ticket's supervisor died before admission (BRAIN-457, BRAIN-605). */
 export const DEAD_QUEUED_SUPERVISOR_REASON = 'supervisor-died-while-queued';
+/** PKG-601: the reason on a pull claim the agent returns because its own host's memory kept local admission from ever admitting it; the queue requeues it without counting a failure. */
+export const MEMORY_STALLED_REASON = 'admission-memory-stalled';
 /** BRAIN-350: the same stop when the runner cannot prove the job is dead; the submitter treats it as possibly still running. */
 export const RUNNER_SHUTDOWN_UNPROVEN_REASON = 'runner-shutdown-unproven';
 /** BRAIN-350 S3: every reason that PROVES a runner no longer holds the job, so the submitter may place it again (a reconcile `lost` reason; `runner-lost` only from a runner-confirmed gone, never the unreachable bound, which settles the ticket instead). */

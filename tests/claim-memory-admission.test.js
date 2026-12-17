@@ -113,3 +113,18 @@ test('a lane waiting in the local queue is charged against the offered memory on
 
 test('canary: not charging locally queued lanes fails the queued-memory test', () => assertCanaryFails(CLAIMS,
   ['clampMem(admissibleMem - queuedMem - pendingMem)', 'clampMem(admissibleMem - pendingMem)'], queuedScenario));
+
+// PKG-601: the mac-grandy case, an 8 GiB host with 2.6 GiB available and a 1 GiB reserve, where local admission refused the 2 GiB ticket 45 times.
+const MAC_GRANDY_STALL = { total: 8 * GIB, available: 2.6 * GIB, reserve: GIB, leases: [] };
+
+async function stalledHostScenario(load) {
+  const { freeMem, admits } = await figuresFor(load, MAC_GRANDY_STALL);
+  assert.equal(admits(2 * GIB).reason, 'memory-headroom', 'local admission refuses the 2 GiB ticket');
+  assert.ok(freeMem < 2 * GIB, `the claim must not offer ${freeMem} for a 2 GiB ticket`);
+  assert.equal(admits(freeMem).admit, true, 'and offers exactly what admission takes');
+}
+
+test('a 2.6 GiB host with a 1 GiB reserve does not offer memory for a 2 GiB ticket', () => stalledHostScenario(realSrc));
+
+test('canary: offering the OS-available memory less the reserve fails the stalled-host test', () => assertCanaryFails(CLAIMS,
+  ['clampMem(admissibleMem - queuedMem - pendingMem)', 'clampMem(headroom.memoryBytes)'], stalledHostScenario));
