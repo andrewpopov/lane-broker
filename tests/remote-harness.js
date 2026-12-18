@@ -30,7 +30,7 @@ export function tmpDir(prefix) {
   return makeTmpDir(`${prefix}-`);
 }
 
-/** README "Testing hooks": a 200 ms first result-poll backoff (production 5 s) and a 1 s cancel grace (production 10 s). */
+/** docs/guides/testing.md "Testing hooks": a 200 ms first result-poll backoff (production 5 s) and a 1 s cancel grace (production 10 s). */
 export const FAST_WAITS = { LANE_BROKER_TEST_RESULT_POLL_MS: '200', LANE_BROKER_TEST_CANCEL_GRACE_MS: '1000' };
 
 const scaledWaitTimeout = (timeout) => (/^\d+s$/.test(timeout) ? `${Math.ceil(Number.parseInt(timeout, 10) * timeScale())}s` : timeout);

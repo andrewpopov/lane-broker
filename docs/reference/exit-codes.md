@@ -26,5 +26,5 @@ summary: The exit codes lane run returns and what each means
 | `84` | `lane result`: the result file or a live record for the id is malformed or unreadable; absence is not claimed. |
 | `85` | `lane priority`: the queued ticket's supervisor is no longer alive. |
 | `89` | `lane priority`: legacy scheduler (no valid fence or `fairness-v2.json`); priority reorders nothing until `lane migrate-scheduler`. |
-| `124` | Killed by the no-progress watchdog (`reason: "no-progress"`) or the silence watchdog (`reason: "silence"`), see below. |
+| `124` | Killed by the no-progress watchdog (`reason: "no-progress"`) or the silence watchdog (`reason: "silence"`), see [Watchdogs and reaping](watchdogs-and-reaping.md). |
 | `130` | Cancelled (SIGINT/SIGTERM) while still queued, before the lane ever started. |

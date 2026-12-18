@@ -2439,7 +2439,7 @@ async function main() {
     }
     if (started.reason === 'queue-timeout') {
       // Test-only seam: holds between tryStart recording the expiry and the cancel recheck below, so a test lands a
-      // `lane cancel` marker in that exact window (README's "Testing hooks", `LANE_BROKER_TEST_HOLD_AT=queue-timeout`).
+      // `lane cancel` marker in that exact window (docs/guides/testing.md "Testing hooks", `LANE_BROKER_TEST_HOLD_AT=queue-timeout`).
       await testHoldAt('queue-timeout');
       // BRAIN-320 review fix B: a runner-side `lane cancel` can land between
       // tryStart recording the expiry and this branch running. Re-check the

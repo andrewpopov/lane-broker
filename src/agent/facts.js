@@ -7,7 +7,7 @@ import { atomicWriteFile, readJsonSafe, stateHome } from '../state.js';
 import { scrubbedGitEnv } from '../remote-manifest.js';
 import { aliasOf } from '../ssh-hosts.js';
 
-// BRAIN-2074: the `requires` grammar (README, "Requirement grammar") and the runner-side facts that answer it.
+// BRAIN-2074: the `requires` grammar (docs/reference/runner-placement.md "Requirement grammar") and the runner-side facts that answer it.
 
 export const DEFAULT_REPO_OWNER = 'andrewpopov';
 export const DEFAULT_PROBE_BUDGET = 4;

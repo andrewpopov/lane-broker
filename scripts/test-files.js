@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// zz-tmp-leak-guard checks what the files before it left behind, so every shard runs it last (README "Running the tests").
+// zz-tmp-leak-guard checks what the files before it left behind, so every shard runs it last (docs/guides/testing.md "Running the tests").
 import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';

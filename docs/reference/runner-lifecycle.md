@@ -50,7 +50,7 @@ original `since` and replaces the reason. A marker that cannot be read counts as
 `lane undrain` still removes it. Pause and drain are independent: `lane resume` does not undrain, `lane undrain` does not
 resume, and each prints a hint when the other is still set.
 
-Owned and expiring drains (`--owner`, `--reason`, `--expires`) are in "Config overlays and bosun" above; this section describes the ownerless drain, which is owner `human`.
+Owned and expiring drains (`--owner`, `--reason`, `--expires`) are in [Config overlays and bosun](config-overlays-and-bosun.md#config-overlays-and-bosun); this section describes the ownerless drain, which is owner `human`.
 
 **What drain does.** The runner's probe reports `remoteDrain` (and sets `draining` and `paused`, so a submitter older than 0.33
 skips it too), so no submitter sends it new remote work. Submitters that hold a ticket queued on it move that ticket away

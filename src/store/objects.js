@@ -240,7 +240,7 @@ export class ObjectStore {
    * (blobs before manifests). (2) An object missing on disk whose last record is a `delete-intent` is an interrupted
    * retention: its `delete` is journaled. (3) An object missing with NO intent is a LOSS: it is never tombstoned (that
    * would delete the replica's intact copy); it is recorded in `lost`, reported on /metrics and by compare, and
-   * replication of that path blocks until an operator re-uploads it or pulls it back from the replica (README).
+   * replication of that path blocks until an operator re-uploads it or pulls it back from the replica (docs/reference/lane-store.md).
    */
   reconcile() {
     const state = this.journal.objectState();

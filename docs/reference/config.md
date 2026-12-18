@@ -35,7 +35,7 @@ summary: Every key of the lane-broker config file, its default and what it chang
 }
 ```
 
-`hostAliases` (default `{}`, PKG-439): `{"WinTop-WSL": "wintop"}` maps the spellings `--avoid-host`, `--runner` and `--target-host` accept to one runner id each (keys lower-case; values runner ids; no key may also be a value); see "Placement constraints".
+`hostAliases` (default `{}`, PKG-439): `{"WinTop-WSL": "wintop"}` maps the spellings `--avoid-host`, `--runner` and `--target-host` accept to one runner id each (keys lower-case; values runner ids; no key may also be a value); see [Placement constraints](runner-placement.md#placement-constraints---class---avoid-host-pkg-439).
 
 By default lane-broker detects the resources visible to its process and
 actively reserves CPU and memory before starting a worker. On Linux this
@@ -317,7 +317,7 @@ copy; set LANE_BROKER_CONFIG_FROM=worktree to test an uncommitted config`. `LANE
 value besides unset; anything else exits `64`) reads the worktree's file instead. The history row records `configFrom`
 (`default-branch` with `configBlob`, or `worktree-override`); a run on the worktree's own file (no git repo, or no default-branch
 config) records neither. A runner (`lane remote-exec`) is unchanged: it reads its snapshot's own file, so a class tightened on main
-reaches an old worktree's remote run only once that worktree rebases. The BRAIN-552 approval below follows the same source: a config
+reaches an old worktree's remote run only once that worktree rebases. The BRAIN-552 approval ([Unapproved CPU cap](cpu-claims.md#unapproved-cpu-cap-maxunapprovedcpucores-brain-552)) follows the same source: a config
 read from the default branch is approved against that text, otherwise against `git show HEAD:.lane-broker.json`. The result cache keys a run on that config too
 (`configBlob`, or the override), so a merged lane change never reuses a verdict reached under the old one. A `.lane-broker.json`
 committed as a symlink is not followed on the default branch (its blob is the link target): commit the file itself.

@@ -14,7 +14,7 @@ import { readPending, settleDeadPending } from './pending.js';
 const RECONCILE_SSH_DEADLINE_MS = 30_000;
 // Under this much of --timeout left, asking the runner cannot finish in time: keep polling so the timeout path answers 75.
 const RECONCILE_MIN_REMAINING_MS = 1_000;
-// Test-only seam (README "Testing hooks"): how long a runner-reported-running orphan waits before asking the runner again.
+// Test-only seam (docs/guides/testing.md "Testing hooks"): how long a runner-reported-running orphan waits before asking the runner again.
 const reconcileIntervalMs = () => Number(process.env.LANE_BROKER_TEST_RECONCILE_INTERVAL_MS) || 30_000;
 
 /** BRAIN-515: ask the runner about an ORPHANED-REMOTE attempt, never past `deadline` (ms epoch, or null). An unreadable global config means the runner cannot be reached. */
@@ -126,7 +126,7 @@ export async function waitCommand(id, { timeoutMs, pullContext } = {}) {
         // here, right before declaring an orphan: if it showed up in that
         // gap, this is a completed run observed mid-publish, not an
         // orphan. Test-only seam: `LANE_BROKER_TEST_PAUSE_BEFORE_WAIT_ORPHAN`
-        // widens this exact gap deterministically (see README's "Testing
+        // widens this exact gap deterministically (see docs/guides/testing.md "Testing
         // hooks").
         const pauseFile = process.env.LANE_BROKER_TEST_PAUSE_BEFORE_WAIT_ORPHAN;
         if (pauseFile) {

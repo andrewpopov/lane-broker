@@ -55,7 +55,7 @@ function persistSweep(root, now, errors, writer = atomicWriteJson) {
   return errors;
 }
 
-/** Test-only seam (README "Testing hooks"): park inside the claim, after the marker read, until `<dir>/go` exists. */
+/** Test-only seam (docs/guides/testing.md "Testing hooks"): park inside the claim, after the marker read, until `<dir>/go` exists. */
 async function pauseInClaimForTest() {
   const dir = process.env.LANE_BROKER_TEST_PAUSE_IN_RECONCILE_CLAIM;
   if (!dir) return;

@@ -31,7 +31,7 @@ irreversible decision taken under the runner's admission lock, so the ticket is 
 other answer (started, cancelled, unknown) leaves the ticket where it is. On proof the attempt becomes
 `moving.phase: 'dispatching'`, the dispatch is repeated to the new runner with the same ticket id and generation, and
 `lane: remote-rebalance: <id>: A -> B (queued Ns on A; B X cores free)` goes to stderr and the admission log (a move off a drained runner says
-`A draining: <reason>` instead of `queued Ns on A`, see below). `waitedMs` includes
+`A draining: <reason>` instead of `queued Ns on A`, see [Runner lifecycle](runner-lifecycle.md)). `waitedMs` includes
 the wait on the first runner, and the result and history row carry `rebalancedFrom`, `rebalancedAt`, `rebalanceReason` and
 `moves` (the count).
 

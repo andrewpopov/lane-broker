@@ -187,7 +187,7 @@ function resolveWorktreeRoot(cwd) {
 }
 
 const HISTORY_COMMAND_MAX = 300;
-/** BRAIN-700: the `lane run` exit when byte-identical content already failed (README "Known-red refusal"). */
+/** BRAIN-700: the `lane run` exit when byte-identical content already failed (docs/reference/result-cache.md "Known-red refusal"). */
 const REFUSED_KNOWN_RED_EXIT = 79;
 const RETRY_REASON_MAX = 200;
 

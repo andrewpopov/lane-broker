@@ -163,7 +163,7 @@ exit `64`; v1 has no general lane hierarchy.
 
 **Reading a finished job's result (`lane result <id> [--json]`, BRAIN-1198).** Prints the stored result record
 (`<state>/results/<id>.json`: `{ exit }` or `{ signal }`, plus whatever the settling path added, such as `reused`,
-`reconciled`, `reason`, and `ranOn` once the command started, see "Where a lane ran") verbatim as one JSON object line on stdout with `--json`, or one summary line without. It only
+`reconciled`, `reason`, and `ranOn` once the command started, see [Where a lane ran](../../README.md)) verbatim as one JSON object line on stdout with `--json`, or one summary line without. It only
 reads state and takes no lock, and creates nothing (the pull-ledger lookup does not fsync or create directories). Because the supervisor writes the result before it removes the lease, and admission moves a ticket between queue, pending and lease, a single pass can see neither: the lookup re-reads result then live state up to 3 passes, 5 ms apart, before answering `83`. Callers detect support through the `result/1` capability (`lane capabilities --json`). Exit `0` found (the job's own exit is in the record, not the exit code), `82` known but not
 finished (same notion of "known" as `lane wait`), `83` unknown id (confirmed absent from the result, lease, attempt, pending, queue and pull ledger), `84` state unreadable (a result file or live record that is malformed or cannot be read, named on stderr; never reported as 83), `2` a malformed id or arguments (rejected before any
 file is read). Use it instead of reading `results/` directly.

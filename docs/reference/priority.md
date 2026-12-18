@@ -6,7 +6,7 @@ summary: Tier admission, priority tiers, ordered selection, migration, the high 
 
 ### A higher tier is admitted past lower-tier leases (BRAIN-627)
 
-Tiers set the kernel priority (`priorityNice`, above), so a `high` lane (default
+Tiers set the kernel priority (`priorityNice`, see [Config](config.md)), so a `high` lane (default
 nice 5, a human is waiting on it) runs ahead of `medium`/`low` leases (nice 10).
 Admission trusts that: when it judges a candidate, a held lease is charged
 `demand * (1 - preemptibleShare)` instead of in full if its recorded nice is

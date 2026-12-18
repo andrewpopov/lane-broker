@@ -601,7 +601,7 @@ for (const [kind, write] of [
     assert.match(result.checks[0].failures[0], /cannot be read or parsed.*remove that file/);
     assert.equal(fs.existsSync(paths(state).draining), true);
 
-    fs.rmSync(paths(state).draining, { recursive: true, force: true }); // what the README tells an operator to do
+    fs.rmSync(paths(state).draining, { recursive: true, force: true }); // what docs/reference/runner-lifecycle.md tells an operator to do
     await enqueue(state, ticket('after'));
   });
 }

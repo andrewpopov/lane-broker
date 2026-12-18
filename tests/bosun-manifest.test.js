@@ -111,7 +111,7 @@ const pinnedChildFromReadme = () => {
   return { text: blocks[0], child: load(blocks[0], { schema: CORE_SCHEMA }).modules.children.lane };
 };
 
-test('the README pinned form parses as a pinned child of this package and its manifest', () => {
+test('the bosun reference doc\'s pinned form parses as a pinned child of this package and its manifest', () => {
   const { text, child } = pinnedChildFromReadme();
   const { name } = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'));
   assert.deepEqual(validatePinnedChild(child, { name, manifest: loadManifest() }), []);

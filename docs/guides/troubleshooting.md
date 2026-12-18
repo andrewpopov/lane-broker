@@ -13,7 +13,7 @@ what was recorded at spawn time, to defeat PID reuse.
 
 If the supervisor dies but the child group is still alive, the lease is
 marked **ORPHANED** and is *never* auto-reaped — `lane status` flags it, and
-the scheduler continues to treat it as held (see Scheduling above): it blocks
+the scheduler continues to treat it as held (see [Scheduling](../reference/scheduling.md)): it blocks
 conflicting keys and counts against capacity exactly like a RUNNING lease.
 Use `lane cancel <id>` to tear it down: it TERMs the process group, waits a
 grace period, KILLs, verifies the group is gone, and only then releases the

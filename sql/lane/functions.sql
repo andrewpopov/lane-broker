@@ -1236,7 +1236,7 @@ BEGIN
   RETURN jsonb_build_object('host', v_me.host, 'max_claims', v_me.max_claims, 'protocol_min', lane_dispatch.protocol_min(), 'head_reserve', true, 'claim_weight', true);
 END $$;
 
--- BRAIN-2082: a requirement as the grammar writes it (README, "Requirement grammar"): a bare executable name, or kind:value with an optional >=version.
+-- BRAIN-2082: a requirement as the grammar writes it (docs/reference/runner-placement.md "Requirement grammar"): a bare executable name, or kind:value with an optional >=version.
 -- The shape only: a kind or value no runner understands still enqueues (workers report it unmet), so a new kind needs no queue change.
 CREATE OR REPLACE FUNCTION lane_dispatch.assert_requires(p_requires text[]) RETURNS void
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, lane_dispatch, pg_temp AS $$

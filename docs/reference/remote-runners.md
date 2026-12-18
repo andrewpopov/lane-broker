@@ -66,8 +66,8 @@ What a remote run does:
    lane needs (below), are not paused, have no queue, could ever fit the
    lane's reservation (weight, CPU budget, memory plus its reserve, from the
    runner's static capacity, and BRAIN-653: `memoryBytes` no greater than the probe's
-   `capacity.memoryAdmissibleBytes`, below), **have every executable the lane `requires`**
-   (below) **and have real room right now**: the probe's
+   `capacity.memoryAdmissibleBytes`, see [Config](config.md)), **have every executable the lane `requires`**
+   ([Tools a lane needs on the runner](runner-placement.md#tools-a-lane-needs-on-the-runner-requires-brain-623)) **and have real room right now**: the probe's
    `headroom` (BRAIN-506: the room this runner's own admission would see for
    a ticket at the default `laneNice`, `budget − projectBusy` over its held
    leases with the same `leaseDemand` charges and preemptible discount, via
@@ -333,8 +333,7 @@ lists it under REMOTE, as `queued@<runner> waited=<d>` while the runner has not 
 polls the runner and the line stays as below; `run` includes the runner's deps/setup). `--json` adds `key` (the dispatch `repo:lane`, also printed after the id), `unresolved` (the reason string or null), `runnerPhase`,
 `commandStartedAt`, `waitedMs` and `runMs`; a runner that reports no phase keeps the plain `runner=… phase=running elapsed=…`
 line. If its supervisor dies it shows as ORPHANED-REMOTE
-(it survives a reboot) until the runner settles it (see "Reconciling an
-ORPHANED-REMOTE attempt" below), and `lane cancel` cancels it on the runner
+(it survives a reboot) until the runner settles it (see [Reconciling an ORPHANED-REMOTE attempt](runner-rebalance.md)), and `lane cancel` cancels it on the runner
 (then a `130` result) once the runner confirms.
 
 Runner setup: install this package (same release as the client), make
@@ -342,4 +341,4 @@ Runner setup: install this package (same release as the client), make
 repo's own gate needs there (for example the Playwright browsers its tests
 launch). A snapshot carries no `node_modules` and no build output, so a
 lane whose command needs them either installs them itself (as a pre-push
-gate usually does) or declares them (below).
+gate usually does) or declares them ([Dependencies and setup on the runner](runner-dependencies.md#dependencies-and-setup-on-the-runner-brain-320)).

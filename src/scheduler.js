@@ -1272,8 +1272,8 @@ function recordBypassRefused(root, id, reason, write = atomicWriteJson) {
  * Selection is FIFO with three bounded skips past a head that cannot start:
  * conflict (selectCandidate), capacity (selectCapacityCandidate) and, for a
  * head denied only by projected-over-budget CPU, resource (selectResourceCandidate,
- * then a reservation). A gate-blocked head is never skipped. See the README's
- * "Fairness and backfill" section.
+ * then a reservation). A gate-blocked head is never skipped. See
+ * docs/reference/scheduling.md "Fairness and backfill".
  *
  * Resource sampling and the admission decision share the global lock. CPU
  * sampling reads and updates cpu-sample.json, so serializing it prevents two

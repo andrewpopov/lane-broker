@@ -11,7 +11,7 @@ LABEL="${LABEL:-${1:-verify}}"
 # Run the suite through the lane broker when it's available, so it goes to a
 # pull runner instead of contending with other lanes on this box. Skip the
 # broker when we're already inside a lane (the inherited lease is reused per
-# README "Reentrancy"), or when no `lane` binary is on PATH.
+# docs/reference/history-and-suggest.md "Reentrancy"), or when no `lane` binary is on PATH.
 if [ -z "$LANE_BROKER_LEASE" ] && command -v lane >/dev/null 2>&1; then
   # Foreground `lane run` streams the child's stdout/stderr straight through
   # (BRAIN-308), so a failure here is no longer silent and there's nothing to

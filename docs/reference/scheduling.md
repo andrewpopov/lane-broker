@@ -70,8 +70,7 @@ ending in strict FIFO for that head once spent:
   denial only pauses backfill until the head is next denied by the projection or
   memory.
   They are dropped only when the head starts, leaves the front of the queue, or
-  the limit is 0 (behind the priority scheduler fence, see "Priority (ordered
-  selection)" below, the front moves for reasons unrelated to the owner, so they
+  the limit is 0 (behind the priority scheduler fence, see [Priority (ordered selection)](priority.md#priority-ordered-selection-brain-380-slice-2), the front moves for reasons unrelated to the owner, so they
   are dropped only when the ticket starts or leaves the queue, or the limit is 0). A backfill whose count cannot be written to disk is
   refused, never uncounted. `resourceSkipLimit: 0` restores strict FIFO for
   resource denials.
@@ -85,7 +84,7 @@ ending in strict FIFO for that head once spent:
   available memory, RSS that under-counts what a lane tree frees) it can be
   wrong for hours. **An aged head is judged memory-futile only on a drained broker**
   (BRAIN-805): once a head has waited the starvation horizon (3 x
-  `priorityAgeMaxMs`, default 60 min, the same bound as "Priority" below), a
+  `priorityAgeMaxMs`, default 60 min, the same bound as [Priority](priority.md#priority-foundations-brain-380-slice-1)), a
   memory denial while lanes are held is recorded as an ordinary resource denial, so it
   earns its reservation after `resourceSkipLimit` overtakes and the host drains
   for it. With nothing held the verdict is a direct observation: if the head
