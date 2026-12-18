@@ -1,6 +1,6 @@
 #!/usr/bin/env sh
 # The test files given (default: this shard's share, scripts/test-files.js), several at a time, then the tmp-leak guard
-# alone: it checks what every other file left behind, so nothing may still be running beside it (README "Running the tests").
+# alone: it checks what every other file left behind, so nothing may still be running beside it (docs/guides/testing.md "Running the tests").
 # With LANE_BROKER_RETRY_FAILED=1 (set by scripts/test-shard.sh), a red run re-runs only its failed files, once, when there
 # are at most RETRY_MAX of them; a file green on the retry is named on a `test-run: FLAKY` line and the run passes.
 set -e

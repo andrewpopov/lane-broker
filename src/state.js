@@ -424,7 +424,7 @@ export const drainPauseReason = (pid) => `paused for scheduler migration (lane m
  *    defeats pid reuse; see `isProcessAlive`);
  *  - `stale`: it parsed, and its owner is confirmed gone;
  *  - `unknown`: the file cannot be read, parsed or understood. Fails closed: intake refuses, and nothing deletes it until
- *    it can be judged (`drainBlocksIntake`, `clearStaleDrainMarker`). An operator clears one by hand: see the README.
+ *    it can be judged (`drainBlocksIntake`, `clearStaleDrainMarker`). An operator clears one by hand: see docs/reference/runner-lifecycle.md "Taking a runner out of rotation".
  * `pausedByDrain` is true when that drain, not an operator, paused the broker (so recovery may resume it).
  */
 export function readDrainMarker(root) {
@@ -877,7 +877,7 @@ const CONTENTION_BACKOFF_MIN_MS = 100;
 const CONTENTION_BACKOFF_MAX_MS = 2000;
 const UNREADABLE_OWNER_DEADLINES_MAX = 3;
 
-// `LANE_BROKER_TEST_LOCK_TIMEOUT_MS` (README "Testing hooks") shortens the
+// `LANE_BROKER_TEST_LOCK_TIMEOUT_MS` (docs/guides/testing.md "Testing hooks") shortens the
 // default acquire deadline so a test can force a timeout without holding the
 // lock for 15s.
 function lockTimeoutMsDefault() {

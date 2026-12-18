@@ -1,0 +1,112 @@
+---
+kind: reference
+summary: Per-host config overlays, the bosun module manifest and how a node runs lane-broker under bosun
+---
+# Config overlays and bosun
+
+## Config overlays and bosun
+
+bosun, the per-machine supervisor, tunes this broker's worker config within per-host bounds and journals every change. It never
+edits `config.json`. It writes an overlay file next to it.
+
+**Files.** `<home>/config.json` (`~/.config/lane-broker/config.json`, or `$LANE_BROKER_HOME/config.json`) loads first. Then every
+`<home>/config.d/*.json` loads in lexical filename order. A missing `config.d` is fine; files that do not end in `.json` are ignored.
+
+| File | Owner |
+|---|---|
+| `config.json` | humans |
+| `config.d/50-bosun.json` | bosun |
+| `config.d/90-*.json` | humans, for overrides that must beat bosun |
+
+**What an overlay may set.** Only the live-reload keys listed below. An overlay with any other top-level key (`runners`,
+`lanePull`, `laneQueueUrl`, `classes`, `localWindow`, credential paths, ...) is set aside whole, so those stay in the
+human-owned `config.json`.
+
+**Precedence.** A later file wins, per top-level key. Nested objects (`deviceGates`, `priorityNice`) are replaced whole, never
+deep-merged: an overlay that sets `deviceGates` must carry every gate it wants. Validation runs on the merged result.
+
+**A bad overlay is contained.** An overlay that is unparseable, not an object, sets a key outside the list, or makes the merged
+config invalid is dropped, and the config loads without it. The cost is that overlay's tuning, never the rest of the config and never a fall back to
+defaults. The failure is recorded as `config: WARNING` in `lane status` (written by the supervisors) and logged once by the
+agent, and `lane config effective` prints it as `WARNING:` (`warnings` in `--json`). The warning starts with the overlay's path. A fault in
+`config.json` itself is not contained: supervisors and the agent keep their last good config, as they always have, and a fresh
+process with no earlier config falls back to defaults.
+
+**`_` keys.** A top-level key that starts with `_` is ignored in every config file. Use it for notes and for provenance such as
+`"_writtenBy": "bosun"`. Nested keys are data, so a lane named `_lint` keeps its entry in `lanePull.queuedTimeoutMsByLane`.
+
+**`lane config effective [--json]`** prints the merged config and, for each top-level key, the file that set it: `config.json`,
+`config.d/<name>` or `default`. `--json` prints `{home, files, config, sources, liveReload}`. It reads the files and changes none
+of them.
+
+**Live reload.** Overlays are re-read wherever `config.json` is, so every live-reload key below takes effect without restarting
+the agent or any supervisor: the supervisor's poll loop re-reads the config every `sampleMs`, and the agent re-reads it on every
+claim and device-gate sample, keeping its last good config if the file cannot be read. The list is the exported `LIVE_RELOAD_KEYS` and appears as `liveReload` in `lane config effective --json`:
+
+`capacity`, `cpuAdmissionPercent`, `cpuReserveCores`, `memoryReserveBytes`, `schedulerMode`, `sampleMs`, `laneNice`,
+`priorityNice`, `localExecution`, `deviceGates`.
+
+A lane that is already running keeps the nice, the CPU quota and the heartbeat (from `sampleMs`) it got at spawn; the new values
+apply to the next lane that starts. Every other key is read when a process starts or needs it, so a change reaches new processes but is not a promise for
+a long-running one: treat it as needing a restart. The pull agent's own `~/.config/lane-agent/config.json` (`pollMs`,
+`speedFactor`, `schedule`, ...) is never live.
+
+**Drain owners.**
+
+```
+lane drain --owner bosun --reason "tuning" [--expires 30m|2026-11-16T09:00:00Z]
+lane undrain --owner bosun
+```
+
+Several owners can hold a drain at once, each with its own marker, and the host is draining while any marker is unexpired. A marker
+with `--expires` (an ISO time, or a duration such as `30m`, `2h`) is ignored from that moment and removed by the next `lane
+drain`, `lane undrain` or `lane status`. `lane undrain --owner x` removes only `x`'s marker; when others remain it prints who.
+Re-draining under the same owner keeps `since` and replaces the reason and expiry. An owner is lowercase letters, digits, `.`, `_`
+or `-`. `lane drain ["reason"]` and `lane undrain` with no `--owner` are owner `human`, with the same file (`remote-drain.json`) and
+output as before, so an ownerless `lane undrain` no longer clears another owner's drain. Other owners' markers are
+`drain-owners/<owner>.json` in the state root. `lane status` lists each active marker with owner, reason and expiry (`drainMarkers` in `--json`), and the
+agent's status shows `claims: paused:draining (bosun)`, naming every owner.
+
+**Drain hook (bosun `drain: kind: exec`).** `lane drain-hook --apply|--lift|--status [--config <dir>] [--root <remoteRoot>]` is a top-level verb (an older lane-broker exits 2 on it) that bosun runs against a runner's agent config (`stateDir` and the agent root come from it). The drain arrives as `BOSUN_DRAIN_ID`, `BOSUN_DRAIN_MODE` (`wait` or `interrupt`), `BOSUN_DRAIN_REASON` and `BOSUN_DRAIN_EXPIRES_AT` (ISO, optional); `BOSUN_DRAIN_OWNER` is not read, the marker is always owner `bosun`. All verbs are idempotent and the agent keeps running: it stops claiming, and running lanes keep heartbeating and finish.
+
+- `--apply` writes the `bosun` marker with the drain id, mode, expiry and a fresh `applied` nonce on every call (extra keys, so an older lane-broker still loads it). Exit 0, or 2 for a missing or invalid variable.
+- `--lift` removes the `bosun` marker. Exit 0, also when there was none.
+- `--status` exits 1 when there is no unexpired `bosun` marker, or it carries another id or mode. It is 75 until the agent's last tick lists this id with this marker's `applied` under `drains` in its status (a host with no live agent counts as observed), so a reapplied id is never acknowledged by an earlier application. Then `interrupt` is 0. `wait` is 0 only when, in addition, every execution record on disk is DONE and no remote (submitter-owned) ticket is leased or queued here. Stale leases and orphaned queue entries are reaped first, and leases and queue are read under the broker lock. Only an entry positively identified as local (a cwd outside `<remote root>/tickets/`, and no `remote-id` naming it) is ignored; one that is malformed, lacks a cwd, or whose ownership cannot be read counts as remote. The marker is read again before a 0 is returned, and a change gives 1 or 75. Any other failure, such as an unreadable agent config, exits 1.
+
+**bosun module.** `bosun/lane.yaml` is the module manifest bosun loads from this package's store path for the `lane agent` runner (kind `service`, darwin and linux). `run` is `${node} ${self}/bin/lane.js agent`; `drain` is `kind: exec` calling `${node} ${self}/bin/lane.js drain-hook` (bosun appends `--apply`, `--lift` or `--status`) with modes `wait` and `interrupt`; `compat.capabilities` names `exec-drain`. `setup` runs `${node} ${self}/bin/lane.js node-setup`, which runs `${self}/bosun/runner-prereqs.sh` with `--path ${param:runnerPath} --browsers ${param:browsers}` (so it never resolves through PATH) and then writes the agent config and repo read-key ssh blocks (next paragraph). The script branches on `uname -s`: Darwin installs the system tools with Homebrew; Linux (WSL, the node-bootstrap nodes) checks the same capabilities, installs only what needs no root (the PyPI wheels with `pip --user` and, when asked, the Playwright browsers), and reports a missing bash, timeout, flock, python3 or node as `missing: ...` with its apt fix and exit 1; any other platform exits 2. `--wheels-only` (PKG-464) narrows it to python3 >= 3.12 and the PyPI wheels: no Homebrew, system tools or Playwright browsers. It is for a dispatch host that is no runner but runs `default`/`focused` lanes locally on fallback, which bosun gets as a disabled child (`enabled: false`) whose `setup` is this script with `--wheels-only --path <service path>`, applied by `bosun setup --config <yaml> --module <name> --apply`. `mac-runner-prereqs.sh` stays as a wrapper that execs it, because installed configs name it. `survivesStop` is an overridable instance param (default `"false"`); bosun's manifest schema has no `drain` field to carry it yet, so it is declared and not yet read. The lane-runner assets ship in the same directory (`runner-prereqs.sh`, `Brewfile.lane-runner`, `requirements.lane-runner.txt`, `playwright.lane-runner.txt`; the script reads its siblings next to itself). agent-fleet still ships copies until every host's config names this package's script. `tests/bosun-manifest.test.js` checks the manifest against the documented schema (bosun's own parser is not a dependency).
+
+**Node setup: agent config and repo read keys (BRAIN-1853 L-1, L-4).** `setup` is `${node} ${self}/bin/lane.js node-setup (--check | --dry-run | --apply) ...`: it runs `runner-prereqs.sh` first with the same mode, `--path` and `--browsers`, then provisions the account's home, so after `lane-runner-admin add --out` the only hand step left is putting the credentials into bosun's slots (`agent-password`, `ca`, `rustfs-env`, and `lane-ssh-ro --name <repo>` per repo). It refuses to run as root. Every step runs even after one fails, and the exit is 0 only when nothing is left to do. Params (all strings, overridable, `"-"` means not given):
+
+| Param | Written to | Notes |
+|---|---|---|
+| `laneQueueUrl` | `laneQueueUrl` in `~/.config/lane-agent/config.json` | the agent's single-endpoint rules apply (no password, no query) |
+| `runnerName` | `runnerName` | the host name the queue registers this login as |
+| `rustfsEndpoint` | `rustfs.endpoint` | an http(s) origin such as `http://pitelite:9000` |
+| `repos` | one `Host github-<repo with _ as ->` block each (agent-fleet's catalog alias: `agent_brain` is `github-agent-brain`; the key stays `~/.ssh/agent_brain_ro`) | comma-separated repo names, each optionally `name=<ssh host alias>`, each name a bosun credential name (`[a-z0-9][a-z0-9_-]*`): the repos this node is tagged `<repo>-read` for. The queue holds the tags, not the node, so the module takes the list as a param (as agent-fleet's dispatch module does) |
+| `memoryReserveBytes` | `memoryReserveBytes` in the broker config (`brokerHome` of the agent config, else `~/.config/lane-broker/config.json`), other keys kept | a non-negative integer of bytes, `"-"` leaves the config alone (default 2 GiB). Under bosun, set it lower when bosun's budget already holds the system reserve: the agent offers available memory minus this reserve, so the default double-counts on a small node and a heavier ticket is never claimed. `--check` reports `drift:`; a non-integer is `refused:` |
+| `deny` | `deny` in the agent config (BRAIN-2082), an array | comma-separated entries (`repo:<name>`, `lane:<repo>/<lane>`, or a requirement string of the grammar), `"-"` removes the key (default). `--check` reports `drift:`; an entry that is none of those is `refused:` and the config is not written |
+
+- **Agent config (L-1).** With none of the three config params given, the step is skipped and a hand-written config stays. With some given, each missing one is named (`missing: param runnerName ...`). The file is `config.json` with the params plus `passwordFile`, `caFile` and `rustfsEnvFile` as absolute paths of the slot files (`password`, `ca.pem`, `rustfs.env`), mode 0600. An existing `config.json` that is a symlink or not a JSON object is refused. A slot file that is absent is refused by slot name (`missing: ca at <path>; bosun credentials put ca < <file>`) and nothing is written. The candidate is loaded by `loadAgentConfig` from a private temp directory before it is written, so a config the agent would refuse (a bad runner name, a loose-mode slot file) is `refused: agent config ...` and the existing file is left alone. Keys the module does not manage (`schedule`, `speedFactor`, `pollMs`, ...) are kept, and a managed key that drifted is corrected. An identical file (compared as JSON, mode 0600) is not rewritten; `--check`/`--dry-run` reports `drift: ...` and exits 1.
+- **Broker config (L-1).** The agent needs the broker's `remoteBlobCache` on, which is the default, so setup writes no broker config. It reads the one the agent config points at (`brokerHome`, else `~/.config/lane-broker/config.json`) and is `refused:` when that does not load or turns the blob cache off.
+- **Repo read keys (L-4).** For each `repos` entry the `lane-ssh-ro --name <repo>` key (`~/.ssh/<repo>_ro`) must exist (`missing: lane-ssh-ro --name <repo> at <path>`; a symlink or a mode other than 0600 is `refused:`), and `~/.ssh/config` gets a managed `Host` block for the alias (`# lane-broker repos: begin|end <repo>` markers; `HostName ssh.github.com`, `Port 443`, `HostKeyAlias github.com`, `User git`, the key, `IdentitiesOnly yes`, `BatchMode yes`, `StrictHostKeyChecking yes`), and `~/.ssh/known_hosts` gets GitHub's ed25519 host key (`GITHUB_KNOWN_HOST` in `src/ssh-hosts.js`; the same line as agent-fleet's `infra/node/node-bootstrap.sh`) when it is not already pinned. The planner follows agent-fleet's: a block for the alias that uses the slot key and is not ours, hand-written or agent-fleet-managed, is kept, one that uses another key is `refused:` and left as it is, unbalanced markers, a dangling config link, and another ed25519 key or a certificate authority for github.com are refused too. Nothing hand-written is changed. A repo's refusal does not stop the other repos.
+
+**Pinned wheels (BRAIN-1853).** `requirements.lane-runner.txt` pins numpy and Pillow with `==` and one `--hash=sha256:` per wheel, and the script installs them with `pip --require-hashes --only-binary=:all:`, so pip takes only those exact files. The hashes cover CPython 3.12 to 3.15 on macOS arm64, macOS x86_64 (zirkbot) and manylinux x86_64 (the WSL nodes): Homebrew's `python` on the Macs, Ubuntu 24.04's 3.12 and Ubuntu 26.04's on WSL. numpy 2.5 needs 3.12, so the script requires python3 >= 3.12. A host outside the matrix (another architecture, a new Homebrew python minor) finds no wheel and fails setup until the pins are bumped: take the new wheel names and digests from `https://pypi.org/pypi/<name>/<version>/json`, keep one comment line per wheel above its hashes (the test checks the matrix from them). `--check` (and `--dry-run`) compares each installed version with its pin, so a bump reports `missing: python3 numpy==<pin> (<old> installed)` and the next `--apply` reinstalls it.
+
+**Playwright browsers (BRAIN-1853).** The manifest's `browsers` param (default `"false"`) is passed as `--browsers`: a node that takes browser lanes (mac-grandy) sets `params: { browsers: "true" }`, every other node installs no browsers and needs no npx. Run with no `--browsers` (configs written before the flag, such as agent-fleet's `infra/node/bundle.mjs`), the script still installs the browsers and never prunes; only an explicit `--browsers true` prunes. With browsers on, the script installs the single version `playwright.lane-runner.txt` pins (BRAIN-1346) with the browsers its line names after the version (chromium, chromium-headless-shell, firefox for the Desktop Firefox projects of bewks, sano and admin-kit, and webkit; the script has no list of its own) and then, with `--browsers true`, prunes the account's Playwright cache: a directory of a Playwright build family (`chromium`, `chromium_headless_shell`, `chromium_tip_of_tree`, `firefox`, `firefox_beta`, `webkit`, `ffmpeg`, `winldd`, `android`) followed by `-<revision>`, holding Playwright's `INSTALLATION_COMPLETE` marker, that the pinned version's `install --dry-run` does not name is removed by `--apply` and reported as `would prune: <dir>` by `--check`. `.links`, files, links, incomplete installs and any other name are never touched. Nothing is pruned when no version is pinned (the check then reports `missing: a pinned Playwright version`), when the dry run fails, when it lists no build for a pinned browser (or no `ffmpeg` build for chromium or webkit), or when it names a build outside the cache. The cache is resolved the way Playwright resolves it: `PLAYWRIGHT_BROWSERS_PATH` when it is an absolute path (`0` or a relative path: nothing is pruned), else `~/Library/Caches/ms-playwright` on macOS and `${XDG_CACHE_HOME:-~/.cache}/ms-playwright` on Linux. The agent sets none of these and lanes inherit its environment, so setup and lanes agree as long as the host sets `PLAYWRIGHT_BROWSERS_PATH` for both or for neither (leave it unset). **Not hash-pinned:** `npx -y playwright@<version> install` resolves the exact version from the registry without an integrity check, and the browser downloads are Playwright's own; installing `playwright@<version>` from a committed lockfile into a private prefix first, then running its CLI, would pin the package by integrity.
+
+**Running the module from a pinned package (macOS root daemon).** On a node where a root bosun runs each module as its role account (`_lanerunner` for `lane`, bosun `docs/daemon.md`, "System store"), the lane child is the pinned form: the package at an exact version from the account's package store, never a floating Homebrew global (`npm install -g`, `/opt/homebrew/lib/node_modules`). The host config names no path into the package; every hook in `bosun/lane.yaml` is under `${self}` (the store package root) or `${node}` (the daemon's node):
+
+```yaml
+modules:
+  children:
+    lane:
+      manifest: { package: "@andrewpopov/lane-broker", version: 0.129.1, path: bosun/lane.yaml }
+      params: { runnerPath: "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin", browsers: "true", laneQueueUrl: "postgres://lane_agent_<host>@<queue host>:5432/lane_queue_db", runnerName: "<host>", rustfsEndpoint: "http://<rustfs host>:9000", repos: "<repo>,<repo>" }
+```
+
+Beside `manifest` bosun accepts only `params` (strings, each an overridable param of the manifest), `envFile`, `limits` and `enabled`. The package goes into the account's store with `bosun install-package --tarball <file> --sha256 <registry digest> --commit <sha> --state-dir <the account's state dir>`; bosun resolves it when the daemon starts and verifies it before every start, so an upgrade is: install the new version, move `version`, restart bosun. **Mixed versions:** a pinned agent and the queue schema overlap across one release. A queue migration keeps the previous release's agent calls resolving through defaults, and an agent sends a new argument only to a queue that says it supports it ([`docs/guides/lane-dispatch-db-runbook.md`](../guides/lane-dispatch-db-runbook.md), "Apply order"). So migrate the queue first, then move the pins, and never leave a node's pin more than one release from the queue. `tests/bosun-manifest.test.js` parses the block above and checks it against the pinned form.
+
+**What bosun reads.** The agent's textfile metrics are the `lane_agent_*` families documented under "Textfile metrics" in
+[Pull agent client core](pull-transport.md#pull-agent-client-core-brain-1035) (`lane_agent_last_tick_timestamp_seconds`,
+`lane_agent_executions{subphase}`, `lane_agent_claims_total{answer}`, `lane_agent_listen_up`, `lane_agent_registered`,
+`lane_agent_scope_available`, `lane_agent_device_gate_closed{gate}`, `lane_agent_memory_pressure{signal}`, `lane_agent_info{version}`).

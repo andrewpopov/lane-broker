@@ -71,7 +71,7 @@ function makeHeader(overrides = {}) {
  * remote-exec's own logic, not the host admission gate.
  */
 function freshShadowEnv(extra) {
-  const f = freshEnv({ LANE_BROKER_TEST_CANCEL_GRACE_MS: '1000', ...extra }); // README "Testing hooks"
+  const f = freshEnv({ LANE_BROKER_TEST_CANCEL_GRACE_MS: '1000', ...extra }); // docs/guides/testing.md "Testing hooks"
   writeGlobalConfig(f.home, {});
   return f;
 }

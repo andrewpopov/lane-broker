@@ -15,7 +15,7 @@ import { writeBrokerLog } from './admission.js';
  *    every `remote-exec` and from `lane gc`.
  *  - `gcLogsAndResults`: `logs/` and `results/` files past `logRetentionMs`. Run from `lane gc` and, at most once a day,
  *    from a supervisor's start (`maybeDailyGc`).
- *  - `gcLeaseTmpDirs` (BRAIN-937): dead supervisors' per-lease `lb-*` temp dirs, collected only on a marker's proof (README).
+ *  - `gcLeaseTmpDirs` (BRAIN-937): dead supervisors' per-lease `lb-*` temp dirs, collected only on a marker's proof (docs/reference/state-and-gc.md "Garbage collection").
  *
  * All decide under the broker lock (`withLock`, the lock `remote-exec` creates tickets and tombstones under). None
  * removes anything while holding it: a doomed directory is first RENAMED (into `<remoteRoot>/gc-trash`, or to `lb-dead-*` in

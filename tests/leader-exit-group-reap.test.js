@@ -12,7 +12,7 @@ const GRACE_MS = 3000; // production 10 s
 const STARTUP_MS = 60_000; // a supervisor and its child can take that long to start on a loaded runner
 
 function setupRun(shellScript) {
-  const { base, home, state, env } = freshEnv({ LANE_BROKER_TEST_CANCEL_GRACE_MS: String(GRACE_MS) }); // README "Testing hooks"
+  const { base, home, state, env } = freshEnv({ LANE_BROKER_TEST_CANCEL_GRACE_MS: String(GRACE_MS) }); // docs/guides/testing.md "Testing hooks"
   writeGlobalConfig(home, { version: 1, capacity: 4, loadClose: 1000, loadOpen: 900, loadOpenSamples: 1, sampleMs: 100 });
   const repoDir = path.join(base, 'repo');
   writeRepoConfig(repoDir, { version: 1, lanes: { default: { weight: 1 } } });

@@ -762,7 +762,7 @@ function waitClosed(child, abortSignal) {
 }
 
 const DEFAULT_RESULT_WAIT_MS = 3 * 60 * 60_000;
-// Test-only seam (README "Testing hooks"): the first result-poll backoff; the cap keeps the production 6x ratio.
+// Test-only seam (docs/guides/testing.md "Testing hooks"): the first result-poll backoff; the cap keeps the production 6x ratio.
 const resultPollStartMs = () => Number(process.env.LANE_BROKER_TEST_RESULT_POLL_MS) || 5_000;
 const resultPollMaxMs = () => resultPollStartMs() * 6;
 

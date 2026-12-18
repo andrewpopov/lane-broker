@@ -77,7 +77,7 @@ function applyContact(file, name, ok, at) {
   else if (!Number.isFinite(file[name])) file[name] = at;
 }
 
-/** Test-only seam (README "Testing hooks"): park inside the critical section, after the read, until `<dir>/go` exists. */
+/** Test-only seam (docs/guides/testing.md "Testing hooks"): park inside the critical section, after the read, until `<dir>/go` exists. */
 async function pauseInUpdateForTest() {
   const dir = process.env.LANE_BROKER_TEST_PAUSE_IN_UNREACHABLE_UPDATE;
   if (!dir) return;

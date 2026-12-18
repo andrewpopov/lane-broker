@@ -103,15 +103,15 @@ test('L-1/L-4: the agent config and the repo read keys are overridable string pa
   }
 });
 
-// L-5: the README's pinned-package child for a root daemon is bosun's pinned form, and names no path into the package.
+// L-5: the bosun reference doc's pinned-package child for a root daemon is bosun's pinned form, and names no path into the package.
 const pinnedChildFromReadme = () => {
-  const readme = fs.readFileSync(path.join(root, 'README.md'), 'utf8');
+  const readme = fs.readFileSync(path.join(root, 'docs/reference/config-overlays-and-bosun.md'), 'utf8');
   const blocks = [...readme.matchAll(/^```yaml\n([\s\S]*?)^```$/gm)].map(([, body]) => body).filter((body) => body.includes('manifest: { package: "@andrewpopov/lane-broker"'));
-  assert.equal(blocks.length, 1, 'README documents one pinned lane child');
+  assert.equal(blocks.length, 1, 'the bosun reference doc documents one pinned lane child');
   return { text: blocks[0], child: load(blocks[0], { schema: CORE_SCHEMA }).modules.children.lane };
 };
 
-test('the README pinned form parses as a pinned child of this package and its manifest', () => {
+test('the bosun reference doc\'s pinned form parses as a pinned child of this package and its manifest', () => {
   const { text, child } = pinnedChildFromReadme();
   const { name } = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'));
   assert.deepEqual(validatePinnedChild(child, { name, manifest: loadManifest() }), []);

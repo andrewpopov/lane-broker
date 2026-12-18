@@ -383,7 +383,7 @@ function blobCacheFor(root, header) {
   return { root, ns: blobNamespace(header.repoIdentity), stats: { hits: 0, misses: 0, corrupt: 0, published: 0 } };
 }
 
-// Testing hook (README "Testing hooks"): lowers both transfer caps so a bomb test never needs 2 GiB.
+// Testing hook (docs/guides/testing.md "Testing hooks"): lowers both transfer caps so a bomb test never needs 2 GiB.
 function transferLimitsFromEnv() {
   const cap = Number(process.env.LANE_BROKER_TEST_TRANSFER_MAX_BYTES);
   return Number.isInteger(cap) && cap > 0 ? { maxDecodedBytes: cap, maxCompressedBytes: cap } : TRANSFER_LIMITS;

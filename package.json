@@ -29,6 +29,7 @@
     "bosun",
     "ops",
     "sql",
+    "docs",
     "src",
     "npm-shrinkwrap.json"
   ],
