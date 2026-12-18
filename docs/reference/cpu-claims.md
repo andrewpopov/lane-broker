@@ -1,0 +1,161 @@
+---
+kind: reference
+summary: Elastic CPU claims, right-sized requests and the unapproved CPU cap
+---
+# CPU claims
+
+### Elastic CPU claims (`minCpuCores`, BRAIN-360)
+
+A lane may declare `"minCpuCores": <n>` (a positive number, at most its
+`cpuCores`, or its `weight` when `cpuCores` is unset; both `cpuCores` and
+`minCpuCores` are capped at 1024; a config that violates this is refused by
+name, including through an `undeclaredLanes` template). Without it, nothing below applies and every
+decision is byte-for-byte what it was.
+
+If the lane's full `cpuCores` does not fit but the CPU projection
+(`projected-over-budget`, memory fine) is the ONLY thing denying it, admission
+re-runs the complete predicate at each smaller INTEGER claim: from the largest
+integer below `cpuCores` that also fits the CPU headroom the full-claim
+evaluation measured, down to `ceil(minCpuCores)` (a fractional floor rounds up;
+a grant is never fractional and never below the floor), over the same held leases, sample, gate and cooldown, and
+admits at the first that passes. Nothing else is ever relaxed: a memory,
+conflict, weight-capacity, load-gate, closed-CPU-gate, cooldown, pause or
+unavailable-sample denial waits exactly as before, memory is always reserved at
+the full declared `memoryBytes`, and `weight` always counts in full (a partial
+grant frees no capacity slots; the conservative choice, since `weight` is the
+exclusivity unit and not a CPU measure). If even `minCpuCores` does not fit, the
+lane waits with the same `projected-over-budget` denial (and the existing
+backfill, reservation and idle-exemption behaviour, which judge the full
+claim). Active `schedulerMode` only; shadow never denies, so it never relaxes.
+
+An elastic grant never exceeds this host's CPU budget (BRAIN-362). In active mode the
+claim an elastic ticket is evaluated and charged at is capped at `floor(budget)`
+(`capElasticClaim`), so every admission path that admits
+the full claim (a cold sample, the idle exemption, a plain fit) grants at most that,
+and the lease, history and the child's `LANE_BROKER_CPU_CORES` report it. The
+lease keeps the declared `cpuCores` beside the grant. Because grants are whole
+cores, `lane run` also refuses at once (exit 64, the usual budget message) an
+elastic lane whose smallest grant, `ceil(minCpuCores)`, exceeds `floor(budget)`
+(e.g. a floor of 3.2 on a 3.4-core budget), since it could never start. A
+non-elastic claim over the budget is refused as before, never capped; a
+non-elastic fractional claim is charged as-is and is unaffected. A budget that
+shrinks after `lane run` accepted the ticket, below its floor or to under one
+core, never caps the claim below `ceil(minCpuCores)` (or to zero): the ticket is
+denied `elastic-below-floor` before any exemption (cold sample, idle overshoot)
+could admit its full claim, and keeps waiting in case the budget grows back. As the
+queue head it is recorded futile (BRAIN-418), so it holds no reservation and smaller
+tickets backfill past it. The queue record keeps the declared claim; the cap is
+applied where the scheduler and `lane status` read it, against the budget at that
+moment, so a budget that grows back raises the grant too.
+
+The lease records `grantedCpuCores` and keeps `resources.cpuCores` as the
+declaration. Everything that charges a lease's CPU uses the grant: the CPU
+projection (including settled demand, BRAIN-354), safe-backfill head
+reservations (BRAIN-355), `lane status`, and `history.jsonl`
+(`grantedCpuCores`, additive beside `resources`) and on the result
+(`result.json`). The lease, status entry and `result.json` carry the grant only for lanes that declare
+`minCpuCores`; since BRAIN-425 every history row records `grantedCpuCores` (the declaration for a non-elastic lane). The child gets the grant in
+`LANE_BROKER_CPU_CORES`, so a test runner sizing its workers from it uses what
+it was actually given. `lane status` marks a short grant on its RUNNING line
+(`cpu=2/4 (elastic)`), and the admission log line gains `declaredCpu=` and an
+`elastic-grant` event only when a grant was reduced.
+
+Queue fairness: an elastic head is granted a partial claim when it reaches the
+head (the point of the feature). Backfill never uses elasticity to get ahead:
+resource-backfill selection still requires the candidate's FULL claim to fit
+the head's denial headroom, a reserved head refuses every backfill candidate
+regardless, and a safe backfill (BRAIN-355) is judged with the blocked head's
+full claim already reserved, so a smaller grant cannot delay the head.
+
+Remote: a runner applies the same admission (it is the same code). The submitter
+sends `minCpuCores` in the exec header (only for an elastic lane), and the
+runner's grant comes back as an additive `grantedCpuCores` on the remote result,
+so the submitter's result and history record it too. `remote-probe` advertises
+the `elastic-claims/1` capability and reports `reservedCpuCores` (grants, not
+declarations). The client's static "never fits" runner check uses the floor only
+for a runner that advertises `elastic-claims/1`; any other (older) runner is
+judged on the FULL claim, since it would be dispatched the full claim and refuse
+it terminally (exit 64) if its budget is smaller. Upgrade runners before relying
+on elasticity.
+
+Pull dispatch (BRAIN-1099, queue migration 009): the ticket carries the floor as
+`tickets.min_cpu_cores` (only when it is below `cpuCores`). Until the ticket has
+waited `lane_dispatch.cluster.elastic_floor_after_s` (default 600, 10 min; set it with
+`UPDATE lane_dispatch.cluster SET elastic_floor_after_s = <seconds>`) `ld_claim`
+needs its full `cpuCores`; after that it needs `ceil(min_cpu_cores)`, and a runner
+whose free CPU is between the two claims it at the largest integer that fits
+(`tickets.claimed_cpu_cores`, answered as the claim's `cpu_cores`). The agent passes
+that grant to `lane remote-exec --claim-cpu-cores <k>`, which runs the ticket with
+`cpuCores` k and the floor kept below it; the runner's own admission then decides the
+final grant (it may shrink further, never below the floor), which is what the child
+sees as `LANE_BROKER_CPU_CORES`. A full fit keeps the declared claim.
+
+**Aged-head reservation on pull (BRAIN-1099).** `ld_claim` takes two optional
+arguments, the CPU and memory this runner could offer once its own claims end
+(its free figures plus what those claims hold, CPU capped at `cpuBudgetCores`;
+outside load stays counted). An agent sends them only when `ld_register` answers
+`head_reserve: true`, so a new agent keeps claiming from a queue still at schema 8.
+The head is the top ticket this runner could ever fit (same eligibility and order
+as the claim; a static test pins the two queries together). When it has waited
+`age_horizon_s` (60 min), does not fit now, and the runner holds at least one
+claim of its own, the answer is `{status: 'none', reserved_for: <id>}`: nothing
+smaller is backfilled past it, and the freed cores go to the head. A head too big
+for a runner on CPU or memory is passed over there, so a large head never wedges a
+small runner and the next aged ticket that runner could fit is reserved instead. A
+runner with nothing of its own running never holds (the head is futile there, as
+BRAIN-418 judges a head on a drained host), so no runner is idled indefinitely. An
+agent at 0.105 or older sends no capacity and never holds back.
+
+**Weight-aware claims and requeue (BRAIN-1106, queue migration 010).** The capacity an
+agent sends gains the broker's free weight and its per-ticket weight limit
+(`max(1, min(maxLaneWeight, floor(capacity / 2)))`), sent only when `ld_register` answers
+`claim_weight: true`. Free weight is the broker capacity less held leases, its queued
+tickets and every execution whose lane has neither a lease nor a queue record yet
+(fetching, or preparing the snapshot, git and deps), each charged at the limit. `ld_claim`
+offers only a ticket whose `header.weight` (absent or not a number counts 0, capped at the
+limit) fits, so a claim is made only for work the broker can start now. The aged head must fit
+the weight now as well as cores and memory, or the answer is `reserved_for`; its age is the
+credited age (a ticket with `ages = false` never reserves) and it is picked in claim order,
+so a fresh priority-9 ticket outranks an aged low one. An agent on a queue below 010 claims
+without weights; `claimOnce` flags that as `fallback: true` and logs it once. A ticket whose
+local supervisor died before the broker admitted it (`supervisor-died-while-queued`,
+`neverStarted`) is requeued by `ld_finish` at most 3 times, with the release backoff and a
+cleared token, so a late call of the old attempt is fenced; after that it finishes
+`unfinished` with `requeuesExhausted: true`.
+
+### Right-sized CPU requests (`rightSizeFromHistory`, BRAIN-550)
+
+A lane's declared `cpuCores` is usually a ceiling, not what it uses (24 h of runs: the median run used about 68% of its
+reserved cores), and a runner refuses work while the reservations, not the busy cores, fill its budget. So once a
+(repo, lane) has **5 finished runs with `observedCpu`** in the last 14 days (most recent 50; a run counts once it has 3 heartbeat samples, so
+short ad-hoc runs count), `lane run` requests
+
+    target = ceil(p90 of per-run mean cores x 1.2), clamped to [minCpuCores or 1, declared cpuCores]
+
+instead of the declaration. The request is what admission charges, what the lease and the history row record as
+`grantedCpuCores`, what a remote runner is asked to reserve, and what the child sees in `LANE_BROKER_CPU_CORES`. Elastic grants
+still apply below it, down to `minCpuCores`. A run granted less than it requested counts at its requested-equivalent
+(`mean / granted x requested`), so a throttled run cannot talk the lane down further. With fewer than 5 samples nothing changes.
+
+Never right-sized: an explicit `--cpu`, an `exclusive` lane, a lane with `rightSize: false`, and every lane when the global
+`rightSizeFromHistory` is `false` (default `true`). Memory and weight are untouched. Because the request follows the grant, a
+lane whose workers size from `LANE_BROKER_CPU_CORES` can only drift down while its p90 mean stays under the request divided by 1.2;
+set `rightSize: false` (or `--cpu`) on a lane that must keep its declared width.
+
+`lane status` shows `cpu <declared>→<granted> (right-sized)` on a running lease; `--json` carries `declaredCpuCores`,
+`grantedCpuCores` and `rightSized`. The history row records `requestedCpuCores` (what admission was asked for) and, only
+when it differs from the declaration, `declaredCpuCores`. `lane suggest` reads `resources.cpuCores`, which is now the right-sized
+request, so its `declared=` column shows that request once a lane is right-sized.
+
+### Unapproved CPU cap (`maxUnapprovedCpuCores`, BRAIN-552)
+
+A request is **approved** at its declared `cpuCores` only when that lane is explicitly declared under `lanes` in the repo's
+**committed** `.lane-broker.json` (`git show HEAD:.lane-broker.json` from the checkout root). Everything else is capped, client side, to
+`max(committed cpuCores for that lane, maxUnapprovedCpuCores)`: an undeclared or ad-hoc lane (an `undeclaredLanes.as` template's size is not
+approval for an ad-hoc name), `--cpu` above the committed declaration, a working-tree config that raises a lane above HEAD, and any run with no git
+or no committed file. `maxUnapprovedCpuCores` is a global config key (positive number, default 4). The cap applies to `cpuCores`, and to
+`minCpuCores` when it would exceed the capped claim, before right-sizing. Each cap writes one stderr line, for example
+`lane run: cpu 9 -> 4 (lane "zirk812": lane "zirk812" is not declared in the committed .lane-broker.json; maxUnapprovedCpuCores 4)`.
+
+An exclusive run is not capped (it claims the whole budget by design). A runner never re-caps: the cores in a `lane remote-exec` header were
+already capped by the submitting client, and the runner's snapshot has no git.
