@@ -122,7 +122,7 @@ test('--wheels-only without python3 >= 3.12 fails naming it', () => {
 
 // One wheel per CPython the fleet runs (Homebrew on the Macs, Ubuntu 24.04 and 26.04 on WSL) on each platform it runs.
 const PYTHONS = ['cp312', 'cp313', 'cp314', 'cp315'];
-const PLATFORMS = { 'macOS arm64': /-macosx_\d+_\d+_arm64\.whl$/, 'macOS x86_64': /-macosx_\d+_\d+_x86_64\.whl$/, 'linux x86_64': /-manylinux_[\w.]*x86_64\.whl$/ };
+const PLATFORMS = { 'macOS arm64': /-macosx_\d+_\d+_arm64\.whl$/, 'macOS x86_64': /-macosx_\d+_\d+_x86_64\.whl$/, 'linux x86_64': /-manylinux_[\w.]*x86_64\.whl$/, 'linux aarch64': /-manylinux_[\w.]*aarch64\.whl$/ };
 
 test('every wheel is pinned to one version with a sha256 per wheel, covering the fleet matrix', () => {
   assert.deepEqual(pins.map(({ name }) => name), ['numpy', 'pillow']);
