@@ -122,7 +122,7 @@ const CANARIES = [
   [DENY_REPO, `${CLAIM_DENIED}     AND lane_dispatch.ticket_weight(t.header, p_weight_limit)`, '     AND lane_dispatch.ticket_weight(t.header, p_weight_limit)'],
   [HEAD, `p_capacity_mem, p_free_mem)\n     AND NOT (t.lane_key = ANY (coalesce(p_held_keys, '{}')))\n     AND t.requires <@ coalesce(p_has_tools, '{}')\n${CLAIM_DENIED}`, `p_capacity_mem, p_free_mem)\n     AND NOT (t.lane_key = ANY (coalesce(p_held_keys, '{}')))\n     AND t.requires <@ coalesce(p_has_tools, '{}')\n`],
   [NEEDED, "AND NOT lane_dispatch.denied(v_deny, lane_dispatch.ticket_repo(t.header), t.lane, t.requires));", ');'],
-  [EMPTY, "SELECT r.protocol, r.deny INTO v_protocol, v_deny", "SELECT r.protocol, '{repo:repoB}'::text[] INTO v_protocol, v_deny"],
+  [EMPTY, "SELECT r.protocol, r.deny, r.drain_until INTO v_protocol, v_deny, v_drain_until", "SELECT r.protocol, '{repo:repoB}'::text[], r.drain_until INTO v_protocol, v_deny, v_drain_until"],
   [REPORT, "UPDATE lane_dispatch.runners SET facts = v_satisfied, unmet = v_unmet, deny = v_deny, facts_at = lane_dispatch.now() WHERE host = v_me.host;", "UPDATE lane_dispatch.runners SET facts = v_satisfied, unmet = v_unmet, deny = v_deny, facts_at = lane_dispatch.now() WHERE host <> v_me.host;"],
   [REPORT, "IF cardinality(v_deny) > 32 THEN", "IF cardinality(v_deny) > 3200 THEN"],
 ];
