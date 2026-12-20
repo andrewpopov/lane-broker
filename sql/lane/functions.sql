@@ -1309,7 +1309,7 @@ CREATE OR REPLACE FUNCTION lane_dispatch.ld_claim(p_req uuid, p_free_cpu real, p
                                                   p_free_weight real DEFAULT NULL, p_weight_limit real DEFAULT NULL) RETURNS jsonb
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, lane_dispatch, pg_temp AS $$
 DECLARE v_me record; v_out jsonb; v_now timestamptz; v_protocol int; v_held int; v_id uuid; v_epoch int; v_token uuid; v_avoid_grace interval; v_floor_after interval;
-        v_head record; v_t record; v_grant real; v_deny text[];
+        v_head record; v_t record; v_grant real; v_deny text[]; v_drain_until timestamptz;
 BEGIN
   PERFORM lane_dispatch.ld_entry();
   SELECT p.host, p.tags, p.allowed_repos, p.max_claims, p.repo_mode, p.platform INTO v_me FROM lane_dispatch.principals p WHERE p.login_role = session_user AND p.kind = 'agent' FOR UPDATE;
@@ -1323,11 +1323,12 @@ BEGIN
   PERFORM lane_dispatch.runner_seen(v_me.host);
   v_out := lane_dispatch.claim_replay(p_req);
   IF v_out IS NOT NULL THEN RETURN v_out; END IF;
-  SELECT r.protocol, r.deny INTO v_protocol, v_deny FROM lane_dispatch.runners r WHERE r.host = v_me.host;
+  SELECT r.protocol, r.deny, r.drain_until INTO v_protocol, v_deny, v_drain_until FROM lane_dispatch.runners r WHERE r.host = v_me.host;
   IF NOT FOUND OR v_protocol < lane_dispatch.protocol_min() THEN
     RETURN jsonb_build_object('status', 'upgrade', 'protocol_min', lane_dispatch.protocol_min());
   END IF;
   v_now := lane_dispatch.now();
+  IF v_drain_until > v_now THEN RETURN jsonb_build_object('status', 'none', 'draining', true, 'drain_until', v_drain_until); END IF;
   SELECT make_interval(secs => c.avoid_grace_s), make_interval(secs => c.elastic_floor_after_s) INTO v_avoid_grace, v_floor_after FROM lane_dispatch.cluster c WHERE c.id = 1;
   SELECT count(*) INTO v_held FROM lane_dispatch.tickets t WHERE t.host = v_me.host AND t.state IN ('claimed','running');
   IF v_held >= v_me.max_claims THEN RETURN jsonb_build_object('status', 'none'); END IF;

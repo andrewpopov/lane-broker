@@ -77,6 +77,8 @@ function entryCalls(t1) {
     'ld_ticket_by_key/2': [logins.s1, ['k', { capability_class: 'linux' }]],
     ld_known_hosts: [logins.s1, []],
     ld_set_platform: [logins.admin, ['a2', 'linux']],
+    ld_set_drain: [logins.admin, ['a1', '1 hour']],
+    ld_runner_drains: [logins.s1, []],
     ld_prune_candidates: [logins.admin, ['1 day', '7 days', null, null, 10]],
     ld_prune: [logins.admin, [[id], '7 days']],
     ld_prune_chunks: [logins.admin, ['1 hour', 10]],

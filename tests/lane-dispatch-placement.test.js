@@ -3,7 +3,9 @@ import { describe, test, before, after, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { parseCli, policyMatchSql, roleSql } from '../ops/runner/runner-admin-lib.js';
 import { pgSkipOption } from './lane-db-harness.js';
-import { applyMigrations } from '../src/lane-db.js';
+import fs from 'node:fs';
+import path from 'node:path';
+import { applyMigrations, LANE_SQL_DIR } from '../src/lane-db.js';
 import { startDispatchCluster, World, logins, call, enqueue, claim, finish, setNow, tid, waitBlocked, downgradeToV14 } from './lane-dispatch-fixture.js';
 
 /** PKG-439: placement constraints (capability class, avoid_hosts) on the queue, enforced by ld_claim through one predicate. */
@@ -163,9 +165,9 @@ const GUARDS = {
     assert.deepEqual(await placementColumns(), ['avoid_hosts', 'capability_class', 'class_platform', 'platform']);
     await downgradeToV14(w);
     await su.query('DROP TABLE lane_dispatch.receipts CASCADE');
-    await su.query('DELETE FROM lane.schema_version WHERE version = 18');
+    await su.query('DELETE FROM lane.schema_version WHERE version >= 18');
     assert.deepEqual(await placementColumns(), [], 'a v14 schema has no placement column');
-    assert.deepEqual((await applyMigrations(su)).applied, ['015-placement-constraints.sql', '016-runner-facts.sql', '017-runner-budget.sql', '018-receipts.sql']);
+    assert.deepEqual((await applyMigrations(su)).applied, REAL_MIGRATIONS.slice(14));
     assert.deepEqual(await placementColumns(), ['avoid_hosts', 'capability_class', 'class_platform', 'platform']);
     await call(await w.as(logins.admin), 'ld_set_platform', 'a1', 'linux');
     await enqueue(await submit(w), tid(1), { capabilityClass: 'linux' });
@@ -464,6 +466,8 @@ const SQL_CANARIES = [
   ['the platform setter touches more than the platform', 'ld_set_platform changes the platform alone, for the admin alone, and refuses an unknown host or platform',
     'SET platform = p_platform WHERE host = p_host AND kind = \'agent\';', "SET platform = p_platform, max_claims = 1 WHERE host = p_host AND kind = 'agent';"],
 ];
+
+const REAL_MIGRATIONS = fs.readdirSync(path.join(LANE_SQL_DIR, 'migrations')).filter((f) => /^\d+-.*\.sql$/.test(f)).sort();
 
 describe('placement constraints on a disposable Postgres (PKG-439)', { skip: pgSkipOption, timeout: 900000 }, () => {
   let cluster;
