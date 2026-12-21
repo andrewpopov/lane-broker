@@ -4,7 +4,7 @@ summary: Returning files from a remote run, the queue timeout and what happens w
 ---
 # Remote run lifecycle
 
-### Returning files from a remote run (BRAIN-398)
+### Returning files from a remote run
 
 A gate that leaves a stamp for a later check (a lane stamp, a report) writes it on the runner, not in your worktree. List
 those files and a remote run brings them back:

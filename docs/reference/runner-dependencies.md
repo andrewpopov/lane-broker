@@ -4,7 +4,7 @@ summary: Dependencies and setup on a runner, and the installed-deps cache
 ---
 # Runner dependencies
 
-### Dependencies and setup on the runner (BRAIN-320)
+### Dependencies and setup on the runner
 
 ```json
 // .lane-broker.json (the repo)
@@ -123,7 +123,7 @@ because the local tree's own dependencies could turn it green — and prints
 `lane: remote failed during deps (exit N); this can also be a registry or
 network failure on <runner>`.
 
-### Installed-deps cache (BRAIN-389)
+### Installed-deps cache
 
 `npm ci` costs 25-45 s on every remote run, which dwarfs a short lane. The
 runner keeps each installed `node_modules` under

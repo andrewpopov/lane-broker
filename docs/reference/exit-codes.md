@@ -1,6 +1,6 @@
 ---
 kind: reference
-summary: The exit codes lane run returns and what each means
+summary: The exit codes lane run and the other lane and lane-store commands return, and what each means
 ---
 # Exit codes
 
@@ -28,3 +28,11 @@ summary: The exit codes lane run returns and what each means
 | `89` | `lane priority`: legacy scheduler (no valid fence or `fairness-v2.json`); priority reorders nothing until `lane migrate-scheduler`. |
 | `124` | Killed by the no-progress watchdog (`reason: "no-progress"`) or the silence watchdog (`reason: "silence"`), see [Watchdogs and reaping](watchdogs-and-reaping.md). |
 | `130` | Cancelled (SIGINT/SIGTERM) while still queued, before the lane ever started. |
+| `70` | `lane-store serve`: another process took the store lock, so the store shut down (`src/store/cli.js`). |
+
+## Other commands
+
+- `lane-store compare` exits `2` on divergence or a lost object; any other `lane-store` error exits `1`.
+- `lane doctor --dispatch-only` exits `1` when any check failed; `lane lease-check` exits `1` when the id is not a live lease on this host.
+- `lane drain-hook --status` exits `75` while the drain is not finished, `1` on an error, `2` on usage.
+- Every other command exits `0` on success, `1` on a runtime error and `2` on a usage error. See [the command index](cli.md#command-index).

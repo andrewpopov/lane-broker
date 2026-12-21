@@ -4,7 +4,7 @@ summary: How queued work moves between runners, and what decides a move
 ---
 # Cross-runner rebalance
 
-### Cross-runner rebalance (BRAIN-436)
+### Cross-runner rebalance
 
 A ticket that has sat **queued** on its runner past `remoteRebalanceMinQueuedMs` is taken back and sent to a runner that has
 room now. Only a ticket the runner has not admitted moves: nothing has run, so no deps, setup or command ran on the first

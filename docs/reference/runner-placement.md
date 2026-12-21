@@ -4,7 +4,7 @@ summary: Requires, capability tags, pinning, avoiding a runner, placement constr
 ---
 # Runner placement
 
-### Tools a lane needs on the runner (`requires`, BRAIN-623)
+### Tools a lane needs on the runner (`requires`)
 
 A lane (and, as a default for every lane, the repo) may name executables a runner must have on its `PATH`:
 
@@ -68,14 +68,14 @@ Two more checks need nothing from the lane (BRAIN-623):
   `src/` plus `package.json` (what an unclean shutdown leaves behind). A runner reporting any is skipped (`truncated install: 2 zero-length
   file(s) (src/a.js, src/b.js)`). A runner that reports no `integrity` (older) is not skipped for it; use the version floor to exclude those.
 
-### `remoteExclusive` (BRAIN-649) - removed in 0.65.0
+### `remoteExclusive` (removed)
 
 `remoteExclusive` is refused at config load, by name, with exit `64` (on `lane run` and on a runner's intake of a snapshot that still carries it, `true` or `false`):
 `lane "<name>": "remoteExclusive" is no longer supported: it holds a whole runner. Remove it and book cpuCores/memoryBytes honestly; leases are CPU-enforced (BRAIN-695).`
 A lane that holds a whole runner is the opposite of an enforced lease: book `cpuCores` and `memoryBytes` and let the scheduler share the runner.
 The `remote-exclusive/1` capability is no longer advertised.
 
-### Runner capability tags (`requiresTags` / `runnerTags`, BRAIN-649)
+### Runner capability tags (`requiresTags` / `runnerTags`)
 
 A runner declares what it supports in its **own** global config, `"runnerTags": ["browser"]` (names as for `requires`; default none). A lane (or
 the repo) lists `"requiresTags": ["browser"]`; the sets merge like `requires`. It is one more readiness check (`tags`, `src/runner-readiness.js`):
@@ -83,7 +83,7 @@ the submitter sends `--tags browser` in the probe it already makes, the runner a
 lacks a tag, or an older one that answers nothing, is **not ready** and shows `missing tag browser` in `lane status`. Use it to keep a lane off
 a runner whose OS or tooling the repo does not support (Playwright on an unsupported distro) by leaving the tag off that runner.
 
-### Pinning a run to a runner (`--tag` / `--runner`, PKG-468)
+### Pinning a run to a runner (`--tag` / `--runner`)
 
 `lane run --runner evo-x2` runs the ticket only on the pull runner named `evo-x2` (`--target-host evo-x2` is the same flag by another name, PKG-439); `--tag t` (repeatable) adds any tag. It stays a **claim filter**, not a push: the ticket is enqueued with
 `requires_tags = <lane requiresTags> + <per-run tags>` and the queue's `eligible()` lets a runner claim it only when its principal's tags cover all of them.
@@ -96,7 +96,7 @@ a runner whose OS or tooling the repo does not support (Playwright on an unsuppo
 - **Old runners.** The filter is in the queue, so a runner of any version sees only tickets whose tags its principal covers; none needs an upgrade for pinning. The lane-broker release must be installed on the Mac that submits.
 - **Use.** `--runner` is a debugging and canary tool: it takes the ticket off every other runner, so a pin to a busy or drained runner waits for it.
 
-### Keeping a lane off a scarce runner (`avoidTags`, BRAIN-1072)
+### Keeping a lane off a scarce runner (`avoidTags`)
 
 `requiresTags` is a hard filter. `"avoidTags": ["gpu-d3d12-iris-xe"]` on a lane is a soft one: a runner that declares one of those tags in
 its `runnerTags` is **avoided**. It is placed on only when no runner without the tag is up for the ticket. "Up" means probed and ready,
@@ -119,7 +119,7 @@ drained), the avoided runners rank with the rest as before. Use it for a runner 
   too. A runner that answers no tags at all (one older than `requiresTags`) avoids nothing. An avoided tag is never a readiness gap.
 - **Pull dispatch** (`lanePull.enabled`) honours it softly, in the queue. The ticket is enqueued with the lane's `avoidTags` (`tickets.avoid_tags`), and `ld_claim` skips it for an agent whose principal tags overlap them until the ticket has waited `lane_dispatch.cluster.avoid_grace_s` (default 120; set it with `UPDATE lane_dispatch.cluster SET avoid_grace_s = <seconds>`). Other agents take it at once; after the grace period any agent may, so a lone avoided runner never starves a lane. The wait counts from the first enqueue, not from a requeue, and an avoided agent notices the end of the grace period on its next poll (at most 15 s). `ld_placeable` still counts avoided agents, so placement never refuses a ticket because every eligible agent is avoided. Ordering and `requiresTags` matching are unchanged.
 
-### Placement constraints (`--class`, `--avoid-host`, PKG-439)
+### Placement constraints (`--class`, `--avoid-host`)
 
 A ticket can name where it may run, and the pull queue enforces it at claim time (migration 015, `lane_dispatch.placeable_on`): the candidate query of `ld_claim`, its head-reserve query, `ld_needed_tools` and the scarcity order key all call that one predicate, so a runner neither takes a ticket it may not run nor holds capacity back for one. Both are hard; the soft `avoidTags` above is unchanged and keeps its grace period. Pinning to one runner (`--runner`, or its alias `--target-host`) is not a placement column: it is the `host:<runner>` tag of "Pinning a run to a runner" above, which `eligible()` already tests.
 
@@ -135,7 +135,7 @@ A ticket can name where it may run, and the pull queue enforces it at claim time
 - **Mixed versions.** The placement arguments are never trimmed off against an older queue: it answers 42883 and the run is refused (`76`, "queue too old for placement constraints"). A placed envelope is version 3, which the PKG-438 reader (versions 1 and 2) refuses, so an older recovery process cannot enqueue the run without its placement. An older client against this queue sends no placement and is unaffected; older agents are safe because the filtering is in `ld_claim`, whose signature is unchanged.
 - **Follow-up outside this repo.** The zirkbot collector `ops/monitoring/collectors/lane-pull.sql` reimplements `eligible`; it does not know placement yet.
 
-### Prewarming a runner (`prewarm`, `lane runner prewarm`, BRAIN-649)
+### Prewarming a runner (`prewarm`, `lane runner prewarm`)
 
 `"prewarm": true` on a lane marks its `remoteDeps`/`remoteSetup` as worth warming (a cold `art:pull` is minutes). From a checkout of the repo,
 `lane runner prewarm [--lane <name>] [--runner <name>] [--dry-run]` sends that lane's snapshot to each online runner (or one) with the command

@@ -94,7 +94,7 @@ node ops/runner/lane-runner-admin.js status <host>
 
 ## A node's submit login
 
-A fleet node's dispatcher (`_fleet` under a root bosun) submits dispatch-only as its own login, `lane_submit_<node>` (BRAIN-1853; [runner resources](../reference/runner-resources.md#dispatch-only-node-brain-1853), *Dispatch-only node*). The same tool creates it from the admin's Mac, with the same dry run, per-host lock, quiet secret handling, `pg_hba` edit and invariant, and resume:
+A fleet node's dispatcher (`_fleet` under a root bosun) submits dispatch-only as its own login, `lane_submit_<node>` (BRAIN-1853; [runner resources](../reference/runner-resources.md#dispatch-only-node), *Dispatch-only node*). The same tool creates it from the admin's Mac, with the same dry run, per-host lock, quiet secret handling, `pg_hba` edit and invariant, and resume:
 
 ```sh
 node ops/runner/lane-runner-admin.js add-submit <node> --ip <node tailnet IPv4> [--out <dir> --broker-home <absolute dir on the node>] [--note <text>] [--apply]
@@ -192,7 +192,7 @@ When this database is unreachable from a host that sets `lanePull.localFallbackW
 
 One unit on pitelite runs the client side (templates in `ops/pull/`): `lane-pull-gc.timer` hourly (`lane-pull-gc.service`, an admin login whose password `/etc/lane-pull/gc-admin.pass` is root:root 0600 and reaches only that unit through `LoadCredential=`, with the submitter password `/etc/lane-pull/submit.pass` hidden from it by `InaccessiblePaths=`). There is no tender unit: a dead supervisor's ticket is settled by the reconcile sweep, `lane wait` or `lane cancel`. **`train-lane-runner-watch.timer` (every 60 s, `lane runner watch`, which calls `sweepOrphans`) is required for pull**: it settles those tickets, sends the cancel a ticket owes its row after a queue outage (`<state>/pull/<id>/cancel-owed.json`) and is the only thing that does so unattended; keep it enabled on every host that runs `lane run` for pull. `lane pull gc` passes `rows_after = lanePull.rowRetentionMs` (default 7 days) and refuses a smaller `--rows-after`, because the client's enqueue horizon assumes a row survives that long. Paging state is `<state>/pull/gc-state.json`. gc also expires local state: a ticket's ledger entry and `pull/<id>/` (envelope, staged copies) after `lanePull.ledgerRetentionMs` (default 45 days; the config refuses below 35 days, the queue's backup retention), never while an attempt record exists.
 
-## Ticket status for merge-train (migration 011, PKG-437)
+## Ticket status for merge-train (migration 011)
 
 `011-ticket-status.sql` adds four `lane_dispatch.tickets` columns: `late_result jsonb`, `late_result_at timestamptz`, `log_state text` (null or `missing`) and `status_changed_at timestamptz` (stamped at every transition). `train_reader` is a NOLOGIN group role holding USAGE on schema `lane` and SELECT on `lane.ticket_status_v1`, nothing else: no table, no `ld_*` function, no USAGE on `lane_dispatch` (grants in `functions.sql`, so every apply keeps them, and only once the role exists). The production login that gets `train_reader` is cluster-level and out of this repo's scope (zirkbot `cluster.toml`); until it is mapped, nothing logs in as the role.
 
@@ -224,7 +224,7 @@ Then re-apply `functions.sql` as `lane_migrate` (the command under *Applying mig
 
 **Log missing.** Each `ld_reap` marks `log_state = 'missing'`, once, on a `finished` ticket with no `result->>'logSha256'` that finished more than 10 minutes and less than 24 hours ago, and sends `log-missing`. It runs under the `cluster` row lock like the rest of the reaper. A ticket that finished more than 24 hours ago is never marked, so the first reap after migration 011 sends no burst of old events.
 
-## Repo authorization (migration 013, BRAIN-1116)
+## Repo authorization (migration 013)
 
 `principals.repo_mode` is `open`, `audit` or `enforce`. **open** and **audit** ignore `allowed_repos` (both claim any repo; `audit` is the staging mode before enforce and behaves as `open` for now). **enforce** claims only a ticket whose repo name the list names: `*` names nothing, an empty list claims nothing. The migration sets every agent that exists to `open`, so applying it changes nothing a runner sees; a principal created afterwards starts at `enforce`. The repo name is `header->>'repoName'` as the submitter stamped it (`lane_dispatch.ticket_repo(header)`); a ticket with no name is `adhoc`, and only a runner whose list names `adhoc` takes it under enforce. Tool discovery (`ld_needed_tools`), both selects of `ld_claim`, `scarcity` and `ld_placeable` all go through the one `lane_dispatch.eligible(tags, name, ptags, list, mode)`. `ld_placeable(text, text[])` (a submitter that sends no name) scores the ticket as `adhoc`; `ld_placeable(text, text[], text)` takes the name; `ld_placeable_detail` (PKG-468) has the same two forms.
 
@@ -232,7 +232,7 @@ Then re-apply `functions.sql` as `lane_migrate` (the command under *Applying mig
 
 `lane.pull_repo_audit` (read by `lane_reader`; `lane_admin` holds SELECT only) counts the tickets that are queued, held (`claimed`, `running`), or finished/cancelled/withdrawn/lost in the last 15 minutes, per `repo`, `named` (false when the header carries no name), `submitter` (`tickets.owner`, a role name), `submitter_version` (`header->>'brokerVersion'`), `state`, `host`, `covered_configured` (some agent with `max_claims > 0` has the tags and lists the repo, modes ignored), `covered_live` (the same agent was seen in the last 10 minutes) and `holder_would_deny` (the host holding the ticket does not list the repo, or has no principal). Each state group is one branch of a `UNION ALL`, so each uses its partial index (`tickets_queued`, `tickets_held`, `tickets_terminal_recent`), and coverage is worked out once per distinct `(repo, requires_tags)`. The view calls `ticket_repo`, so `lane_reader` holds EXECUTE on that one pure function.
 
-## Dispatch keys (migration 014, PKG-438)
+## Dispatch keys (migration 014)
 
 A caller that loses the ticket id (a `lane run` killed or timed out) submits with a dispatch key and finds the run again by it. `014-dispatch-key.sql` adds `lane_dispatch.tickets.dispatch_key text` (null, or 1-200 characters of `[A-Za-z0-9:._/-]`, enforced by a CHECK) and the unique partial index `tickets_dispatch_key ON tickets (dispatch_key) WHERE dispatch_key IS NOT NULL AND state <> 'withdrawn'`. It touches no role, so a NOCREATEROLE migrator applies it. `lane.ticket_status_v1.dispatch_key` is the column (same type and position as the NULL it replaced).
 
@@ -247,11 +247,11 @@ The key is global, not per owner: callers namespace it (merge-train: `train:<rep
 
 `lane run --dispatch-key <key>` never falls back: a key needs the pull queue. The run is refused (exit 76, "dispatch key needs the pull queue") when the lane would not be dispatched, pull dispatch is off, or placement would choose a push runner, local execution or the legacy flow; and when the queue lacks the 19-argument enqueue (42883, a queue below migration 012) the key is never trimmed off. A key the queue already holds is observed, never submitted again: for a ticket this machine has a record of, the run answers with `lane wait` semantics; otherwise it attaches to the queue ticket (no placement, no snapshot, no supervisor), waits until it ends and reports its exit from the stored result, which it keeps as a local result so a later run answers from it (no history row: this machine ran nothing). `--detach` prints the held id at once. A `--detach` that submits prints an id only after the queue answered the enqueue, and it is the id the queue holds for the key, so two callers racing on one key print the same id. A refusal (old queue, foreign owner, a withdrawn ticket) is a ledgered decision published with its exit (76 or 64), so a recovery after a crash publishes it instead of sending the enqueue again. A keyed submission's envelope is version 2, which a release older than the key refuses (it checks for version 1), so it can never enqueue the run without its key. `--dispatch-key` and `--id` are exclusive (exit 64).
 
-## Runner facts and deny (migration 016, BRAIN-2082)
+## Runner facts and deny (migration 016)
 
 `016-runner-facts.sql` adds `runners.facts text[]`, `unmet jsonb`, `deny text[] NOT NULL DEFAULT '{}'` and `facts_at`. A runner publishes them through `ld_report_facts(satisfied, unmet, deny)` (granted to `lane_agent`, resolved from `session_user`, bounds 64/32/32 and 120 characters, `22023` past them). `ld_claim` (signature unchanged), its head reservation and `ld_needed_tools` skip tickets that `lane_dispatch.denied(runners.deny, repo, lane, requires)` matches; an empty deny, or a runner that never reported, is today's behaviour. `ld_enqueue` and `ld_enqueue_fenced` refuse a `requires` over 16 entries or 120 characters, or not of the grammar's shape. Rollout: apply 016, then upgrade agents; an agent against a queue below 016 logs once and claims without reporting.
 
-## Placement constraints (migration 015, PKG-439)
+## Placement constraints (migration 015)
 
 `015-placement-constraints.sql` adds `lane_dispatch.principals.platform` (`darwin`, `linux`, `win32` or NULL) and three columns to `tickets`: `capability_class` (`<platform>[+tag...]`, CHECKed), `class_platform` and `avoid_hosts text[] NOT NULL DEFAULT '{}'`. Pinning to one runner has no column: it is the `host:<runner>` tag (migration 012) in `requires_tags`. No backfill: every existing ticket is unconstrained. It touches no role, so a NOCREATEROLE migrator applies it. `functions.sql` then:
 
@@ -284,7 +284,7 @@ Do not use `add` for this: it rewrites tags, repos and max_claims through `ld_se
 
 Rollout order: apply 015 (the migrator), set the platforms, then update the clients (`lane` on the submitters, the merge-train host). A queue below 015 refuses a placed run (`76`, "queue too old for placement constraints") and never runs it without its placement; an old client against a migrated queue is unaffected. The zirkbot collector `ops/monitoring/collectors/lane-pull.sql` reimplements `eligible` and does not know placement; it needs its own change.
 
-## Weight-aware claims and requeue (migration 010, BRAIN-1106)
+## Weight-aware claims and requeue (migration 010)
 
 `010-claim-weight.sql` changes no table: it versions the function set. `ld_claim` gains two trailing parameters after the 1099 capacity pair, `p_free_weight` and `p_weight_limit` (NULL for an older agent: no weight check). `ld_register` answers `claim_weight: true`, and an agent sends the weights only to a queue that does. `functions.sql` drops the seven-argument `ld_claim`, so a 1099 agent's seven-argument call resolves to the new function through the defaults. `ld_finish` of `{kind: 'unfinished', reason: 'supervisor-died-while-queued', neverStarted: true}` requeues the ticket (the shared `not_before` backoff, token and host cleared, so a late `ld_finish`, `ld_start` or `ld_heartbeat` of the old attempt is fenced) while `requeues < 3` and no cancel is pending, answering `{fenced: false, state: 'queued'}`; after that it finishes unfinished with `requeuesExhausted: true` and `requeues` added. The reason stays `supervisor-died-while-queued`, which the submitter treats as proof nothing ran.
 
@@ -296,10 +296,10 @@ PGHOST=<host or socket dir> PGUSER=<owner> PGDATABASE=<db> node --input-type=mod
 
 It prints `{ version: 10, applied: [...] }` and is safe to repeat. An agent that reaches a queue below 010 claims without weights, logs it once and reports `fallback: true`; that fallback is removed once every agent and queue is on schema 10.
 
-## Runner budget (migration 017, BRAIN-3410)
+## Runner budget (migration 017)
 
 `017-runner-budget.sql` adds nullable `runners.budget_cpu real`, `budget_mem bigint` and `budget_at`. `ld_claim` (signature unchanged) stores its `p_capacity_cpu` and `p_capacity_mem` there when they are given and differ from the stored figures; a runner that never sends them keeps a NULL budget. `ld_claimable_count()` (granted to `lane_agent`, resolved from `session_user`) counts the queued tickets the caller passes `eligible`, `placeable_on`, `denied` and the avoid grace for, whose cpu need and memory fit the budget; a NULL budget fits everything, and a caller with no runners row or below `protocol_min()` gets 0. It is an upper bound: it leaves out `ld_claim`'s tools, held-key, weight, `max_claims` and `reserved_for` gates, so it can overcount and never undercounts. Rollout: apply 017, then upgrade agents; nothing calls the count yet.
 
-## Test receipts (migration 018, PKG-562)
+## Test receipts (migration 018)
 
 `018-receipts.sql` creates `lane_dispatch.receipts` (`id` is the lane run id; `head_sha` and a present `head_tree` are checked as 40 lowercase hex; indexes on `(repo_key, head_sha)` and `published_at`) and touches no role, so a NOCREATEROLE migrator applies it. A submitter writes through `lane_dispatch.ld_publish_receipt(...)` (granted to `lane_submit` only; it needs a submit principal, takes `published_by` from `session_user`, and returns false for a run id already published). Readers use the view `lane.receipt_v1`, whose column list is final; `functions.sql` grants it to `lane_admin` (select only) and to `train_reader` once that role exists, with no table access and no writes. `ld_prune(ids, rows_after)` also deletes receipts whose `published_at` is older than 45 days (a fixed interval, not `rows_after`: ticket rows keep `lanePull.rowRetentionMs`, 7 days by default); it runs whenever `src/pull-gc.js` calls `ld_prune`, which it does only for a page with a ticket due. Nothing publishes or reads receipts yet: the `lane run` publisher and the `lane receipt` command are later slices (`tests/lane-dispatch-receipts.test.js`).

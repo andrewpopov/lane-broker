@@ -4,7 +4,7 @@ summary: Tier admission, priority tiers, ordered selection, migration, the high 
 ---
 # Priority
 
-### A higher tier is admitted past lower-tier leases (BRAIN-627)
+### A higher tier is admitted past lower-tier leases
 
 Tiers set the kernel priority (`priorityNice`, see [Config](config.md)), so a `high` lane (default
 nice 5, a human is waiting on it) runs ahead of `medium`/`low` leases (nice 10).
@@ -20,7 +20,7 @@ disables it, and `priorityNice: {}` leaves nothing to discount. The admission
 log line carries `preemptibleLeaseCores=<n>` when the discount removed anything.
 The kernel does the yielding: nothing is reniced or stopped after it starts.
 
-### Priority (foundations, BRAIN-380 slice 1)
+### Priority (foundations)
 
 Without the scheduler fence (next section) the scheduler is strictly FIFO: tiers
 and the priority clock are recorded but reorder nothing, and `lane status` says so
@@ -53,7 +53,7 @@ so a fresh high strictly outranks an aged medium/low until then; this is score o
 since reservation promotion, backfill, unreadable-record barriers and the sim-after-test rule
 can still start a non-high first) and `orderQueue`; see "Priority (ordered selection)" for where they are live.
 
-### Priority (ordered selection, BRAIN-380 slice 2)
+### Priority (ordered selection)
 
 Everything here runs only while a **valid** `sched-v2.json` (`{"version": 2,
 "migratedAt": <ms>}`) is in the state root. Without one the scheduler is the
@@ -97,7 +97,7 @@ process). `lane migrate-scheduler` (below) writes the fence.
   polls and proves it cannot delay the effective head may start, an exception to
   priority order that makes no promise about other queued tickets.
 
-### Migrating to the priority scheduler (BRAIN-380 slice 3)
+### Migrating to the priority scheduler
 
 Priority ordering stays off until `lane migrate-scheduler` writes the fence. The cutover is explicit, drained and
 fail-closed, and it is **per broker**: it migrates the state root of the machine it runs on (`$LANE_BROKER_STATE`), so
@@ -203,7 +203,7 @@ selector reads is type-checked) runs the legacy scheduler and logs `scheduler-fe
 backfill off (`resourceSkipLimit` 0, or shadow mode) releases every reservation latch; turning it back on makes a
 ticket earn one again.
 
-### The high cap, the remote hop and the audit (BRAIN-380 slice 4)
+### The high cap, the remote hop and the audit
 
 **The high cap.** At most `maxQueuedHighPerRepo` (default `1`) tickets of one repo can sit in the queue as `high`.
 `enqueue` counts them under the same state-root lock that allocates the sequence number and writes the queue record
@@ -243,7 +243,7 @@ selection does not change. If the remote attempt falls back to local, the local 
 logged. Tier and rank describe what the scheduler saw. They cannot show how much time a tier saved anyone, and
 nothing here claims it: compare wait distributions by tier, and do not read a causal effect into them.
 
-### Re-tiering a queued ticket (BRAIN-518)
+### Re-tiering a queued ticket
 
 `lane priority <id> high|medium|low` changes the tier of a ticket that is still waiting in this broker's queue, without
 a cancel and resubmit. It rewrites the queue record in place, under the same lock `enqueue` and admission use, and logs

@@ -4,7 +4,7 @@ summary: "Running a command with the whole host to itself: the exclusive flag an
 ---
 # Exclusive lanes
 
-### Exclusive lanes (BRAIN-403 v1)
+### Exclusive lanes
 
 `lane run --exclusive`, or `"exclusive": true` on a lane in `.lane-broker.json`, runs the command with the
 whole host to itself. v1 is deliberately stateless and hookless: there is no hold file and nothing to wedge, and

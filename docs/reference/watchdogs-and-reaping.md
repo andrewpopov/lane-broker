@@ -4,7 +4,7 @@ summary: No-progress, silence, spawn and run deadlines, the pull-lane guard, and
 ---
 # Watchdogs and reaping
 
-### No-progress watchdog (BRAIN-431)
+### No-progress watchdog
 
 A run that hangs holds its slot indefinitely (a vitest pool that stopped mid-run once sat silent for 100 minutes and
 blocked a push). Every supervisor heartbeat observes the lease's tree, and an interval is **idle** when the command wrote
@@ -37,7 +37,7 @@ row carry `exit: 124`, `reason: "no-progress"` and `noProgressTimeoutMs`, and th
 the runner relays the reason and window back, and the submitter's history row is `executor: "remote"`, exit 124,
 `reason: "no-progress"`.
 
-#### Silence watchdog (BRAIN-576)
+#### Silence watchdog
 
 The no-progress watchdog needs output, tree membership **and** CPU all idle, so a wedged process that still spins CPU
 (a rouge e2e run sat silent for 3.5 h while Chrome burned 24221 CPU-seconds) never trips it. The silence watchdog is the
@@ -61,7 +61,7 @@ the watchdog cannot tell. Pick `noProgressTimeoutMs` for a hang that goes idle (
 `silenceTimeoutMs` for a streaming lane (e2e, verify) that can hang while still burning CPU, with a window well above its
 longest legitimate quiet stretch. A lane may set both.
 
-#### Spawn deadline (PKG-495)
+#### Spawn deadline
 
 A pull-lane lease is admitted before its command is spawned. A supervisor that hangs or is stopped in between (the CPU-scope spawn, a dispatch-only config reload, a blocked or `SIGSTOP`ped supervisor process) holds its lease with no `childPgid` and a live PID, so neither the silence window (which starts at spawn) nor the supervisor's own watchdog reaps it, and its capacity stays held until the 6 h run limit. The agent's guard kills such a run once its lease's `admittedAt` is older than `spawnDeadlineMs` and `childPgid` is still unset; once the command is spawned the deadline never fires. Dependency install and `remoteSetup` run inside the spawned pipeline, after `childPgid`, so a slow setup is never cut by it.
 
@@ -71,7 +71,7 @@ A pull-lane lease is admitted before its command is spawned. A supervisor that h
 
 No command process group was recorded within the window, so this is an infra outcome, not a command failure: the agent finishes the ticket as `unfinished` with `reason: "spawn-deadline"` and `spawnDeadlineMs`, and the submitter's `lane run` settles it as lost, exit `75` with `reason: "spawn-deadline"` (never exit `124`, which train would read as a red test). The runner's lane log, which the submitter receives with the lost result, ends with `lane run: command not spawned 5m after admission — killed (spawn deadline)`. The stop is the guard's usual one: graceful cancel, then SIGKILL of the supervisor and a reap of the lease, which releases the lease and its capacity. A cancel the queue recorded first still wins.
 
-#### Run deadline (BRAIN-940)
+#### Run deadline
 
 Every run has a wall-clock deadline. In this release (R1) it is carried and validated but **nothing enforces it**: no timer starts and no run is killed by it; the kill arrives in a later release.
 
@@ -86,7 +86,7 @@ The effective deadline is the first of `--deadline`, the lane's `deadlineMs`, th
 
 The agent's wall-clock kill (`maxRunMs`, below) settles as `exit: 124`, `reason: "run-limit"` with `runLimitMs`, and that reason now survives every hop, push and pull: the runner's result, the submitter's result, adoption by `lane reconcile` and the history row all carry it, so `lane result --json` shows `reason: "run-limit"` instead of a bare exit 124. The shared relay is `relayedSettlement` in `src/reasons.js`, which forwards `reason` with its window (`noProgressTimeoutMs`, `silenceTimeoutMs`, `runLimitMs` or `deadlineMs`) plus `deadline`, `guard` and `stopProven`; the reserved reason `deadline_exceeded` travels the same way.
 
-#### Pull-lane guard in the agent (PKG-397)
+#### Pull-lane guard in the agent
 
 A pull lane runs under a runner-side supervisor whose watchdog uses the submitter's header values, `0` by default, and a hung
 supervisor never runs it. So `lane agent` carries its own guard (`src/agent/run-guard.js`), on a timer of its own (every 15 s,
@@ -180,7 +180,7 @@ verifies the group is gone, and only then writes the result and releases the lea
 runs unleased. The result and the history row carry `reason: "leader-exited-group-reaped"`. A run whose group is
 already empty at exit is unchanged. Advertised as `group-reap/1`.
 
-### Descendant reap (BRAIN-419)
+### Descendant reap
 
 A command can start processes in their own session or process group (Playwright's `webServer` through turbo/pnpm
 does), which a group kill never reaches. While a lease runs, each heartbeat reads the process table once and records

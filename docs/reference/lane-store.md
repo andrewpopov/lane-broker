@@ -4,7 +4,7 @@ summary: "The content-addressed snapshot store behind detached submit: what it h
 ---
 # lane-store
 
-## `lane-store` (BRAIN-407, unified queue P0b)
+## `lane-store`
 
 `bin/lane-store.js` is the content-addressed snapshot store behind detached submit (spec `.spec/unified-queue-spec-rev11.md`
 8.1-8.3, 9.3). Zero dependencies (`http`, `crypto`); code in `src/store/`; systemd templates (not installed) in `ops/lane-store/`.

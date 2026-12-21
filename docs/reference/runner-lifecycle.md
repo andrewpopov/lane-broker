@@ -4,7 +4,7 @@ summary: Runners scheduled off, and taking a runner out of rotation
 ---
 # Runner lifecycle
 
-### Runners that are scheduled to be off (BRAIN-533)
+### Runners that are scheduled to be off
 
 A runner that is powered down on a timetable (a workstation shut down every night) takes an optional `schedule` in the client's
 `runners[]`:
@@ -36,7 +36,7 @@ A runner that is powered down on a timetable (a workstation shut down every nigh
 
 Not covered: work already running when a window closes is left to the existing orphan handling (BRAIN-515); nothing requeues it.
 
-### Taking a runner out of rotation (BRAIN-520)
+### Taking a runner out of rotation
 
 ```
 lane drain ["reason"]    # on the runner: stop sending it remote work

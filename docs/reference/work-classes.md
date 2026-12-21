@@ -4,7 +4,7 @@ summary: The test and sim lane classes and the per-machine reservation caps on s
 ---
 # Work classes and per-machine caps
 
-## Work classes and per-machine caps (BRAIN-321)
+## Work classes and per-machine caps
 
 A lane's `class` (`test`, the default, or `sim`) already keeps a sim from passing a waiting test. The optional global
 `classes` block adds per-machine RESERVATION caps on the sim class, so a fleet of long sim shards can never take the

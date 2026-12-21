@@ -4,7 +4,7 @@ summary: "The lane report subcommands: cost, losses, phases and placement"
 ---
 # Reports
 
-### Gate-cost scorecard: `lane report cost` (BRAIN-529)
+### Gate-cost scorecard: `lane report cost`
 
 Per repo and window `[since, until)` (UTC, one frozen cutoff for history rows by `startedAt`, the
 merge-train journal `~/.cache/merge-train/<repo>/journal.jsonl` and PRs): testing cost per landed PR by
@@ -19,14 +19,14 @@ listed apart. `--prs` takes `gh pr list --json number,mergedAt,closedAt,labels` 
 `--state merged --search 'merged:>=<since>'` and again with `--state closed --label train-landed
 --search 'closed:>=<since>'`, concatenate the arrays, and pass one file per repo (`repo=file,...`).
 
-### Runner losses: `lane report losses` (BRAIN-350)
+### Runner losses: `lane report losses`
 
 `lane report losses --since <iso> --until <iso> [--repo <a[,b]>] [--history <file>] [--json]` reads the history rows in
 `[since, until)` (by `startedAt`; every repo unless `--repo`) and prints, per runner: settled-lost rows by `reason` with the
 lane-hours spent before settling (`endedAt - startedAt`), re-dispatched rows by `redispatchReason` (one per runner in
 `redispatchedFrom`), and local fallbacks by `localReason: fallback:<reason>`, plus a total line. Rows without these fields are ignored.
 
-### Where a remote run spends its time: `lane report phases` (BRAIN-530)
+### Where a remote run spends its time: `lane report phases`
 
 `lane report phases --repo <a[,b]> --since <iso> --until <iso> [--history <file>] [--json]` reads the
 `remotePhasesMs` of every remote history row in `[since, until)` (by `startedAt`) and prints, per runner,
@@ -38,7 +38,7 @@ a slow CPU (a large `commandMs` with a low share) from contention (a large `queu
 runner that predates a phase is left out of that phase's stats (an old runner's `setupMs` holds deps and setup,
 so the share still counts it once); a row with no `remotePhasesMs` is not counted. `lane status` is unchanged.
 
-### How accurate the finish model is: `lane report placement` (BRAIN-899)
+### How accurate the finish model is: `lane report placement`
 
 `lane report placement --since <iso> [--until <iso>] [--history <file>] [--json]` (`--until` defaults to now) reads the
 `placement` every scored remote dispatch records — the prediction of the FINAL dispatch of that attempt, so a rebind, a
