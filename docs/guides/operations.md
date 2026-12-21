@@ -69,8 +69,8 @@ npm install -g "$tmp"/*.tgz "--@andrewpopov:registry=https://npm.tail615381.ts.n
 rm -rf "$tmp"
 ```
 
-- Pause intake first. `npm install -g` replaces the package directory, and a supervisor that lazily imports a module afterwards exits with `supervisor exited unexpectedly with no result`. Running lanes keep the code they loaded. An exclusive maintenance lane is the other safe form: `lane run --exclusive --exclusive-purpose upgrade --exclusive-deadline 20m --lane upgrade -- <install command>`.
-- Verify by running it: `lane --help` must work, `lane --version` must print the new version, and `lane status` must show `pause: not paused`. A correct version string can sit on a stale or broken package directory.
+- Pause intake, then wait until nothing is RUNNING (`lane status`). `npm install -g` replaces the package directory, and a process that lazily imports a module afterwards fails: a supervisor exits with `supervisor exited unexpectedly with no result`, and `lane wait`, `lane cancel` and `lane reconcile` load `pull-recover` and `pull-services` on first use. Do not rely on a running lane keeping the code it loaded. An exclusive maintenance lane is the other safe form: `lane run --exclusive --exclusive-purpose upgrade --exclusive-deadline 20m --lane upgrade -- <install command>`.
+- Verify by running it, not by reading a version: `npm ls -g @andrewpopov/lane-broker` still shows the right version on a broken install. `lane --help` must work, `lane --version` must print the new version, and `lane status` must show `pause: not paused`. A correct version string can sit on a stale or broken package directory.
 - A running `lane agent` keeps the code it loaded. Restart the agent through its supervisor after an upgrade (bosun restarts the `lane` child when its pin changes).
 - On pitelite, `lane` belongs to the `train` user under `/data/train/npm-global`. Add `--prefix /data/train/npm-global`, or the install targets `/usr/lib` and fails with EACCES.
 - A host with a bosun-managed `lane` module changes `manifest.version` and `integrity` in its bosun config instead of running `npm`. The commands are in `knowledge/fleet-tool-versions.md`.
@@ -78,7 +78,7 @@ rm -rf "$tmp"
 
 A new pull runner needs its database role, `pg_hba` entry, RustFS user and agent files first: `node ops/runner/lane-runner-admin.js add <host> --ip <tailnet IPv4> ...` (see [the runbook](lane-dispatch-db-runbook.md#adding-and-removing-a-pull-runner)). A node under bosun is prepared by `lane node-setup` (`bosun/lane.yaml` `setup`). The Windows shutdown drain is installed from `ops/windows-shutdown-drain/README.md`.
 
-The templates under `ops/` are not installed by this package:
+The templates under `ops/` are not installed by this package. Their `ExecStart` lines run `/opt/lane-broker/bin/...`, while the steps above install into the npm global prefix. Nothing in this repo, the bosun manifests or `ops/` says how `/opt/lane-broker` gets a new version, so that is a gap: after an upgrade, check the `lane --version` the unit would run (`node /opt/lane-broker/bin/lane.js --version`) and update that tree by the same means that put it there.
 
 | Unit | Installs on | Schedule |
 |---|---|---|
@@ -110,9 +110,9 @@ Names only. No value is ever written in a doc or in the repo. Key lists are in [
 |---|---|---|
 | Local broker | `lane status` (add `--json --no-reconcile` for a collector) | No `lockError`, `pause: not paused`, no ORPHANED lease |
 | Runners | `lane runner status` | Each runner `up` with a recent last-ok age (other states: `offline`, `off-schedule`, `unreachable`, `down`). `lane runner watch` must run every 60 s on a submitter. |
-| Pull storage | `lane pull check` | Exit `0`; `refusals` empty |
-| Dispatch-only submitter | `lane doctor --dispatch-only` | Every line `PASS` |
-| Runner agent | `lane agent --check` on the runner | Exit `0` |
+| Pull storage (RustFS lifecycle and blob gc; does not contact Postgres) | `lane pull check` | Exit `0`; `refusals` empty |
+| Queue reachable from a submitter | `lane doctor --dispatch-only` (checks `submit-principal-reaches-queue` among others) | Every line `PASS` |
+| Queue reachable from a runner | `lane agent --check` on the runner (logs in to Postgres, then reads and writes RustFS) | Every line `ok`, exit `0` |
 | Runner agent, live | `lane-agent.prom` in the bosun textfile dir (`lane_agent_last_tick_timestamp_seconds`, `lane_agent_listen_up`, `lane_agent_registered`, `lane_agent_executions`) | Bosun readiness (`bosun/lane.yaml`: `textfile-fresh`, 120 s) stays ready |
 | Claimable work | `lane agent --claimable` | A number; `1` or more with idle runners means claims are stuck |
 | Snapshot store | `GET /metrics` on the store (`lane_store_replicated_seq`, `lane_store_journal_head_seq`, `lane_store_replication_failed_rounds`, `lane_store_lost_objects`, `lane_store_bytes`, `oldest_unreplicated_object_age_seconds`) | `lane_store_lost_objects` is `0`; replication age stays below the replica grace (336 h) |
@@ -162,7 +162,7 @@ Symptoms: `lane status` prints `lockError` and exits `1`; `lane result <id>` exi
 3. Settle what was on it: `lane reconcile --now`. An attempt whose runner stays unreachable settles lost after `runnerLostAfterMs` (7200000, 2 hours), or at once, without contacting the runner, for a runner marked offline. One that still will not settle: `lane cancel --force-settle <id>` (it makes no call to the runner, so remote work may continue).
 4. A pull runner: on the host run `lane agent --check`, then restart its supervisor. The queue reaper returns an expired claim to the queue and settles a running ticket lost 30 minutes after its last heartbeat. A runner that stops polling for 120 s is no longer placeable.
 5. A planned stop: `lane drain "reason"` before it, `lane undrain` after. On a Windows host, `lane-shutdown-drain.ps1` does it at shutdown (`ops/windows-shutdown-drain/README.md`).
-6. The queue database down: `lane pull check` exits `1`. Submitters refuse a pull-only placement (exit `76` when no runner can take a remote-only lane). With `lanePull.localFallbackWhenUnreachable: true` a host that is not dispatch-only runs the ticket itself after `lanePull.localFallbackAfterMs` (600000). Restore and failover are in [the runbook](lane-dispatch-db-runbook.md#restores).
+6. The queue database down: prove it with `lane agent --check` (runner) or `lane doctor --dispatch-only` (submitter); `lane pull check` does not reach Postgres. A submitter refuses a pull-only placement it could not queue with exit `75` (queue not reached, nothing enqueued, retry is safe). Exit `76` means the queue was reached and decided that no runner fits. With `lanePull.localFallbackWhenUnreachable: true` a host that is not dispatch-only runs the ticket itself after `lanePull.localFallbackAfterMs` (600000). Restore and failover are in [the runbook](lane-dispatch-db-runbook.md#restores).
 
 ### A daemon is stuck
 
@@ -175,6 +175,8 @@ Symptoms: `lane status` prints `lockError` and exits `1`; `lane result <id>` exi
 **A supervisor or a lane.** `lane status` shows RUNNING or ORPHANED. `lane cancel <id>` terminates the process group, waits, kills and releases the lease. If the supervisor is alive but unresponsive, `lane cancel` exits `1` and reports the lease as still held. See [troubleshooting](troubleshooting.md).
 
 **A migration that never finishes.** `lane migrate-scheduler --when-idle` times out after 6 h (`--timeout`) and removes its `draining` marker. A paused broker with queued tickets never drains: `lane resume` first.
+
+**`lane-store` down.** Nothing in the run path breaks: `lane run` does not call the store today. Check `systemctl status lane-store` and `GET http://<tailnet ip>:7480/metrics`, and restart the unit.
 
 **`lane-store`.** It exits `70` when another process takes the store lock. A lost object (`lane_store_lost_objects` above `0`) is repaired by re-uploading the blob or fetching it from the replica ([lane-store](../reference/lane-store.md)). An unrecognised `replication.json` refuses to start: `lane-store rebuild-watermark --root DIR --seq N`.
 

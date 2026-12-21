@@ -42,6 +42,7 @@
     "lint": "node --check bin/lane.js && node --check bin/lane-store.js && for f in ops/runner/*.js src/*.js src/store/*.js src/agent/*.js scripts/*.sh bosun/*.sh; do case \"$f\" in bosun/*.sh) bash -n \"$f\" || exit 1 ;; *.sh) sh -n \"$f\" || exit 1 ;; *) node --check \"$f\" || exit 1 ;; esac; done",
     "verify": "npm run lint && sh scripts/verify-suite.sh",
     "verify:fast": "npm run lint",
+    "docs:coverage": "python3 scripts/check-doc-coverage.py",
     "hooks": "git config core.hooksPath .githooks"
   },
   "dependencies": {
