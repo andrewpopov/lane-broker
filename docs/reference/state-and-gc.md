@@ -4,7 +4,7 @@ summary: The node runtime flags, the state directory and what lane gc collects
 ---
 # State, node flags and garbage collection
 
-## Node runtime flags (BRAIN-577)
+## Node runtime flags
 
 Every lane-broker node process (the CLI, the supervisor, spawned `lane` helpers) runs with
 `--no-maglev --no-concurrent-sparkplug`. Node 24 can deadlock in `process.exit()` while a concurrent
@@ -18,14 +18,14 @@ sparkplug equivalent) in `execArgv` or `NODE_OPTIONS` is respected.
 ## State
 
 `$LANE_BROKER_STATE` (default `~/.cache/lane-broker`): `leases/`, `queue/`,
-`priority-hwm.json` (the priority clock's high-water mark), `remote-drain.json` (present only while `lane drain` is in effect; survives reboots, removed by `lane undrain`), `migrating` (present only while `lane migrate-scheduler` runs), `draining` (present only while `lane migrate-scheduler --when-idle` waits for the broker to go idle), `queue-quarantine/` (see [Migrating to the priority scheduler](priority.md#migrating-to-the-priority-scheduler-brain-380-slice-3)), `sched-v2.json` and `fairness-v2.json` (the priority scheduler fence and its per-ticket fairness records), `logs/` (per-run, capped at 50MB with a truncation notice), `results/` (both pruned, see Garbage collection),
+`priority-hwm.json` (the priority clock's high-water mark), `remote-drain.json` (present only while `lane drain` is in effect; survives reboots, removed by `lane undrain`), `migrating` (present only while `lane migrate-scheduler` runs), `draining` (present only while `lane migrate-scheduler --when-idle` waits for the broker to go idle), `queue-quarantine/` (see [Migrating to the priority scheduler](priority.md#migrating-to-the-priority-scheduler)), `sched-v2.json` and `fairness-v2.json` (the priority scheduler fence and its per-ticket fairness records), `logs/` (per-run, capped at 50MB with a truncation notice), `results/` (both pruned, see Garbage collection),
 `history.jsonl` (one line per completed run, plus one `dequeuedDeadSupervisor: true`
 row `{id, key, error, supervisorPid, endedAt, executor}` (`error: "supervisor died while queued"`, so a history reader counts it as an error, not a failed run) when a queued ticket whose
 supervisor died is dropped from the queue; it is written only once the queue
 record is actually removed), and `PAUSE` (present while paused). All writes are atomic (temp file + rename) and never follow
 symlinks.
 
-## Garbage collection (BRAIN-438)
+## Garbage collection
 
 What a run leaves behind is collected; what a live one owns never is. Everything here is also available on demand as
 `lane gc [--dry-run] [--max <n>] [--root <remoteRoot>]` (every sweep, unbounded unless `--max`, one JSON summary line;

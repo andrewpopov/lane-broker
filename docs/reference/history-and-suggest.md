@@ -4,7 +4,7 @@ summary: The history.jsonl record schema, observed CPU, the OVERRUN flag and lan
 ---
 # History and suggest
 
-### `history.jsonl` record schema (BRAIN-425)
+### `history.jsonl` record schema
 
 One JSON object per line, appended when a run reaches a terminal outcome. Every field except the identity and timing ones is
 additive: readers must ignore unknown keys and tolerate absent ones.
@@ -32,7 +32,7 @@ additive: readers must ignore unknown keys and tolerate absent ones.
 
 A runner's `result.json` carries the same `cpuSeconds` and a `phasesMs` object; the submitter folds them into its own row.
 
-### Observed CPU, the OVERRUN flag and `lane suggest` (BRAIN-361)
+### Observed CPU, the OVERRUN flag and `lane suggest`
 
 Every heartbeat already observes a lease's whole process tree (CPU and RSS). Two
 things are now kept from it, report-only: **nothing here is read by admission**.

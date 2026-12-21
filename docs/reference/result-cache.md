@@ -4,7 +4,7 @@ summary: The estimates engine, the result cache and the known-red refusal
 ---
 # Estimates, result cache and known-red refusal
 
-### Estimates engine and `lane estimates` (BRAIN-408 slice A)
+### Estimates engine and `lane estimates`
 
 `src/estimates.js` is the pure estimates engine of the unified queue (spec 5.7): per-key EWMA
 (alpha 0.1, ratio winsorised to [0.2, 5]) over `ln(ref-s)`, censored runs (signal kills,
@@ -22,7 +22,7 @@ skipped (counted); a run killed by an unrequested signal is censored. History ro
 class, so a lane named like a sim (`sim`, `sims`, `sim-*`) is a sim, else a test. The host
 factor is 1.0 (no calibration) and is printed.
 
-### Result cache (BRAIN-549)
+### Result cache
 
 `lane run` answers from history when the same command already **passed** on byte-identical worktree content: it prints
 `lane: cached pass from <id> at <time> (pass --no-cache to re-run)` to stderr, exits `0` without running anything, and
@@ -56,7 +56,7 @@ an `undeclaredLanes.as` template's lanes), and global `resultCacheTtlSec` (defau
 recorded either). Never cached: exclusive lanes, `--detach` runs (they return an id to wait on; they still record a key),
 nested runs under an inherited lease, and a runner's `remote-exec` intake.
 
-### Known-red refusal (BRAIN-700)
+### Known-red refusal
 
 `lane run` refuses to re-run byte-identical content whose newest real outcome was a genuine test failure. It prints
 `lane: identical content failed in <id> at <time> (exit <n>, log <path or "unavailable">); fix the cause, or pass --retry "<hypothesis>" to re-run`

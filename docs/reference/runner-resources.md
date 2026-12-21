@@ -4,7 +4,7 @@ summary: Enforced CPU and memory leases, the execution ceiling and dispatch-only
 ---
 # Runner resources
 
-### Enforced leases: CPU quota per lane, memory measured (`cpuLimit`, `memoryLimit`, BRAIN-651 L1-L3, BRAIN-695)
+### Enforced leases: CPU quota per lane, memory measured (`cpuLimit`, `memoryLimit`)
 
 A booking is a cap on CPU and a measured figure for memory (BRAIN-695, 0.62.0).
 `"cpuLimit": "off" | "prefer" | "require"` (global config, default `"prefer"`; any other value is a config error naming the key)
@@ -84,7 +84,7 @@ A ticket already queued locally when the setting is turned on is refused on its 
 if it was remote-eligible, else `69`). `lane capabilities --json` then lists `dispatch-only/1`, and `lane status`
 prints `local execution: refused`.
 
-### Dispatch-only node (BRAIN-1853)
+### Dispatch-only node
 
 On a fleet node under a root bosun the dispatcher runs as `_fleet` and the lane agent as `_lanerunner`. `_fleet` submits every
 lane to the shared pull queue dispatch-only, so the node has one admission controller: its own `_lanerunner` agent, which claims

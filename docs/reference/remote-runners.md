@@ -4,7 +4,7 @@ summary: "How a lane runs on a remote runner: transport, setup, queue dispatch a
 ---
 # Remote runners
 
-## Remote runners (BRAIN-319)
+## Remote runners
 
 A lane can run on another machine instead of this one, and fall back to this
 machine's broker when none is usable. It is opt-in twice: the machine lists
@@ -67,7 +67,7 @@ What a remote run does:
    lane's reservation (weight, CPU budget, memory plus its reserve, from the
    runner's static capacity, and BRAIN-653: `memoryBytes` no greater than the probe's
    `capacity.memoryAdmissibleBytes`, see [Config](config.md)), **have every executable the lane `requires`**
-   ([Tools a lane needs on the runner](runner-placement.md#tools-a-lane-needs-on-the-runner-requires-brain-623)) **and have real room right now**: the probe's
+   ([Tools a lane needs on the runner](runner-placement.md#tools-a-lane-needs-on-the-runner-requires)) **and have real room right now**: the probe's
    `headroom` (BRAIN-506: the room this runner's own admission would see for
    a ticket at the default `laneNice`, `budget − projectBusy` over its held
    leases with the same `leaseDemand` charges and preemptible discount, via
@@ -341,4 +341,4 @@ Runner setup: install this package (same release as the client), make
 repo's own gate needs there (for example the Playwright browsers its tests
 launch). A snapshot carries no `node_modules` and no build output, so a
 lane whose command needs them either installs them itself (as a pre-push
-gate usually does) or declares them ([Dependencies and setup on the runner](runner-dependencies.md#dependencies-and-setup-on-the-runner-brain-320)).
+gate usually does) or declares them ([Dependencies and setup on the runner](runner-dependencies.md#dependencies-and-setup-on-the-runner)).

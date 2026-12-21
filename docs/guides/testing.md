@@ -111,12 +111,11 @@ green; `train pr wait <pr>` reports the result. `npm run verify` is the full sui
 catches parse errors only (no unused vars, no shadowing, no undefined
 globals); the pre-push hook's real coverage is `npm test`.
 
-Before committing, run `npm run verify` — it runs exactly what the pre-push
-hook runs: lint, then the suite through `lane run` when the broker is on
-PATH (falling back to a direct `npm test` otherwise). That distinction
-matters — a test can pass standalone and still fail only under `lane run`,
-so a `verify` that just called `npm test` directly would miss exactly the
-failure the hook is there to catch.
+Before committing, run `npm run verify`: lint, then the suite through `lane run`
+when the broker is on PATH (falling back to a direct `npm test` otherwise). The
+pre-push hook runs only `npm run verify:fast`, which is lint. A test can pass
+standalone and still fail only under `lane run`, so `verify` goes through the
+broker where the hook does not run the suite at all.
 
 ### Running the tests
 

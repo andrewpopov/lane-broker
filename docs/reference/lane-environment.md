@@ -4,7 +4,7 @@ summary: The environment a lane command sees, and how client credentials are kep
 ---
 # Lane environment
 
-### Environment a lane command sees (BRAIN-597)
+### Environment a lane command sees
 
 | Variable | Value |
 |---|---|

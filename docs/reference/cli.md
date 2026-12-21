@@ -1,10 +1,88 @@
 ---
 kind: reference
-summary: "The lane run flags and the lane capabilities output: every flag a run takes, with its exit codes"
+summary: "Every lane and lane-store command with its flags, the lane run flag table, lane status output and the lane capabilities output"
 ---
 # CLI reference
 
-### `lane run` flags
+## Command index
+
+`lane` is `bin/lane.js` and `lane-store` is `bin/lane-store.js` (`package.json` `bin`). Run `lane` with no arguments, or `lane --help`, to print the usage text; an unknown command exits `2`. The flags of `lane run` are in [the next section](#lane-run-flags). Exit codes are in [exit-codes.md](exit-codes.md).
+
+| Command | What it does | Detail |
+|---|---|---|
+| `lane --version`, `lane version` | Prints `lane <version>` from the package's own `package.json`. | |
+| `lane run [flags] -- <command...>` | Queues the command on a lane, waits for it and exits with its code. Everything after `--` is the argv, spawned without a shell: use `sh -c '...'` for pipes or globbing. | [flags](#lane-run-flags), [scheduling](scheduling.md) |
+| `lane status [--json] [--no-reconcile]` | Prints the lanes, the queue and each runner's state. `--no-reconcile` skips the detached reconcile sweep, so a monitoring collector can report orphaned remote attempts without starting one. | [lane status](#lane-status) |
+| `lane status --dispatch-key <key> [--json]` | Prints the ticket a dispatch key names: id, state, host. A dispatch key stays idempotent for as long as the queue keeps the ticket row (7 days by default). | [flags](#lane-run-flags) |
+| `lane capabilities --json` | Prints one JSON line of capabilities (`--json` is required). | [below](#lane-capabilities---json) |
+| `lane suggest [--repo <name>] [--days <n>] [--json]` | Suggests lane sizes from history; `--days` is a positive number (default `7`). | [history](history-and-suggest.md) |
+| `lane estimates [--json] [--root <stateHome>]` | Prints the estimates engine's view of the history. | [result cache](result-cache.md#estimates-engine-and-lane-estimates) |
+| `lane cancel [--force-settle] <id>` | Cancels a queued ticket or a running or ORPHANED lease. `--force-settle` settles an orphaned remote attempt as lost locally; it takes only the id, and exits `1` when the supervisor is alive or the attempt is not an orphaned remote one. | [watchdogs](watchdogs-and-reaping.md#descendant-reap) |
+| `lane lease-check <id>` | Exits `0` only if `<id>` is a live lease on this host, otherwise `1`. | |
+| `lane priority <id> high\|medium\|low` | Re-tiers a queued ticket in place. | [priority](priority.md#re-tiering-a-queued-ticket) |
+| `lane wait <id> [--timeout <duration>]` | Reattaches to a ticket and exits with its result. | [exit codes](exit-codes.md) |
+| `lane result <id> [--json]` | Reads a finished job's stored result. Exits `0` found, `82` not finished, `83` unknown, `84` state unreadable. | |
+| `lane pause ["reason"]`, `lane resume` | Stops and restarts admission of new work on this host. | [state and gc](state-and-gc.md) |
+| `lane drain ["reason" \| --reason <text>] [--owner <name>] [--expires <iso\|duration>]` | Takes this runner out of remote rotation. `--owner` is lowercase letters, digits, `.`, `_` or `-`; `--expires` is an ISO time or a duration such as `30m`. | [runner lifecycle](runner-lifecycle.md#taking-a-runner-out-of-rotation) |
+| `lane drain --shutdown ["reason"] [--wait-ms N]` | Drains for a host shutdown and waits up to `--wait-ms` (default `60000`). | [runner lifecycle](runner-lifecycle.md#taking-a-runner-out-of-rotation) |
+| `lane undrain [--owner <name>]` | Clears a drain made by that owner. | [runner lifecycle](runner-lifecycle.md#taking-a-runner-out-of-rotation) |
+| `lane migrate-scheduler [--dry-run \| --when-idle [--timeout <duration>]]` | Migrates the state root to the priority scheduler. `--when-idle` waits for the host to empty; `--timeout` needs `--when-idle`; the two modes exclude each other. | [priority](priority.md#migrating-to-the-priority-scheduler) |
+| `lane gc [--dry-run] [--max <n>] [--root <remoteRoot>]` | Collects old remote tickets, logs, results and lease temp dirs; prints one JSON line. `--max` is a positive number. | [state and gc](state-and-gc.md#garbage-collection) |
+| `lane reconcile [--now] [--json]` | Settles ORPHANED-REMOTE attempts from their runners. | [rebalance](runner-rebalance.md) |
+| `lane config effective [--json]` | Prints the effective global config (`config.json` plus `config.d` overlays) with the source of each key, the config files read and warnings. | [overlays](config-overlays-and-bosun.md) |
+| `lane pull check [--json]` | Checks whether pull dispatch may be enabled against this storage. | [pull transport](pull-transport.md) |
+| `lane pull gc --queue-url <url> [--password-file <file>] [--ca-file <file>] [--rows-after <dur>] [--budget <dur>]` | Collects expired ledgers, objects and queue rows. `--password-file` and `--ca-file` are required with a TCP URL and refused with a Unix-socket URL. | [pull transport](pull-transport.md) |
+| `lane doctor --dispatch-only [--node <runner>] [--repo <owner/name>]` | Checks that this home is a dispatch-only submitter: prints `PASS` or `FAIL` per check and exits `1` if any failed. `--node` defaults to `BOSUN_NODE`. | [resources](runner-resources.md#dispatch-only-node) |
+| `lane agent [--check \| --claimable] [--root <remoteRoot>] [--config <dir>]` | Runs the pull agent daemon until SIGTERM or SIGINT. `--check` probes the queue and the object store once; `--claimable` prints the queue's claimable count. The two exclude each other. `--config` defaults to `~/.config/lane-agent`. | [pull transport](pull-transport.md#pull-agent-client-core) |
+| `lane drain-hook --apply\|--lift\|--status [--root <remoteRoot>] [--config <dir>]` | The verbs bosun runs for a module whose drain is `kind: exec`. Exactly one verb. `--status` exits `75` while the drain is not finished. | [overlays](config-overlays-and-bosun.md) |
+| `lane node-setup (--check \| --dry-run \| --apply) [--queue-url <url>] [--runner-name <host>] [--rustfs-endpoint <url>] [--repos <a,b=alias>] [--memory-reserve-bytes <n>] [--deny <a,b>] [--path <dirs>] [--browsers true\|false]` | Prepares a pull node: config, credential slots and prerequisites. `--check` and `--dry-run` change nothing. | [overlays](config-overlays-and-bosun.md) |
+| `lane runner [status] [--json]` | Each runner's state, last-ok age and lost-settle time. | [runner lifecycle](runner-lifecycle.md) |
+| `lane runner watch` | One heartbeat tick: ping every runner, then one reconcile sweep. Schedule it every 60 s. | [rebalance](runner-rebalance.md) |
+| `lane runner offline <name>`, `lane runner online <name>` | Marks a configured runner offline in the state file (config untouched), or clears it. | [runner lifecycle](runner-lifecycle.md) |
+| `lane runner prewarm [--lane <name>] [--runner <name>] [--dry-run]` | Warms a runner's per-machine caches with a lane's `remoteSetup`. | [placement](runner-placement.md#prewarming-a-runner-prewarm-lane-runner-prewarm) |
+| `lane report cost --repo <a[,b]> --since <iso> --until <iso> [--prs <file \| repo=file,...>] [--journal-root <dir>] [--history <file>] [--json]` | Gate-cost scorecard. `--journal-root` defaults to `~/.cache/merge-train`. | [reports](reports.md) |
+| `lane report losses --since <iso> --until <iso> [--repo <a[,b]>] [--history <file>] [--json]` | Runner losses and re-dispatches. | [reports](reports.md) |
+| `lane report phases --repo <a[,b]> --since <iso> --until <iso> [--history <file>] [--json]` | Where a remote run spends its time. | [reports](reports.md) |
+| `lane report placement --since <iso> [--until <iso>] [--history <file>] [--json]` | How accurate the finish model's predictions were. | [reports](reports.md) |
+| `lane remote-probe`, `remote-exec`, `remote-have`, `remote-result <id>`, `remote-artifacts <id>`, `remote-artifacts-release <id>`, `remote-cancel <id>`, `remote-withdraw <id>`, `remote-pipeline <ticketDir>` | Hidden runner-side commands. A client invokes them over ssh (a pull agent invokes `remote-exec`); a person never does. They are not in the usage text. All but `remote-pipeline` take `--root <dir>` (default: the runner's remote root). `remote-exec` also takes `--epoch N`, `--runner-name <name>`, `--runner-speed-factor <x>`, `--claim-cpu-cores <k>` and the transfer flags. `remote-pipeline` is the pipeline `remote-exec` spawns as a protocol-2 ticket's own child. | [remote runners](remote-runners.md) |
+
+### `lane-store`
+
+`lane-store <command>` runs the snapshot store ([lane-store.md](lane-store.md)).
+
+| Command | Flags | Notes |
+|---|---|---|
+| `serve` | `--root DIR --listen HOST:PORT [--replica [--replica-grace-hours N] \| --replicate-to URL [--replicate-interval-s N]] [--max-blob-bytes N] [--cap-bytes N] [--sweep-interval-s N] [--maintenance-interval-s N]` | Needs env `LANE_STORE_SECRET`; `--replicate-to` also needs `LANE_STORE_REPLICA_TOKEN` (role `replica`). Defaults: `--replicate-interval-s` 300, `--sweep-interval-s` 3600, `--maintenance-interval-s` 30. Runs until SIGTERM or SIGINT; exits `70` when another process takes the store lock. |
+| `compare` | `--url URL [--deep] [--repair]` | Asks the running primary to compare itself with its replica. Needs env `LANE_STORE_ADMIN_TOKEN`. Exits `2` on divergence or a lost object. |
+| `rebuild-watermark` | `--root DIR --seq N` | Offline: recomputes `replication.json` (format 2). Refuses while a server holds the store. |
+
+Any other first argument, a missing required flag or a thrown error prints the usage text and exits `1`.
+
+### `lane status`
+
+`lane status` ends a RUNNING line with `  log file unchanged for <duration>` once the lane's log file is 5 minutes or more old (`logAgeMs` in `--json`). It describes the file, not the child: a capped log stops changing while the child keeps writing, and a quiet build looks the same as a wedged one. It never cancels anything.
+
+It says what each queued ticket waits on, taken from the scheduler's own `tryStart` outcome: a line `head <id8>: waiting on <label> for <duration> (checked <duration> ago)` (or `no recorded wait yet`), and a `  waiting: <label>` suffix on each QUEUE line (`wait: { reason, label, since, at }` per queued entry in `--json`). The record is one file per ticket, `<state root>/waits/<id>.json`. The supervisor that polls the ticket writes it after it releases the lock, only when the reason changes or the record is a minute old. The file goes away when the ticket starts or ends, and the next admission pass prunes the files of tickets no longer queued. Admission never reads it.
+
+When the state root is a read-only mount (EROFS, for example in a sandbox), `lane status` skips the stale-lease reap and the reconcile sweep instead of waiting out the 5 s lock timeout. It reads a missing subdirectory as empty, reports from the persisted files, sets `readOnly: true` in `--json`, notes it on stderr and exits `0`. Any other refusal to write (EACCES from a wrong owner) and a lock timeout behind a live holder set `lockError` (with `code` for the former) and exit `1`. `lane remote-probe` marks a read-only snapshot `stale`.
+
+### Where a lane ran
+
+Whichever supervisor spawns the command writes one line to the lane's log, and to `lane run`'s stderr when it waits, just before the command's first output:
+
+`lane: executing on <host> via <local|push|pull> (ticket <id>, cpu <n>, mem <m>[, runner <name>])`
+
+- `<host>` is that machine's hostname.
+- `<id>` is the ticket `lane run` printed, also for a remote run, where the runner's own lane id never appears.
+- `cpu` is the grant the command was spawned with (the same number as `LANE_BROKER_CPU_CORES`).
+- `mem` is the lane's memory claim: its `memoryBytes`, else `defaultMemoryBytesPerWeight` times its weight.
+- `runner` is the runner name a push or pull dispatch used.
+
+On a runner the supervisor of the runner writes the line, so it travels back with the command's output. A runner older than this records nothing.
+
+The result record (`lane result <id> --json`) carries the same fields as `ranOn`: `{ host, transport, ticket, cpuCores, memoryBytes, runner }` (null where unknown). Push, pull and `lane reconcile` relay it from the runner's own record. A pull run cancelled after it started keeps `ranOn`, relayed from the runner's cancelled result. A cancelled push run has none: push brings back no structured runner record for a cancel, and the log line is output the command could forge, so nothing parses it back. A cached pass, a refusal and a run cancelled before it started have no `ranOn`, since nothing executed.
+
+## `lane run` flags
 
 | Flag | Purpose |
 |---|---|
@@ -15,18 +93,18 @@ summary: "The lane run flags and the lane capabilities output: every flag a run 
 | `--memory <size>` | Override the lane's memory reservation, e.g. `768MiB` or `4GiB`. |
 | `--id <ticket-id>` | With `--detach` only: a client-supplied ticket id (`[A-Za-z0-9._-]`, up to 128 chars) that makes the submission idempotent. An id the broker already knows (queued, leased, finished or mid remote attempt) is returned as the same ticket: no new queue sequence and, for a remote-eligible lane, no second dispatch (the check runs before any probe). A remote-eligible lane needs a UUID id. A UUID is stored and printed in lowercase whatever case you pass, and `lane cancel`, `wait`, `result`, `lease-check` and `priority` accept either case. |
 | `--dispatch-key <key>` | PKG-438: a caller-supplied idempotency key (1-200 chars of `[A-Za-z0-9:._/-]`, global: namespace it, e.g. `train:<repo>:<attempt>:<shard>`; invalid exits `64`). The pull queue keeps one live ticket per key: a resubmit returns it instead of queueing another, also after the first `lane run` was killed, and a finished ticket keeps the key, so its result is reported and it never runs again. Needs the pull queue: a run that would go local, to a push runner or the legacy flow, or a queue below migration 012, is refused (exit `76`), never run unkeyed. Idempotency lasts as long as the queue keeps the ticket row (`lanePull.rowRetentionMs`, 7 days by default): use attempt-scoped keys and never resubmit one after that. Exclusive with `--id`. Look the ticket up with `lane status --dispatch-key <key>`; see docs/guides/lane-dispatch-db-runbook.md. |
-| `--class <platform[+tag...]>` | PKG-439: a capability class, a hard claim filter: `darwin`, `linux` or `win32`, optionally followed by `+tag` runner capability tags (`linux+browser`; tags `[a-z0-9][a-z0-9-]{0,62}`). Only a runner whose recorded platform is the class's, and whose tags include the class's tags, may claim the ticket; a runner with no platform recorded never claims one. The class is stored lower-case with its tags sorted and de-duplicated. See [Placement constraints](runner-placement.md#placement-constraints---class---avoid-host-pkg-439). |
+| `--class <platform[+tag...]>` | PKG-439: a capability class, a hard claim filter: `darwin`, `linux` or `win32`, optionally followed by `+tag` runner capability tags (`linux+browser`; tags `[a-z0-9][a-z0-9-]{0,62}`). Only a runner whose recorded platform is the class's, and whose tags include the class's tags, may claim the ticket; a runner with no platform recorded never claims one. The class is stored lower-case with its tags sorted and de-duplicated. See [Placement constraints](runner-placement.md#placement-constraints---class---avoid-host). |
 | `--avoid-host <host>` | PKG-439: repeatable. A runner id (`lane_dispatch.principals.host`, e.g. `evo-x2`) that must never claim this ticket. Hard, unlike the soft `avoidTags`: it holds however long the ticket waits. Spellings are lower-cased and mapped through the config's `hostAliases`; the queue refuses (exit `76`) an id it has never known. |
 | `--target-host <host>` | PKG-439: an alias of `--runner`, a `host:<host>` pin (a quarantine canary or a confirmation on a named host). Mapped through the config's `hostAliases` like `--avoid-host`, and may not also be `--avoid-host` (exit `64`). A runner the queue has no principal for exits `76`, as for `--runner`. |
-| `--priority high\|medium\|low` | BRAIN-380 priority tier (default `medium`). Beats env `LANE_BROKER_PRIORITY`, which beats the lane's `priority` in `.lane-broker.json` (an `undeclaredLanes.as` template passes its tier on), which beats `medium`. Any invalid value from any of the three exits `64`. See [Priority (foundations)](priority.md#priority-foundations-brain-380-slice-1). |
-| `--group <id>` | BRAIN-894: shards of one job share one slot of the per-repo high cap (see [The high cap](priority.md#the-high-cap-the-remote-hop-and-the-audit-brain-380-slice-4)). Invalid id exits `64`. |
-| `--exclusive` | BRAIN-403 v1: claim the whole host for this run. A maintenance class (host upgrade, calibration), not a way to run tests: it requires both `--exclusive-purpose` and `--exclusive-deadline` (exit `64` without). See [Exclusive lanes](exclusive-lanes.md#exclusive-lanes-brain-403-v1). The lane config key `lanes.<name>.exclusive: true` does the same. |
+| `--priority high\|medium\|low` | BRAIN-380 priority tier (default `medium`). Beats env `LANE_BROKER_PRIORITY`, which beats the lane's `priority` in `.lane-broker.json` (an `undeclaredLanes.as` template passes its tier on), which beats `medium`. Any invalid value from any of the three exits `64`. See [Priority (foundations)](priority.md#priority-foundations). |
+| `--group <id>` | BRAIN-894: shards of one job share one slot of the per-repo high cap (see [The high cap](priority.md#the-high-cap-the-remote-hop-and-the-audit)). Invalid id exits `64`. |
+| `--exclusive` | BRAIN-403 v1: claim the whole host for this run. A maintenance class (host upgrade, calibration), not a way to run tests: it requires both `--exclusive-purpose` and `--exclusive-deadline` (exit `64` without). See [Exclusive lanes](exclusive-lanes.md#exclusive-lanes). The lane config key `lanes.<name>.exclusive: true` does the same. |
 | `--exclusive-purpose upgrade\|calibration` | BRAIN-695: why the run needs the whole host. Config key `exclusivePurpose`. Without `--exclusive` it exits `64`. |
 | `--exclusive-deadline <dur>` | BRAIN-695: the hard limit on an exclusive run, from 60000 ms to 2 h: an integer in ms, or `30s`, `20m`, `2h`. Config key `exclusiveDeadlineMs` (integer ms). Without `--exclusive` it exits `64`. Not `--timeout`, which only stops *waiting* (exit `75`). |
-| `--tag <tag>` (repeatable), `--runner <name>` (alias `--target-host`) | PKG-468: tags this one ticket requires of a runner, added to the lane's `requiresTags`; `--runner x` is `--tag host:x`. See [Pinning a run to a runner](runner-placement.md#pinning-a-run-to-a-runner---tag----runner-pkg-468). Needs a remote-eligible lane (exit `64` otherwise); no online runner can claim it: exit `76` with `waiting: no online runner has [host:x]`. |
-| `--deadline <dur>` | BRAIN-940: this run's wall-clock deadline, from 60000 ms to 24 h: `90s`, `20m`, `6h`; a bare number means seconds, as for `--timeout`. Beats the lane's `deadlineMs` and the global one (see [Run deadline](watchdogs-and-reaping.md#run-deadline-brain-940)). Out of range or not a duration exits `64`; so does a run inside an inherited lease (a reentrant or nested run), where the enclosing run owns the deadline. |
-| `--no-cache` | BRAIN-549: run even if the same command already passed on identical content (env `LANE_BROKER_NO_CACHE=1` does the same). See [Result cache](result-cache.md#result-cache-brain-549). |
-| `--no-reuse` | BRAIN-700: answer nothing from history: neither a cached pass nor a known-red refusal. Advertised as capability `reuse-green/1`. See [Known-red refusal](result-cache.md#known-red-refusal-brain-700). |
+| `--tag <tag>` (repeatable), `--runner <name>` (alias `--target-host`) | PKG-468: tags this one ticket requires of a runner, added to the lane's `requiresTags`; `--runner x` is `--tag host:x`. See [Pinning a run to a runner](runner-placement.md#pinning-a-run-to-a-runner---tag----runner). Needs a remote-eligible lane (exit `64` otherwise); no online runner can claim it: exit `76` with `waiting: no online runner has [host:x]`. |
+| `--deadline <dur>` | BRAIN-940: this run's wall-clock deadline, from 60000 ms to 24 h: `90s`, `20m`, `6h`; a bare number means seconds, as for `--timeout`. Beats the lane's `deadlineMs` and the global one (see [Run deadline](watchdogs-and-reaping.md#run-deadline)). Out of range or not a duration exits `64`; so does a run inside an inherited lease (a reentrant or nested run), where the enclosing run owns the deadline. |
+| `--no-cache` | BRAIN-549: run even if the same command already passed on identical content (env `LANE_BROKER_NO_CACHE=1` does the same). See [Result cache](result-cache.md#result-cache). |
+| `--no-reuse` | BRAIN-700: answer nothing from history: neither a cached pass nor a known-red refusal. Advertised as capability `reuse-green/1`. See [Known-red refusal](result-cache.md#known-red-refusal). |
 | `--retry "<why>"` | BRAIN-700: re-run content that already failed (env `LANE_BROKER_RETRY_REASON`; the flag wins; blank is usage exit `2`). Also bypasses serving a pass. The reason is recorded on the history row as `retryReason`. |
 | `--detach` | Print the run id and return immediately instead of waiting. |
 | `--timeout <duration>` | e.g. `30s`, `5m`, `500ms`. Exit `75` if not finished in time — see below. |
@@ -81,10 +159,10 @@ logging normally; nothing is lost except the live view. `lane wait` and a
 child even starts, and `lane wait` reattaches to a run whose supervisor was
 never told to forward to it — both still get the `--log` file.
 
-## `lane capabilities --json`
+### `lane capabilities --json`
 
 Prints one JSON line: `{"version", "capabilities": [...], "schedulerMode", "admissionMode", "classes": {"mode", "configHash", "stateRoot", "valid"}}`. `capabilities` is the
 same list `lane remote-probe` advertises (`elastic-claims/1`, `priority/1`, `artifacts/1`, `sim-safe-backfill/1`,
-`lane-aging/1`, `group-reap/1`, `remote-withdraw/1`, `exclusive/1`, `attempt-logpath/1`: a remote attempt record carries the submitter's `logPath` and `cwd`, so a caller that crashed between `lane run --detach` and learning the id can find its attempt by `--log` path, BRAIN-462, `classes/1`, `remote-drain/1`, `queue-retier/1`: `lane priority` works on a ticket queued here, `lease-check/1`: `lane lease-check <id>` exists, BRAIN-553). `classes` reports the work-class caps in force (see [Work classes and per-machine caps](work-classes.md#work-classes-and-per-machine-caps-brain-321)). `schedulerMode` is `priority` when a valid `sched-v2.json` fence is present and
+`lane-aging/1`, `group-reap/1`, `remote-withdraw/1`, `exclusive/1`, `attempt-logpath/1`: a remote attempt record carries the submitter's `logPath` and `cwd`, so a caller that crashed between `lane run --detach` and learning the id can find its attempt by `--log` path, BRAIN-462, `classes/1`, `remote-drain/1`, `queue-retier/1`: `lane priority` works on a ticket queued here, `lease-check/1`: `lane lease-check <id>` exists, BRAIN-553). `classes` reports the work-class caps in force (see [Work classes and per-machine caps](work-classes.md#work-classes-and-per-machine-caps)). `schedulerMode` is `priority` when a valid `sched-v2.json` fence is present and
 `legacy` otherwise; `admissionMode` is the global config's `schedulerMode` (`active` or `shadow`). A caller that needs
 a feature (for example a pool gate that requires `group-reap/1`) checks this before relying on it.

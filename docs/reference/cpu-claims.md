@@ -4,7 +4,7 @@ summary: Elastic CPU claims, right-sized requests and the unapproved CPU cap
 ---
 # CPU claims
 
-### Elastic CPU claims (`minCpuCores`, BRAIN-360)
+### Elastic CPU claims (`minCpuCores`)
 
 A lane may declare `"minCpuCores": <n>` (a positive number, at most its
 `cpuCores`, or its `weight` when `cpuCores` is unset; both `cpuCores` and
@@ -123,7 +123,7 @@ local supervisor died before the broker admitted it (`supervisor-died-while-queu
 cleared token, so a late call of the old attempt is fenced; after that it finishes
 `unfinished` with `requeuesExhausted: true`.
 
-### Right-sized CPU requests (`rightSizeFromHistory`, BRAIN-550)
+### Right-sized CPU requests (`rightSizeFromHistory`)
 
 A lane's declared `cpuCores` is usually a ceiling, not what it uses (24 h of runs: the median run used about 68% of its
 reserved cores), and a runner refuses work while the reservations, not the busy cores, fill its budget. So once a
@@ -147,7 +147,7 @@ set `rightSize: false` (or `--cpu`) on a lane that must keep its declared width.
 when it differs from the declaration, `declaredCpuCores`. `lane suggest` reads `resources.cpuCores`, which is now the right-sized
 request, so its `declared=` column shows that request once a lane is right-sized.
 
-### Unapproved CPU cap (`maxUnapprovedCpuCores`, BRAIN-552)
+### Unapproved CPU cap (`maxUnapprovedCpuCores`)
 
 A request is **approved** at its declared `cpuCores` only when that lane is explicitly declared under `lanes` in the repo's
 **committed** `.lane-broker.json` (`git show HEAD:.lane-broker.json` from the checkout root). Everything else is capped, client side, to

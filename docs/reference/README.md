@@ -5,12 +5,12 @@ How lane-broker behaves: commands, config keys, scheduling, remote runners, exit
 <!-- doc-index:begin -->
 | Doc | Kind | Summary |
 |---|---|---|
-| [cli.md](cli.md) | reference | The lane run flags and the lane capabilities output: every flag a run takes, with its exit codes |
+| [cli.md](cli.md) | reference | Every lane and lane-store command with its flags, the lane run flag table, lane status output and the lane capabilities output |
 | [config-overlays-and-bosun.md](config-overlays-and-bosun.md) | reference | Per-host config overlays, the bosun module manifest and how a node runs lane-broker under bosun |
 | [config.md](config.md) | reference | Every key of the lane-broker config file, its default and what it changes |
 | [cpu-claims.md](cpu-claims.md) | reference | Elastic CPU claims, right-sized requests and the unapproved CPU cap |
 | [exclusive-lanes.md](exclusive-lanes.md) | reference | Running a command with the whole host to itself: the exclusive flag and what it guarantees |
-| [exit-codes.md](exit-codes.md) | reference | The exit codes lane run returns and what each means |
+| [exit-codes.md](exit-codes.md) | reference | The exit codes lane run and the other lane and lane-store commands return, and what each means |
 | [history-and-suggest.md](history-and-suggest.md) | reference | The history.jsonl record schema, observed CPU, the OVERRUN flag and lane suggest |
 | [lane-environment.md](lane-environment.md) | reference | The environment a lane command sees, and how client credentials are kept from a local command |
 | [lane-store.md](lane-store.md) | reference | The content-addressed snapshot store behind detached submit: what it holds and how it is run |

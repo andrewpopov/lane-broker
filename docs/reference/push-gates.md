@@ -4,7 +4,7 @@ summary: What a push gate is, how it is stamped, superseded and queued, and what
 ---
 # Push gates
 
-## Push gates (BRAIN-731)
+## Push gates
 
 A **push gate** is a foreground `lane run` on a `prepush` or `prepush-*` lane whose nearest git ancestor (at most 8 hops) is a
 real `git push`; `git hook run pre-push`, `--detach` and hand-run `lane run` are never gates. Such a ticket is stamped with

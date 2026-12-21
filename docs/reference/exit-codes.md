@@ -1,6 +1,6 @@
 ---
 kind: reference
-summary: The exit codes lane run returns and what each means
+summary: The exit codes lane run and the other lane and lane-store commands return, and what each means
 ---
 # Exit codes
 
@@ -14,9 +14,9 @@ summary: The exit codes lane run returns and what each means
 | `2` | Bad CLI usage (missing command / argument). |
 | `64` | Nested `lane run` would widen the inherited lease — refused; or an invalid `--priority` / `LANE_BROKER_PRIORITY` / lane `priority`; or an invalid tier given to `lane priority`; or an `--exclusive` lane nested under another lane; or `exclusiveHooks` in host or repo config (not supported yet); or a remote-eligible command naming a path that exists only on this machine (BRAIN-721). |
 | `69` | Local-sim lane refused (fleet-offload message); use `--allow-local-sim`. |
-| `76` | A remote-only (`localRefused` + `remote`) lane found no runner able to take it right now (BRAIN-455). Also `lane run --tag/--runner/--target-host` when no online runner carries the tags (PKG-468), and a run with `--dispatch-key` or a placement (`--class`, `--avoid-host`) that the pull queue cannot take as asked (PKG-438, PKG-439). Retryable, unlike `69`; `--allow-local-sim` runs it here. |
+| `76` | A remote-only (`localRefused` + `remote`) lane found no runner able to take it right now (BRAIN-455). Also `lane run --tag/--runner/--target-host` when no online runner carries the tags (PKG-468), and a run with `--dispatch-key` or a placement (`--class`, `--avoid-host`) that the pull queue cannot take as asked (PKG-438, PKG-439). Only when the queue was reached and decided: if the queue was not reached the exit is `75`. Retryable, unlike `69`; `--allow-local-sim` runs it here. |
 | `74` | `lane wait`: the attempt's supervisor is gone (ORPHANED post-fallback, or MOVE-INTERRUPTED) and no result will ever be produced; `lane cancel` it. |
-| `75` | `--timeout` elapsed while still queued/running — **"waited, not failed."** Not a test failure; report it as such. Also `lane run` / `remote-exec` refused with "scheduler migration in progress" while `lane migrate-scheduler` runs, or "scheduler migration pending (draining)" while `--when-idle` waits. `lane priority` also exits `75` (nothing changed, retry) on a lock timeout, a migration in progress, or a ticket mid-rebind to a runner. `lane wait` also exits `75` for an ORPHANED-REMOTE attempt its runner could not settle (unreachable, unreadable global config): it may still settle. |
+| `75` | `--timeout` elapsed while still queued/running — **"waited, not failed."** Not a test failure; report it as such. Also a pull-only placement the queue could not be reached for (nothing was enqueued; retry is safe). Also `lane run` / `remote-exec` refused with "scheduler migration in progress" while `lane migrate-scheduler` runs, or "scheduler migration pending (draining)" while `--when-idle` waits. `lane priority` also exits `75` (nothing changed, retry) on a lock timeout, a migration in progress, or a ticket mid-rebind to a runner. `lane wait` also exits `75` for an ORPHANED-REMOTE attempt its runner could not settle (unreachable, unreadable global config): it may still settle. |
 | `77` | BRAIN-769: a ticket that fell back from a remote attempt to a local run failed to prepare the tree (`remoteDeps` install or `remoteSetup`); the command never ran, or the tree stayed held by another run past `localTreeLockWaitMs` (global config, positive integer ms, default 6 h). Prints `lane: local-setup failed (<phase>) — infrastructure, not the command`. |
 | `79` | BRAIN-700: refused to re-run byte-identical content that already failed ("Known-red refusal"); pass `--retry "<why>"`. |
 | `80` | `lane priority`: no such ticket, or it already finished (result, cancel, expire or withdraw marker). |
@@ -28,3 +28,11 @@ summary: The exit codes lane run returns and what each means
 | `89` | `lane priority`: legacy scheduler (no valid fence or `fairness-v2.json`); priority reorders nothing until `lane migrate-scheduler`. |
 | `124` | Killed by the no-progress watchdog (`reason: "no-progress"`) or the silence watchdog (`reason: "silence"`), see [Watchdogs and reaping](watchdogs-and-reaping.md). |
 | `130` | Cancelled (SIGINT/SIGTERM) while still queued, before the lane ever started. |
+| `70` | `lane-store serve`: another process took the store lock, so the store shut down (`src/store/cli.js`). |
+
+## Other commands
+
+- `lane-store compare` exits `2` on divergence or a lost object; any other `lane-store` error exits `1`.
+- `lane doctor --dispatch-only` exits `1` when any check failed; `lane lease-check` exits `1` when the id is not a live lease on this host.
+- `lane drain-hook --status` exits `75` while the drain is not finished, `1` on an error, `2` on usage.
+- Every other command exits `0` on success, `1` on a runtime error and `2` on a usage error. See [the command index](cli.md#command-index).

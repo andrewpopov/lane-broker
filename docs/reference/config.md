@@ -4,6 +4,235 @@ summary: Every key of the lane-broker config file, its default and what it chang
 ---
 # Config
 
+## Key index
+
+Every key the loader (`src/config.js`) accepts, with its type or range and its default. The sections below and the linked docs explain what each key changes. A key with no default is optional and unset.
+
+### Global keys (`$LANE_BROKER_HOME/config.json`)
+
+| Key | Type or range | Default | Detail |
+|---|---|---|---|
+| `version` | integer | `1` | |
+| `capacity` | `"auto"` or positive number | `"auto"` | [scheduling](scheduling.md) |
+| `loadClose`, `loadOpen` | positive number, `loadOpen` < `loadClose` | `15`, `11` | [history](history-and-suggest.md) |
+| `loadOpenSamples` | positive integer | `3` | |
+| `sampleMs` | positive number | `5000` | |
+| `cpuClosePercent`, `cpuOpenPercent` | number in [0.01, 100], open < close | `90`, `70` | |
+| `cpuAdmissionPercent` | number in [0.01, 100] | `75` | |
+| `cpuOpenSamples` | positive integer | `3` | |
+| `admissionCooldownMs` | non-negative number | `5000` | |
+| `memoryCloseBytes`, `memoryOpenBytes` | positive number, close < open | `4294967296`, `8589934592` | |
+| `cpuReserveCores` | non-negative number | `1` | |
+| `preemptibleNiceMin` | integer in [0, 19] | `1` | [priority](priority.md) |
+| `preemptibleShare` | number in [0, 1] | `0.8` | |
+| `memoryReserveBytes` | non-negative number | `2147483648` | |
+| `defaultMemoryBytesPerWeight` | positive number | `1073741824` | [lane environment](lane-environment.md) |
+| `schedulerMode` | `"shadow"` or `"active"` | `"active"` | [CPU claims](cpu-claims.md) |
+| `settledDemandEnabled` | boolean | `true` | |
+| `settledDemandSettleMs` | non-negative number | `120000` | |
+| `settledDemandWindowMs` | positive number | `180000` | |
+| `settledDemandHeadroom` | number >= 1 | `1.25` | |
+| `settledDemandFloorFraction` | number in [0, 1] | `0.5` | |
+| `historyDemandEnabled`, `historyDemandRaise` | boolean | `true`, `true` | |
+| `historyDemandMinRuns` | positive integer | `5` | |
+| `rightSizeFromHistory` | boolean | `true` | [CPU claims](cpu-claims.md) |
+| `maxUnapprovedCpuCores` | positive number | `4` | [CPU claims](cpu-claims.md) |
+| `maxLaneWeight` | positive integer | `4` | [exclusive lanes](exclusive-lanes.md) |
+| `conflictSkipLimit` | non-negative integer | `3` | [scheduling](scheduling.md) |
+| `headBlockGraceMs` | non-negative integer | `600000` | [scheduling](scheduling.md) |
+| `conflictSafeBackfill` | boolean | `true` | [scheduling](scheduling.md) |
+| `expressMaxMs`, `expressPerMinute`, `expressHeadMaxWaitMs` | non-negative integer | `30000`, `6`, `900000` | [scheduling](scheduling.md) |
+| `queueBypassCap`, `queueBypassMaxMs` | non-negative integer | `0`, `60000` | [scheduling](scheduling.md) |
+| `resourceSkipLimit` | non-negative integer | `3` | [scheduling](scheduling.md) |
+| `resourceIdleOvershootCores`, `floorOvershootCores` | non-negative number | `1`, `6` | [scheduling](scheduling.md) |
+| `maxRemoteQueue` | non-negative integer | `2` | [remote runners](remote-runners.md) |
+| `remoteRebindIntervalMs` | non-negative integer | `30000` | [remote runners](remote-runners.md) |
+| `localTreeLockWaitMs` | positive integer | `21600000` | [exit codes](exit-codes.md) |
+| `localFirstWaitMs` | non-negative integer | `90000` | [remote runners](remote-runners.md) |
+| `remoteRebindMinLocalWaitMs` | non-negative integer | `120000` | [remote runners](remote-runners.md) |
+| `runnerLostAfterMs` | non-negative integer | `7200000` | [rebalance](runner-rebalance.md) |
+| `remoteLostPollMs` | non-negative integer | `60000` | [rebalance](runner-rebalance.md) |
+| `runnerVersionFloor` | `null` or a version such as `"0.49.0"` | `null` | [placement](runner-placement.md) |
+| `localWindow` | `null` or `{ schedule, lanes }` (only those two keys) | `null` | [placement](runner-placement.md) |
+| `runnerTags` | array of tag names | `[]` | [placement](runner-placement.md) |
+| `cpuLimit` | `"off"`, `"prefer"` or `"require"` | `"prefer"` | [resources](runner-resources.md) |
+| `memoryLimit` | `"off"`, `"measure"` (`"enforce"` is refused) | `"measure"` | [resources](runner-resources.md) |
+| `runnerDownAfterMs` | non-negative integer | `300000` | [rebalance](runner-rebalance.md) |
+| `remoteProbeDeadlineMs` | positive integer up to `2147483647` | `10000` | [remote runners](remote-runners.md) |
+| `remoteRebalanceMinQueuedMs`, `remoteRefusedMaxQueuedMs`, `remoteRebalanceCooldownMs` | non-negative integer | `300000`, `1800000`, `600000` | [rebalance](runner-rebalance.md) |
+| `remoteRebalanceIntervalMs` | positive integer | `60000` | [rebalance](runner-rebalance.md) |
+| `remoteRebalanceMaxMoves`, `remoteRebalanceQueuedMax` | non-negative integer | `1`, `1` | [rebalance](runner-rebalance.md) |
+| `remoteSnapshotGzipLevel` | integer 1 to 9 | `3` | [rebalance](runner-rebalance.md) |
+| `remoteBlobCache` | boolean | `true` | [pull transport](pull-transport.md) |
+| `remoteBlobCacheMaxBytes`, `remoteBlobCacheMaxAgeMs` | positive integer | `10737418240`, `1209600000` | [rebalance](runner-rebalance.md) |
+| `admissionLoadGate` | boolean | `false` | [scheduling](scheduling.md) |
+| `laneNice` | integer in [0, 19] | `10` | [remote runners](remote-runners.md) |
+| `priorityNice` | object of tier to integer in [0, 19] | `{ "high": 5 }` | [priority](priority.md) |
+| `hostAliases` | object of alias to runner id | `{}` | [placement](runner-placement.md) |
+| `localExecution` | `"allowed"` or `"refused"` | `"allowed"` | [resources](runner-resources.md) |
+| `noProgressTimeoutMs`, `silenceTimeoutMs` | non-negative integer, `0` disables | `0`, `0` | [watchdogs](watchdogs-and-reaping.md) |
+| `deadlineMs` | integer from 60000 to 86400000 | `21600000` | [watchdogs](watchdogs-and-reaping.md) |
+| `deadlineEnforcement` | `"audit"` or `"enforce"` | `"audit"` | [watchdogs](watchdogs-and-reaping.md) |
+| `spawnDeadlineMs` | non-negative integer | `300000` | [watchdogs](watchdogs-and-reaping.md) |
+| `hungAfterMs` | positive integer | `1800000` | [watchdogs](watchdogs-and-reaping.md) |
+| `hungCpuCores` | non-negative number | `0.05` | [watchdogs](watchdogs-and-reaping.md) |
+| `idleCreditBelowFraction` | number in (0, 1] | `0.1` | [watchdogs](watchdogs-and-reaping.md) |
+| `idleCreditAfterMs` | positive integer | `600000` | [watchdogs](watchdogs-and-reaping.md) |
+| `idleCreditMode` | `"off"` or `"shadow"` | `"shadow"` | [watchdogs](watchdogs-and-reaping.md) |
+| `resultCacheTtlSec`, `knownRedTtlSec` | non-negative integer, `0` disables | `86400`, `21600` | [result cache](result-cache.md) |
+| `allocationShadow` | boolean | `false` | |
+| `simArmWindowMs` | positive integer | `300000` | |
+| `priorityAgingMs` | integer in [60000, 3600000] | `600000` | [priority](priority.md) |
+| `priorityAgeMaxMs` | integer in [`priorityAgingMs`, 86400000] | `1200000` | [priority](priority.md) |
+| `priorityWeights` | `{ tier, age, fairshare }`: `tier` and `age` in [0.01, 100], `age` >= `tier`, `fairshare` exactly `0` | `{ "tier": 2, "age": 2, "fairshare": 0 }` | [priority](priority.md) |
+| `maxQueuedHighPerRepo` | non-negative integer | `1` | [priority](priority.md) |
+| `remoteDepsCache` | boolean | `true` | [dependencies](runner-dependencies.md) |
+| `remoteDepsCacheMaxBytes` | positive integer | `10737418240` | [dependencies](runner-dependencies.md) |
+| `depsCacheRegistries` | array of registry URLs | `["https://registry.npmjs.org/"]` | [dependencies](runner-dependencies.md) |
+| `remoteArtifactMaxFileBytes`, `remoteArtifactMaxTotalBytes`, `remoteArtifactMaxCount` | positive integer | `16777216`, `67108864`, `200` | [remote run lifecycle](remote-run-lifecycle.md) |
+| `remoteTicketRetentionMs`, `logRetentionMs` | integer of at least `86400000` (one day) | `604800000`, `1209600000` | [state and gc](state-and-gc.md) |
+| `remoteGcMaxTicketsPerRun`, `remoteGcMaxExaminedPerRun`, `logGcMaxFilesPerRun` | positive integer | `10`, `50`, `5000` | [state and gc](state-and-gc.md) |
+| `remoteQueueTimeoutMs`, `remoteResultWaitMs` | positive integer | unset | [remote run lifecycle](remote-run-lifecycle.md) |
+| `remoteChannelGraceMs` | non-negative integer, `0` disables | unset | [remote run lifecycle](remote-run-lifecycle.md) |
+| `deviceGates` | object of gate to thresholds | unset (only the `memory` and `load` gates) | below |
+| `runners` | array of runner entries | unset | below |
+| `classes` | `{ mode, test, sim }` | unset | [work classes](work-classes.md) |
+| `laneQueueUrl` | one direct `postgres://` URL of the queue database | unset | [pull transport](pull-transport.md) |
+| `lanePull` | object | below | [pull transport](pull-transport.md) |
+
+### `lanePull` keys
+
+| Key | Type or range | Default |
+|---|---|---|
+| `enabled` | boolean; `true` needs `laneQueueUrl`, `passwordFile`, `caFile`, `rustfs.endpoint` and `rustfs.credentialsEnvFile` | `false` |
+| `pollMs` | positive integer | `15000` |
+| `unprovenCancelLostAfterMs` | positive integer | `600000` |
+| `queueUnreachableAfterMs` | positive integer | `900000` |
+| `prepareBudgetMs` | positive integer | `600000` |
+| `localFallbackWhenUnreachable` | boolean | `false` |
+| `localFallbackAfterMs` | positive integer | `600000` |
+| `blobGc`, `budgetEnforce` | boolean | `true`, `false` |
+| `blobRefreshAfterDays` | positive integer | `7` |
+| `rowRetentionMs` | positive integer | `604800000` |
+| `ledgerRetentionMs` | integer of at least `3024000000` (35 days) | `3888000000` |
+| `queuedTimeoutMs` | positive integer | unset (a queued ticket waits as long as it takes) |
+| `queuedTimeoutMsByLane` | object of lane name to positive integer | unset |
+| `passwordFile`, `caFile`, `ledgerDir` | non-empty path string; the first two must stay unset with a Unix-socket `laneQueueUrl` | unset |
+| `rustfs.region`, `rustfs.snapBucket`, `rustfs.outBucket` | non-empty string | `"us-east-1"`, `"lane-snap"`, `"lane-out"` |
+| `rustfs.endpoint`, `rustfs.credentialsEnvFile` | `http(s)://host[:port]` origin; non-empty path string | unset |
+
+### `runners[]` entries
+
+| Key | Type or range | Default |
+|---|---|---|
+| `name` | string matching `^[a-z0-9][a-z0-9-]{0,62}$`, unique | required |
+| `transport` | `"push"` or `"pull"` | `"push"` |
+| `ssh` | non-empty ssh host string, not starting with `-` | required unless `transport` is `"pull"` |
+| `root`, `shell` | non-empty string | unset |
+| `rebalanceTarget` | boolean | unset |
+| `speedFactor` | number in (0, 4] | unset |
+| `speedRatio` | number >= 1 | unset |
+| `offline` | boolean | unset |
+| `schedule` | `{ timezone, available: [...] }` | unset (always available) |
+
+### `classes` keys
+
+`mode` is `"off"`, `"shadow"` or `"active"`. `test.reserveCores` is a non-negative number. `sim.capCores`, `sim.maxTickets` and `sim.capMemoryBytes` are non-negative numbers. `shadow` and `active` need every number spelled out. An unknown key is refused. See [work classes](work-classes.md).
+
+### Repo keys (`.lane-broker.json`)
+
+| Key | Type or range | Default |
+|---|---|---|
+| `version` | integer | `1` |
+| `lanes` | object of lane name to lane entry | `{ "default": { "weight": 2 } }`, merged under the declared lanes |
+| `conflicts` | array of two-element arrays of lane names | `[]` |
+| `undeclaredLanes` | `"allow"`, `"refuse"` or `{ "as": "<declared lane>" }` | `"refuse"` |
+| `requires` | array of executable names or requirements such as `tool:node>=22`, `os:linux` | `[]` |
+| `requiresTags` | array of tag names | `[]` |
+
+### Lane keys (`lanes.<name>`)
+
+| Key | Type or range | Default | Detail |
+|---|---|---|---|
+| `weight` | positive number, at least the minimum CPU grant when `cpuCores` is unset | required | [scheduling](scheduling.md) |
+| `cpuCores`, `minCpuCores` | positive numbers from the minimum CPU grant to `1024`; `minCpuCores` <= the claim | `weight` | [CPU claims](cpu-claims.md) |
+| `maxExecutionCpuCores` | positive integer | unset | [resources](runner-resources.md) |
+| `memoryBytes` | positive number | `defaultMemoryBytesPerWeight` times the weight | [CPU claims](cpu-claims.md) |
+| `localRefused` | boolean | `false` | [remote runners](remote-runners.md) |
+| `localReason` | string | unset | [CLI](cli.md) |
+| `pullLocalFallback` | boolean | unset | [pull transport](pull-transport.md) |
+| `nice` | integer in [0, 19] | unset | [resources](runner-resources.md) |
+| `noProgressTimeoutMs`, `silenceTimeoutMs` | non-negative integer, `0` disables | global value | [watchdogs](watchdogs-and-reaping.md) |
+| `deadlineMs` | integer from 60000 to 86400000 | global value | [watchdogs](watchdogs-and-reaping.md) |
+| `class` | `"test"` or `"sim"` | `"test"` | [work classes](work-classes.md) |
+| `classEnforcement` | `"required"` | unset | [work classes](work-classes.md) |
+| `priority` | `"high"`, `"medium"` or `"low"` | `"medium"` | [priority](priority.md) |
+| `rightSize`, `aging`, `cache` | boolean | unset | [CPU claims](cpu-claims.md) |
+| `exclusive` | boolean | `false` | [exclusive lanes](exclusive-lanes.md) |
+| `exclusivePurpose` | `"upgrade"` or `"calibration"` | unset | [exclusive lanes](exclusive-lanes.md) |
+| `exclusiveDeadlineMs` | integer from 60000 to 7200000 | unset | [exclusive lanes](exclusive-lanes.md) |
+| `maxConcurrent` | integer >= 1 | unset | [scheduling](scheduling.md) |
+| `remote` | boolean | `false` | [remote runners](remote-runners.md) |
+| `remotePolicy` | `"remote-first"`, `"local-first"` or `"speed-aware"` | unset | [remote runners](remote-runners.md) |
+| `localFirstWaitMs` | non-negative integer | global value | [remote runners](remote-runners.md) |
+| `requires`, `requiresTags`, `avoidTags` | arrays as for repo keys; a tag may not be in both `requiresTags` and `avoidTags` | `[]` | [placement](runner-placement.md) |
+| `remoteDeps` | non-empty array of `"."` or relative paths, no duplicates | unset | [dependencies](runner-dependencies.md) |
+| `remoteSetup` | non-empty array of non-empty argv arrays | unset | [dependencies](runner-dependencies.md) |
+| `remoteArtifacts` | non-empty array (at most 50) of relative paths or globs | unset | [remote run lifecycle](remote-run-lifecycle.md) |
+| `remoteArtifactsOn` | `"success"` or `"always"` | unset | [remote run lifecycle](remote-run-lifecycle.md) |
+| `remoteExclude` | array of exclusion patterns | unset | [dependencies](runner-dependencies.md) |
+| `remoteDepsCache`, `remoteDepsCacheRootScriptsSafe`, `remoteDepsCacheKeyFilesCoverInstallScripts`, `remoteOmitEscapingSymlinks`, `prewarm` | boolean | unset | [dependencies](runner-dependencies.md) |
+| `remoteDepsCacheKeyFiles` | non-empty array of relative paths; needs `remoteDepsCacheRootScriptsSafe: true` | unset | [dependencies](runner-dependencies.md) |
+| `remoteExclusive` | refused (removed) | | [placement](runner-placement.md) |
+
+### Agent keys (`~/.config/lane-agent/config.json`)
+
+`lane agent` reads this file, the password file and the CA. Each must be a regular file (not a symlink), mode `0600`, owned by the running uid. An unknown key is refused. See [pull transport](pull-transport.md#pull-agent-client-core).
+
+| Key | Type or range | Default |
+|---|---|---|
+| `laneQueueUrl` | one direct `postgres://` URL with a user, no password and no query (TLS is always verify-full) | required |
+| `passwordFile`, `caFile` | path, relative to the config directory | `password`, `ca.pem` |
+| `runnerName` | string of letters, digits, `.`, `_`, `-` | required |
+| `rustfs.endpoint` | `http(s)://host[:port]` origin | required |
+| `rustfs.region`, `rustfs.snapBucket`, `rustfs.outBucket` | non-empty string | `"us-east-1"`, `"lane-snap"`, `"lane-out"` |
+| `rustfsEnvFile` | path, relative to the config directory | `rustfs.env` |
+| `brokerHome`, `stateDir` | absolute path | `~/.config/lane-broker`, `~/.cache/lane-broker` |
+| `metricsTextfileDir` | absolute path | unset |
+| `schedule` | same shape as a runner's `schedule` | unset |
+| `deny` | array of at most `32` entries: `repo:<name>`, `lane:<repo>/<lane>` or a requirement | `[]` |
+| `stopClaimingBeforeCloseMs` | positive number | `1800000` |
+| `pollMs` | number in (0, `15000`] | `15000` |
+| `speedFactor` | number in (0, `4`] | `1` |
+| `fetchBudgetMs` | positive number | `600000` |
+| `maxRunMs` | positive number | `21600000` |
+
+The agent also needs `remoteBlobCache: true` in the global config. `requireAcPower` moved to `deviceGates.power.requireAc` in the global config and is refused here.
+
+### Environment variables
+
+| Name | Read by | Meaning |
+|---|---|---|
+| `LANE_BROKER_HOME` | every command | Config directory. Default `~/.config/lane-broker`. |
+| `LANE_BROKER_STATE` | every command | State root. Default `~/.cache/lane-broker`. |
+| `LANE_BROKER_CONFIG_FROM` | `lane run` | `worktree` reads the repo config from the working tree instead of the default branch. |
+| `LANE_BROKER_PRIORITY` | `lane run` | Priority tier; `--priority` beats it. |
+| `LANE_BROKER_LOCAL`, `LANE_BROKER_LOCAL_REASON` | `lane run` | As `--local` and `--local-reason`. |
+| `LANE_BROKER_LOCAL_EXECUTION` | admission, `lane doctor` | `refused` makes the host dispatch-only, like `localExecution: "refused"`. |
+| `LANE_BROKER_NO_CACHE`, `LANE_BROKER_RETRY_REASON` | `lane run` | As `--no-cache` and `--retry`. |
+| `LANE_BROKER_SCRUB_COMMAND_ENV` | `lane run` | Comma-separated variable names removed from a locally executed command's environment. |
+| `LANE_BROKER_LEASE`, `LANE_BROKER_KEY`, `LANE_BROKER_REAP_TAG`, `LANE_BROKER_TICKET` | broker internals | Set by the broker on the supervisor and the command. `LANE_BROKER_LEASE` also marks a nested `lane run`. |
+| `LANE_BROKER_EXECUTOR`, `LANE_BROKER_RUNNER`, `LANE_BROKER_RUNNER_SPEED_FACTOR`, `LANE_BROKER_CPU_CORES`, `LANE_BROKER_MEMORY_BYTES`, `LANE_BROKER_CLASS_ENFORCEMENT` | the command | See [lane environment](lane-environment.md) and [work classes](work-classes.md). |
+| `LANE_BROKER_TMP_BASE` | `lane gc`, supervisor | Base of the per-lease `lb-*` temp dirs. Default `/var/tmp`. |
+| `LANE_BROKER_BOOT_ID`, `LANE_BROKER_BOOT_TIME_MS`, `LANE_BROKER_KERNEL_BOOT_ID`, `LANE_BROKER_LOADAVG_FILE`, `LANE_BROKER_CPU_BUSY_FILE`, `LANE_BROKER_MEMORY_FILE` | state and admission | Test overrides of what the host reports. See [testing](../guides/testing.md). |
+| `LANE_STORE_SECRET` | `lane-store serve` | HMAC secret for tokens. Required. |
+| `LANE_STORE_REPLICA_TOKEN` | `lane-store serve --replicate-to` | Token (role `replica`) for the replica. Required with `--replicate-to`. |
+| `LANE_STORE_ADMIN_TOKEN` | `lane-store compare` | Admin token. Required. |
+| `BOSUN_NODE` | `lane doctor` | Node identity when `--node` is absent. |
+| `BOSUN_DRAIN_ID`, `BOSUN_DRAIN_MODE`, `BOSUN_DRAIN_REASON`, `BOSUN_DRAIN_EXPIRES_AT` | `lane drain-hook` | The drain request bosun passes. |
+| `BOSUN_TEXTFILE_DIR` | `lane agent` | Directory of the `lane-agent.prom` metrics file when `metricsTextfileDir` is unset. |
+| `RUSTFS_ACCESS_KEY`, `RUSTFS_SECRET_KEY` | `ops/runner/lane-runner-admin.js` | Root credentials read from the RustFS env file. |
+
 ## Config
 
 **Global** — `$LANE_BROKER_HOME/config.json` (default
@@ -35,7 +264,7 @@ summary: Every key of the lane-broker config file, its default and what it chang
 }
 ```
 
-`hostAliases` (default `{}`, PKG-439): `{"WinTop-WSL": "wintop"}` maps the spellings `--avoid-host`, `--runner` and `--target-host` accept to one runner id each (keys lower-case; values runner ids; no key may also be a value); see [Placement constraints](runner-placement.md#placement-constraints---class---avoid-host-pkg-439).
+`hostAliases` (default `{}`, PKG-439): `{"WinTop-WSL": "wintop"}` maps the spellings `--avoid-host`, `--runner` and `--target-host` accept to one runner id each (keys lower-case; values runner ids; no key may also be a value); see [Placement constraints](runner-placement.md#placement-constraints---class---avoid-host).
 
 By default lane-broker detects the resources visible to its process and
 actively reserves CPU and memory before starting a worker. On Linux this
@@ -317,7 +546,7 @@ copy; set LANE_BROKER_CONFIG_FROM=worktree to test an uncommitted config`. `LANE
 value besides unset; anything else exits `64`) reads the worktree's file instead. The history row records `configFrom`
 (`default-branch` with `configBlob`, or `worktree-override`); a run on the worktree's own file (no git repo, or no default-branch
 config) records neither. A runner (`lane remote-exec`) is unchanged: it reads its snapshot's own file, so a class tightened on main
-reaches an old worktree's remote run only once that worktree rebases. The BRAIN-552 approval ([Unapproved CPU cap](cpu-claims.md#unapproved-cpu-cap-maxunapprovedcpucores-brain-552)) follows the same source: a config
+reaches an old worktree's remote run only once that worktree rebases. The BRAIN-552 approval ([Unapproved CPU cap](cpu-claims.md#unapproved-cpu-cap-maxunapprovedcpucores)) follows the same source: a config
 read from the default branch is approved against that text, otherwise against `git show HEAD:.lane-broker.json`. The result cache keys a run on that config too
 (`configBlob`, or the override), so a merged lane change never reuses a verdict reached under the old one. A `.lane-broker.json`
 committed as a symlink is not followed on the default branch (its blob is the link target): commit the file itself.
