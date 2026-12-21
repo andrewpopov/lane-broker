@@ -78,7 +78,9 @@ rm -rf "$tmp"
 
 A new pull runner needs its database role, `pg_hba` entry, RustFS user and agent files first: `node ops/runner/lane-runner-admin.js add <host> --ip <tailnet IPv4> ...` (see [the runbook](lane-dispatch-db-runbook.md#adding-and-removing-a-pull-runner)). A node under bosun is prepared by `lane node-setup` (`bosun/lane.yaml` `setup`). The Windows shutdown drain is installed from `ops/windows-shutdown-drain/README.md`.
 
-The templates under `ops/` are not installed by this package. Their `ExecStart` lines run `/opt/lane-broker/bin/...`, while the steps above install into the npm global prefix. Nothing in this repo, the bosun manifests or `ops/` says how `/opt/lane-broker` gets a new version, so that is a gap: after an upgrade, check the `lane --version` the unit would run (`node /opt/lane-broker/bin/lane.js --version`) and update that tree by the same means that put it there.
+The templates under `ops/` are not installed by this package, and their `ExecStart` paths (`/opt/lane-broker/bin/...`) are stale: no host has `/opt/lane-broker` (checked pitelite and bigpi on 2026-12-21; skybox did not answer).
+The one live unit is `lane-pull-gc` on pitelite, installed by agent_brain's `ops/pitelite-controller/provision.sh --install-pull-gc` from its own copy at `/opt/lane-pull-gc/lane-broker`.
+To upgrade it, bump lane-broker in `train`'s npm prefix, then run `sudo bash ops/pitelite-controller/provision.sh --install-pull-gc` in agent_brain on pitelite; it re-copies the package (`agent_brain/ops/pitelite-controller/README.md`, BRAIN-5148).
 
 | Unit | Installs on | Schedule |
 |---|---|---|
