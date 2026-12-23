@@ -5,7 +5,7 @@ import { paths, atomicWriteJson, readJsonSafe, withLock, bootId, kernelBootId, i
 import { sampleAndUpdateGate, readGateState } from './load.js';
 import { readMemoryGate, sampleMemoryGate } from './device-gates.js';
 import { patchAttemptLocked, readAttempt } from './attempts.js';
-import { listLeases, readLease, reapAll, writeLease, isSupervisorAlive, LEASE_STATE } from './lease.js';
+import { listLeases, readLease, reapAll, leaseOwner, writeLease, isSupervisorAlive, LEASE_STATE } from './lease.js';
 import { refreshCpuEstimates } from './cpu-estimates.js';
 import { recordTicketWait, pruneTicketWaits } from './ticket-wait.js';
 import { evaluateCpuAdmission, freshObservedCores, evaluateNewAdmission, decideAdmission, evaluateElasticAdmission, cooldownActive, sampleCpuSafe, logAdmissionDecision, appendRotatingLog, logHeadBlock, logCapacityBlock, logResourceEvent, writeBrokerLog, projectBusy, ticketCpuEstimate, headClearWithoutBypass } from './admission.js';
@@ -1965,9 +1965,7 @@ export async function tryStart(root, submitted, globalCfg, loadSampler, cpuSampl
       scoreAtStart: score(queued, nowEff, cfg),
       key: ticket.key,
       ...(ticket.configLane ? { configLane: ticket.configLane } : {}),
-      bootId: bootId(),
-      supervisorPid: ticket.supervisorPid,
-      supervisorStart: ticket.supervisorStart,
+      ...leaseOwner(ticket),
       childPgid: null,
       heartbeatAt: now,
       // Stamped on the same write that admits the lease so the admission

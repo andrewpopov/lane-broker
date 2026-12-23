@@ -174,7 +174,10 @@ directly whenever it is set lets a made-up value skip the queue. `lane lease-che
 "$LANE_BROKER_LEASE"` exits `0`, printing nothing, only when the id names a live lease
 on this host: a lease record exists, it was written this boot, it is `RUNNING`, and its
 supervisor is the process that took it (start time compared, so a reused pid does not
-count). Anything else (no record, `ORPHANED`, a dead supervisor, an earlier boot, an
+count). Admission records the kernel boot ID alongside the timestamp. Lease checks and
+reaping use the kernel ID when both sides have one, so a clock correction cannot
+invalidate a running lease. Older records and systems without a kernel ID use the
+boot timestamp. Anything else (no record, `ORPHANED`, a dead supervisor, an earlier boot, an
 empty or non-ticket-id argument, a missing or extra argument) exits `1` with one line
 on stderr: `lane lease-check: <id> is not a live lease on this host (<reason>)`. A job
 on a remote runner needs no special case: `remote-exec` scrubs the submitter's lease
