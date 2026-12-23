@@ -176,8 +176,8 @@ on this host: a lease record exists, it was written this boot, it is `RUNNING`, 
 supervisor is the process that took it (start time compared, so a reused pid does not
 count). Admission records the kernel boot ID alongside the timestamp. Lease checks and
 reaping use the kernel ID when both sides have one, so a clock correction cannot
-invalidate a running lease. Older records and systems without a kernel ID use the
-boot timestamp. Anything else (no record, `ORPHANED`, a dead supervisor, an earlier boot, an
+invalidate a running lease. Records without a kernel ID use the boot timestamp. If a recorded
+kernel ID cannot be checked, process identity decides. Anything else (no record, `ORPHANED`, a dead supervisor, an earlier boot, an
 empty or non-ticket-id argument, a missing or extra argument) exits `1` with one line
 on stderr: `lane lease-check: <id> is not a live lease on this host (<reason>)`. A job
 on a remote runner needs no special case: `remote-exec` scrubs the submitter's lease

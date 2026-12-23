@@ -24,7 +24,8 @@ summary: Testing hooks, verifying an install and running this repo's own tests
   tests do not depend on how much memory the runner has free.
 - `LANE_BROKER_TEST_MEMORY_PRESSURE` — `vmPressureLevel,psiSomeAvg10,swapBytes` (a blank field is unknown; `swapBytes` is the since-boot counter) replaces
   the memory gate's reading (PKG-404). `npm test` sets it to `,,`, so a busy test host's real paging never closes the gate mid-suite.
-- `LANE_BROKER_BOOT_ID` — override the detected boot id, to simulate a reboot.
+- `LANE_BROKER_BOOT_ID` — override the boot timestamp to simulate a clock correction.
+- `LANE_BROKER_KERNEL_BOOT_ID` — override the kernel identity. Change both overrides for a simulated reboot.
 - `LANE_BROKER_BOOT_TIME_MS` — override the host boot time (epoch ms; non-numeric means unknown). BRAIN-1013: a lock whose
   `owner.json` is empty or unparsable and was last written before this boot (a power cut; the file is now fsynced at acquire, but older
   locks are not) is reclaimed through the same tombstone CAS as a dead owner, keyed on that file's inode and mtime. Unknown boot time

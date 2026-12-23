@@ -11,11 +11,12 @@ test('a clock correction keeps a running lease but a different kernel boot inval
   const { state } = freshEnv();
   const id = randomUUID();
   const lease = { id, state: 'RUNNING', supervisorPid: process.pid, supervisorStart: processStartTime(process.pid),
-    bootId: 'before-clock-step', kernelBootId: kernelBootId() };
+    observedCpuHistory: [{ at: 123, cores: 1.75 }], bootId: 'before-clock-step', kernelBootId: kernelBootId() };
   if (!lease.kernelBootId) return t.skip('no kernel identity');
   writeLease(state, lease);
   assert.equal(liveLease(state, id).lease?.id, id);
   assert.equal(reapIfStale(state, lease), 'kept');
+  assert.deepEqual(readLease(state, id).observedCpuHistory, lease.observedCpuHistory);
   const old = { ...lease, bootId: bootId(), kernelBootId: 'another-boot' };
   writeLease(state, old);
   assert.equal(liveLease(state, id).lease, null);
