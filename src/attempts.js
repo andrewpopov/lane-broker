@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { paths, atomicWriteJson, readJsonSafe, withLock, bootId, kernelBootId, isCancelled, assertNotMigrating, listJsonRecordsStrict } from './state.js';
-import { isProcessAlive, processStartTime } from './process-liveness.js';
+import { previousBoot, isProcessAlive, processStartTime } from './process-liveness.js';
 import { cancelGraceMs } from './descendants.js';
 
 /** How long a remote cancel/withdraw round trip may take: the grace a local cancel gives plus 5 s, so one knob scales every cancel deadline in tests. */
@@ -89,7 +89,7 @@ export function listAttemptsStrict(root) {
 export function supervisorAlive(attempt) {
   const sup = attempt && attempt.supervisor;
   if (!sup) return false;
-  if (sup.bootId !== bootId()) return false;
+  if (previousBoot(sup, bootId(), kernelBootId())) return false;
   return isProcessAlive(sup.pid, sup.startTime);
 }
 

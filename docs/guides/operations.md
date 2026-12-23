@@ -70,6 +70,7 @@ rm -rf "$tmp"
 ```
 
 - Pause intake, then wait until nothing is RUNNING (`lane status`). `npm install -g` replaces the package directory, and a process that lazily imports a module afterwards fails: a supervisor exits with `supervisor exited unexpectedly with no result`, and `lane wait`, `lane cancel` and `lane reconcile` load `pull-recover` and `pull-services` on first use. Do not rely on a running lane keeping the code it loaded. An exclusive maintenance lane is the other safe form: `lane run --exclusive --exclusive-purpose upgrade --exclusive-deadline 20m --lane upgrade -- <install command>`.
+- After draining, restart all resident broker processes including the pull agent. Older processes can still reap live leases after clock corrections.
 - Verify by running it, not by reading a version: `npm ls -g @andrewpopov/lane-broker` still shows the right version on a broken install. `lane --help` must work, `lane --version` must print the new version, and `lane status` must show `pause: not paused`. A correct version string can sit on a stale or broken package directory.
 - A running `lane agent` keeps the code it loaded. Restart the agent through its supervisor after an upgrade (bosun restarts the `lane` child when its pin changes).
 - On pitelite, `lane` belongs to the `train` user under `/data/train/npm-global`. Add `--prefix /data/train/npm-global`, or the install targets `/usr/lib` and fails with EACCES.

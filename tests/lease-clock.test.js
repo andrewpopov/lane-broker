@@ -7,12 +7,12 @@ import { freshEnv, writeGlobalConfig, writeRepoConfig, laneRun } from './helpers
 import { liveLease, reapIfStale, readLease, writeLease, processStartTime } from '../src/lease.js';
 import { bootId, kernelBootId } from '../src/state.js';
 
-test('a clock correction keeps a running lease but a different kernel boot invalidates it', () => {
+test('a clock correction keeps a running lease but a different kernel boot invalidates it', t => {
   const { state } = freshEnv();
   const id = randomUUID();
   const lease = { id, state: 'RUNNING', supervisorPid: process.pid, supervisorStart: processStartTime(process.pid),
     bootId: 'before-clock-step', kernelBootId: kernelBootId() };
-  assert.ok(lease.kernelBootId);
+  if (!lease.kernelBootId) return t.skip('no kernel identity');
   writeLease(state, lease);
   assert.equal(liveLease(state, id).lease?.id, id);
   assert.equal(reapIfStale(state, lease), 'kept');
@@ -34,4 +34,11 @@ test('admission and heartbeat preserve the kernel identity from the running brok
   });
   assert.equal(run.code, 0, run.stderr);
   assert.equal(JSON.parse(readFileSync(join(cwd, 'lease-copy'), 'utf8')).kernelBootId, 'running-kernel');
+});
+
+import { previousBoot } from '../src/process-liveness.js';
+
+test('an unreadable kernel ID defers to process checks while legacy leases use timestamps', () => {
+  assert.equal(previousBoot({ bootId: 'old', kernelBootId: 'known' }, 'new', null), false);
+  assert.equal(previousBoot({ bootId: 'old' }, 'new', 'known'), true);
 });

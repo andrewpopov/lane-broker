@@ -274,6 +274,8 @@ test('supervisorAlive is false for a different boot id, even with a live pid and
   attempt.supervisor.pid = process.pid;
   attempt.supervisor.startTime = realStart;
   attempt.supervisor.bootId = 'a-previous-boot-id';
+  if (attempt.supervisor.kernelBootId) assert.equal(supervisorAlive(attempt), true);
+  attempt.supervisor.kernelBootId = 'a-previous-kernel';
   assert.equal(supervisorAlive(attempt), false);
 });
 
