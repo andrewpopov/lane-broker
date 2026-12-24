@@ -8,6 +8,10 @@ reference restates it as of the installed 0.34.0.** Its release commits
 (`lane-broker <version> (...)`) are the other release-by-release source; this
 changelog keeps the fleet-specific incidents and install notes that are not there.
 
+## 0.144.1
+
+- Keep live leases and their CPU readings across clock corrections on WSL and macOS. A real reboot still invalidates them. (#404)
+
 ## 0.144.0
 
 - Migration 019 adds `runners.drain_until` and the admin function `ld_set_drain`, plus the read `ld_runner_drains`; `ld_claim` hands a draining runner no new ticket (leases it already holds keep running). The CLI and client methods follow in later changes. (#401)
