@@ -1,9 +1,9 @@
 import path from 'node:path';
 import fs from 'node:fs';
-import { paths, atomicWriteJson, readJsonSafe, bootId, listJsonRecordsStrict, stateHome, isTicketId, canonicalTicketId } from './state.js';
+import { paths, atomicWriteJson, readJsonSafe, bootId, kernelBootId, listJsonRecordsStrict, stateHome, isTicketId, canonicalTicketId } from './state.js';
 import { trackerForLease, reapLogLine, cancelGraceMs } from './descendants.js';
 import { writeBrokerLog } from './admission.js';
-import { isPidAlive, processStartTime, isProcessAlive } from './process-liveness.js';
+import { previousBoot, isPidAlive, processStartTime, isProcessAlive } from './process-liveness.js';
 import { touchSimArmFor } from './sim-arm.js';
 import { stopLeaseCpuScope } from './cpu-limit.js';
 
@@ -24,6 +24,16 @@ export const NOT_FOUND_GRACE_MS = 3000;
 
 export function leaseFile(root, id) {
   return path.join(paths(root).leases, `${id}.json`);
+}
+
+export function leaseOwner(ticket) {
+  const kernel = ticket.kernelBootId ?? kernelBootId();
+  return {
+    bootId: bootId(),
+    ...(kernel ? { kernelBootId: kernel } : {}),
+    supervisorPid: ticket.supervisorPid,
+    supervisorStart: ticket.supervisorStart,
+  };
 }
 
 export function writeLease(root, lease) {
@@ -94,7 +104,7 @@ export function liveLease(root, id, currentBootId = bootId()) {
   if (!isTicketId(id)) return { lease: null, reason: 'not a ticket id' };
   const lease = readLease(root, id);
   if (!lease) return { lease: null, reason: 'no lease record' };
-  if (lease.bootId !== currentBootId) return { lease: null, reason: 'recorded before this boot' };
+  if (previousBoot(lease, currentBootId, kernelBootId())) return { lease: null, reason: 'recorded before this boot' };
   if (lease.state !== LEASE_STATE.RUNNING) return { lease: null, reason: `lease is ${lease.state ?? 'in no state'}` };
   if (!isSupervisorAlive(lease)) return { lease: null, reason: 'its supervisor has exited' };
   return { lease, reason: null };
@@ -177,7 +187,7 @@ function stepOrphanReap(root, lease, { now = Date.now(), kill, readTable, exec }
  *  - 'orphaned' marked ORPHANED: supervisor dead but the child group or a descendant is alive (never auto-removed)
  */
 export function reapIfStale(root, lease, currentBootId = bootId(), clock = {}) {
-  if (lease.bootId !== currentBootId) {
+  if (previousBoot(lease, currentBootId, kernelBootId())) {
     removeLease(root, lease.id);
     touchSimArmFor(root, lease);
     return 'reaped';

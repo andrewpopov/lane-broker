@@ -274,12 +274,16 @@ test('supervisorAlive is false for a different boot id, even with a live pid and
   attempt.supervisor.pid = process.pid;
   attempt.supervisor.startTime = realStart;
   attempt.supervisor.bootId = 'a-previous-boot-id';
+  if (attempt.supervisor.kernelBootId) assert.equal(supervisorAlive(attempt), true);
+  if (attempt.supervisor.kernelBootId) attempt.supervisor.kernelBootId = 'a-previous-kernel';
   assert.equal(supervisorAlive(attempt), false);
 });
 
 test('an attempt record survives a simulated reboot (boot id change) rather than being reaped', async () => {
   const { state } = freshEnv();
   const attempt = await createAttempt(state, 'id12', {});
+  const previousKernel = process.env.LANE_BROKER_KERNEL_BOOT_ID;
+  process.env.LANE_BROKER_KERNEL_BOOT_ID = "new-kernel";
   const prevBootIdEnv = process.env.LANE_BROKER_BOOT_ID;
   process.env.LANE_BROKER_BOOT_ID = 'a-brand-new-boot-id';
   try {
@@ -289,6 +293,8 @@ test('an attempt record survives a simulated reboot (boot id change) rather than
     assert.ok(readAttempt(state, 'id12'), 'the attempt record must not have been removed by a boot change alone');
     assert.equal(supervisorAlive({ ...attempt, supervisor: { ...attempt.supervisor } }), false);
   } finally {
+    if (previousKernel === undefined) delete process.env.LANE_BROKER_KERNEL_BOOT_ID;
+    else process.env.LANE_BROKER_KERNEL_BOOT_ID = previousKernel;
     if (prevBootIdEnv === undefined) delete process.env.LANE_BROKER_BOOT_ID;
     else process.env.LANE_BROKER_BOOT_ID = prevBootIdEnv;
   }

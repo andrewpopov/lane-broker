@@ -143,3 +143,7 @@ export function isConfirmedGone(pid, startTime) {
   if (!startTime) return false;
   return sameProcessStart(pid, startTime) === false;
 }
+
+export function previousBoot(owner, timestamp, kernel) {
+  return owner.kernelBootId ? Boolean(kernel) && owner.kernelBootId !== kernel : owner.bootId !== timestamp;
+}

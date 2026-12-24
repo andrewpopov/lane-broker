@@ -180,7 +180,7 @@ test('an attempt record survives a changed boot id and still reports ORPHANED-RE
   const { env, state, repoDir } = setup();
   const { id } = await startSleepingRemote(env, repoDir);
   try {
-    const bootChangedEnv = { ...env, LANE_BROKER_BOOT_ID: 'a-brand-new-boot-id' };
+    const bootChangedEnv = { ...env, LANE_BROKER_KERNEL_BOOT_ID: 'new-kernel', LANE_BROKER_BOOT_ID: 'a-brand-new-boot-id' };
     const status = JSON.parse((await laneRun(['status', '--json'], { env: bootChangedEnv })).stdout);
     const entry = status.remote.find((r) => r.id === id);
     assert.ok(entry, 'the attempt record must not have been reaped by the boot change alone');

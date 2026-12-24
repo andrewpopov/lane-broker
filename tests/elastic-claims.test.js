@@ -9,7 +9,7 @@ import { selectRunner } from '../src/remote-client.js';
 import { enqueue, tryStart, listQueueCapped } from '../src/scheduler.js';
 import { DEFAULT_GLOBAL_CONFIG, resolveTicketConfig } from '../src/config.js';
 import { writeLease, readLease, LEASE_STATE } from '../src/lease.js';
-import { bootId, paths, atomicWriteJson } from '../src/state.js';
+import { kernelBootId, bootId, paths, atomicWriteJson } from '../src/state.js';
 import { childEnv } from '../src/supervisor.js';
 import { leaseDemand, projectBusy } from '../src/admission.js';
 import { elasticClaimRange, resolveTicketResources, leaseCpuCores, leaseResources, ELASTIC_CLAIMS_CAPABILITY, checkResourceBudget, cpuBudgetCores, capElasticClaim, detectResourceCapacity } from '../src/resources.js';
@@ -148,7 +148,7 @@ test('below the floor: waits with the same denial reason as a lane with no floor
   assert.equal(result.cpuReason, 'projected-over-budget');
 });
 
-test('no minCpuCores: decisions are unchanged at every ambient load, and the lease record is exactly the pre-change shape', async () => {
+test('no minCpuCores: decisions are unchanged at every ambient load, and the lease record is the exact non-elastic shape', async () => {
   for (const ext of [0, 2, 5, 5.01, 6, 7.5, 8.9]) {
     const { state } = freshEnv();
     const p = plain('p');
@@ -157,12 +157,13 @@ test('no minCpuCores: decisions are unchanged at every ambient load, and the lea
     const fits = ext + 4 <= 9;
     assert.equal(result.started, fits, `ext ${ext}`);
     if (fits) {
-      // the FULL pre-change lease record (what scheduler.js wrote before BRAIN-360), key for key
+      // the full non-elastic lease record, key for key
       const lease = readLease(state, 'p');
       const expected = {
         id: 'p',
         key: 'r:p',
         bootId: bootId(),
+        ...(kernelBootId() ? { kernelBootId: kernelBootId() } : {}),
         supervisorPid: process.pid,
         supervisorStart: null,
         childPgid: null,
@@ -177,7 +178,7 @@ test('no minCpuCores: decisions are unchanged at every ambient load, and the lea
         state: LEASE_STATE.RUNNING,
         // BRAIN-627: the nice it was spawned at (laneNice: no lane nice, and `high` is the only default tier entry)
         nice: 10,
-        // BRAIN-380 slice 4: the admission audit, the only addition since BRAIN-360
+        // BRAIN-380 slice 4: the admission audit, independent of elastic claims
         priorityRequested: 'medium',
         priorityAdmitted: 'medium',
         priorityDemoted: false,

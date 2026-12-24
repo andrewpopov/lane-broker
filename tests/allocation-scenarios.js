@@ -199,7 +199,7 @@ export async function runScript(m, script, { allocationShadow, freshState, seams
       conflictSkip: raw(p.conflictSkipState),
       capacitySkip: raw(p.capacitySkipState),
       resourceSkip: raw(p.resourceSkipState),
-      leases: dirJson(p.leases, ['class', ...LEASE_AUDIT_FIELDS]),
+      leases: dirJson(p.leases, ['class', 'kernelBootId', ...LEASE_AUDIT_FIELDS]),
       queue: dirJson(p.queue, PRIORITY_FIELDS),
       liveLog: log
         .split('\n')
