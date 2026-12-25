@@ -12,7 +12,7 @@ import { clampQueuedWeight, queuedWeightLimit } from '../exclusive.js';
 import { readMemoryInfo } from '../cpu.js';
 import { admissibleMemoryBytes, detectResourceCapacity, cpuBudgetCores, effectiveWeightCapacity, leaseResources } from '../resources.js';
 import { PROBE_LOCK_WAIT_MS, probeCpuHeadroom, probeHeadroom } from '../remote-runner.js';
-import { clearPendingClaim, newExecutionRecord, readPendingClaim, writePendingClaim } from './store.js';
+import { clearPendingClaim, newExecutionRecord, readPendingClaim, recordClaimHold, writePendingClaim } from './store.js';
 import { reportReadiness } from '../runner-readiness.js';
 import { MAX_FACT_TEXT, evaluate } from './facts.js';
 
@@ -233,6 +233,11 @@ export async function claimOnce({ core, remoteRoot, figures = claimFigures, bloc
     },
   }, capacity);
   if (answer.skipped) return { status: 'skipped', reason: 'not-live' };
+  try {
+    recordClaimHold(remoteRoot, answer.reserved_for, now());
+  } catch (err) {
+    log(`claim hold record: ${err.message}`);
+  }
   const fallback = capacity?.freeWeight === undefined && core.ld.registered?.claim_weight !== true;
   if (fallback && !fallbackLogged) {
     fallbackLogged = true;
