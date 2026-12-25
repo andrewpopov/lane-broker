@@ -11,15 +11,17 @@ import { ConfigError, loadEffectiveGlobalConfig } from './config.js';
 import { aliasOf, hostKeyState, keyPathOf, knownHostsOf, planSshBlock, repoBlock, sshConfigOf, withPinnedHost } from './ssh-hosts.js';
 
 export const UNSET = '-';
-const USAGE = 'usage: lane node-setup (--check | --dry-run | --apply) [--queue-url <url>] [--runner-name <host>] [--rustfs-endpoint <url>] [--repos <a,b=alias>] [--memory-reserve-bytes <n>] [--deny <a,b>] [--path <dirs>] [--browsers true|false]';
+// Not "-", which removes `firstWork`, and not "", which bosun refuses as a param default.
+export const KEEP = 'keep';
+const USAGE = 'usage: lane node-setup (--check | --dry-run | --apply) [--queue-url <url>] [--runner-name <host>] [--rustfs-endpoint <url>] [--repos <a,b=alias>] [--memory-reserve-bytes <n>] [--deny <a,b>] [--first-work <json>|-|keep] [--path <dirs>] [--browsers true|false]';
 const SLOT_FILES = [['agent-password', 'password'], ['ca', 'ca.pem'], ['rustfs-env', 'rustfs.env']];
 const REPO_SLOT = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 const ALIAS = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 const PREREQS = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'bosun', 'runner-prereqs.sh');
-const FLAGS = { '--queue-url': 'laneQueueUrl', '--runner-name': 'runnerName', '--rustfs-endpoint': 'rustfsEndpoint', '--repos': 'repos', '--memory-reserve-bytes': 'memoryReserveBytes', '--deny': 'deny', '--path': 'path', '--browsers': 'browsers' };
+const FLAGS = { '--queue-url': 'laneQueueUrl', '--runner-name': 'runnerName', '--rustfs-endpoint': 'rustfsEndpoint', '--repos': 'repos', '--memory-reserve-bytes': 'memoryReserveBytes', '--deny': 'deny', '--first-work': 'firstWork', '--path': 'path', '--browsers': 'browsers' };
 
 export function parseNodeSetupArgs(argv) {
-  const args = { mode: null, laneQueueUrl: UNSET, runnerName: UNSET, rustfsEndpoint: UNSET, repos: UNSET, memoryReserveBytes: UNSET, deny: UNSET, path: null, browsers: null };
+  const args = { mode: null, laneQueueUrl: UNSET, runnerName: UNSET, rustfsEndpoint: UNSET, repos: UNSET, memoryReserveBytes: UNSET, deny: UNSET, firstWork: KEEP, path: null, browsers: null };
   for (let i = 0; i < argv.length; i += 1) {
     const flag = argv[i];
     if (flag === '--check' || flag === '--dry-run') args.mode = 'check';
@@ -60,10 +62,24 @@ export function denyOf(param) {
   return bad === undefined ? { list } : { problem: `refused: deny entry ${JSON.stringify(bad)} ${denyEntryProblem(bad)}` };
 }
 
-function agentConfigText(args, dir, existing, deny) {
+/** The `firstWork` param as a change to the agent config: nothing for "keep", a removal for "-", else the parsed JSON, whose shape the agent's loader judges. */
+function firstWorkOf(param) {
+  if (param === KEEP) return { keep: true };
+  if (param === UNSET) return { value: undefined };
+  try {
+    return { value: JSON.parse(param) };
+  } catch {
+    return { problem: `refused: firstWork ${JSON.stringify(param)} is not JSON; give a list, "${UNSET}" or "${KEEP}"` };
+  }
+}
+
+function agentConfigText(args, dir, existing, deny, firstWork) {
   const managed = { runnerName: args.runnerName, laneQueueUrl: args.laneQueueUrl, passwordFile: path.join(dir, 'password'), caFile: path.join(dir, 'ca.pem'), rustfsEnvFile: path.join(dir, 'rustfs.env') };
   const { deny: _held, ...kept } = existing;
-  return { ...kept, ...managed, rustfs: { ...existing.rustfs, endpoint: args.rustfsEndpoint }, ...(deny === undefined ? {} : { deny }) };
+  const desired = { ...kept, ...managed, rustfs: { ...existing.rustfs, endpoint: args.rustfsEndpoint }, ...(deny === undefined ? {} : { deny }) };
+  if (firstWork.keep) return desired;
+  const { firstWork: _replaced, ...rest } = desired;
+  return firstWork.value === undefined ? rest : { ...rest, firstWork: firstWork.value };
 }
 
 // The candidate goes through the agent's own loader, from a private temp dir, before anything is written.
@@ -104,7 +120,7 @@ function brokerConfigProblem(brokerHome) {
 
 function agentConfigStep({ args, home, apply, r }) {
   const set = ['laneQueueUrl', 'runnerName', 'rustfsEndpoint'].filter((name) => args[name] !== UNSET);
-  if (set.length === 0) return r.say('skipped: agent config, no queue-url, runner-name or rustfs-endpoint given (a hand-written config stays)');
+  if (set.length === 0 && args.firstWork === KEEP) return r.say('skipped: agent config, no queue-url, runner-name or rustfs-endpoint given (a hand-written config stays)');
   const unset = ['laneQueueUrl', 'runnerName', 'rustfsEndpoint'].filter((name) => args[name] === UNSET);
   for (const name of unset) r.problem(`missing: param ${name}, which the agent config needs`);
   const dir = path.join(home, '.config', 'lane-agent');
@@ -128,7 +144,9 @@ function agentConfigStep({ args, home, apply, r }) {
   const brokerConfig = broker.config;
   const deny = denyOf(args.deny);
   if (deny.problem !== undefined) return r.problem(`${deny.problem}; agent config ${file} is not changed`);
-  const desired = agentConfigText(args, dir, existing, deny.list);
+  const firstWork = firstWorkOf(args.firstWork);
+  if (firstWork.problem !== undefined) return r.problem(`${firstWork.problem}; agent config ${file} is not changed`);
+  const desired = agentConfigText(args, dir, existing, deny.list, firstWork);
   const problem = candidateProblem(desired, brokerConfig);
   if (problem !== null) return r.problem(`refused: agent config ${file}: ${problem}; it is not changed`);
   if (apply) privateDir(dir);

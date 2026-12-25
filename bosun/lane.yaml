@@ -17,8 +17,9 @@ params:
   repos: { type: string, default: "-", overridable: true }
   memoryReserveBytes: { type: string, default: "-", overridable: true }
   deny: { type: string, default: "-", overridable: true }
+  firstWork: { type: string, default: "keep", overridable: true }
 setup:
-  argv: ["${node}", "${self}/bin/lane.js", node-setup, --path, "${param:runnerPath}", --browsers, "${param:browsers}", --queue-url, "${param:laneQueueUrl}", --runner-name, "${param:runnerName}", --rustfs-endpoint, "${param:rustfsEndpoint}", --repos, "${param:repos}", --memory-reserve-bytes, "${param:memoryReserveBytes}", --deny, "${param:deny}"]
+  argv: ["${node}", "${self}/bin/lane.js", node-setup, --path, "${param:runnerPath}", --browsers, "${param:browsers}", --queue-url, "${param:laneQueueUrl}", --runner-name, "${param:runnerName}", --rustfs-endpoint, "${param:rustfsEndpoint}", --repos, "${param:repos}", --memory-reserve-bytes, "${param:memoryReserveBytes}", --deny, "${param:deny}", --first-work, "${param:firstWork}"]
   timeoutSeconds: 1800
 requires:
   - { phase: install, userManager: true }
