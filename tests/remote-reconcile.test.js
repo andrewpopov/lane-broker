@@ -169,6 +169,7 @@ test('a completed runner result matching the dispatch binding is adopted: exit k
   assert.equal(result.executor, 'remote');
   assert.equal(result.runner, 'skybox');
   assert.equal(result.remoteKind, 'completed');
+  assert.deepEqual([result.groupReaped, result.infraError], [false, false], 'the runner evidence is relayed');
   // A short job may finish before the runner's first CPU sample, so compare against what the runner actually recorded.
   const usageOf = (r) => Object.fromEntries(['observedCpu', 'observedRssPeakBytes', 'cpuSeconds', 'observedCgroupMemoryPeakBytes'].filter((k) => k in r).map((k) => [k, r[k]]));
   assert.deepEqual(usageOf(result), relayedUsage(record), 'the runner usage is relayed exactly');
@@ -176,6 +177,7 @@ test('a completed runner result matching the dispatch binding is adopted: exit k
   assert.equal(rows.length, 1);
   assert.equal(rows[0].reconciled, true);
   assert.equal(rows[0].exit, 3);
+  assert.deepEqual([rows[0].groupReaped, rows[0].infraError], [false, false]);
   assert.match(fs.readFileSync(paths(ctx.state).admissionLog, 'utf8'), new RegExp(`lane: reconcile: ${id}: skybox: adopted exit 3`));
   await assertRanOnce(ctx, held, 'after adopting');
   assert.equal(resultOf(ctx.state, id).exit, 3, 'the adopted result is unchanged by the scheduler pass');

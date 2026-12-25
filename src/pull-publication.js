@@ -1,7 +1,7 @@
 import { relayedSettlement } from './reasons.js';
 import { readEnvelope } from './pull-envelope.js';
 import { remoteCpuAllocation } from './remote-client.js';
-import { relayedDeps, relayedTransfer, relayedUsage } from './remote-relay.js';
+import { relayedDeps, relayedEvidence, relayedTransfer, relayedUsage } from './remote-relay.js';
 import { relayedRanOn } from './ran-on.js';
 import { recordSettledResult, relayedPhases } from './supervisor.js';
 
@@ -42,8 +42,9 @@ export function pullFinishedResult(publication, { result, decision, host, accept
     ...relayedPhases({ result }),
     ...extra,
     ...relayedSettlement(result),
+    ...relayedEvidence(result),
     remoteKind: result.kind,
-    remotePhase: decision.phase ?? null,
+    remotePhase: decision.phase ?? (result.protocol === 1 && result.kind === 'completed' && result.infraError === false ? 'command' : null),
     ...(result.signal ? { remoteSignal: result.signal } : {}),
     startedAt: waited === null ? publication.attemptStartedAt : publication.createdAt + waited,
     ...(runMs === null ? {} : { runMs }),

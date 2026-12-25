@@ -111,5 +111,5 @@ for (const [name, record] of Object.entries(RECORDS)) {
 }
 
 test('canary: with relayedSettlement removed from push publish, a run-limit kill reads as a bare exit 124', async () => {
-  await assertCanaryFails('supervisor.js', ['      ...relayedSettlement(dispatch.result),\n', ''], (load) => pushedResult(load, RECORDS['run-limit']).then(({ result }) => assert.equal(result.reason, 'run-limit')));
+  await assertCanaryFails('supervisor.js', ['...relayedSettlement(dispatch.result), ', ''], (load) => pushedResult(load, RECORDS['run-limit']).then(({ result }) => assert.equal(result.reason, 'run-limit')));
 });

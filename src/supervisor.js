@@ -69,7 +69,7 @@ import { SNAPSHOT_GZIP_CAPABILITY, TRANSFER_GZIP } from './remote-gzip.js';
 import { BLOB_CACHE_CAPABILITY } from './remote-blobs.js';
 import { createAttempt, readAttempt, updateAttempt, runnerPhaseRecorder, fallbackToLocal, publishTerminal, remoteCancelledResult, remoteCancelExitDeadlineMs, REMOTE_CANCEL_ABANDONED_EXIT, DUPLICATE_SUBMISSION_EXIT, CANCELLING_LOCK_TIMEOUT_MS } from './attempts.js';
 import { writeBrokerLog, OBSERVED_HISTORY_MAX, hostCpuLoad, ticketCpuEstimate } from './admission.js';
-import { relayedUsage, relayedDeps, relayedTransfer, snapshotLine } from './remote-relay.js';
+import { relayedUsage, relayedDeps, relayedEvidence, relayedTransfer, snapshotLine } from './remote-relay.js';
 import { ranOnLine, ranOnRecord, relayedRanOn } from './ran-on.js';
 import { relayedSettlement } from './reasons.js';
 import { maybeDailyGc, createLeaseTmpDir, retireLeaseTmpDir, tmpEnv } from './gc.js';
@@ -1958,7 +1958,7 @@ async function dispatchRemoteAttempt(root, enriched, globalCfg, abortSignal, reb
       ...redispatchFields(),
       ...artifactFields,
       ...(omittedSymlinks.length > 0 ? { remoteOmittedSymlinks: omittedSymlinks.length, remoteOmittedSymlinkNames: omittedSymlinks.slice(0, MAX_OMITTED_SYMLINKS_LISTED) } : {}),
-      ...relayedSettlement(dispatch.result),
+      ...relayedSettlement(dispatch.result), ...relayedEvidence(dispatch.result),
       remoteKind: dispatch.result.kind,
       remotePhase: dispatch.phase ?? null,
       // BRAIN-700: the client reports a signalled remote child as exit 1, so the runner's own signal is kept to tell it from a test failure
@@ -2858,7 +2858,7 @@ async function main() {
       signal,
       startedAt,
       endedAt,
-      waitedMs: startedAt - enriched.createdAt || 0,
+      waitedMs: startedAt - enriched.createdAt || 0, cpuScoped: Boolean(cpuScope),
     };
     if (groupReaped) result.reason = GROUP_REAPED_REASON;
     finalizeAndExit(result, 0).catch(dieOfSupervisorError);
