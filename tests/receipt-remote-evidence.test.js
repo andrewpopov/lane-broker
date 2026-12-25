@@ -114,6 +114,15 @@ test('a spawn error on the runner is flagged: no treeClean, no command phase, no
   assertNeverRan(settlePulled(record));
 });
 
+test('a missing command under the default nice proves nothing: no infraError, no command phase, no treeClean', async () => {
+  const record = await runOnRunner(['/nonexistent/pkg-562-binary'], { ctx: setupRunner({}) });
+  assert.equal(record.exit, 127);
+  assert.equal('infraError' in record, false);
+  const row = settlePulled(record);
+  assert.equal(row.remotePhase, null);
+  assert.notEqual(row.treeClean, true);
+});
+
 test('a queued run the budget shrank below is flagged as refused before its command started', async () => {
   const cores = detectResourceCapacity().cpuCores;
   const config = (budget) => ({ schedulerMode: 'active', sampleMs: 50, cpuAdmissionPercent: 100, cpuReserveCores: cores - budget });
