@@ -35,7 +35,8 @@ import { repoName, originUrlOf } from './repo-name.js';
 import { isExclusive, oversizedWeight, oversizedWeightMessage, EXCLUSIVE_PURPOSES, exclusiveDeadlineProblem } from './exclusive.js';
 import { parseScrubCommandEnv, scrubCommandEnv, SCRUB_COMMAND_ENV_VAR } from './scrub-command-env.js';
 import { checkRunnable, effectiveRequiresTags } from './run-tags.js';
-import { computeContentKey, configIdentityOf, decideReuse } from './result-cache.js';
+import { configIdentityOf, contentState, decideReuse, gitRevParse, gitTreeAndRoot } from './result-cache.js';
+export { gitRevParse };
 import { detectPushGate, isSuperseded, PUSH_GATE_LANE } from './push-gate.js';
 
 const SUPERVISOR_EXIT_WAIT_MS = 2000;
@@ -118,33 +119,6 @@ export function waitForStreamEnd(stream, idleMs = 2000) {
     stream.once('close', done);
     stream.once('error', done);
   });
-}
-
-/**
- * `git rev-parse --show-toplevel` under the same git-env scrub `remote-
- * manifest.js` uses (BRAIN-319: never let a hook's exported GIT_DIR/etc leak
- * into this). Returns null (never throws) on any failure -- a caller that
- * cannot resolve a worktree root for a remote-eligible lane must fall back
- * to running locally, not crash the run.
- */
-export function gitRevParse(cwd, arg) {
-  try {
-    return execFileSync('git', ['rev-parse', ...[].concat(arg)], {
-      cwd,
-      encoding: 'utf8',
-      env: scrubbedGitEnv(),
-      stdio: ['ignore', 'pipe', 'ignore'],
-      timeout: 5000,
-    }).trim();
-  } catch {
-    return null;
-  }
-}
-
-/** One git call for the two facts every ticket needs: HEAD's tree (history provenance) and the checkout root (command fingerprint). Both null outside git or on an unborn HEAD. */
-function gitTreeAndRoot(cwd) {
-  const lines = gitRevParse(cwd, ['HEAD^{tree}', '--show-toplevel'])?.split('\n');
-  return { headTree: lines?.[0] || null, checkoutRoot: lines?.[1] || null };
 }
 
 /** BRAIN-552: the approval a parsed committed `.lane-broker.json` gives `lane`. An explicit lane with no cpuCores claims its weight, as resolveTicketResources does. */
@@ -614,7 +588,7 @@ export async function runCommand({
   }
   const localReason = localReasonFor(resolved, remoteEligible, forced, exclusive);
   const configLocal = configLocalStamp(resolved, { remoteEligible, runnerIntake });
-  const { headTree, checkoutRoot } = gitTreeAndRoot(cwd);
+  const { headSha, headTree, checkoutRoot } = gitTreeAndRoot(cwd);
   // No fingerprint (so no history relief, charge declared) when the checkout root is
   // unknown: falling back to cwd would fold a sub-package into the repo-root workload.
   const fingerprintRoot = checkoutRoot ?? remoteWorktreeRoot;
@@ -858,7 +832,11 @@ export async function runCommand({
   // BRAIN-549/700: a run gets a content key unless caching is off for it or both TTLs are 0; a runner (snapshot intake) and an exclusive never key.
   const passTtlMs = globalCfg.resultCacheTtlSec * 1000;
   const redTtlMs = globalCfg.knownRedTtlSec * 1000;
-  const contentKey = !runnerIntake && !exclusive && resolved.cache && (passTtlMs > 0 || redTtlMs > 0) ? computeContentKey({ cwd, key: resolved.key, cmdFingerprint, configIdentity: configIdentityOf(configProvenance), requiredTags: perRunTags.length > 0 ? resolved.requiresTags : [] }) : null;
+  const cacheable = !runnerIntake && !exclusive && resolved.cache && (passTtlMs > 0 || redTtlMs > 0);
+  const state = cacheable ? contentState({ cwd, key: resolved.key, cmdFingerprint, configIdentity: configIdentityOf(configProvenance), requiredTags: perRunTags.length > 0 ? resolved.requiresTags : [] }) : null;
+  const contentKey = state?.key ?? null;
+  // HEAD can move between the two reads, so clean counts only for the tree the row names
+  const cleanAtSubmit = cacheable ? state?.clean === true && state.headTree === headTree : undefined;
   const envRetry = (process.env.LANE_BROKER_RETRY_REASON ?? '').trim();
   const retryReason = (retryReasonFlag !== undefined ? retryReasonFlag.trim() : envRetry).slice(0, RETRY_REASON_MAX) || undefined;
   // A client-supplied --id or --dispatch-key may be a resubmission of a ticket that already ran: its idempotent answer is that ticket, never a history verdict.
@@ -884,6 +862,7 @@ export async function runCommand({
         weight,
         command: cmd.join(' ').slice(0, HISTORY_COMMAND_MAX),
         cmdFingerprint,
+        headSha,
         headTree,
         exit: REFUSED_KNOWN_RED_EXIT,
         signal: null,
@@ -919,7 +898,9 @@ export async function runCommand({
         weight,
         command: cmd.join(' ').slice(0, HISTORY_COMMAND_MAX),
         cmdFingerprint,
+        headSha,
         headTree,
+        treeClean: cleanAtSubmit && hit.treeClean === true && hit.headTree === headTree,
         exit: 0,
         signal: null,
         startedAt: now,
@@ -1039,6 +1020,8 @@ export async function runCommand({
     command: cmd.join(' ').slice(0, HISTORY_COMMAND_MAX),
     ...(cmdFingerprint ? { cmdFingerprint } : {}),
     ...(headTree ? { headTree } : {}),
+    ...(headSha ? { headSha } : {}),
+    cleanAtSubmit,
     ...(contentKey ? { contentKey } : {}),
     ...(contentKey && perRunTags.length > 0 ? { contentKeyTags: resolved.requiresTags } : {}),
     ...(retryReason ? { retryReason } : {}),
