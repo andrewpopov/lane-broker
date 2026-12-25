@@ -2,9 +2,12 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { writeGlobalConfig, writeRepoConfig, gitFixture } from './helpers.js';
+import { execFileSync } from 'node:child_process';
+import { writeGlobalConfig, writeRepoConfig, gitFixture, freshEnv, laneRun, waitFor } from './helpers.js';
 import { setup as remoteSetup, tmpDir, markerCmd, detachAndWait } from './remote-harness.js';
-import { paths } from '../src/state.js';
+import { paths, ensureStateDirs } from '../src/state.js';
+import { publicationOf, publicationBindings } from '../src/pull-publication.js';
+import { contentState } from '../src/result-cache.js';
 
 /**
  * BRAIN-347: every history row says which executor ran it, and a local run of
@@ -102,4 +105,133 @@ test('command is recorded truncated; headTree is the HEAD tree sha, omitted when
   const tree = gitFixture(['rev-parse', 'HEAD^{tree}'], ctx.repoDir).trim();
   const second = await runAndRead(ctx, ['--local', '--local-reason', 'needs ssh']);
   assert.equal(second.row.headTree, tree);
+});
+
+const QUEUE_GLOBAL = { version: 1, capacity: 4, loadClose: 1000, loadOpen: 900, loadOpenSamples: 1, sampleMs: 100 };
+
+/** A committed repo and a local lane; `queue` configures pull dispatch with fabricated files and a queue address nothing answers. */
+function repoSetup({ queue = false, lane = {} } = {}) {
+  const { base, home, state, env } = freshEnv();
+  const secret = path.join(base, 'secret');
+  fs.writeFileSync(secret, 'x\n', { mode: 0o600 });
+  writeGlobalConfig(home, {
+    ...QUEUE_GLOBAL,
+    ...(queue
+      ? {
+          laneQueueUrl: 'postgres://lane_submit_test@127.0.0.1:1/lane',
+          lanePull: { enabled: true, passwordFile: secret, caFile: secret, rustfs: { endpoint: 'https://127.0.0.1:1', credentialsEnvFile: secret } },
+          runners: [{ name: 'box', transport: 'pull' }],
+        }
+      : {}),
+  });
+  const repoDir = path.join(base, 'repo');
+  writeRepoConfig(repoDir, { version: 1, lanes: { default: { weight: 1, ...lane } } });
+  fs.writeFileSync(path.join(repoDir, 'tracked.txt'), 'one\n');
+  gitFixture(['init', '-q'], repoDir);
+  gitFixture(['add', '-A'], repoDir);
+  gitFixture(['commit', '-q', '-m', 'init'], repoDir);
+  const history = path.join(state, 'history.jsonl');
+  const rows = () => (fs.existsSync(history) ? fs.readFileSync(history, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)) : []);
+  const git = (...args) => gitFixture(args, repoDir).trim();
+  const run = async (script = 'true', extraEnv = {}) => {
+    const before = rows().length;
+    const done = await laneRun(['run', '--repo', 'r', '--lane', 'default', '--', 'sh', '-c', script], { env: { ...env, ...extraEnv }, cwd: repoDir });
+    assert.equal(done.code, 0, done.stderr);
+    await waitFor(() => rows().length > before);
+    return { ...rows().at(-1), stderr: done.stderr };
+  };
+  return { base, state, env, repoDir, history, rows, git, run };
+}
+
+test('a clean run records headSha = HEAD and treeClean true', async () => {
+  const t = repoSetup();
+  const row = await t.run();
+  assert.equal(row.headSha, t.git('rev-parse', 'HEAD'));
+  assert.equal(row.headTree, t.git('rev-parse', 'HEAD^{tree}'));
+  assert.equal(row.treeClean, true);
+});
+
+test('a tracked edit at submit, or an untracked file, records treeClean false', async () => {
+  const t = repoSetup();
+  fs.writeFileSync(path.join(t.repoDir, 'tracked.txt'), 'two\n');
+  assert.equal((await t.run('true')).treeClean, false, 'tracked edit');
+  t.git('checkout', '-q', '--', 'tracked.txt');
+  fs.writeFileSync(path.join(t.repoDir, 'new.txt'), 'a\n');
+  assert.equal((await t.run(': untracked')).treeClean, false, 'untracked file');
+});
+
+test('a command that dirties the tree records treeClean false', async () => {
+  const t = repoSetup();
+  assert.equal((await t.run('echo x >> tracked.txt')).treeClean, false);
+});
+
+test('a command that commits during the run records treeClean false', async () => {
+  const t = repoSetup();
+  const before = t.git('rev-parse', 'HEAD');
+  const row = await t.run('echo x >> tracked.txt && git -c user.name=t -c user.email=t@example.invalid -c commit.gpgsign=false commit -qam c');
+  assert.notEqual(t.git('rev-parse', 'HEAD'), before, 'the command committed');
+  assert.equal(row.headSha, before);
+  assert.equal(row.treeClean, false);
+});
+
+test('HEAD moving between the two submit reads records treeClean false', async () => {
+  const t = repoSetup();
+  const before = t.git('rev-parse', 'HEAD');
+  const realGit = execFileSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim();
+  const shimDir = path.join(t.base, 'shim');
+  const moved = path.join(t.base, 'moved');
+  fs.mkdirSync(shimDir);
+  // commits right after the first read; the command moves HEAD back, so only the submit comparison can see it
+  fs.writeFileSync(path.join(shimDir, 'git'), `#!/bin/sh
+"${realGit}" "$@"
+rc=$?
+if [ "$*" = 'rev-parse HEAD HEAD^{tree} --show-toplevel' ] && [ ! -e "${moved}" ]; then
+  : > "${moved}"
+  echo b >> tracked.txt
+  "${realGit}" -c user.name=t -c user.email=t@example.invalid -c commit.gpgsign=false commit -qam b >/dev/null
+fi
+exit $rc
+`, { mode: 0o755 });
+  const row = await t.run('git reset -q --hard HEAD~1', { PATH: `${shimDir}${path.delimiter}${t.env.PATH}` });
+  assert.ok(fs.existsSync(moved), 'HEAD moved');
+  assert.equal(t.git('rev-parse', 'HEAD'), before, 'and is back');
+  assert.equal(row.headSha, before);
+  assert.equal(row.treeClean, false);
+});
+
+test('a cache hit on a row without treeClean is not clean', async () => {
+  const t = repoSetup();
+  await t.run();
+  const hit = await t.run();
+  assert.match(hit.stderr, /cached pass/);
+  assert.equal(hit.treeClean, true, 'the original was clean');
+  const original = t.rows()[0];
+  delete original.treeClean;
+  fs.writeFileSync(t.history, `${JSON.stringify(original)}\n`);
+  const old = await t.run();
+  assert.match(old.stderr, /cached pass/);
+  assert.equal(old.treeClean, false);
+});
+
+test('a lane with cache: false records no treeClean', async () => {
+  const t = repoSetup({ queue: true, lane: { cache: false } });
+  const row = await t.run();
+  assert.equal(row.contentKey, undefined, 'the lane is not keyed');
+  assert.equal(row.headSha, t.git('rev-parse', 'HEAD'));
+  assert.equal('treeClean' in row, false);
+});
+
+test('a result published from the persisted publication keeps headSha and treeClean', () => {
+  const t = repoSetup();
+  ensureStateDirs(t.state);
+  const id = '00000000-0000-4000-8000-000000000562';
+  const headSha = t.git('rev-parse', 'HEAD');
+  const headTree = t.git('rev-parse', 'HEAD^{tree}');
+  const { key: contentKey } = contentState({ cwd: t.repoDir, key: 'r:default', cmdFingerprint: 'fp' });
+  const enriched = { id, contentKey, cmdFingerprint: 'fp', key: 'r:default', repoId: 'r', lane: 'default', weight: 1, resources: {}, command: 'true', headSha, headTree, cleanAtSubmit: true, cwd: t.repoDir, createdAt: 1_000, logPath: path.join(t.base, 'x.log'), resultPath: path.join(paths(t.state).results, `${id}.json`) };
+  const publication = JSON.parse(JSON.stringify(publicationOf(enriched, { placement: null, attemptStartedAt: 900, refusalExit: 76 })));
+  publicationBindings(t.state, publication).writeResult({ id, exit: 0, signal: null, executor: 'remote', startedAt: 2_000, endedAt: 3_000 });
+  const row = historyOf(t.state, id);
+  assert.equal(row.headSha, headSha);
+  assert.equal(row.treeClean, true);
 });
