@@ -62,8 +62,21 @@ function instantOf(wall, timeZone) {
   return guess;
 }
 
+/**
+ * The instant for a window's `edge` that leaves the most time inside it: a wall time read twice (autumn) gives its first reading
+ * to a `start` and its second to an `end`, and a wall time never read (spring) gives the instant the clock jumps over it.
+ */
+function coveringInstant(wall, timeZone, edge) {
+  const candidates = [wall - DAY_MS, wall + DAY_MS].map((near) => wall - (wallMs(near, timeZone) - near));
+  const reads = candidates.filter((ms) => wallMs(ms, timeZone) === wall);
+  if (reads.length > 0) return edge === 'start' ? Math.min(...reads) : Math.max(...reads);
+  let jump = Math.min(...candidates);
+  while (wallMs(jump, timeZone) < wall) jump += 60_000;
+  return jump;
+}
+
 /** Every window as `[start, end)` instants, for the wall days `offsets` away from the day `ms` falls on. */
-function* windowsNear(schedule, ms, offsets) {
+function* windowsNear(schedule, ms, offsets, resolve = instantOf) {
   const wall = wallMs(ms, schedule.timezone);
   const todayStart = wall - (((wall % DAY_MS) + DAY_MS) % DAY_MS);
   for (const win of schedule.available) {
@@ -73,8 +86,8 @@ function* windowsNear(schedule, ms, offsets) {
       const dayStart = todayStart + offset * DAY_MS;
       const day = SCHEDULE_DAYS[(new Date(dayStart).getUTCDay() + 6) % 7];
       if (!win.days.includes(day)) continue;
-      const start = instantOf(dayStart + from * 60_000, schedule.timezone);
-      const end = instantOf(dayStart + (to > from ? to : to + 1440) * 60_000, schedule.timezone);
+      const start = resolve(dayStart + from * 60_000, schedule.timezone, 'start');
+      const end = resolve(dayStart + (to > from ? to : to + 1440) * 60_000, schedule.timezone, 'end');
       yield [start, end];
     }
   }
@@ -96,7 +109,7 @@ export function runnerAvailability(schedule, now) {
 
 /** Whether any window meets `[from, to]` (ms), a span of less than a day. */
 export function scheduleOverlaps(schedule, from, to) {
-  for (const [start, end] of windowsNear(schedule, from, [-1, 0, 1])) {
+  for (const [start, end] of windowsNear(schedule, from, [-1, 0, 1], coveringInstant)) {
     if (start >= end) continue; // wholly inside a spring-forward gap
     if (start <= to && from < end) return true;
   }
