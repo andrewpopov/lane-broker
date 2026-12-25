@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { drainBlocksIntake, executionIdOf, readDrainMarker, readDrainMarkers, stateHome, ensureStateDirs } from '../state.js';
-import { runnerAvailability } from '../runner-schedule.js';
+import { runnerAvailability, scheduleOverlaps } from '../runner-schedule.js';
 import { closedGateReason } from '../device-gates.js';
 import { loadGlobalConfig, reloadGlobalConfig } from '../config.js';
 import { collectStatus } from '../status.js';
@@ -25,12 +25,18 @@ export const drainsOf = (stateDir = stateHome()) => readDrainMarkers(stateDir).m
 
 export const isDraining = (stateDir = stateHome()) => drainOwners(stateDir).length > 0;
 
-/** Why this runner takes no new claim now, or null: a drain marker, outside its schedule window, too close to the window closing, or a closed device gate (the load gate not while `idle`, PKG-440). */
-export function claimBlock({ schedule, stopClaimingBeforeCloseMs, now = Date.now(), draining = isDraining, owners = () => [], deviceGates, idle = false }) {
+/** The name of the first `firstWork` entry whose window has begun or begins within its lead, or null. */
+export const firstWorkHold = (firstWork = [], now = Date.now()) =>
+  firstWork.find(({ schedule, leadMinutes }) => scheduleOverlaps(schedule, now, now + leadMinutes * 60_000))?.name ?? null;
+
+/** Why this runner takes no new claim now, or null: a drain marker, a `firstWork` hold, outside its schedule window, too close to the window closing, or a closed device gate (the load gate not while `idle`, PKG-440). */
+export function claimBlock({ schedule, stopClaimingBeforeCloseMs, now = Date.now(), draining = isDraining, owners = () => [], deviceGates, firstWork, idle = false }) {
   if (draining()) {
     const by = owners();
     return by.length ? `draining (${by.join(', ')})` : 'draining';
   }
+  const held = firstWorkHold(firstWork, now);
+  if (held !== null) return `first-work (${held})`;
   const { available, closesAt } = runnerAvailability(schedule, now);
   if (!available) return 'outside-schedule';
   if (closesAt !== null && closesAt - now <= stopClaimingBeforeCloseMs) return 'closing-soon';

@@ -62,6 +62,24 @@ function instantOf(wall, timeZone) {
   return guess;
 }
 
+/** Every window as `[start, end)` instants, for the wall days `offsets` away from the day `ms` falls on. */
+function* windowsNear(schedule, ms, offsets) {
+  const wall = wallMs(ms, schedule.timezone);
+  const todayStart = wall - (((wall % DAY_MS) + DAY_MS) % DAY_MS);
+  for (const win of schedule.available) {
+    const from = minutesOf(win.from);
+    const to = minutesOf(win.to);
+    for (const offset of offsets) {
+      const dayStart = todayStart + offset * DAY_MS;
+      const day = SCHEDULE_DAYS[(new Date(dayStart).getUTCDay() + 6) % 7];
+      if (!win.days.includes(day)) continue;
+      const start = instantOf(dayStart + from * 60_000, schedule.timezone);
+      const end = instantOf(dayStart + (to > from ? to : to + 1440) * 60_000, schedule.timezone);
+      yield [start, end];
+    }
+  }
+}
+
 /**
  * Whether a runner is inside one of its windows at `now` (ms). No schedule: always available, `closesAt: null`. Outside every
  * window: `{ available: false, closesAt: null }`. Inside: `closesAt` is the end (ms) of the latest-ending window containing `now`.
@@ -69,22 +87,19 @@ function instantOf(wall, timeZone) {
  */
 export function runnerAvailability(schedule, now) {
   if (!schedule) return { available: true, closesAt: null };
-  const wallNow = wallMs(now, schedule.timezone);
-  const todayStart = wallNow - (((wallNow % DAY_MS) + DAY_MS) % DAY_MS);
   let closesAt = null;
-  for (const win of schedule.available) {
-    const from = minutesOf(win.from);
-    const to = minutesOf(win.to);
-    for (const offset of [-1, 0]) {
-      const dayStart = todayStart + offset * DAY_MS;
-      const day = SCHEDULE_DAYS[(new Date(dayStart).getUTCDay() + 6) % 7];
-      if (!win.days.includes(day)) continue;
-      const start = instantOf(dayStart + from * 60_000, schedule.timezone);
-      const end = instantOf(dayStart + (to > from ? to : to + 1440) * 60_000, schedule.timezone);
-      if (start <= now && now < end && (closesAt === null || end > closesAt)) closesAt = end;
-    }
+  for (const [start, end] of windowsNear(schedule, now, [-1, 0])) {
+    if (start <= now && now < end && (closesAt === null || end > closesAt)) closesAt = end;
   }
   return { available: closesAt !== null, closesAt };
+}
+
+/** Whether any window meets `[from, to]` (ms), a span of less than a day. */
+export function scheduleOverlaps(schedule, from, to) {
+  for (const [start, end] of windowsNear(schedule, from, [-1, 0, 1])) {
+    if (start <= to && from < end) return true;
+  }
+  return false;
 }
 
 /** BRAIN-1058: why a configured runner should not keep tickets queued on it at `now` (ms), or null when it may. */

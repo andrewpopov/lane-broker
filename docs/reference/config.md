@@ -201,6 +201,7 @@ Every key the loader (`src/config.js`) accepts, with its type or range and its d
 | `metricsTextfileDir` | absolute path | unset |
 | `schedule` | same shape as a runner's `schedule` | unset |
 | `deny` | array of at most `32` entries: `repo:<name>`, `lane:<repo>/<lane>` or a requirement | `[]` |
+| `firstWork` | array of `{ name, leadMinutes, schedule }`: see [below](#firstwork) | `[]` |
 | `stopClaimingBeforeCloseMs` | positive number | `1800000` |
 | `pollMs` | number in (0, `15000`] | `15000` |
 | `speedFactor` | number in (0, `4`] | `1` |
@@ -208,6 +209,22 @@ Every key the loader (`src/config.js`) accepts, with its type or range and its d
 | `maxRunMs` | positive number | `21600000` |
 
 The agent also needs `remoteBlobCache: true` in the global config. `requireAcPower` moved to `deviceGates.power.requireAc` in the global config and is refused here.
+
+#### `firstWork`
+
+Windows in which this machine's own work runs. From `leadMinutes` before a window until it ends, the agent claims nothing, `lane agent` status shows `first-work (<name>)`, and a claimed job that has not started goes back to the queue.
+
+```json
+"firstWork": [{ "name": "pla", "leadMinutes": 30, "schedule": { "timezone": "America/Los_Angeles", "available": [{ "days": ["mon"], "from": "01:10", "to": "07:00" }] } }]
+```
+
+- `name`: letters, digits, `.`, `_`, `-`; unique in the list.
+- `leadMinutes`: a whole number up to `720`, default `30`, at least `fetchBudgetMs` plus 5 minutes (`15` with the default budget).
+- `schedule`: the shape of a runner's `schedule`.
+
+A started job is never stopped by a hold, so a job longer than the lead can overlap the window. A start already waiting when the queue was unreachable can still go out after it returns.
+
+An agent older than this key refuses to start on it: update the agent before adding the key, and remove the key before rolling the agent back.
 
 ### Environment variables
 
