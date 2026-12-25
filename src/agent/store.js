@@ -92,7 +92,7 @@ export function recordClaimHold(remoteRoot, id, now) {
   const file = agentPaths(remoteRoot).claimHold;
   if (id === undefined) return fs.rmSync(file, { force: true });
   const held = readJsonSafe(file);
-  const same = held?.id === id && holdTimesOk(held, now);
+  const same = held?.id === id && holdTimesOk(held, now) && now - held.seenAt < HOLD_FRESH_MS;
   if (same && now - held.seenAt <= HOLD_REFRESH_MS) return;
   atomicWriteJson(file, { id, since: same ? held.since : now, seenAt: now });
 }

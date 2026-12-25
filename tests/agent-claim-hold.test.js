@@ -42,6 +42,13 @@ test('a stale or damaged record reads as nothing', () => {
   }
 });
 
+test('a hold that expired starts again when the same ticket is held later', () => {
+  const dir = root();
+  recordClaimHold(dir, ID, 1000);
+  recordClaimHold(dir, ID, 121_000);
+  assert.deepEqual(readClaimHold(dir, 121_000), { id: ID, since: 121_000, seenAt: 121_000 });
+});
+
 test('a clock set back drops the record instead of keeping it fresh', () => {
   const dir = root();
   recordClaimHold(dir, ID, 900_000);
@@ -60,7 +67,7 @@ test('lane status --root reads the hold of an agent under that root', () => {
   const run = (...args) => spawnSync(process.execPath, [LANE, 'status', '--json', '--no-reconcile', ...args], { env, encoding: 'utf8', timeout: 60_000 });
   assert.equal(JSON.parse(run('--root', custom).stdout).claimHold.id, ID);
   assert.equal('claimHold' in JSON.parse(run('--root', root()).stdout), false);
-  assert.equal(run('--root').status, 64);
+  assert.equal(run('--root').status, 2);
 });
 
 test('claimOnce records a reserved_for answer and clears it on any other', async () => {

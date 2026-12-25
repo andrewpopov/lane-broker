@@ -360,7 +360,7 @@ async function main() {
       const remoteRoot = rootAt === -1 ? undefined : rest[rootAt + 1];
       if (rootAt !== -1 && (!remoteRoot || remoteRoot.startsWith('--'))) {
         process.stderr.write('lane status: --root needs a directory\n');
-        return 64;
+        return 2;
       }
       const result = await statusCommand({ json, reconcile, remoteRoot });
       return result.exitCode;

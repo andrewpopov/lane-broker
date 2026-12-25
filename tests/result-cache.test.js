@@ -519,3 +519,13 @@ test('knownRedTtlSec defaults to 6 h and must be a non-negative integer', () => 
     process.env.LANE_BROKER_HOME = prevHome;
   }
 });
+
+test('computeContentKey returns the same digest as before the split', () => {
+  const t = setup();
+  // local settings that shape `git diff` text, so a host's global git config cannot move the literal
+  for (const [name, value] of [['core.autocrlf', 'false'], ['diff.noprefix', 'false'], ['diff.mnemonicPrefix', 'false'], ['diff.algorithm', 'myers'], ['diff.context', '3']]) gitFixture(['config', name, value], t.repoDir);
+  fs.writeFileSync(path.join(t.repoDir, 'tracked.txt'), 'two\n');
+  fs.writeFileSync(path.join(t.repoDir, 'new.txt'), 'new\n');
+  const key = computeContentKey({ cwd: t.repoDir, key: 'r:default', cmdFingerprint: 'fp', configIdentity: 'worktree-override', requiredTags: ['host:mac'] });
+  assert.equal(key, 'b4a90d5e2aaf461cc75069b8d88e98627eb0622f38c5c162884c8025ec140477');
+});

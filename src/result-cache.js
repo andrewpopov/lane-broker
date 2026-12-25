@@ -21,6 +21,30 @@ function git(root, args) {
   return execFileSync('git', args, { cwd: root, env: scrubbedGitEnv(), maxBuffer: MAX_GIT_OUTPUT_BYTES, stdio: ['ignore', 'pipe', 'ignore'], timeout: 60_000 });
 }
 
+/**
+ * `git rev-parse` under the git-env scrub (BRAIN-319: never let a hook's exported GIT_DIR/etc leak into this). Returns null (never
+ * throws) on any failure: a caller that cannot resolve a worktree root for a remote-eligible lane must run locally, not crash.
+ */
+export function gitRevParse(cwd, arg) {
+  try {
+    return execFileSync('git', ['rev-parse', ...[].concat(arg)], {
+      cwd,
+      encoding: 'utf8',
+      env: scrubbedGitEnv(),
+      stdio: ['ignore', 'pipe', 'ignore'],
+      timeout: 5000,
+    }).trim();
+  } catch {
+    return null;
+  }
+}
+
+/** One git call for the facts every ticket needs: HEAD's commit and tree (history provenance) and the checkout root (command fingerprint). All null outside git or on an unborn HEAD. */
+export function gitTreeAndRoot(cwd) {
+  const lines = gitRevParse(cwd, ['HEAD', 'HEAD^{tree}', '--show-toplevel'])?.split('\n');
+  return { headSha: lines?.[0] || null, headTree: lines?.[1] || null, checkoutRoot: lines?.[2] || null };
+}
+
 /** Length-prefixed, so no field boundary can be forged by a value containing another field. */
 function digest(parts) {
   const h = crypto.createHash('sha256');
@@ -60,24 +84,29 @@ function untrackedFingerprint(root) {
  * fingerprint, HEAD's tree, the binary `git diff HEAD` (every tracked edit, staged or not, and mode changes) and the
  * sorted path/mode/content-hash list of untracked non-ignored files. Ignored files are NOT in it (node_modules, build
  * output), nor is the environment: the key says "same source", not "same machine", except that a run pinned by `--tag`/`--runner` (PKG-468) adds its required tags, so
- * the same content aimed at another machine is its own run. Null = never cache this run.
+ * the same content aimed at another machine is its own run. `clean`: no tracked edit and no untracked file. Null = never cache this run.
  */
-export function computeContentKey({ cwd, key, cmdFingerprint, configIdentity = null, requiredTags = [] }) {
+export function contentState({ cwd, key, cmdFingerprint, configIdentity = null, requiredTags = [] }) {
   if (!key || !cmdFingerprint) return null;
   try {
     const [headTree, root] = git(cwd, ['rev-parse', 'HEAD^{tree}', '--show-toplevel']).toString('utf8').trim().split('\n');
     if (!headTree || !root || fs.existsSync(path.join(root, '.gitmodules'))) return null;
     // `git diff` ignores a path flagged assume-unchanged or skip-worktree, so a file edited under one would go unseen.
-    const flagged = git(root, ['ls-files', '-v', '-z']).toString('utf8').split('\0').filter(Boolean).some((entry) => entry[0] !== 'H');
-    if (flagged) return null;
-    const diff = git(root, ['diff', 'HEAD', '--binary', '--full-index', '--no-ext-diff', '--no-textconv', '--no-color', '--ignore-submodules=none']);
+    const tracked = git(root, ['ls-files', '-v', '-s', '-z']).toString('utf8').split('\0').filter(Boolean);
+    if (tracked.some((entry) => entry[0] !== 'H')) return null;
+    // a gitlink's own checkout is not hashed, `.gitmodules` or not
+    const gitlink = tracked.some((entry) => entry.startsWith('H 160000 '));
+    const diff = git(root, ['diff', headTree, '--binary', '--full-index', '--no-ext-diff', '--no-textconv', '--no-color', '--ignore-submodules=none']);
     const untracked = untrackedFingerprint(root);
     if (untracked === null) return null;
-    return digest([KEY_VERSION, key, cmdFingerprint, headTree, diff, untracked, ...(configIdentity ? [configIdentity] : []), ...(requiredTags.length > 0 ? [`required-tags:${requiredTags.join(',')}`] : [])]);
+    const contentKey = digest([KEY_VERSION, key, cmdFingerprint, headTree, diff, untracked, ...(configIdentity ? [configIdentity] : []), ...(requiredTags.length > 0 ? [`required-tags:${requiredTags.join(',')}`] : [])]);
+    return { key: contentKey, headTree, clean: !gitlink && diff.length === 0 && untracked === '' };
   } catch {
     return null;
   }
 }
+
+export const computeContentKey = (args) => contentState(args)?.key ?? null;
 
 /**
  * Exits that describe the broker, the runner or the caller rather than the command's own verdict (usage, refusal, retryable,
@@ -134,11 +163,20 @@ export const configIdentityOf = ({ configFrom, configBlob }) =>
 export const isCleanPass =(result) => result.exit === 0 && !result.signal;
 
 /**
- * The key a finished run's history row carries (null: none), for a pass or a failure alike: it is kept only if the worktree still hashes to the key
- * taken at `lane run` time. An edit while the run was queued or ran means the result may describe other content than the key says.
+ * What a finished run's history row carries, from one recomputation. `contentKey` (null: none), for a pass or a failure alike, is kept only
+ * if the worktree still hashes to the key taken at `lane run` time: an edit while the run was queued or ran means the result may describe
+ * other content than the key says. `treeClean` needs a clean tree before and after on the same HEAD tree; without a key it is never true, so no git read is added under a lock.
  */
-export function settledContentKey(ticket) {
-  if (!ticket.contentKey) return null;
-  const after = computeContentKey({ cwd: ticket.cwd, key: ticket.key, cmdFingerprint: ticket.cmdFingerprint, configIdentity: configIdentityOf(ticket), requiredTags: ticket.contentKeyTags ?? [] });
-  return after === ticket.contentKey ? after : null;
+export function settleRun(ticket) {
+  const { contentKey, cleanAtSubmit } = ticket;
+  const after = contentKey ? contentState({ cwd: ticket.cwd, key: ticket.key, cmdFingerprint: ticket.cmdFingerprint, configIdentity: configIdentityOf(ticket), requiredTags: ticket.contentKeyTags ?? [] }) : null;
+  return {
+    contentKey: contentKey && after?.key === contentKey ? contentKey : null,
+    treeClean: cleanAtSubmit === false ? false : contentKey && cleanAtSubmit === true ? after?.clean === true && after.headTree === ticket.headTree : undefined,
+  };
 }
+
+/** Whether `result` is a command that started and ran to its own end: only then is the after-run tree evidence about it. */
+export const ranToEnd = (result) => result.startedAt !== null && !result.cancelled && !result.error && result.lostDetail === undefined && (result.remoteKind ?? 'completed') === 'completed';
+
+export const settledContentKey = (ticket) => settleRun(ticket).contentKey;

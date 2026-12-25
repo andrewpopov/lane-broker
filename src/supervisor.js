@@ -75,7 +75,7 @@ import { relayedSettlement } from './reasons.js';
 import { maybeDailyGc, createLeaseTmpDir, retireLeaseTmpDir, tmpEnv } from './gc.js';
 import { EXCLUSIVE_DEADLINE_EXIT, EXCLUSIVE_DEADLINE_REASON, exclusiveDeadlineExpiredMessage } from './exclusive.js';
 import { NoProgressWatchdog, NO_PROGRESS_EXIT, NO_PROGRESS_REASON, SILENCE_REASON, noProgressMessage, silenceMessage } from './no-progress.js';
-import { settledContentKey, isCleanPass } from './result-cache.js';
+import { settleRun, isCleanPass, ranToEnd } from './result-cache.js';
 import { scrubCommandEnv } from './scrub-command-env.js';
 import { observedLeaseFields, summarizeObservedCpu, sanitizeRssPeak, integratedCpuSeconds } from './observed.js';
 
@@ -658,7 +658,7 @@ export function historyRow(ticket, result, { fallbackReason, lease, contentKey =
     ...(ticket.declaredCpuCores !== undefined ? { declaredCpuCores: ticket.declaredCpuCores } : {}),
     command: ticket.command,
     ...(ticket.cmdFingerprint ? { cmdFingerprint: ticket.cmdFingerprint } : {}),
-    headTree: ticket.headTree,
+    headTree: ticket.headTree, headSha: ticket.headSha, treeClean: ranToEnd(result) ? ticket.treeClean : undefined,
     ...(contentKey ? { contentKey } : {}),
     // BRAIN-700: the tree still hashed to the key when the run ended, so a failure on it is a verdict about that content
     ...(contentKey && contentKeyVerified ? { contentKeyVerified: true } : {}),
@@ -831,10 +831,10 @@ const historyHasRow = (root, id) => readRecentHistoryRows(paths(root).history, {
  * returns finds the row). A pull result `rebuilt` from the ledger replaces one that was lost, so it never counts the ticket twice.
  */
 export function recordSettledResult(root, enriched, result, { fsync = false, rebuilt = false, runner = null, placement = null } = {}) {
-  const contentKey = settledContentKey(enriched);
+  const { contentKey, treeClean } = settleRun(enriched);
   atomicWriteJson(enriched.resultPath, result, { fsync });
   if (rebuilt && historyHasRow(root, enriched.id)) return;
-  appendHistory(root, historyRow(enriched, { ...result, ...(runner ? { runner } : {}), ...(placement ? { placement } : {}) }, { contentKey, contentKeyVerified: contentKey !== null }));
+  appendHistory(root, historyRow({ ...enriched, treeClean: rebuilt ? undefined : treeClean }, { ...result, ...(runner ? { runner } : {}), ...(placement ? { placement } : {}) }, { contentKey, contentKeyVerified: contentKey !== null }));
 }
 
 /** BRAIN-899 B2: the history a placement ranks on -- the run-estimate window of this repo's rows, read once and passed on. */
@@ -2793,9 +2793,9 @@ async function main() {
       // BRAIN-431: the longest stretch with no output and no CPU, whether or not the opt-in kill is on (monitoring reads it)
       finalResult = { ...finalResult, maxNoProgressMs: Math.round(watchdog.maxIdleMs), ranOn, ...pushHoldFields() };
       // BRAIN-549: settled before the result is published, so a caller that reads history once `lane run` returns finds the row
-      const contentKey = settledContentKey(ticket);
+      const { contentKey, treeClean } = settleRun(ticket);
       atomicWriteJson(ticket.resultPath, finalResult);
-      appendHistory(root, historyRow(ticket, finalResult, { fallbackReason, lease: started.lease, contentKey, contentKeyVerified: contentKey !== null }));
+      appendHistory(root, historyRow({ ...ticket, treeClean }, finalResult, { fallbackReason, lease: started.lease, contentKey, contentKeyVerified: contentKey !== null }));
       removeLease(root, ticket.id); // release always comes last
       touchSimArmFor(root, ticket); // after the release: the arm stamp's I/O never delays freeing the lease
       // Cleanup only, AFTER the terminal write above -- never before (BLOCKER #1).
