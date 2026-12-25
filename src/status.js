@@ -827,9 +827,9 @@ function spawnReconcileSweep(status) {
   }
 }
 
-export async function statusCommand({ json, reconcile = true, rootAccess } = {}) {
+export async function statusCommand({ json, reconcile = true, rootAccess, remoteRoot } = {}) {
   const root = paths().root;
-  const status = await collectStatus({ scanExternal: true, sampleDeviceGates: true, ...(rootAccess ? { rootAccess } : {}) });
+  const status = await collectStatus({ scanExternal: true, sampleDeviceGates: true, ...(rootAccess ? { rootAccess } : {}), ...(remoteRoot ? { remoteRoot } : {}) });
   if (reconcile && !status.readOnly) spawnReconcileSweep(status);
 
   if (status.readOnly) {

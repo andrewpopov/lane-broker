@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import { freshEnv, writeGlobalConfig } from './helpers.js';
 import { tmpDir } from './remote-harness.js';
 import { claimOnce } from '../src/agent/claims.js';
@@ -9,6 +11,7 @@ import { collectStatus, renderStatusText } from '../src/status.js';
 
 // PKG-643: a pull runner records the ticket it holds free cores for, and `lane status` names it.
 
+const LANE = fileURLToPath(new URL('../bin/lane.js', import.meta.url));
 const ID = '11111111-2222-3333-4444-555555555555';
 const OTHER = '11111111-2222-3333-4444-666666666666';
 const root = () => {
@@ -37,6 +40,27 @@ test('a stale or damaged record reads as nothing', () => {
     fs.writeFileSync(agentPaths(dir).claimHold, text);
     assert.equal(readClaimHold(dir, 1000), null, text);
   }
+});
+
+test('a clock set back drops the record instead of keeping it fresh', () => {
+  const dir = root();
+  recordClaimHold(dir, ID, 900_000);
+  assert.equal(readClaimHold(dir, 1000), null, 'seen in the future');
+  recordClaimHold(dir, ID, 1000);
+  assert.deepEqual(readClaimHold(dir, 1000), { id: ID, since: 1000, seenAt: 1000 }, 'written again at the new time');
+  fs.writeFileSync(agentPaths(dir).claimHold, JSON.stringify({ id: ID, since: 1500, seenAt: 1000 }));
+  assert.equal(readClaimHold(dir, 2000), null, 'since after seenAt');
+});
+
+test('lane status --root reads the hold of an agent under that root', () => {
+  const { home, env } = freshEnv();
+  writeGlobalConfig(home, { version: 1, capacity: 4 });
+  const custom = root();
+  recordClaimHold(custom, ID, Date.now());
+  const run = (...args) => spawnSync(process.execPath, [LANE, 'status', '--json', '--no-reconcile', ...args], { env, encoding: 'utf8', timeout: 60_000 });
+  assert.equal(JSON.parse(run('--root', custom).stdout).claimHold.id, ID);
+  assert.equal('claimHold' in JSON.parse(run('--root', root()).stdout), false);
+  assert.equal(run('--root').status, 64);
 });
 
 test('claimOnce records a reserved_for answer and clears it on any other', async () => {

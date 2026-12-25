@@ -55,7 +55,7 @@ function usage() {
   lane --version | lane version
   lane run [--repo <name>] [--lane <name>] [--weight <n>] [--cpu <cores>] [--memory <size>] [--priority high|medium|low] [--group <id>] [--exclusive [--exclusive-purpose upgrade|calibration] [--exclusive-deadline <dur>]] [--tag <tag>]... [--runner <name> | --target-host <name>] [--class <platform[+tag...]>] [--avoid-host <host>]... [--deadline <dur>] [--no-cache] [--no-reuse] [--retry "<why>"] [--detach [--id <ticket-id>]] [--dispatch-key <key> [--json]]
            [--timeout <duration>] [--allow-local-sim] [--local] [--log <path>] -- <command...>
-  lane status [--json] [--no-reconcile]
+  lane status [--json] [--no-reconcile] [--root <remoteRoot>]
   lane status --dispatch-key <key> [--json]
            (--dispatch-key idempotency lasts while the queue keeps the ticket row, 7 days by default: use attempt-scoped keys, never resubmit one after that)
   lane capabilities --json
@@ -356,7 +356,13 @@ async function main() {
       const reconcile = !rest.includes('--no-reconcile');
       const keyAt = rest.indexOf('--dispatch-key');
       if (keyAt !== -1) return (await ticketByKeyCommand({ dispatchKey: rest[keyAt + 1] ?? '', json })).exitCode;
-      const result = await statusCommand({ json, reconcile });
+      const rootAt = rest.indexOf('--root');
+      const remoteRoot = rootAt === -1 ? undefined : rest[rootAt + 1];
+      if (rootAt !== -1 && (!remoteRoot || remoteRoot.startsWith('--'))) {
+        process.stderr.write('lane status: --root needs a directory\n');
+        return 64;
+      }
+      const result = await statusCommand({ json, reconcile, remoteRoot });
       return result.exitCode;
     }
     case 'suggest': {
