@@ -23,9 +23,14 @@ export const PG_LIVENESS = Object.freeze({ keepAlive: true, connectionTimeoutMil
 /** A backstop, not the stuck-run kill: silence (`silenceTimeoutMs`) ends a run that stops writing; this only catches one that never stops. */
 export const DEFAULT_MAX_RUN_MS = 6 * 3_600_000;
 const DEFAULTS = { stopClaimingBeforeCloseMs: 30 * 60_000, pollMs: LIVENESS_MS, speedFactor: 1, fetchBudgetMs: 10 * 60_000, maxRunMs: DEFAULT_MAX_RUN_MS };
-const KNOWN = new Set(['laneQueueUrl', 'passwordFile', 'caFile', 'runnerName', 'rustfs', 'rustfsEnvFile', 'brokerHome', 'stateDir', 'metricsTextfileDir', 'schedule', 'deny', ...Object.keys(DEFAULTS)]);
+const KNOWN = new Set(['laneQueueUrl', 'passwordFile', 'caFile', 'runnerName', 'rustfs', 'rustfsEnvFile', 'brokerHome', 'stateDir', 'metricsTextfileDir', 'schedule', 'deny', 'firstWork', ...Object.keys(DEFAULTS)]);
 const RUNNER_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 const RUSTFS_KEYS = new Set(['endpoint', 'region', 'snapBucket', 'outBucket']);
+const FIRST_WORK_KEYS = new Set(['name', 'leadMinutes', 'schedule']);
+const DEFAULT_LEAD_MINUTES = 30;
+const MAX_LEAD_MINUTES = 720;
+// A job claimed just before the lead may download for `fetchBudgetMs`; the hold must still be on when it is done.
+const LEAD_MARGIN_MS = 5 * 60_000;
 
 // One descriptor, no symlink followed: the mode and owner checked are those of the bytes returned.
 export function readPrivateFile(file, uid) {
@@ -98,6 +103,28 @@ function parseDeny(cfg) {
   return [...new Set(cfg.deny)];
 }
 
+function parseFirstWork(cfg, fetchBudgetMs) {
+  if (cfg.firstWork === undefined) return [];
+  if (!Array.isArray(cfg.firstWork)) throw new AgentConfigError('"firstWork" must be an array');
+  const minLead = Math.ceil((fetchBudgetMs + LEAD_MARGIN_MS) / 60_000);
+  const names = new Set();
+  return cfg.firstWork.map((entry, i) => {
+    const refuse = (problem) => { throw new AgentConfigError(`"firstWork" entry ${typeof entry?.name === 'string' ? JSON.stringify(entry.name) : i}: ${problem}`); };
+    if (entry === null || typeof entry !== 'object' || Array.isArray(entry)) refuse('must be an object');
+    const unknown = Object.keys(entry).filter((k) => !FIRST_WORK_KEYS.has(k));
+    if (unknown.length) refuse(`unknown field(s) ${unknown.join(', ')}`);
+    const { name, schedule, leadMinutes = DEFAULT_LEAD_MINUTES } = entry;
+    if (typeof name !== 'string' || !RUNNER_NAME.test(name)) refuse('"name" must be letters, digits, ".", "_" or "-"');
+    if (names.has(name)) refuse('the name is used twice');
+    names.add(name);
+    const problem = scheduleProblem(schedule);
+    if (problem) refuse(problem);
+    if (!Number.isInteger(leadMinutes) || leadMinutes > MAX_LEAD_MINUTES) refuse(`"leadMinutes" must be a whole number up to ${MAX_LEAD_MINUTES}`);
+    if (leadMinutes < minLead) refuse(`"leadMinutes" is ${leadMinutes}, but must be at least ${minLead} ("fetchBudgetMs" plus 5 minutes)`);
+    return { name, leadMinutes, schedule };
+  });
+}
+
 // `config.json`, the password file and the CA are each 0600 and ours; TLS is verify-full and the password never enters a connection string.
 export function loadAgentConfig({ file = path.join(AGENT_CONFIG_DIR, 'config.json'), brokerConfig, uid = process.getuid() } = {}) {
   let cfg;
@@ -136,6 +163,7 @@ export function loadAgentConfig({ file = path.join(AGENT_CONFIG_DIR, 'config.jso
     metricsTextfileDir,
     rustfs,
     fetchBudgetMs: positiveNumber(cfg, 'fetchBudgetMs'),
+    firstWork: parseFirstWork(cfg, positiveNumber(cfg, 'fetchBudgetMs')),
     maxRunMs: positiveNumber(cfg, 'maxRunMs'),
     noProgressTimeoutMs: broker.noProgressTimeoutMs,
     silenceTimeoutMs: broker.silenceTimeoutMs,

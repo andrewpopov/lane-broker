@@ -1,6 +1,6 @@
 import { openAgentCore } from './agent.js';
 import { AgentConfigError } from './config.js';
-import { brokerConfigReader, claimBlock, claimFigures, claimOnce, drainOwners, drainsOf, factsReporter, isDraining, presentTools } from './claims.js';
+import { brokerConfigReader, claimBlock, claimFigures, claimOnce, drainOwners, drainsOf, factsReporter, firstWorkHold, isDraining, presentTools } from './claims.js';
 import { ExecutionDriver } from './execution.js';
 import { createS3Client } from '../s3-client.js';
 import { Waker } from './waker.js';
@@ -55,7 +55,7 @@ export async function startAgent({ remoteRoot, config, version, log = (line) => 
   const laneEnv = { ...spawnEnv, ...brokerEnv };
   const reportFacts = factsReporter({ ld: core.ld, deny: config.deny ?? [], log });
   const claimTools = tools ?? (() => presentTools({ ld: core.ld, envPath: laneEnv.PATH, report: reportFacts }));
-  driver = new Driver({ core, remoteRoot, config, s3, timing, waker, log, spawnEnv: laneEnv, laneBin, draining: isDrainingNow, now, onScopeChange: () => { poked = true; waker.poke(); }, ...driverOptions });
+  driver = new Driver({ core, remoteRoot, config, s3, timing, waker, log, spawnEnv: laneEnv, laneBin, draining: () => isDrainingNow() || firstWorkHold(config.firstWork, now()) !== null, now, onScopeChange: () => { poked = true; waker.poke(); }, ...driverOptions });
   driver.adoptAll();
   driver.watchScope();
   let stopped = false;
@@ -77,7 +77,9 @@ export async function startAgent({ remoteRoot, config, version, log = (line) => 
       log(`metrics: ${err.message}`);
     }
   };
-  const block = () => stopped ? 'stopping' : driver.scopeBlock() ?? claimBlock({ schedule: config.schedule, stopClaimingBeforeCloseMs: config.stopClaimingBeforeCloseMs, now: now(), draining: isDrainingNow, owners: () => drainOwners(config.stateDir), deviceGates, idle: !core.table.all().some((r) => r.subphase !== 'DONE') });
+  const block = () => stopped ? 'stopping' : driver.scopeBlock() ?? claimBlock({ schedule: config.schedule, stopClaimingBeforeCloseMs: config.stopClaimingBeforeCloseMs, now: now(), draining: isDrainingNow, owners: () => drainOwners(config.stateDir), deviceGates, firstWork: config.firstWork, idle: !core.table.all().some((r) => r.subphase !== 'DONE') });
+
+  const replayOnly = () => firstWorkHold(config.firstWork, now()) !== null;
 
   const reloadDeviceGatesConfig = () => { deviceGatesConfig = readBrokerConfig().deviceGates ?? null; };
 
@@ -107,7 +109,7 @@ export async function startAgent({ remoteRoot, config, version, log = (line) => 
       if (loadApproaching(deviceGates, deviceGatesConfig) && now() - hotClaimAt < config.pollMs) return;
       let answer;
       try {
-        answer = await claimOnce({ core, remoteRoot, figures: claimFiguresOf, block, now, tools: claimTools, log });
+        answer = await claimOnce({ core, remoteRoot, figures: claimFiguresOf, block, now, replayOnly, tools: claimTools, log });
       } catch (err) {
         if (!stopped) log(`claim: ${err.code ?? ''} ${err.message}`);
         countClaim('error');
