@@ -177,6 +177,6 @@ export function settleRun(ticket) {
 }
 
 /** Whether `result` is a command that started and ran to its own end: only then is the after-run tree evidence about it. */
-export const ranToEnd = (result) => result.startedAt !== null && !result.neverStarted && !result.cancelled && !result.error && result.lostDetail === undefined && (result.remoteKind ?? 'completed') === 'completed';
+export const ranToEnd = (result) => result.startedAt !== null && !result.cancelled && !result.error && result.lostDetail === undefined && (result.remoteKind ?? 'completed') === 'completed';
 
 export const settledContentKey = (ticket) => settleRun(ticket).contentKey;
