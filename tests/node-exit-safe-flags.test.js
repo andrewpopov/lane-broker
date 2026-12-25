@@ -46,7 +46,7 @@ test('an operator choice in execArgv or NODE_OPTIONS is left alone', () => {
 
 test('an operator semi-space choice in NODE_OPTIONS replaces the supervisor memory flag', () => {
   assert.ok(supervisorNodeFlags('').includes('--max-semi-space-size=1'));
-  for (const chosen of ['--max-semi-space-size=8', '--max_semi_space_size=8', '--trace-warnings --max-semi-space-size 8']) assert.ok(!supervisorNodeFlags(chosen).some((flag) => flag.startsWith('--max-semi-space-size')), chosen);
+  for (const chosen of ['--max-semi-space-size=8', '--max_semi_space_size=8', '--trace-warnings --max-semi-space-size 8', '"--max-semi-space-size=8"']) assert.ok(!supervisorNodeFlags(chosen).some((flag) => flag.startsWith('--max-semi-space-size')), chosen);
 });
 
 test('a spawned child gets both flags even when this process was itself started with them (execArgv is not inherited)', () => {
