@@ -21,6 +21,14 @@ export function relayedDeps(result) {
   return { depsCache: deps.outcome, ...(Number.isFinite(deps.ms) && deps.ms >= 0 ? { depsMs: deps.ms } : {}) };
 }
 
+/** What a runner vouches for about its own run. An older runner sends neither, and a reader must not take absent for false. */
+export function relayedEvidence(result) {
+  return {
+    ...(typeof result.groupReaped === 'boolean' ? { groupReaped: result.groupReaped } : {}),
+    ...(typeof result.infraError === 'boolean' ? { infraError: result.infraError } : {}),
+  };
+}
+
 const mb = (bytes) => (bytes / 1_000_000).toFixed(1);
 
 /**

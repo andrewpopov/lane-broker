@@ -70,6 +70,15 @@ export const probeCpuLimit = (deps = {}) => {
   return expandFlag === false ? { ...cpu, expandFlag } : cpu;
 };
 
+/**
+ * PKG-562: the `infraError` a runner can vouch for. `systemd-run` can exit non-zero before it reaches the command, so a red that ran in a scope,
+ * or one from a supervisor that does not say (`cpuScoped` absent), proves neither value and carries none.
+ */
+export function infraEvidence({ error, startedAt, exit, signal, cpuScoped }) {
+  if (error !== undefined || !Number.isFinite(startedAt)) return { infraError: true };
+  return (exit === 0 && !signal) || cpuScoped === false ? { infraError: false } : {};
+}
+
 /** The transient scope's unit name for a lease: deterministic, so a later stop (BRAIN-651 L3) never has to discover it. */
 export const cpuScopeUnit = (leaseId) => `lane-${leaseId}.scope`;
 

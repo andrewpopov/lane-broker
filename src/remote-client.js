@@ -33,14 +33,6 @@ export function remoteCpuAllocation(result) {
   };
 }
 
-/** What a runner vouches for about its own run. An older runner sends neither, and a reader must not take absent for false. */
-export function relayedEvidence(result) {
-  return {
-    ...(typeof result.groupReaped === 'boolean' ? { groupReaped: result.groupReaped } : {}),
-    ...(typeof result.infraError === 'boolean' ? { infraError: result.infraError } : {}),
-  };
-}
-
 /**
  * POSIX single-quote a string for use as one shell word: wrap in single
  * quotes, escaping any embedded single quote as `'\''`. Everything else

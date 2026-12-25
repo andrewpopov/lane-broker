@@ -1,7 +1,7 @@
 import { relayedSettlement } from './reasons.js';
 import { readEnvelope } from './pull-envelope.js';
-import { relayedEvidence, remoteCpuAllocation } from './remote-client.js';
-import { relayedDeps, relayedTransfer, relayedUsage } from './remote-relay.js';
+import { remoteCpuAllocation } from './remote-client.js';
+import { relayedDeps, relayedEvidence, relayedTransfer, relayedUsage } from './remote-relay.js';
 import { relayedRanOn } from './ran-on.js';
 import { recordSettledResult, relayedPhases } from './supervisor.js';
 

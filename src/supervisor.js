@@ -59,7 +59,7 @@ import { pullContextFor } from './pull-services.js';
 import { withRepoIdentity } from './pull-snapshot.js';
 import { withSubmitterStamp } from './repo-name.js';
 import { assertWithdrawCommitted, PrepareAbandoned, PULL_UNREACHABLE_REASON, preparePullTicketWithRetry, proveNeverEnqueued, pullExitCode, runPullTicket, sleepUnlessAborted, withdrawQueued as withdrawPullQueued } from './pull-ticket.js';
-import { remoteCpuAllocation, relayedEvidence, selectRunner, dispatchRemote, remoteCancel, buildExecHeader, needsProtocol2, rebalanceBlocked, hasMeasuredHeadroom, estimatedFinish, haveDeadlineFor, DRAIN_MOVE_REASON, SOURCE_LEAVING_REASONS, QUEUED_TOO_LONG_REASON, REFUSED_MOVE_TARGET } from './remote-client.js';
+import { remoteCpuAllocation, selectRunner, dispatchRemote, remoteCancel, buildExecHeader, needsProtocol2, rebalanceBlocked, hasMeasuredHeadroom, estimatedFinish, haveDeadlineFor, DRAIN_MOVE_REASON, SOURCE_LEAVING_REASONS, QUEUED_TOO_LONG_REASON, REFUSED_MOVE_TARGET } from './remote-client.js';
 import { runnerUnavailableReason } from './runner-schedule.js';
 import { remoteExcludeWarnings } from './remote-exclude.js';
 import { buildManifest, RemoteIneligibleError, validateRemoteDeps } from './remote-manifest.js';
@@ -69,7 +69,7 @@ import { SNAPSHOT_GZIP_CAPABILITY, TRANSFER_GZIP } from './remote-gzip.js';
 import { BLOB_CACHE_CAPABILITY } from './remote-blobs.js';
 import { createAttempt, readAttempt, updateAttempt, runnerPhaseRecorder, fallbackToLocal, publishTerminal, remoteCancelledResult, remoteCancelExitDeadlineMs, REMOTE_CANCEL_ABANDONED_EXIT, DUPLICATE_SUBMISSION_EXIT, CANCELLING_LOCK_TIMEOUT_MS } from './attempts.js';
 import { writeBrokerLog, OBSERVED_HISTORY_MAX, hostCpuLoad, ticketCpuEstimate } from './admission.js';
-import { relayedUsage, relayedDeps, relayedTransfer, snapshotLine } from './remote-relay.js';
+import { relayedUsage, relayedDeps, relayedEvidence, relayedTransfer, snapshotLine } from './remote-relay.js';
 import { ranOnLine, ranOnRecord, relayedRanOn } from './ran-on.js';
 import { relayedSettlement } from './reasons.js';
 import { maybeDailyGc, createLeaseTmpDir, retireLeaseTmpDir, tmpEnv } from './gc.js';
@@ -2858,7 +2858,7 @@ async function main() {
       signal,
       startedAt,
       endedAt,
-      waitedMs: startedAt - enriched.createdAt || 0,
+      waitedMs: startedAt - enriched.createdAt || 0, cpuScoped: Boolean(cpuScope),
     };
     if (groupReaped) result.reason = GROUP_REAPED_REASON;
     finalizeAndExit(result, 0).catch(dieOfSupervisorError);

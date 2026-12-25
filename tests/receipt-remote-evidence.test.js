@@ -7,9 +7,10 @@ import { setup as remoteSetup, tmpDir, markerCmd, detachAndWait } from './remote
 import { reapSpawned, setupRunner, makeHeader, execRemote, readExecResult, ticketPath } from './helpers/remote-exec-fixture.js';
 import { paths, ensureStateDirs } from '../src/state.js';
 import { detectResourceCapacity } from '../src/resources.js';
+import { infraEvidence } from '../src/cpu-limit.js';
 import { classifyRemoteResult } from '../src/remote-client.js';
 import { publicationOf, publicationBindings, pullFinishedResult } from '../src/pull-publication.js';
-import { contentState, isQualifyingRed } from '../src/result-cache.js';
+import { contentState, decideReuse, isQualifyingRed } from '../src/result-cache.js';
 
 /** PKG-562 S3r: what a runner vouches for about its run, and what the submitter's history row makes of it. */
 
@@ -61,6 +62,17 @@ test('a runner record says groupReaped true when the leader leaves a child, fals
   assert.equal(settlePulled(clean).groupReaped, false);
 });
 
+const reuseOf = (row) => decideReuse([row], { contentKey: row.contentKey, now: Date.now() + 1_000, passTtlMs: 60_000, redTtlMs: 60_000 }).action;
+
+for (const [exit, reused] of [[0, 'serve'], [1, 'refuse']]) {
+  test(`a protocol-1 run that left a child and exited ${exit} is never reused`, async () => {
+    const row = settlePulled(await runOnRunner(['sh', '-c', `sleep 30 >/dev/null 2>&1 & exit ${exit}`]));
+    assert.equal(row.groupReaped, true);
+    assert.equal(reuseOf(row), 'run');
+    assert.equal(reuseOf({ ...row, groupReaped: false }), reused, 'the reap is the only thing that rules this row out');
+  });
+}
+
 test('a confirmed protocol-1 completed result records remotePhase command; protocol 2 keeps its own phase', async () => {
   const red = await runOnRunner(NODE('process.exit(1)'));
   assert.equal(red.infraError, false);
@@ -71,6 +83,27 @@ test('a confirmed protocol-1 completed result records remotePhase command; proto
   assert.equal(isQualifyingRed({ ...row, infraError: true }), false, 'a marked row is never a known red');
   const setup = settlePulled({ ...red, protocol: 2, phase: 'setup' });
   assert.equal(setup.remotePhase, 'setup');
+  assert.equal(isQualifyingRed(settlePulled({ ...red, protocol: 2, phase: 'command', infraError: undefined })), true, 'the pipeline writes `command` from inside a scope, so it proves the command was reached');
+});
+
+// stand-in systemd-run: answers the probe, then execs the command as --scope does
+const FAKE_SYSTEMD_RUN = `#!/bin/sh\nfor a in "$@"; do [ "$a" = "--" ] && break; [ "$a" = "sh" ] && { echo "100000 100000"; exit 0; }; done\nwhile [ "$1" != "--" ]; do shift; done\nshift\nexec "$@"\n`;
+
+test('a red under a CPU scope carries no infraError and is not refused as known-red; a green still does', { skip: process.platform === 'linux' ? false : `needs Linux, this is ${process.platform}` }, async () => {
+  const bin = tmpDir('fake-scope');
+  fs.writeFileSync(path.join(bin, 'systemd-run'), FAKE_SYSTEMD_RUN, { mode: 0o755 });
+  const scoped = () => setupRunner({ PATH: `${bin}:${process.env.PATH}` }, { cpuLimit: 'prefer' });
+  const red = await runOnRunner(NODE('process.exit(1)'), { ctx: scoped() });
+  assert.equal('infraError' in red, false);
+  const row = settlePulled(red);
+  assert.equal(row.remotePhase, null);
+  assert.equal(isQualifyingRed(row), false);
+  assert.equal((await runOnRunner(NODE('process.exit(0)'), { ctx: scoped() })).infraError, false);
+});
+
+test('a red from a supervisor that does not say whether it used a scope is unknown', () => {
+  assert.deepEqual(infraEvidence({ startedAt: 1, exit: 1 }), {});
+  assert.deepEqual(infraEvidence({ startedAt: 1, exit: 1, cpuScoped: false }), { infraError: false });
 });
 
 test('a spawn error on the runner is flagged: no treeClean, no command phase, no known red', async () => {

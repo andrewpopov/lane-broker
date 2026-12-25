@@ -11,7 +11,7 @@ import { atomicWriteFile, atomicWriteJson, ensureStateDirs, paths, processStartT
 import { checkRemoteDepsDirsOnDisk, manifestHashOf, scrubbedGitEnv, validateRemoteDeps, verifyManifestNoGit } from './remote-manifest.js';
 import { isValidDepsKeyFilesShape, isValidRemoteDepsShape, isValidRemoteSetupShape, isValidRemoteArtifactsShape, REMOTE_ARTIFACTS_ON, RUNNER_NAME_RE, loadGlobalConfig, loadGlobalConfigOrError } from './config.js';
 import { advertisedCapabilities } from './capabilities.js';
-import { enforcementOf } from './cpu-limit.js';
+import { enforcementOf, infraEvidence } from './cpu-limit.js';
 import { createStrictGunzip, TRANSFER_GZIP, REMOTE_EXEC_NO_TICKET_EXIT } from './remote-gzip.js';
 import { blobNamespace, evictBlobs, acquireBlobLeases, haveBlobs, isBlobHash, isCacheable, HAVE_LEASE_TTL_MS } from './remote-blobs.js';
 import { reportReadiness } from './runner-readiness.js';
@@ -799,7 +799,7 @@ export async function remoteExecCommand({ root = defaultRemoteRoot(), stdin = pr
   } else if (structured && structured.provenanceOnly !== true) {
     exit = structured.exit;
     signal = structured.signal;
-    settlement = { ...relayedSettlement({ ...structured, kind: cancelled ? 'cancelled' : 'completed' }), groupReaped: structured.reason === 'leader-exited-group-reaped', infraError: structured.error !== undefined || !Number.isFinite(structured.startedAt) };
+    settlement = { ...relayedSettlement({ ...structured, kind: cancelled ? 'cancelled' : 'completed' }), groupReaped: structured.reason === 'leader-exited-group-reaped', ...infraEvidence(structured) };
     reason = settlement.reason ?? null;
     observedCpu = sanitizeObservedCpu(structured.observedCpu) ?? undefined;
     observedRssPeakBytes = sanitizeRssPeak(structured.observedRssPeakBytes);

@@ -6,7 +6,7 @@ import { readUnreachable, recordContact } from './runner-unreachable.js';
 import { readAttempt, supervisorAlive, publishTerminal, remoteCancelledResult, isStrandedWithdrawingMove } from './attempts.js';
 import { terminalRowDefaults, noRunnerRefusal } from './resources.js';
 import { fetchRemoteResult, classifyRemoteResult, provesNeverStarted, provesStopped, remoteCancel, remoteWithdraw, REFUSED_CAP_REASON } from './remote-client.js';
-import { relayedUsage, relayedDeps } from './remote-relay.js';
+import { relayedUsage, relayedDeps, relayedEvidence } from './remote-relay.js';
 import { relayedRanOn } from './ran-on.js';
 import { relayedSettlement } from './reasons.js';
 import { writeBrokerLog } from './admission.js';
@@ -302,6 +302,7 @@ async function adoptOrAmbiguous(attempt, id, record, publish) {
     ...relayedDeps(record),
     ...relayedRanOn(record),
     ...relayedSettlement(record),
+    ...relayedEvidence(record),
     startedAt: attempt.startedAt,
     endedAt: Date.now(),
     reconciled: true,
