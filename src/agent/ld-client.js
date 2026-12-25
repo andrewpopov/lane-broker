@@ -142,7 +142,7 @@ export class LdClient {
       if (notLive()) return NOT_LIVE;
       sent = true;
       onSend?.();
-      return this.#sql(name, args);
+      return this.#sql(name, typeof args === 'function' ? args() : args);
     }, persist, notLive);
   }
 
@@ -192,7 +192,9 @@ export class LdClient {
   claim(req, freeCpu, freeMem, heldKeys = [], hasTools = null, opts, capacity = null) {
     const weights = capacity?.freeWeight === undefined ? [] : [capacity.freeWeight, capacity.weightLimit];
     const trailing = capacity !== null ? [hasTools ?? [], capacity.cpu, String(capacity.mem), ...weights] : hasTools !== null ? [hasTools] : [];
-    return this.#run('ld_claim', [req, freeCpu, String(freeMem), heldKeys, ...trailing], opts);
+    const full = [req, freeCpu, String(freeMem), heldKeys, ...trailing];
+    // Nothing fits a negative budget, so a `replayOnly` send can only get back the claim this req already committed.
+    return this.#run('ld_claim', () => (opts?.replayOnly?.() ? [req, -1, '-1', []] : full), opts);
   }
 
   neededTools(opts) {

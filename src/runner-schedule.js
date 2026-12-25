@@ -97,6 +97,7 @@ export function runnerAvailability(schedule, now) {
 /** Whether any window meets `[from, to]` (ms), a span of less than a day. */
 export function scheduleOverlaps(schedule, from, to) {
   for (const [start, end] of windowsNear(schedule, from, [-1, 0, 1])) {
+    if (start >= end) continue; // wholly inside a spring-forward gap
     if (start <= to && from < end) return true;
   }
   return false;

@@ -79,6 +79,8 @@ export async function startAgent({ remoteRoot, config, version, log = (line) => 
   };
   const block = () => stopped ? 'stopping' : driver.scopeBlock() ?? claimBlock({ schedule: config.schedule, stopClaimingBeforeCloseMs: config.stopClaimingBeforeCloseMs, now: now(), draining: isDrainingNow, owners: () => drainOwners(config.stateDir), deviceGates, firstWork: config.firstWork, idle: !core.table.all().some((r) => r.subphase !== 'DONE') });
 
+  const replayOnly = () => firstWorkHold(config.firstWork, now()) !== null;
+
   const reloadDeviceGatesConfig = () => { deviceGatesConfig = readBrokerConfig().deviceGates ?? null; };
 
   async function refreshDeviceGates() {
@@ -107,7 +109,7 @@ export async function startAgent({ remoteRoot, config, version, log = (line) => 
       if (loadApproaching(deviceGates, deviceGatesConfig) && now() - hotClaimAt < config.pollMs) return;
       let answer;
       try {
-        answer = await claimOnce({ core, remoteRoot, figures: claimFiguresOf, block, now, tools: claimTools, log });
+        answer = await claimOnce({ core, remoteRoot, figures: claimFiguresOf, block, now, replayOnly, tools: claimTools, log });
       } catch (err) {
         if (!stopped) log(`claim: ${err.code ?? ''} ${err.message}`);
         countClaim('error');

@@ -214,7 +214,7 @@ let fallbackLogged = false;
  * request is deleted. Returns `{status}`: `claimed` (with `execId`), `none`, `upgrade` (this agent's protocol is below the queue's
  * minimum: claims must stop), or `skipped` (with `reason`). Only tickets whose required tools `tools()` names are offered.
  */
-export async function claimOnce({ core, remoteRoot, figures = claimFigures, block, now = Date.now, tools = () => presentTools({ ld: core.ld, envPath: process.env.PATH }), log = () => {} }) {
+export async function claimOnce({ core, remoteRoot, figures = claimFigures, block, now = Date.now, replayOnly, tools = () => presentTools({ ld: core.ld, envPath: process.env.PATH }), log = () => {} }) {
   const reason = block();
   if (reason) return { status: 'skipped', reason };
   const offered = await figures({ executions: () => liveExecutions(core.table.all(), remoteRoot) });
@@ -228,6 +228,7 @@ export async function claimOnce({ core, remoteRoot, figures = claimFigures, bloc
   const capacity = claimCapacity(offered, core.table.all(), core.ld.registered);
   const answer = await core.ld.claim(req, offered.freeCpu, offered.freeMem, heldKeys, hasTools, {
     live: () => block() === null,
+    replayOnly,
     persist: (a) => {
       if (a.status === 'claimed') {
         execId = executionIdOf(a.id, a.epoch);

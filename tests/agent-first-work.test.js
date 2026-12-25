@@ -3,9 +3,12 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
+import pg from 'pg';
 import { makeTmpDir } from './helpers/tmp.js';
 import { assertCanaryFails, realSrc } from './helpers/mutant-module.js';
-import { recordingFetch, happens, scenarioSuite, sleep } from './agent-run-harness.js';
+import { recordingFetch, gatedQuery, happens, scenarioSuite, sleep } from './agent-run-harness.js';
+import { call, claim, logins } from './lane-dispatch-fixture.js';
+import { agentPg } from './agent-harness.js';
 
 const DAYS = ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun'];
 const LA = 'America/Los_Angeles';
@@ -56,6 +59,13 @@ const autumn = async (load) => {
   const at = (h, m) => Date.UTC(2026, 10, 1, h, m);
   assert.equal(hold(sunday, at(7, 39)), null);
   for (const t of [at(7, 40), at(8, 10), at(9, 0), at(9, 10)]) assert.equal(hold(sunday, t), 'sun', new Date(t).toISOString());
+};
+
+const springGap = async (load) => {
+  const hold = await holder(load);
+  const gap = [entry('gap', ['sun'], '02:30', '03:15')];
+  for (let t = Date.UTC(2027, 2, 14, 9); t < Date.UTC(2027, 2, 14, 11); t += 60_000) assert.equal(hold(gap, t), null, new Date(t).toISOString());
+  assert.equal(hold(gap, Date.UTC(2027, 2, 21, 9, 30)), 'gap', 'the next Sunday holds as usual');
 };
 
 const twoEntries = async (load) => {
@@ -111,6 +121,7 @@ const shortLead = async (load) => {
 test('holds from the lead edge to the window end, and not one minute outside', () => leadEdge(realSrc));
 test('holds across midnight, before and after it', () => midnight(realSrc));
 test('spring clock change: a window shorter than the lead leaves no gap', () => spring(realSrc));
+test('spring clock change: a window inside the skipped hour holds nothing', () => springGap(realSrc));
 test('autumn clock change: the hold covers the first 01:10', () => autumn(realSrc));
 test('two entries: either holds, and the reason names it', () => twoEntries(realSrc));
 test('config refuses a bad window, a duplicate name and an unknown field', () => configRefusals(realSrc));
@@ -135,6 +146,7 @@ for (const [name, file, mutation, scenario] of [
   ['the lead edge', 'agent/claims.js', ['now, now + leadMinutes * 60_000))', 'now, now))'], leadEdge],
   ['midnight', 'runner-schedule.js', ['[-1, 0, 1]', '[-1, 0]'], midnight],
   ['the spring clock change', 'runner-schedule.js', ['if (start <= to && from < end) return true;', 'if ((start <= from && from < end) || (start <= to && to < end)) return true;'], spring],
+  ['the skipped hour', 'runner-schedule.js', ['    if (start >= end) continue; // wholly inside a spring-forward gap\n', ''], springGap],
   ['two entries', 'agent/claims.js', ['firstWork.find(', 'firstWork.slice(0, 1).find('], twoEntries],
   ['config refusals', 'agent/config.js', ["parseFirstWork(cfg, positiveNumber(cfg, 'fetchBudgetMs')),", 'cfg.firstWork ?? [],'], configRefusals],
   ['the short lead', 'agent/config.js', ['    if (leadMinutes < minLead) refuse(', '    if (false) refuse('], shortLead],
@@ -148,7 +160,94 @@ for (const [name, file, mutation, scenario] of [
 const queued = 'agent: a queued job is not claimed in a hold and is claimed after it';
 const released = 'agent: a claimed, unstarted job goes back to the queue when a hold begins; a started job finishes';
 
+const unsent = 'agent: a start still queued when a hold begins is not sent';
+const retried = 'agent: a claim retried during a hold takes no new ticket, and a committed one is still recovered';
+const restarted = 'agent: a restart in a hold releases a STARTING record, and finishes one whose start had committed';
+const HOLD = entry('now', DAYS, '00:00', '23:59', { timezone: 'UTC' });
+
+/** A connection whose first `ld_claim` loses its reply, after the queue ran it (`commit`) or before. */
+const lostClaim = (commit, onLost) => {
+  let lost = false;
+  return async (config) => {
+    const client = new pg.Client(config);
+    client.on('error', () => {});
+    await client.connect();
+    const query = client.query.bind(client);
+    client.query = async (...args) => {
+      if (lost || !String(args[0]).includes('ld_claim(')) return query(...args);
+      lost = true;
+      if (commit) await query(...args);
+      onLost();
+      throw Object.assign(new Error('Connection terminated'), { code: '08006' });
+    };
+    return client;
+  };
+};
+
 const scenarios = {
+  [unsent]: async (w, rw, load) => {
+    const firstWork = [];
+    const gate = gatedQuery('ld_register', { armed: false });
+    let agent;
+    const busyAtStream = recordingFetch(async (url) => {
+      if (!url.includes('/lane-snap/streams/')) return undefined;
+      gate.armed = true;
+      agent.core.ld.register().catch(() => {});
+      await happens('another query holds the connection', () => gate.sent);
+      return undefined;
+    });
+    agent = await rw.agent({ load, config: { firstWork }, fetchImpl: busyAtStream, timing: { heartbeatMs: 60_000 }, coreOptions: { connect: gate.connect } });
+    let startQueued = false;
+    const start = agent.core.ld.start.bind(agent.core.ld);
+    agent.core.ld.start = (...args) => { startQueued = true; return start(...args); };
+    const ticket = await rw.submit();
+    await happens('ld_start waits behind it', () => startQueued);
+    firstWork.push(HOLD);
+    gate.release();
+    await happens('the start is released or sent', async () => agent.callsTo('ld_start').length > 0 || (await w.ticket(ticket.id)).state === 'queued' && agent.callsTo('ld_release').length > 0);
+    assert.equal(agent.callsTo('ld_start').length, 0, 'ld_start was never sent');
+    assert.deepEqual(agent.callsTo('ld_release').map((a) => a[3]), ['never-started']);
+  },
+
+  [retried]: async (w, rw, load) => {
+    const { readPendingClaim } = await load('agent/store.js');
+    const ticket = await rw.submit();
+    const answered = (agent) => happens('the retry was answered', () => agent.callsTo('ld_claim').length === 2 && !readPendingClaim(rw.root));
+    const attempt = async (commit) => {
+      const firstWork = [];
+      return rw.agent({ load, config: { firstWork }, coreOptions: { connect: lostClaim(commit, () => firstWork.push(HOLD)) } });
+    };
+    const rolledBack = await attempt(false);
+    await answered(rolledBack);
+    assert.equal((await w.ticket(ticket.id)).epoch, 0, 'the retry claimed nothing');
+    await rolledBack.stop();
+    const committed = await attempt(true);
+    await answered(committed);
+    await happens('the recovered claim is released', async () => (await w.ticket(ticket.id)).state === 'queued' && committed.callsTo('ld_release').length === 1);
+    assert.equal((await w.ticket(ticket.id)).epoch, 1);
+    assert.equal(committed.callsTo('ld_start').length, 0);
+  },
+
+  [restarted]: async (w, rw, load) => {
+    const { newExecutionRecord } = await load('agent/store.js');
+    const { openAgentCore } = await load('agent/agent.js');
+    await rw.submit();
+    await rw.submit();
+    const a1 = await w.as(logins.a1);
+    const [unstarted, committed] = [await claim(a1), await claim(a1)];
+    assert.equal(await call(a1, 'ld_start', committed.id, committed.epoch, committed.token), true);
+    const seed = await openAgentCore({ remoteRoot: rw.root, config: { pg: agentPg(w), schedule: null }, version: 't', log: () => {} });
+    for (const claimed of [unstarted, committed]) seed.table.put({ ...newExecutionRecord(claimed), subphase: 'STARTING' });
+    await seed.close();
+    const agent = await rw.agent({ load, config: { firstWork: [HOLD] } });
+    const row = (claimed) => w.ticket(claimed.id);
+    await happens('both records are decided', async () => agent.callsTo('ld_start').length > 0 || (await row(unstarted)).state === 'queued' && (await row(committed)).state === 'finished');
+    assert.equal(agent.callsTo('ld_start').length, 0, 'ld_start was never sent');
+    const final = await row(committed);
+    assert.deepEqual([final.result.kind, final.result.reason, final.result.neverStarted], ['rejected', 'start-uncertain', true]);
+    assert.equal((await row(unstarted)).state, 'queued');
+  },
+
   [queued]: async (w, rw, load) => {
     const { readAgentStatus } = await load('agent/store.js');
     // a past date: the run guard compares this clock with real log mtimes
@@ -161,8 +260,8 @@ const scenarios = {
     await happens('status names the hold', () => readAgentStatus(rw.root).claims === 'paused:first-work (pla)');
     offset += 7 * 3_600_000;
     const row = await rw.claimed(ticket);
+    await happens('the job finishes', async () => (await w.ticket(ticket.id)).state === 'finished');
     await rw.untilGone(agent, rw.execId(row));
-    assert.equal((await w.ticket(ticket.id)).state, 'finished');
   },
 
   [released]: async (w, rw, load) => {
@@ -181,10 +280,10 @@ const scenarios = {
     secondKey = waiting.streamKey;
     const second = await rw.claimed(waiting);
     // a wrongly started second job queues behind the first and never leaves the table, so wait for either outcome
-    await happens('the second job is released or started', () => agent.callsTo('ld_start').length > 1 || !agent.core.table.get(rw.execId(second)));
+    await happens('the second job is released or started', async () => agent.callsTo('ld_start').length > 1 || (await w.ticket(waiting.id)).state === 'queued');
     assert.equal(agent.callsTo('ld_start').length, 1, 'only the first job was started');
     assert.deepEqual(agent.callsTo('ld_release').map((a) => a[3]), ['never-started']);
-    assert.equal((await w.ticket(waiting.id)).state, 'queued');
+    await rw.untilGone(agent, rw.execId(second));
     assert.equal(agent.core.table.get(rw.execId(first)).subphase, 'RUNNING', 'the hold leaves a started job alone');
     fs.writeFileSync(go, '');
     await rw.untilGone(agent, rw.execId(first));
@@ -195,6 +294,9 @@ const scenarios = {
 scenarioSuite('agent firstWork holds on a disposable Postgres', {
   scenarios,
   canaries: [
+    [unsent, 'agent/execution.js', [' && !this.draining(),', ',']],
+    [restarted, 'agent/execution.js', [' && !this.draining(),', ',']],
+    [retried, 'agent/ld-client.js', ["(opts?.replayOnly?.() ? [req, -1, '-1', []] : full)", 'full']],
     [queued, 'agent/claims.js', [BLOCK_LINE, '']],
     [released, 'agent/run.js', ['draining: () => isDrainingNow() || firstWorkHold(config.firstWork, now()) !== null,', 'draining: isDrainingNow,']],
   ],

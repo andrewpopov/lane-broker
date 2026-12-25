@@ -317,11 +317,13 @@ export class ExecutionDriver {
         return this.#releasing(record);
       }
     }
-    await this.ld.start(record.id, record.epoch, record.token, {
-      live: () => this.table.get(execId)?.subphase === 'STARTING',
+    const answer = await this.ld.start(record.id, record.epoch, record.token, {
+      live: () => this.table.get(execId)?.subphase === 'STARTING' && !this.draining(),
       onSend: () => { context.startSent = true; },
       persist: (started) => this.#applyStart(execId, context, started),
     });
+    // Never sent: a drain or hold is on. A restart's start that had in fact committed is refused as started, then finished.
+    if (answer?.skipped) this.#releasing(record);
   }
 
   #applyStart(execId, context, started) {
