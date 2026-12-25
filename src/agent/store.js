@@ -15,6 +15,7 @@ export function agentPaths(remoteRoot) {
   const root = path.join(path.resolve(remoteRoot), 'agent');
   return {
     root, ownerLock: path.join(root, 'owner.lock'), owner: path.join(root, 'owner.json'), status: path.join(root, 'status.json'), pendingClaim: path.join(root, 'pending-claim.json'),
+    claimHold: path.join(root, 'claim-hold.json'),
     executions: path.join(root, 'executions'), out: path.join(root, 'out'), spool: path.join(root, 'spool'),
   };
 }
@@ -78,6 +79,25 @@ export function clearPendingClaim(remoteRoot) {
   const p = agentPaths(remoteRoot);
   fs.rmSync(p.pendingClaim, { force: true });
   fsyncDirectory(p.root);
+}
+
+const HOLD_REFRESH_MS = 30_000;
+const HOLD_FRESH_MS = 2 * 60_000;
+
+/** The ticket the last `ld_claim` answer kept free cores for; an answer without one clears it. */
+export function recordClaimHold(remoteRoot, id, now) {
+  const file = agentPaths(remoteRoot).claimHold;
+  if (id === undefined) return fs.rmSync(file, { force: true });
+  const held = readJsonSafe(file);
+  const same = held?.id === id && Number.isFinite(held.since);
+  if (same && now - held.seenAt <= HOLD_REFRESH_MS) return;
+  atomicWriteJson(file, { id, since: same ? held.since : now, seenAt: now });
+}
+
+export function readClaimHold(remoteRoot, now = Date.now()) {
+  const held = readJsonSafe(agentPaths(remoteRoot).claimHold);
+  const fresh = isUuid(held?.id) && Number.isFinite(held.since) && Number.isFinite(held.seenAt) && now - held.seenAt < HOLD_FRESH_MS;
+  return fresh ? { id: held.id, since: held.since, seenAt: held.seenAt } : null;
 }
 
 export function writeStatus(remoteRoot, status) {

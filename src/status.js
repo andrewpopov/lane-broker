@@ -22,7 +22,7 @@ import { resolveCpuLimit, enforcementOf } from './cpu-limit.js';
 import { collectRunnerStates, renderRunnersLines } from './runner-unreachable.js';
 import { remoteOwnerMap } from './retier.js';
 import { defaultRemoteRoot } from './remote-runner.js';
-import { readAgentStatus, readCurrentAgentGates } from './agent/store.js';
+import { readAgentStatus, readClaimHold, readCurrentAgentGates } from './agent/store.js';
 import { effectiveNow } from './priority-clock.js';
 import { resolveScheduler, legacyStore, fairnessStore, effectiveView } from './fairness.js';
 import { readTicketWait, waitLabel } from './ticket-wait.js';
@@ -387,6 +387,7 @@ export async function collectStatus({ lockTimeoutMs = 5000, scanExternal = false
       awaitingProof: supervisorAlive(a) ? (a.awaitingProof ?? null) : null,
     }));
 
+  const claimHold = readClaimHold(remoteRoot);
   const resourceBlock = computeResourceBlock(root, store, cfg, headReadable ? queue[0] : undefined, held, now);
   return {
     capacity: effectiveWeightCapacity(cfg, resourceCapacity.cpuCores),
@@ -430,6 +431,7 @@ export async function collectStatus({ lockTimeoutMs = 5000, scanExternal = false
     cpuLimit,
     enforcement: enforcementOf(cpuLimit),
     draining,
+    ...(claimHold ? { claimHold } : {}),
     remoteDrain,
     drainMarkers,
     exclusiveHold: exclusiveHoldView(queue, held),
@@ -728,6 +730,7 @@ export function renderStatusText(status) {
   }
   if (status.localExecution === 'refused') lines.push('local execution: refused (dispatch-only host)');
   if (status.pullQueue) lines.push(`pull queue: unreachable since ${new Date(status.pullQueue.downSince).toTimeString().slice(0, 8)}, local fallback active`);
+  if (status.claimHold) lines.push(`pull runner: free cores are held for ticket ${status.claimHold.id} since ${new Date(status.claimHold.since).toTimeString().slice(0, 8)}`);
   lines.push(`pause: ${status.paused ? `PAUSED — ${status.paused}` : 'not paused'}`);
   lines.push(renderRemoteDrainLine(status.remoteDrain, { running: status.running.length, queued: status.queued.length }));
   if (status.drainMarkers?.length) lines.push(renderDrainMarkerLines(status.drainMarkers));

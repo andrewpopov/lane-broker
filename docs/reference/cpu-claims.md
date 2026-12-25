@@ -104,7 +104,8 @@ for a runner on CPU or memory is passed over there, so a large head never wedges
 small runner and the next aged ticket that runner could fit is reserved instead. A
 runner with nothing of its own running never holds (the head is futile there, as
 BRAIN-418 judges a head on a drained host), so no runner is idled indefinitely. An
-agent at 0.105 or older sends no capacity and never holds back.
+agent at 0.105 or older sends no capacity and never holds back. `lane status` on the
+runner names the ticket it is holding for ([lane status](cli.md#lane-status)).
 
 **Weight-aware claims and requeue (BRAIN-1106, queue migration 010).** The capacity an
 agent sends gains the broker's free weight and its per-ticket weight limit

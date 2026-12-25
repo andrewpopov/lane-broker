@@ -36,6 +36,7 @@ const OLDEST = 'two aged mediums go oldest first, before scarcity';
 const RELEASE = 'priority 9 goes before a 3-hour-old medium';
 const HIGH_FIFO = 'two highs that have waited over 10 minutes go oldest first, before scarcity';
 const HIGH_FRESH = 'two highs under 10 minutes go by scarcity';
+const HIGH_FIFO_AT_10 = 'a high that has waited exactly 10 minutes goes before a younger, scarcer one';
 const STARVED_OVER_HIGH = 'a 3-hour-old medium goes before a high that has waited 15 minutes';
 
 /** An older high every host can run and a newer one only a1 can run; a1 claims at `minutes`. */
@@ -89,6 +90,10 @@ const GUARDS = {
     assert.equal((await twoHighs(w, 9)).id, tid(2));
   },
 
+  [HIGH_FIFO_AT_10]: async (w) => {
+    assert.equal((await twoHighs(w, 10)).id, tid(1));
+  },
+
   [STARVED_OVER_HIGH]: async (w) => {
     await enqueueAt(w, 0, 1, { priority: MEDIUM });
     await enqueueAt(w, 165, 2, { priority: HIGH, tags: ['fast'] });
@@ -105,6 +110,7 @@ const CANARIES = [
   [RELEASE, 'CASE WHEN p_priority >= 9 THEN 0.01 ELSE 0 END', '0'],
   [HIGH_FIFO, 'RETURN 600;', 'RETURN 360000;'],
   [HIGH_FRESH, 'RETURN 600;', 'RETURN 0;'],
+  [HIGH_FIFO_AT_10, 'RETURN 600;', 'RETURN 660;'],
   [STARVED_OVER_HIGH, 'RETURN 10800;', 'RETURN 360000;'],
 ];
 
