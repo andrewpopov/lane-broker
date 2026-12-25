@@ -8,6 +8,10 @@ reference restates it as of the installed 0.34.0.** Its release commits
 (`lane-broker <version> (...)`) are the other release-by-release source; this
 changelog keeps the fleet-specific incidents and install notes that are not there.
 
+## 0.144.2
+
+- History rows record the commit a run tested (`headSha`) and whether the worktree was clean before and after it (`treeClean`). (#405)
+
 ## 0.144.1
 
 - Keep live leases and their CPU readings across clock corrections on WSL and macOS. A real reboot still invalidates them. (#404)
