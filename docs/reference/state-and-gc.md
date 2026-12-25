@@ -15,6 +15,9 @@ flags in argv; `bin/lane.js` and `bin/lane-store.js` set them at startup with `v
 (`src/node-exit-safe.js`), so only node's own bootstrap code is not covered. A `--maglev`/`--no-maglev` (or
 sparkplug equivalent) in `execArgv` or `NODE_OPTIONS` is respected.
 
+A supervisor also starts with `--max-semi-space-size=1` (`src/supervisor-node-flags.js`), because one waits in memory for as long as
+its lane is queued. A `--max-semi-space-size` in `NODE_OPTIONS` replaces it.
+
 ## State
 
 `$LANE_BROKER_STATE` (default `~/.cache/lane-broker`): `leases/`, `queue/`,
