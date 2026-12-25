@@ -8,6 +8,11 @@ reference restates it as of the installed 0.34.0.** Its release commits
 (`lane-broker <version> (...)`) are the other release-by-release source; this
 changelog keeps the fleet-specific incidents and install notes that are not there.
 
+## 0.146.0
+
+- The lane agent's config takes a `firstWork` list: from a lead time before a window of the machine's own work until the window ends, the agent claims no queue job and returns a claimed job that has not started. A started job is not stopped. An older agent refuses the key, so update the agent before adding it and remove it before a rollback. (#409)
+- - A supervisor now starts with `--max-semi-space-size=1`. One supervisor lives for each lane's whole queue wait and only polls the queue, but on the train's controller 19 of them held about 1.15 GB. In a synthetic poll loop on Node 24 the flag cut anonymous memory from 38 MB to 25 MB. A `--max-semi-space-size` in `NODE_OPTIONS` still wins. (PKG-668) (#410)
+
 ## 0.145.1
 
 - A runner now reports `groupReaped` and `infraError` (a spawn error, or a refusal before the command started) with a result. A row from a protocol 1 pull run that did run its command records `remotePhase: command`, so known-red refusal now works for optionless pull lanes. A remote row records `treeClean` only when its runner said `infraError: false`, so upgrade runners to get it.
