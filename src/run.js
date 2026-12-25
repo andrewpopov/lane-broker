@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { childExitSafeFlags } from './node-exit-safe.js';
+import { supervisorNodeFlags } from './supervisor-node-flags.js';
 import { spawn, execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { ensureStateDirs, writeReleasedMarkerFile, withLock, paths, stateHome, readJsonSafe, appendHistory, LockTimeoutError, MigrationInProgressError, assertNotMigrating, isUuid, canonicalTicketId } from './state.js';
@@ -1122,7 +1122,7 @@ export async function runCommand({
   try {
     supervisor = spawnSupervisor(
       process.execPath,
-      [...childExitSafeFlags(), supervisorPath],
+      [...supervisorNodeFlags(), supervisorPath],
       {
         detached: true,
         // A detached caller must never hold the supervisor's pipes -- `ID=$(lane
