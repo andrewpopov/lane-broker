@@ -799,7 +799,7 @@ export async function remoteExecCommand({ root = defaultRemoteRoot(), stdin = pr
   } else if (structured && structured.provenanceOnly !== true) {
     exit = structured.exit;
     signal = structured.signal;
-    settlement = relayedSettlement({ ...structured, kind: cancelled ? 'cancelled' : 'completed' });
+    settlement = { ...relayedSettlement({ ...structured, kind: cancelled ? 'cancelled' : 'completed' }), groupReaped: structured.reason === 'leader-exited-group-reaped', infraError: structured.error !== undefined || !Number.isFinite(structured.startedAt) };
     reason = settlement.reason ?? null;
     observedCpu = sanitizeObservedCpu(structured.observedCpu) ?? undefined;
     observedRssPeakBytes = sanitizeRssPeak(structured.observedRssPeakBytes);

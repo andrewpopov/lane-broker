@@ -112,7 +112,7 @@ export const computeContentKey = (args) => contentState(args)?.key ?? null;
  * Exits that describe the broker, the runner or the caller rather than the command's own verdict (usage, refusal, retryable,
  * timeout, cancel), plus 126/127: the command could not be executed or found (a remote spawn error is reported as 127), which is the machine, not the code.
  */
-const NON_VERDICT_EXITS = new Set([64, 69, 75, 76, 77, 79, 124, 126, 127, 130]);
+export const NON_VERDICT_EXITS = new Set([64, 69, 75, 76, 77, 79, 124, 126, 127, 130]);
 
 const isNewestRowCandidate = (row, contentKey, now) =>
   Boolean(row) && row.contentKey === contentKey && !row.cachedFrom && !row.refusedFrom && Number.isFinite(row.startedAt) && Number.isFinite(row.endedAt) && row.endedAt <= now;
@@ -129,7 +129,7 @@ const isServablePass = (row) => row.exit === 0 && !row.signal && !row.cancelled 
 export function isQualifyingRed(row) {
   if (row.contentKeyVerified !== true) return false;
   if (!Number.isInteger(row.exit) || row.exit === 0 || row.exit >= 128 || NON_VERDICT_EXITS.has(row.exit)) return false;
-  if (row.signal || row.cancelled || row.error || row.reason) return false;
+  if (row.signal || row.cancelled || row.error || row.reason || row.infraError) return false;
   if (row.executor === 'remote' && (row.remoteKind !== 'completed' || row.remotePhase !== 'command' || row.remoteSignal)) return false;
   return true;
 }
@@ -177,6 +177,6 @@ export function settleRun(ticket) {
 }
 
 /** Whether `result` is a command that started and ran to its own end: only then is the after-run tree evidence about it. */
-export const ranToEnd = (result) => result.startedAt !== null && !result.neverStarted && !result.cancelled && !result.error && result.lostDetail === undefined && (result.remoteKind ?? 'completed') === 'completed';
+export const ranToEnd = (result) => result.startedAt !== null && !result.cancelled && !result.error && result.lostDetail === undefined && (result.remoteKind === undefined || (result.remoteKind === 'completed' && result.infraError === false));
 
 export const settledContentKey = (ticket) => settleRun(ticket).contentKey;
