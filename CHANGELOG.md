@@ -8,6 +8,11 @@ reference restates it as of the installed 0.34.0.** Its release commits
 (`lane-broker <version> (...)`) are the other release-by-release source; this
 changelog keeps the fleet-specific incidents and install notes that are not there.
 
+## 0.145.1
+
+- A runner now reports `groupReaped` and `infraError` (a spawn error, or a refusal before the command started) with a result. A row from a protocol 1 pull run that did run its command records `remotePhase: command`, so known-red refusal now works for optionless pull lanes. A remote row records `treeClean` only when its runner said `infraError: false`, so upgrade runners to get it.
+  A runner result whose leftover processes had to be killed (`groupReaped: true`) is neither served from the cache nor refused as a known red. A red that ran inside a `systemd-run` CPU scope carries no `infraError`, so on a protocol 1 pull run it is not refused as a known red. (#407)
+
 ## 0.145.0
 
 - On a pull runner, `lane status` now says which queued ticket the machine is holding its free cores for, and since when (`claimHold` in `--json`). (#408)
