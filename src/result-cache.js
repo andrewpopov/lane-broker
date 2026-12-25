@@ -92,13 +92,15 @@ export function contentState({ cwd, key, cmdFingerprint, configIdentity = null, 
     const [headTree, root] = git(cwd, ['rev-parse', 'HEAD^{tree}', '--show-toplevel']).toString('utf8').trim().split('\n');
     if (!headTree || !root || fs.existsSync(path.join(root, '.gitmodules'))) return null;
     // `git diff` ignores a path flagged assume-unchanged or skip-worktree, so a file edited under one would go unseen.
-    const flagged = git(root, ['ls-files', '-v', '-z']).toString('utf8').split('\0').filter(Boolean).some((entry) => entry[0] !== 'H');
-    if (flagged) return null;
-    const diff = git(root, ['diff', 'HEAD', '--binary', '--full-index', '--no-ext-diff', '--no-textconv', '--no-color', '--ignore-submodules=none']);
+    const tracked = git(root, ['ls-files', '-v', '-s', '-z']).toString('utf8').split('\0').filter(Boolean);
+    if (tracked.some((entry) => entry[0] !== 'H')) return null;
+    // a gitlink's own checkout is not hashed, `.gitmodules` or not
+    const gitlink = tracked.some((entry) => entry.startsWith('H 160000 '));
+    const diff = git(root, ['diff', headTree, '--binary', '--full-index', '--no-ext-diff', '--no-textconv', '--no-color', '--ignore-submodules=none']);
     const untracked = untrackedFingerprint(root);
     if (untracked === null) return null;
     const contentKey = digest([KEY_VERSION, key, cmdFingerprint, headTree, diff, untracked, ...(configIdentity ? [configIdentity] : []), ...(requiredTags.length > 0 ? [`required-tags:${requiredTags.join(',')}`] : [])]);
-    return { key: contentKey, headTree, clean: diff.length === 0 && untracked === '' };
+    return { key: contentKey, headTree, clean: !gitlink && diff.length === 0 && untracked === '' };
   } catch {
     return null;
   }
@@ -173,5 +175,8 @@ export function settleRun(ticket) {
     treeClean: cleanAtSubmit === false ? false : contentKey && cleanAtSubmit === true ? after?.clean === true && after.headTree === ticket.headTree : undefined,
   };
 }
+
+/** Whether `result` is a command that started and ran to its own end: only then is the after-run tree evidence about it. */
+export const ranToEnd = (result) => result.startedAt !== null && !result.neverStarted && !result.cancelled && !result.error && result.lostDetail === undefined && (result.remoteKind ?? 'completed') === 'completed';
 
 export const settledContentKey = (ticket) => settleRun(ticket).contentKey;

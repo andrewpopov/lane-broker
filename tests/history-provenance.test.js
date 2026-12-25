@@ -6,7 +6,8 @@ import { execFileSync } from 'node:child_process';
 import { writeGlobalConfig, writeRepoConfig, gitFixture, freshEnv, laneRun, waitFor } from './helpers.js';
 import { setup as remoteSetup, tmpDir, markerCmd, detachAndWait } from './remote-harness.js';
 import { paths, ensureStateDirs } from '../src/state.js';
-import { publicationOf, publicationBindings } from '../src/pull-publication.js';
+import { publicationOf, publicationBindings, pullFinishedResult } from '../src/pull-publication.js';
+import { lostResult } from '../src/remote-reconcile.js';
 import { contentState } from '../src/result-cache.js';
 
 /**
@@ -174,25 +175,31 @@ test('a command that commits during the run records treeClean false', async () =
   assert.equal(row.treeClean, false);
 });
 
-test('HEAD moving between the two submit reads records treeClean false', async () => {
-  const t = repoSetup();
-  const before = t.git('rev-parse', 'HEAD');
+/** A `git` on PATH that, once, right after the call `args` and while `when` holds, runs `edit` and commits the tracked changes. */
+function gitShim(t, args, when, edit) {
   const realGit = execFileSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim();
-  const shimDir = path.join(t.base, 'shim');
+  const dir = path.join(t.base, 'shim');
   const moved = path.join(t.base, 'moved');
-  fs.mkdirSync(shimDir);
-  // commits right after the first read; the command moves HEAD back, so only the submit comparison can see it
-  fs.writeFileSync(path.join(shimDir, 'git'), `#!/bin/sh
+  fs.mkdirSync(dir);
+  fs.writeFileSync(path.join(dir, 'git'), `#!/bin/sh
 "${realGit}" "$@"
 rc=$?
-if [ "$*" = 'rev-parse HEAD HEAD^{tree} --show-toplevel' ] && [ ! -e "${moved}" ]; then
+if [ "$*" = '${args}' ] && [ ! -e "${moved}" ] && ${when.replace('git', `"${realGit}"`)}; then
   : > "${moved}"
-  echo b >> tracked.txt
+  ${edit}
   "${realGit}" -c user.name=t -c user.email=t@example.invalid -c commit.gpgsign=false commit -qam b >/dev/null
 fi
 exit $rc
 `, { mode: 0o755 });
-  const row = await t.run('git reset -q --hard HEAD~1', { PATH: `${shimDir}${path.delimiter}${t.env.PATH}` });
+  return { moved, PATH: `${dir}${path.delimiter}${t.env.PATH}` };
+}
+
+test('HEAD moving between the two submit reads records treeClean false', async () => {
+  const t = repoSetup();
+  const before = t.git('rev-parse', 'HEAD');
+  // commits right after the first read; the command moves HEAD back, so only the submit comparison can see it
+  const { moved, PATH } = gitShim(t, 'rev-parse HEAD HEAD^{tree} --show-toplevel', 'true', 'echo b >> tracked.txt');
+  const row = await t.run('git reset -q --hard HEAD~1', { PATH });
   assert.ok(fs.existsSync(moved), 'HEAD moved');
   assert.equal(t.git('rev-parse', 'HEAD'), before, 'and is back');
   assert.equal(row.headSha, before);
@@ -234,4 +241,70 @@ test('a result published from the persisted publication keeps headSha and treeCl
   const row = historyOf(t.state, id);
   assert.equal(row.headSha, headSha);
   assert.equal(row.treeClean, true);
+});
+
+test('HEAD moving between the settle read and its diff records treeClean false', async () => {
+  const t = repoSetup();
+  // the shim fires only once the command has dirtied the tree, so on the settle read: it commits that edit before the diff
+  const { moved, PATH } = gitShim(t, 'rev-parse HEAD^{tree} --show-toplevel', '! git diff --quiet HEAD', ':');
+  const row = await t.run('echo x >> tracked.txt', { PATH });
+  assert.ok(fs.existsSync(moved), 'HEAD moved');
+  assert.equal(row.treeClean, false);
+});
+
+test('a tracked gitlink without .gitmodules records treeClean false', async () => {
+  const t = repoSetup();
+  const sub = path.join(t.repoDir, 'sub');
+  fs.mkdirSync(sub);
+  gitFixture(['init', '-q'], sub);
+  gitFixture(['commit', '-q', '--allow-empty', '-m', 'inner'], sub);
+  t.git('add', 'sub');
+  t.git('commit', '-q', '-m', 'gitlink');
+  assert.match(t.git('ls-files', '-s', 'sub'), /^160000 /);
+  assert.equal(t.git('status', '--porcelain'), '');
+  const row = await t.run();
+  assert.ok(row.contentKey, 'the run is still keyed');
+  assert.equal(row.treeClean, false);
+});
+
+test('a run refused before it started records no treeClean', async () => {
+  const ctx = remoteSetup({ ssh: 'down' });
+  writeRepoConfig(ctx.repoDir, { version: 1, lanes: { default: { weight: 1, remote: true, localRefused: true } } });
+  gitFixture(['add', '-A'], ctx.repoDir);
+  gitFixture(['commit', '-q', '-m', 'c'], ctx.repoDir);
+  const done = await laneRun(['run', '--repo', 'r', '--lane', 'default', '--', 'true'], { env: ctx.env, cwd: ctx.repoDir });
+  assert.notEqual(done.code, 0);
+  const history = paths(ctx.state).history;
+  await waitFor(() => fs.existsSync(history));
+  const row = JSON.parse(fs.readFileSync(history, 'utf8').split('\n')[0]);
+  assert.equal(row.startedAt, null, done.stderr);
+  assert.ok(row.headSha);
+  assert.equal('treeClean' in row, false);
+});
+
+/** A clean keyed pull submission, settled by the writer every pull publisher uses. */
+function publishPulled(result, options) {
+  const t = repoSetup();
+  ensureStateDirs(t.state);
+  const { id } = result;
+  const { key: contentKey } = contentState({ cwd: t.repoDir, key: 'r:default', cmdFingerprint: 'fp' });
+  const enriched = { id, contentKey, cmdFingerprint: 'fp', key: 'r:default', repoId: 'r', lane: 'default', weight: 1, resources: {}, command: 'true', headSha: t.git('rev-parse', 'HEAD'), headTree: t.git('rev-parse', 'HEAD^{tree}'), cleanAtSubmit: true, cwd: t.repoDir, createdAt: 1_000, logPath: path.join(t.base, 'x.log'), resultPath: path.join(paths(t.state).results, `${id}.json`) };
+  const publication = JSON.parse(JSON.stringify(publicationOf(enriched, { placement: null, attemptStartedAt: 900, refusalExit: 76 })));
+  publicationBindings(t.state, publication).writeResult(result, options);
+  return { row: historyOf(t.state, id), headSha: enriched.headSha };
+}
+
+test('a pull refusal or a lost pull run records no treeClean', () => {
+  const id = '00000000-0000-4000-8000-000000000563';
+  const publication = publicationOf({ id, createdAt: 1_000 }, { placement: null, attemptStartedAt: 900, refusalExit: 76 });
+  const refused = pullFinishedResult(publication, { decision: { kind: 'finished', exit: 64 }, host: 'box', acceptedAt: 5_000, result: { kind: 'refused', exit: 64, neverStarted: true } }, null, {});
+  assert.equal('treeClean' in publishPulled(refused).row, false, 'runner refusal');
+  const lost = lostResult(id, { startedAt: 900 }, 'never-enqueued', 'never-enqueued');
+  assert.equal('treeClean' in publishPulled(lost).row, false, 'never enqueued');
+});
+
+test('a row rebuilt from the ledger records no treeClean', () => {
+  const { row, headSha } = publishPulled({ id: '00000000-0000-4000-8000-000000000564', exit: 0, signal: null, executor: 'remote', startedAt: 2_000, endedAt: 3_000 }, { rebuilt: true });
+  assert.equal(row.headSha, headSha);
+  assert.equal('treeClean' in row, false);
 });

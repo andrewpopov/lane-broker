@@ -75,7 +75,7 @@ import { relayedSettlement } from './reasons.js';
 import { maybeDailyGc, createLeaseTmpDir, retireLeaseTmpDir, tmpEnv } from './gc.js';
 import { EXCLUSIVE_DEADLINE_EXIT, EXCLUSIVE_DEADLINE_REASON, exclusiveDeadlineExpiredMessage } from './exclusive.js';
 import { NoProgressWatchdog, NO_PROGRESS_EXIT, NO_PROGRESS_REASON, SILENCE_REASON, noProgressMessage, silenceMessage } from './no-progress.js';
-import { settleRun, isCleanPass } from './result-cache.js';
+import { settleRun, isCleanPass, ranToEnd } from './result-cache.js';
 import { scrubCommandEnv } from './scrub-command-env.js';
 import { observedLeaseFields, summarizeObservedCpu, sanitizeRssPeak, integratedCpuSeconds } from './observed.js';
 
@@ -658,7 +658,7 @@ export function historyRow(ticket, result, { fallbackReason, lease, contentKey =
     ...(ticket.declaredCpuCores !== undefined ? { declaredCpuCores: ticket.declaredCpuCores } : {}),
     command: ticket.command,
     ...(ticket.cmdFingerprint ? { cmdFingerprint: ticket.cmdFingerprint } : {}),
-    headTree: ticket.headTree, headSha: ticket.headSha, treeClean: ticket.treeClean,
+    headTree: ticket.headTree, headSha: ticket.headSha, treeClean: ranToEnd(result) ? ticket.treeClean : undefined,
     ...(contentKey ? { contentKey } : {}),
     // BRAIN-700: the tree still hashed to the key when the run ended, so a failure on it is a verdict about that content
     ...(contentKey && contentKeyVerified ? { contentKeyVerified: true } : {}),
@@ -834,7 +834,7 @@ export function recordSettledResult(root, enriched, result, { fsync = false, reb
   const { contentKey, treeClean } = settleRun(enriched);
   atomicWriteJson(enriched.resultPath, result, { fsync });
   if (rebuilt && historyHasRow(root, enriched.id)) return;
-  appendHistory(root, historyRow({ ...enriched, treeClean }, { ...result, ...(runner ? { runner } : {}), ...(placement ? { placement } : {}) }, { contentKey, contentKeyVerified: contentKey !== null }));
+  appendHistory(root, historyRow({ ...enriched, treeClean: rebuilt ? undefined : treeClean }, { ...result, ...(runner ? { runner } : {}), ...(placement ? { placement } : {}) }, { contentKey, contentKeyVerified: contentKey !== null }));
 }
 
 /** BRAIN-899 B2: the history a placement ranks on -- the run-estimate window of this repo's rows, read once and passed on. */
