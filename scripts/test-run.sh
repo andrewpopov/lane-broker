@@ -16,6 +16,7 @@ conc=${LANE_BROKER_TEST_CONCURRENCY:-$(node -e 'const c = Number(process.argv[1]
 case $0 in /*) here=$(dirname "$0") ;; *) here=./$(dirname "$0") ;; esac
 results=$(mktemp)
 ran=''
+failed=''
 named=$#
 finish() {
   rm -f "$results"
@@ -29,25 +30,29 @@ run() {
     --test-reporter=spec --test-reporter-destination=stdout \
     --test-reporter="$here/failed-files-reporter.js" --test-reporter-destination="$results" "$@" || run_rc=$?
   ran="$ran $(sed -n 's/^ran //p' "$results")"
+  failed="$failed $(sed -n 's/^failed //p' "$results")"
   return $run_rc
 }
 
-run_all() {
-  rc=0
-  # shellcheck disable=SC2086 # one path per word; test file names never contain spaces
-  [ -z "$rest" ] || run $rest || rc=$?
-  [ "$rc" -le 1 ] || return $rc
-  case " $(echo $files) " in *" $LAST "*) node --test --test-timeout="$TEST_TIMEOUT_MS" --import ./tests/helpers/hermetic-host.js "$LAST" || rc=1 ;; esac
-  return $rc
+# Every file given has reported a result since `ran` was last cleared. A killed runner or test file reports none.
+all_ran() {
+  for file in "$@"; do
+    case " $(echo $ran) " in *" $file "*) ;; *) echo "test-run: no result for $file"; return 1 ;; esac
+  done
 }
 
-run_all && exit 0 || rc=$?
-# A killed runner (137, 143) left files unrun: retrying the failed ones could turn that green.
-[ "$rc" -le 1 ] || exit "$rc"
-[ "$LANE_BROKER_RETRY_FAILED" = 1 ] || exit 1
-retry=$(sed -n 's/^failed //p' "$results" | sort -u | grep -vxF "$LAST" || true)
+rc=0
+# shellcheck disable=SC2086 # one path per word; test file names never contain spaces
+[ -z "$rest" ] || run $rest || rc=$?
+case " $(echo $files) " in *" $LAST "*) run "$LAST" || { last_rc=$?; [ "$rc" -gt 1 ] || rc=$last_rc; } ;; esac
+[ "$rc" -ne 0 ] || exit 0
+# A retry replaces only the results of files that failed, so everything else must have finished, and the leak guard passed.
+[ "$rc" -le 1 ] && [ "$LANE_BROKER_RETRY_FAILED" = 1 ] && all_ran $files || exit "$rc"
+retry=$(printf '%s\n' $failed | sort -u)
 count=$(printf '%s\n' $retry | grep -c . || true)
-if [ "$count" -eq 0 ] || [ "$count" -gt "$RETRY_MAX" ]; then exit 1; fi
+if [ "$count" -eq 0 ] || [ "$count" -gt "$RETRY_MAX" ] || printf '%s\n' $retry | grep -qxF "$LAST"; then exit 1; fi
 echo "test-run: retrying once, the failed files only: $(echo $retry)"
-run $retry || exit 1
+first_ran=$ran; ran=''
+run $retry && all_ran $retry || { ran="$first_ran $ran"; exit 1; }
+ran="$first_ran $ran"
 echo "test-run: FLAKY (red, then green on retry): $(echo $retry)"

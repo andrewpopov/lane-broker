@@ -56,6 +56,40 @@ test('a runner killed after a flaky file keeps its exit code: no retry turns it 
   assert.ok(ranLines(r).every((line) => !line.includes('z.test.js')), r.stdout);
 });
 
+const OK = "import { test } from 'node:test'; test('ok', () => {});\n";
+const GUARD = 'zz-tmp-leak-guard.test.js';
+
+test('a test file killed before it reports stops the retry of a flaky file beside it', (t) => {
+  const dir = checkout(t, { 'a.test.js': flaky('a'), 'z.test.js': "process.kill(process.pid, 'SIGKILL');\n" });
+  const r = run(dir, ['a.test.js', 'z.test.js']);
+  assert.equal(r.status, 1, r.stdout + r.stderr);
+  assert.match(r.stdout, /^test-run: no result for tests\/z\.test\.js$/m);
+  assert.doesNotMatch(r.stdout, /retrying once|FLAKY/);
+});
+
+for (const [name, body, status] of [['red', FAILS, 1], ['killed', "process.kill(process.ppid, 'SIGKILL'); setTimeout(() => {}, 5000);\n", 137]]) {
+  test(`a ${name} leak guard is not hidden by a flaky file that would pass on retry`, (t) => {
+    const r = run(checkout(t, { 'a.test.js': flaky('a'), [GUARD]: body }), ['a.test.js', GUARD]);
+    assert.equal(r.status, status, r.stdout + r.stderr);
+    assert.doesNotMatch(r.stdout, /retrying once|FLAKY/);
+  });
+}
+
+test('a file killed on its retry keeps the run red', (t) => {
+  const body = `import fs from 'node:fs'; import { test } from 'node:test';
+const m = new URL('../k.ran', import.meta.url); if (fs.existsSync(m)) process.kill(process.pid, 'SIGKILL');
+test('k', () => { fs.writeFileSync(m, ''); throw new Error('first run'); });\n`;
+  const r = run(checkout(t, { 'k.test.js': body }), ['k.test.js']);
+  assert.equal(r.status, 1, r.stdout + r.stderr);
+  assert.doesNotMatch(r.stdout, /FLAKY/);
+});
+
+test('a named leak guard is listed, and a flaky file beside a green guard is still retried', (t) => {
+  const r = run(checkout(t, { 'a.test.js': flaky('a'), [GUARD]: OK }), ['a.test.js', GUARD]);
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.deepEqual(ranLines(r), [`train-ran-files: tests/a.test.js tests/${GUARD}`]);
+});
+
 test('a runner that never started lists nothing', (t) => {
   const dir = checkout(t, { 'ok.test.js': "import { test } from 'node:test'; test('ok', () => {});\n" });
   fs.rmSync(path.join(dir, 'tests/helpers/hermetic-host.js'));
