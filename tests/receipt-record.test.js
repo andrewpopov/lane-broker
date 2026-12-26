@@ -89,19 +89,18 @@ guarded('an ignored or uncommitted .train.json records no argv', async (load) =>
   assertNoArgv(row, 'ignored .train.json');
 }, 'receipt.js', [', cmd)) return undefined;\n    const git', ', cmd)) return undefined;\n    return cmd;\n    const git'], /ignored \.train\.json/);
 
-guarded('a committed .train.json symlink records no argv', async (load) => {
-  const t = localSetup(load, {
-    train: null,
-    prepare: (dir) => {
-      fs.writeFileSync(path.join(dir, '.gitignore'), 'real.json\n');
-      fs.writeFileSync(path.join(dir, 'real.json'), JSON.stringify({ receiptCommand: COMMAND }));
-      fs.symlinkSync('real.json', path.join(dir, '.train.json'));
-    },
-  });
-  const row = await t.run(COMMAND);
-  assert.equal(row.treeClean, true);
-  assertNoArgv(row, 'symlinked .train.json');
-}, 'receipt.js', ['if (!REGULAR_MODES.has(mode)) return undefined;', "if (mode === '120000') return cmd;\n    if (!REGULAR_MODES.has(mode)) return undefined;"], /symlinked \.train\.json/);
+guarded('a .train.json committed as a symlink gives no argv, whatever the working file is', async (load) => {
+  const { receiptArgvFor } = await load('receipt.js');
+  const dir = tmpDir('symlink');
+  const config = JSON.stringify({ receiptCommand: COMMAND });
+  gitFixture(['init', '-q'], dir);
+  fs.symlinkSync(config, path.join(dir, '.train.json'));
+  gitFixture(['add', '-A'], dir);
+  gitFixture(['commit', '-q', '-m', 'init'], dir);
+  fs.unlinkSync(path.join(dir, '.train.json'));
+  fs.writeFileSync(path.join(dir, '.train.json'), config);
+  assert.equal(receiptArgvFor(dir, gitFixture(['rev-parse', 'HEAD^{tree}'], dir).trim(), COMMAND), undefined, 'committed symlink');
+}, 'receipt.js', ['if (!REGULAR_MODES.has(mode)) return undefined;', ''], /committed symlink/);
 
 guarded('dirty at submit, or dirtied by the run, records no argv', async (load) => {
   const atSubmit = localSetup(load);
