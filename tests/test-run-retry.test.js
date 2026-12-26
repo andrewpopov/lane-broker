@@ -14,15 +14,15 @@ test('${name}', () => { const m = new URL('../${name}.ran', import.meta.url); if
 function checkout(t, files) {
   const dir = makeTmpDir('test-run-', t);
   fs.mkdirSync(path.join(dir, 'scripts'));
-  for (const name of ['test-run.sh', 'failed-files-reporter.js']) fs.copyFileSync(path.join(root, 'scripts', name), path.join(dir, 'scripts', name));
+  for (const name of ['test-run.sh', 'failed-files-reporter.js', 'ran-files-reporter.js']) fs.copyFileSync(path.join(root, 'scripts', name), path.join(dir, 'scripts', name));
   fs.mkdirSync(path.join(dir, 'tests/helpers'), { recursive: true });
   fs.writeFileSync(path.join(dir, 'tests/helpers/hermetic-host.js'), '');
   for (const [name, body] of Object.entries(files)) fs.writeFileSync(path.join(dir, 'tests', name), body);
   return dir;
 }
 
-const run = (dir, names, retry = true) => spawnSync('sh', ['scripts/test-run.sh', ...names.map((n) => `tests/${n}`)], {
-  cwd: dir, encoding: 'utf8', env: { PATH: process.env.PATH, LANE_BROKER_TEST_CONCURRENCY: '2', ...(retry ? { LANE_BROKER_RETRY_FAILED: '1' } : {}) },
+const run = (dir, names, retry = true, env = {}) => spawnSync('sh', ['scripts/test-run.sh', ...names.map((n) => `tests/${n}`)], {
+  cwd: dir, encoding: 'utf8', env: { PATH: process.env.PATH, LANE_BROKER_TEST_CONCURRENCY: '2', ...(retry ? { LANE_BROKER_RETRY_FAILED: '1' } : {}), ...env },
 });
 
 test('a file red once and green on its retry passes the run and is named FLAKY; the green file beside it is not re-run', (t) => {
@@ -34,14 +34,68 @@ test('a file red once and green on its retry passes the run and is named FLAKY; 
 });
 
 const RAN = /^train-ran-files:.*$/m;
+const named = (r) => r.stdout.match(/^train-ran-files:.*$/gm) ?? [];
 test('only a run green at once names its files for the train; a red one and one green on a retry do not', (t) => {
   const OK = "import { test } from 'node:test'; test('ok', () => {});\n";
   const dir = checkout(t, { 'ok.test.js': OK, 'ok2.test.js': OK, 'a.test.js': flaky('a'), 'b.test.js': FAILS });
-  assert.equal(run(dir, ['ok.test.js', 'ok2.test.js']).stdout.match(RAN)?.[0], 'train-ran-files: tests/ok.test.js tests/ok2.test.js');
+  assert.deepEqual(named(run(dir, ['ok.test.js', 'ok2.test.js'])), ['train-ran-files: tests/ok.test.js tests/ok2.test.js']);
   assert.doesNotMatch(run(dir, ['ok.test.js', 'b.test.js']).stdout, RAN);
   const retried = run(dir, ['a.test.js', 'ok.test.js']);
   assert.equal(retried.status, 0, retried.stdout + retried.stderr);
   assert.doesNotMatch(retried.stdout, RAN);
+});
+
+test('a green run names only the files whose every test ran', (t) => {
+  const T = "import { describe, it, test } from 'node:test';\n";
+  const dir = checkout(t, {
+    'ok.test.js': `${T}describe('s', () => { it('ok', () => {}); });\n`,
+    'skip.test.js': `${T}test('ok', () => {}); test.skip('no db', () => {});\n`,
+    'suite.test.js': `${T}test('ok', () => {}); describe.skip('s', () => { it('x', () => {}); });\n`,
+    'inside.test.js': `${T}test('ok', () => {}); test('x', (c) => c.skip());\n`,
+    'todo.test.js': `${T}test('ok', () => {}); test('x', { todo: true }, () => {});\n`,
+    'empty.test.js': '',
+  });
+  const r = run(dir, ['ok.test.js', 'skip.test.js', 'suite.test.js', 'inside.test.js', 'todo.test.js', 'empty.test.js']);
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.deepEqual(named(r), ['train-ran-files: tests/ok.test.js']);
+});
+
+test('a file that ends green before its last test is not named', (t) => {
+  const dir = checkout(t, {
+    'ok.test.js': "import { test } from 'node:test'; test('ok', () => {});\n",
+    'exit.test.js': "import { test } from 'node:test'; test('ok', () => {}); test('x', async () => { await new Promise((r) => setTimeout(r, 500)); process.exit(0); }); test('y', () => {});\n",
+  });
+  const r = run(dir, ['ok.test.js', 'exit.test.js']);
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.deepEqual(named(r), ['train-ran-files: tests/ok.test.js']);
+});
+
+test('a run whose environment can hide tests names nothing', (t) => {
+  const dir = checkout(t, { 'ok.test.js': "import { test } from 'node:test'; test('ok', () => {}); test('blocked', () => {});\n" });
+  const r = run(dir, ['ok.test.js'], true, { NODE_OPTIONS: '--test-skip-pattern=blocked' });
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.deepEqual(named(r), []);
+});
+
+test('a test file that takes a skipped test from another test file is not named', (t) => {
+  const dir = checkout(t, {
+    'a.test.js': "import { test } from 'node:test'; import { more } from './b.test.js'; test('own', () => {}); more();\n",
+    'b.test.js': "import { test } from 'node:test'; export const more = () => test.skip('x', () => {}); test('b', () => {});\n",
+  });
+  const r = run(dir, ['a.test.js']);
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.deepEqual(named(r), []);
+});
+
+test('a skip inside a helper-defined test cannot be traced to its file, so nothing is named', (t) => {
+  const dir = checkout(t, {
+    'ok.test.js': "import { test } from 'node:test'; test('ok', () => {});\n",
+    'h.test.js': "import { test } from 'node:test'; import { suite } from './helpers/suite.js'; test('own', () => {}); suite();\n",
+  });
+  fs.writeFileSync(path.join(dir, 'tests/helpers/suite.js'), "import { test } from 'node:test'; export const suite = () => test.skip('x', () => {});\n");
+  const r = run(dir, ['ok.test.js', 'h.test.js']);
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.doesNotMatch(r.stdout, RAN);
 });
 
 test('a green run given a file name that is a glob pattern names nothing', (t) => {
