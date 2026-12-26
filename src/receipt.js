@@ -12,11 +12,10 @@ import { ADHOC_REPO, originUrlOf, repoName } from './repo-name.js';
 
 const CONFIG_FILE = '.train.json';
 const REGULAR_MODES = new Set(['100644', '100755']);
+const CONFIG_BYTES_MAX = 64 * 1024;
 
-const listsCommand = (json, cmd) => {
-  const listed = JSON.parse(json)?.receiptCommand;
-  return Array.isArray(listed) && listed.length === cmd.length && listed.every((word, i) => word === cmd[i]);
-};
+export const sameWords = (listed, cmd) => Array.isArray(listed) && listed.length === cmd.length && listed.every((word, i) => word === cmd[i]);
+const listsCommand = (json, cmd) => sameWords(JSON.parse(json)?.receiptCommand, cmd);
 
 /**
  * `cmd` when it is the `receiptCommand` of the `.train.json` committed as a regular file in `headTree`, else `undefined`. The working file is
@@ -26,7 +25,8 @@ export function receiptArgvFor(checkoutRoot, headTree, cmd) {
   try {
     if (headTree?.length !== 40) return undefined;
     const working = path.join(checkoutRoot, CONFIG_FILE);
-    if (!fs.statSync(working).isFile() || !listsCommand(fs.readFileSync(working, 'utf8'), cmd)) return undefined;
+    const found = fs.lstatSync(working);
+    if (!found.isFile() || found.size > CONFIG_BYTES_MAX || !listsCommand(fs.readFileSync(working, 'utf8'), cmd)) return undefined;
     const git = (...args) => execFileSync('git', args, { cwd: checkoutRoot, env: scrubbedGitEnv(), encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 5000 });
     const [mode, , oid] = git('ls-tree', '-z', headTree, '--', CONFIG_FILE).split('\t')[0].split(' ');
     if (!REGULAR_MODES.has(mode)) return undefined;

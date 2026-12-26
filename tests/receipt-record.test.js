@@ -143,11 +143,17 @@ guarded('a cache hit on a clean original records argv and receiptRepo', async (l
   const hit = await cacheHit(load);
   assert.deepEqual(hit.argv, COMMAND, 'the cache row has argv');
   assert.equal(hit.receiptRepo, SLUG);
-}, 'run.js', ['...(treeClean && argv ? { argv, receiptRepo } : {}), ', ''], /the cache row has argv/);
+}, 'run.js', ['{ argv, receiptRepo } : {}), ', '{} : {}), '], /the cache row has argv/);
 
 guarded('a cache hit on an unclean original records no argv', async (load) => {
   assertNoArgv(await cacheHit(load, (row) => { row.treeClean = false; }), 'unclean original');
 }, 'run.js', ['treeClean && argv ?', 'argv ?'], /unclean original/);
+
+guarded('a cache hit whose original recorded another argv or repo records no evidence', async (load) => {
+  assertNoArgv(await cacheHit(load, (row) => { row.argv = ['echo', 'a', 'c']; }), 'another argv');
+  assertNoArgv(await cacheHit(load, (row) => { row.receiptRepo = 'other/repo'; }), 'another repo');
+  assertNoArgv(await cacheHit(load, (row) => { delete row.argv; delete row.receiptRepo; }), 'an original without evidence');
+}, 'run.js', ['sameReceipt && treeClean', 'treeClean'], /another argv/);
 
 /** A clean pull submission carrying evidence, settled from the persisted publication by the writer every pull publisher uses. */
 async function publish(load, result) {
@@ -173,6 +179,60 @@ guarded('a result published from the persisted publication keeps argv, receiptRe
 guarded('a published run that never ran to its end records no argv', async (load) => {
   assertNoArgv((await publish(load, { startedAt: null, exit: 64 })).row, 'never started');
 }, 'supervisor.js', ['ticket.treeClean === true && ranToEnd(result) ?', 'ticket.treeClean === true ?'], /never started/);
+
+guarded('a remote run that stopped in deps or setup records no argv', async (load) => {
+  for (const remotePhase of ['deps', 'setup']) assertNoArgv((await publish(load, { exit: 1, remoteKind: 'completed', infraError: false, remotePhase })).row, remotePhase);
+}, 'supervisor.js', ['commandRan && ticket.treeClean', 'ticket.treeClean'], /no evidence: deps/);
+
+/** A run that falls back from an unreachable runner and prepares its tree with `setup` here. */
+async function fellBack(load, setupExit) {
+  const ctx = remoteSetup({ ssh: 'down' });
+  const configFile = path.join(ctx.home, 'config.json');
+  const config = JSON.parse(fs.readFileSync(configFile, 'utf8'));
+  writeGlobalConfig(ctx.home, { ...config, ...queueConfig(), runners: [...config.runners, { name: 'box', transport: 'pull' }] });
+  writeRepoConfig(ctx.repoDir, { version: 1, lanes: { default: { weight: 1, remote: true, remotePolicy: 'remote-first', remoteSetup: [['sh', '-c', `exit ${setupExit}`]] } } });
+  fs.writeFileSync(path.join(ctx.repoDir, '.train.json'), JSON.stringify({ receiptCommand: COMMAND }));
+  commitWithOrigin(ctx.repoDir);
+  const done = await laneRun(['run', '--repo', 'r', '--lane', 'default', '--', ...COMMAND], { env: ctx.env, cwd: ctx.repoDir, bin: load.laneBin });
+  assert.equal(done.code, setupExit === 0 ? 0 : 77, done.stderr);
+  await waitFor(() => historyRows(ctx.state).length > 0);
+  const row = historyRows(ctx.state).at(-1);
+  assert.equal(row.executor, 'local');
+  assert.equal(row.treeClean, true);
+  return row;
+}
+
+guarded('a local fallback records argv only when its setup let the command start', async (load) => {
+  assert.deepEqual((await fellBack(load, 0)).argv, COMMAND, 'the command ran');
+  assertNoArgv(await fellBack(load, 3), 'failed setup');
+}, 'supervisor.js', ["readPhase(localPreparation.ticketDir) !== 'command'", 'false'], /failed setup/);
+
+guarded('the supervisor env ticket carries a marker, not a second copy of the command', async (load) => {
+  const seen = path.join(tmpDir('ticket'), 'seen');
+  const command = ['sh', '-c', `printf %s "$LANE_BROKER_TICKET" > '${seen}'`];
+  const row = await localSetup(load, { train: { receiptCommand: command } }).run(command);
+  const ticket = JSON.parse(Buffer.from(fs.readFileSync(seen, 'utf8'), 'base64').toString('utf8'));
+  assert.equal('argv' in ticket, false, 'argv is not in the env ticket');
+  assert.deepEqual(row.argv, command);
+}, 'run.js', ['{ receiptArgv: true, ', '{ argv, receiptArgv: true, '], /not in the env ticket/);
+
+guarded('a symlinked or oversized working .train.json is refused before it is read', async (load) => {
+  const { receiptArgvFor } = await load('receipt.js');
+  const committed = (extra) => {
+    const dir = tmpDir('prefilter');
+    gitFixture(['init', '-q'], dir);
+    fs.writeFileSync(path.join(dir, '.train.json'), JSON.stringify({ receiptCommand: COMMAND, ...extra }));
+    gitFixture(['add', '-A'], dir);
+    gitFixture(['commit', '-q', '-m', 'init'], dir);
+    return { dir, headTree: gitFixture(['rev-parse', 'HEAD^{tree}'], dir).trim() };
+  };
+  const big = committed({ pad: 'x'.repeat(64 * 1024) });
+  assert.equal(receiptArgvFor(big.dir, big.headTree, COMMAND), undefined, 'oversized file');
+  const linked = committed();
+  fs.renameSync(path.join(linked.dir, '.train.json'), path.join(linked.dir, 'real.json'));
+  fs.symlinkSync('real.json', path.join(linked.dir, '.train.json'));
+  assert.equal(receiptArgvFor(linked.dir, linked.headTree, COMMAND), undefined, 'symlinked file');
+}, 'receipt.js', ['found.size > CONFIG_BYTES_MAX || ', ''], /oversized file/);
 
 guarded('a row that ran locally records no snapshotTree', async (load) => {
   const { row } = await publish(load, { executor: 'local' });

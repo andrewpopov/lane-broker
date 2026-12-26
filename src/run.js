@@ -38,7 +38,7 @@ import { checkRunnable, effectiveRequiresTags } from './run-tags.js';
 import { configIdentityOf, contentState, decideReuse, gitRevParse, gitTreeAndRoot } from './result-cache.js';
 export { gitRevParse };
 import { detectPushGate, isSuperseded, PUSH_GATE_LANE } from './push-gate.js';
-import { receiptArgvFor, receiptRepoOf } from './receipt.js';
+import { receiptArgvFor, receiptRepoOf, sameWords } from './receipt.js';
 
 const SUPERVISOR_EXIT_WAIT_MS = 2000;
 const supervisorPath = fileURLToPath(new URL('./supervisor.js', import.meta.url));
@@ -895,7 +895,9 @@ export async function runCommand({
         if (path.resolve(sourceLog) !== path.resolve(log)) fs.appendFileSync(log, fs.readFileSync(sourceLog));
       }
       const treeClean = cleanAtSubmit && hit.treeClean === true && hit.headTree === headTree;
-      appendHistory(root, unrunRow(0, { treeClean, ...(treeClean && argv ? { argv, receiptRepo } : {}), cachedFrom: hit.id }));
+      // the key ignores TMPDIR prefixes and origin, so only what the original run recorded is vouched for
+      const sameReceipt = Boolean(argv) && hit.receiptRepo === receiptRepo && sameWords(hit.argv, argv);
+      appendHistory(root, unrunRow(0, { treeClean, ...(sameReceipt && treeClean && argv ? { argv, receiptRepo } : {}), cachedFrom: hit.id }));
       return { exitCode: 0 };
     }
   }
@@ -1008,7 +1010,8 @@ export async function runCommand({
     ...(headTree ? { headTree } : {}),
     ...(headSha ? { headSha } : {}),
     cleanAtSubmit,
-    ...(argv ? { argv, receiptRepo } : {}),
+    // a marker, not argv: the ticket already holds `cmd`, and this object travels in one env string
+    ...(argv ? { receiptArgv: true, receiptRepo } : {}),
     ...(contentKey ? { contentKey } : {}),
     ...(contentKey && perRunTags.length > 0 ? { contentKeyTags: resolved.requiresTags } : {}),
     ...(retryReason ? { retryReason } : {}),
