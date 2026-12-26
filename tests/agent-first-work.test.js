@@ -252,6 +252,7 @@ const unsent = 'agent: a start still queued when a hold begins is not sent';
 const retried = 'agent: a claim retried during a hold takes no new ticket, and a committed one is still recovered';
 const restarted = 'agent: a restart in a hold releases a STARTING record, and finishes one whose start had committed';
 const recovered = 'agent: a restart in a hold recovers a claim whose answer was never saved, and releases it';
+const storeDown = 'agent: a claim recovered in a hold with the object store down is released, and nothing is fetched';
 const HOLD = entry('now', DAYS, '00:00', '23:59', { timezone: 'UTC' });
 
 /** A connection whose first `ld_claim` loses its reply, after the queue ran it (`commit`) or before. */
@@ -351,6 +352,19 @@ const scenarios = {
     assert.equal((await w.ticket(ticket.id)).epoch, 1);
   },
 
+  [storeDown]: async (w, rw, load) => {
+    const { writePendingClaim } = await load('agent/store.js');
+    const ticket = await rw.submit();
+    const req = '33333333-3333-4333-8333-333333333333';
+    assert.equal((await claim(await w.as(logins.a1), { req })).id, ticket.id);
+    writePendingClaim(rw.root, req);
+    const down = recordingFetch(async (url) => (url.includes('/lane-snap/streams/') ? new Response('down', { status: 503 }) : undefined));
+    const agent = await rw.agent({ load, config: { firstWork: [HOLD] }, fetchImpl: down });
+    await happens('the claim is released or fetched', async () => down.count('GET', '/lane-snap/streams/') > 0 || (await w.ticket(ticket.id)).state === 'queued');
+    assert.equal(down.count('GET', '/lane-snap/streams/'), 0, 'nothing was fetched');
+    assert.deepEqual(agent.callsTo('ld_release').map((a) => a[3]), ['never-started']);
+  },
+
   [queued]: async (w, rw, load) => {
     const { readAgentStatus } = await load('agent/store.js');
     // a past date: the run guard compares this clock with real log mtimes
@@ -401,6 +415,7 @@ scenarioSuite('agent firstWork holds on a disposable Postgres', {
     [restarted, 'agent/execution.js', [' && !this.draining(),', ',']],
     [retried, 'agent/ld-client.js', ["(opts?.replayOnly?.() ? [req, -1, '-1', []] : full)", 'full']],
     [queued, 'agent/claims.js', [BLOCK_LINE, '']],
+    [storeDown, 'agent/claims.js', ['(recovering ? releaseOutbox() : {})', '{}']],
     [recovered, 'agent/claims.js', ['isFirstWorkHold(blocked) && readPendingClaim(remoteRoot) !== null', 'false']],
     [released, 'agent/run.js', ['draining: () => isDrainingNow() || firstWorkHold(config.firstWork, now()) !== null,', 'draining: isDrainingNow,']],
   ],

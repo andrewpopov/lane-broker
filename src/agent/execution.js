@@ -8,7 +8,7 @@ import { isProcessAlive } from '../process-liveness.js';
 import { childExitSafeFlags } from '../node-exit-safe.js';
 import { buildResult, cancelRemoteExecution, laneBinPath, readRemoteResultRecord, remoteArtifactsReleaseCommand, tombstoneAbsentTicket } from '../remote-runner.js';
 import { LdClosedError, backoffMs } from './ld-client.js';
-import { artifactsSpoolPath, clearExecutionFiles, logPath, spoolPath } from './store.js';
+import { artifactsSpoolPath, clearExecutionFiles, logPath, releaseOutbox, spoolPath } from './store.js';
 import { publishBlob } from '../remote-blobs.js';
 import { BlobLease, VerdictError, bindingProblem, downloadVerified, hashFile, prefetchBlobs, readSnapshotHeader } from './fetch.js';
 import { artifactsDirOf, uploadOutputs } from './upload.js';
@@ -179,8 +179,8 @@ export class ExecutionDriver {
     return updated;
   }
 
-  #releasing(record, proof = 'never-started') {
-    return this.#cas(record.execId, [...PRE_START], { subphase: 'OUTBOX', outbox: { kind: 'release', proof } });
+  #releasing(record, proof) {
+    return this.#cas(record.execId, [...PRE_START], releaseOutbox(proof));
   }
 
   #finishing(record, from, result) {

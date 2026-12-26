@@ -119,6 +119,9 @@ export function readAgentStatus(remoteRoot) {
   return live ? { state: 'running', ...readJsonSafe(agentPaths(remoteRoot).status) } : { state: 'no-owner' };
 }
 
+/** The fields that put a record in OUTBOX to give its claim back to the queue. */
+export const releaseOutbox = (proof = 'never-started') => ({ subphase: 'OUTBOX', outbox: { kind: 'release', proof } });
+
 export function newExecutionRecord(claim, { now = Date.now() } = {}) {
   const { id, epoch, token, repo_key: repoKey, lane, lane_key: laneKey, binding, header, snapshot, requires = [], cpu_cores: cpuCores } = claim;
   return {

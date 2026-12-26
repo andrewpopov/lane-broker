@@ -12,7 +12,7 @@ import { clampQueuedWeight, queuedWeightLimit } from '../exclusive.js';
 import { readMemoryInfo } from '../cpu.js';
 import { admissibleMemoryBytes, detectResourceCapacity, cpuBudgetCores, effectiveWeightCapacity, leaseResources } from '../resources.js';
 import { PROBE_LOCK_WAIT_MS, probeCpuHeadroom, probeHeadroom } from '../remote-runner.js';
-import { clearPendingClaim, newExecutionRecord, readPendingClaim, recordClaimHold, writePendingClaim } from './store.js';
+import { clearPendingClaim, newExecutionRecord, readPendingClaim, recordClaimHold, releaseOutbox, writePendingClaim } from './store.js';
 import { reportReadiness } from '../runner-readiness.js';
 import { MAX_FACT_TEXT, evaluate } from './facts.js';
 
@@ -242,7 +242,8 @@ export async function claimOnce({ core, remoteRoot, figures = claimFigures, bloc
     persist: (a) => {
       if (a.status === 'claimed') {
         execId = executionIdOf(a.id, a.epoch);
-        if (!core.table.get(execId)) core.table.put(newExecutionRecord(a, { now: now() }));
+        // Recovered in a hold: it goes straight back, so nothing is fetched or leased for it.
+        if (!core.table.get(execId)) core.table.put({ ...newExecutionRecord(a, { now: now() }), ...(recovering ? releaseOutbox() : {}) });
       } else if (a.status !== 'none' && a.status !== 'upgrade') {
         throw new Error(`ld_claim answered ${JSON.stringify(a)}`);
       }
