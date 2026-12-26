@@ -66,7 +66,7 @@ Which fleet host runs which role is not in this repo. The fleet docs own it (`kn
 | Store | Owner | Schema or layout |
 |---|---|---|
 | State root | `src/state.js` (`paths()`) | `leases/`, `queue/` or `queue-v2/` (after `lane migrate-scheduler`), `logs/`, `results/`, `cancel/`, `expire/`, `withdraw/`, `pull/`, `pull-ledger/`, `waits/`, `history.jsonl`, `PAUSE`, `lock` and the gate and sample files. Files are written atomically; one global lock guards every read-modify-write. |
-| Queue database `lane_queue_db` | `sql/lane/migrations/001` to `019`, `sql/lane/functions.sql`; applied by `applyMigrations` in `src/lane-db.js` | Schemas `lane` (holds `schema_version`) and `lane_dispatch` (tickets, attempts, runners, principals, claim requests, log chunks). Postgres on pitelite, reached with TLS verify-full or a Unix socket. |
+| Queue database `lane_queue_db` | `sql/lane/migrations/001` to `020`, `sql/lane/functions.sql`; applied by `applyMigrations` in `src/lane-db.js` | Schemas `lane` (holds `schema_version`) and `lane_dispatch` (tickets, attempts, runners, principals, claim requests, log chunks). Postgres on pitelite, reached with TLS verify-full or a Unix socket. |
 | Snapshot and output objects | RustFS (S3 API), reached by `src/s3-client.js` | Buckets `lane-snap` and `lane-out` (defaults, `lanePull.rustfs`). Runners read snapshots and write outputs under their host prefix. |
 | Snapshot store | `src/store/objects.js`, `src/store/journal.js` | `blobs/ab/cd/<sha256>`, `manifests/<job>.json`, `journal.log`, `replication.json`. |
 | Pull ledger | `src/pull-ledger.js` | `pull-ledger/<id>.json`, one acceptance entry per pull ticket, kept `lanePull.ledgerRetentionMs`. |
