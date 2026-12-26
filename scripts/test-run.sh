@@ -30,7 +30,8 @@ run_all() {
   return $rc
 }
 
-run_all && exit 0
+# The train's quick recheck counts only when the run names its files, so a green one does.
+if run_all; then [ "$#" -eq 0 ] || echo "train-ran-files: $(echo $files)"; exit 0; fi
 [ "$LANE_BROKER_RETRY_FAILED" = 1 ] || exit 1
 retry=$(sort -u "$failed_list" | grep -vxF "$LAST" || true)
 count=$(printf '%s\n' $retry | grep -c . || true)
