@@ -8,6 +8,12 @@ reference restates it as of the installed 0.34.0.** Its release commits
 (`lane-broker <version> (...)`) are the other release-by-release source; this
 changelog keeps the fleet-specific incidents and install notes that are not there.
 
+## 0.147.0
+
+- `lane node-setup` takes `--first-work <json>`, and `bosun/lane.yaml` a `firstWork` param, to set the runner's `firstWork` list (`-` removes it; the default `keep` leaves the config as it is). Update a node's package before setting it. (#411)
+- A `firstWork` hold now replays a claim request left pending by a crash, so the claimed ticket is released instead of waiting out its lease. On clock-change days a hold covers a repeated window start from its first reading and a repeated end to its second, and a window inside the skipped hour holds nothing. (#411)
+- The history row of a clean run of the repo's committed `.train.json` `receiptCommand` records the exact `argv`, the repo slug (`receiptRepo`) and, for a remote run, the git tree id of the dispatched snapshot (`snapshotTree`). Nothing publishes it yet. (#412)
+
 ## 0.146.0
 
 - The lane agent's config takes a `firstWork` list: from a lead time before a window of the machine's own work until the window ends, the agent claims no queue job and returns a claimed job that has not started. A started job is not stopped. An older agent refuses the key, so update the agent before adding it and remove it before a rollback. (#409)
