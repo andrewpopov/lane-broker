@@ -1,4 +1,5 @@
 import { remoteCpuAllocation } from './remote-client.js';
+import { readPhase } from './remote-pipeline.js';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -234,19 +235,6 @@ function validateHeaderFields(header) {
   if (header.laneClass !== undefined && header.laneClass !== 'sim' && header.laneClass !== 'test') return { ok: false, reason: 'invalid laneClass' };
   if (header.classEnforcement !== undefined && header.classEnforcement !== 'required') return { ok: false, reason: 'invalid classEnforcement' };
   return { ok: true };
-}
-
-/** `<ticketDir>/phase` as it stood at read time -- deps|setup|command, or
- *  null if the pipeline never got far enough to write one (or this is a
- *  protocol-1 ticket, which never runs the pipeline at all). Read AFTER the
- *  broker's own structured result exists (BRAIN-320 S1b 1b), never from
- *  anything the pipeline itself reports. */
-function readPhase(ticketDir) {
-  try {
-    return fs.readFileSync(path.join(ticketDir, 'phase'), 'utf8');
-  } catch {
-    return null;
-  }
 }
 
 /** BRAIN-389: the pipeline's own record of its deps phase (`deps.json`), relayed in the result; absent when there was none. */

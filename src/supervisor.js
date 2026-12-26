@@ -38,7 +38,7 @@ import { localFallbackActive } from './queue-health.js';
 import { enforceCpuLimitStartup, CpuLimitUnavailableError, resolveExecutionCpuCores, CPU_LIMIT_CAPABILITY, spawnInCpuScope, stopLeaseCpuScope, scopeMemoryPeakReader, scopeMemoryPeakTracker, enforcementLabel } from './cpu-limit.js';
 import { stateHome, kernelBootId, RUNNER_SHUTDOWN_REASON, LOST_REASONS } from './state.js';
 import { childExitSafeFlags } from './node-exit-safe.js';
-import { LOCAL_SETUP_FAILED_EXIT_CODE } from './remote-pipeline.js';
+import { LOCAL_SETUP_FAILED_EXIT_CODE, readPhase } from './remote-pipeline.js';
 import { readHistoryRows, readRecentHistoryRows } from './suggest.js';
 import { expectedRunMs } from './estimates-history.js';
 import { missingLocalDeps, speedRatio, localRunEstimateMs, localWaitMs, chooseSpeedPlacement, externalCpuSlots, DEFAULT_REMOTE_OVERHEAD_MS, runnerRunEstimateMs, runnerRunEstimatesMs, runnerWaitMs, placementOf, RUN_ESTIMATE_WINDOW_MS } from './speed-placement.js';
@@ -88,7 +88,8 @@ const MAX_OMITTED_SYMLINKS_LISTED = 10;
 function readTicketFromEnv() {
   const raw = process.env.LANE_BROKER_TICKET;
   if (!raw) throw new Error('lane-broker supervisor: LANE_BROKER_TICKET not set');
-  return JSON.parse(Buffer.from(raw, 'base64').toString('utf8'));
+  const ticket = JSON.parse(Buffer.from(raw, 'base64').toString('utf8'));
+  return ticket.receiptArgv ? { ...ticket, argv: ticket.cmd } : ticket;
 }
 
 const QUEUE_POLL_POSITIONS_PER_STEP = 8;
@@ -642,6 +643,7 @@ function withoutUndefinedPlacement(result) {
 export function historyRow(ticket, result, { fallbackReason, lease, contentKey = isCleanPass(result) ? undefined : ticket.contentKey, contentKeyVerified = false } = {}) {
   const executor = result.executor ?? 'local';
   const localReason = executor === 'local' ? (fallbackReason === undefined ? ticket.localReason : `fallback:${fallbackReason}`) : undefined;
+  const commandRan = result.remotePhase !== 'deps' && result.remotePhase !== 'setup';
   return {
     id: ticket.id,
     key: ticket.key,
@@ -656,7 +658,7 @@ export function historyRow(ticket, result, { fallbackReason, lease, contentKey =
     // BRAIN-550: what admission was asked for (right-sized from history), and the declaration it replaced when they differ
     ...(Number.isFinite(ticket.resources?.cpuCores) ? { requestedCpuCores: ticket.resources.cpuCores } : {}),
     ...(ticket.declaredCpuCores !== undefined ? { declaredCpuCores: ticket.declaredCpuCores } : {}),
-    command: ticket.command,
+    command: ticket.command, ...(commandRan && ticket.treeClean === true && ranToEnd(result) ? { argv: ticket.argv, receiptRepo: ticket.receiptRepo, snapshotTree: executor === 'remote' ? ticket.snapshotTree : undefined } : {}),
     ...(ticket.cmdFingerprint ? { cmdFingerprint: ticket.cmdFingerprint } : {}),
     headTree: ticket.headTree, headSha: ticket.headSha, treeClean: ranToEnd(result) ? ticket.treeClean : undefined,
     ...(contentKey ? { contentKey } : {}),
@@ -1225,7 +1227,7 @@ async function dispatchRemoteAttempt(root, enriched, globalCfg, abortSignal, reb
   // comment).
   let manifest;
   try {
-    manifest = buildManifest(enriched.remote.worktreeRoot, { omitEscapingSymlinks: enriched.remote.remoteOmitEscapingSymlinks === true, exclude: enriched.remote.remoteExclude ?? null });
+    manifest = buildManifest(enriched.remote.worktreeRoot, { omitEscapingSymlinks: enriched.remote.remoteOmitEscapingSymlinks === true, exclude: enriched.remote.remoteExclude ?? null, withTreeId: Boolean(enriched.argv) }); enriched.snapshotTree = manifest.treeId;
   } catch (err) {
     if (!(err instanceof RemoteIneligibleError)) throw err;
     return fallbackOrRefuse(null, err.message);
@@ -2716,6 +2718,8 @@ async function main() {
     // but a TERM-resistant descendant is still alive, we must not write the
     // result / release the lease until the whole group is confirmed gone.
     if (killPromise) await killPromise;
+    // read before the release removes the dir: a failed deps or setup stage never ran the command
+    const commandSkipped = localPreparation !== null && readPhase(localPreparation.ticketDir) !== 'command';
     await releaseLocalPreparation();
     // BRAIN-349: a cancelled run is 'cancelled' (exit 130) whatever the child
     // itself exited with -- a child that traps TERM and exits 0 must not read
@@ -2795,7 +2799,7 @@ async function main() {
       // BRAIN-549: settled before the result is published, so a caller that reads history once `lane run` returns finds the row
       const { contentKey, treeClean } = settleRun(ticket);
       atomicWriteJson(ticket.resultPath, finalResult);
-      appendHistory(root, historyRow({ ...ticket, treeClean }, finalResult, { fallbackReason, lease: started.lease, contentKey, contentKeyVerified: contentKey !== null }));
+      appendHistory(root, historyRow({ ...ticket, treeClean, ...(commandSkipped ? { argv: undefined, receiptRepo: undefined } : {}) }, finalResult, { fallbackReason, lease: started.lease, contentKey, contentKeyVerified: contentKey !== null }));
       removeLease(root, ticket.id); // release always comes last
       touchSimArmFor(root, ticket); // after the release: the arm stamp's I/O never delays freeing the lease
       // Cleanup only, AFTER the terminal write above -- never before (BLOCKER #1).

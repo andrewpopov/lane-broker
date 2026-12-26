@@ -62,6 +62,19 @@ function writePhase(ticketDir, phase) {
   atomicWriteFile(path.join(ticketDir, 'phase'), phase);
 }
 
+/** `<ticketDir>/phase` as it stood at read time -- deps|setup|command, or
+ *  null if the pipeline never got far enough to write one (or this is a
+ *  protocol-1 ticket, which never runs the pipeline at all). Read AFTER the
+ *  broker's own structured result exists (BRAIN-320 S1b 1b), never from
+ *  anything the pipeline itself reports. */
+export function readPhase(ticketDir) {
+  try {
+    return fs.readFileSync(path.join(ticketDir, 'phase'), 'utf8');
+  } catch {
+    return null;
+  }
+}
+
 /** Create an empty, 0600 npmrc file if one doesn't already exist -- never
  *  overwrites a pre-existing one (the runner's own npmrc is normally empty,
  *  but a later run must not clobber whatever a previous one left there). */

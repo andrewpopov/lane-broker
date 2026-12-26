@@ -38,6 +38,7 @@ import { checkRunnable, effectiveRequiresTags } from './run-tags.js';
 import { configIdentityOf, contentState, decideReuse, gitRevParse, gitTreeAndRoot } from './result-cache.js';
 export { gitRevParse };
 import { detectPushGate, isSuperseded, PUSH_GATE_LANE } from './push-gate.js';
+import { receiptArgvFor, receiptRepoOf, sameWords } from './receipt.js';
 
 const SUPERVISOR_EXIT_WAIT_MS = 2000;
 const supervisorPath = fileURLToPath(new URL('./supervisor.js', import.meta.url));
@@ -837,6 +838,9 @@ export async function runCommand({
   const contentKey = state?.key ?? null;
   // HEAD can move between the two reads, so clean counts only for the tree the row names
   const cleanAtSubmit = cacheable ? state?.clean === true && state.headTree === headTree : undefined;
+  // PKG-562: not from a subdirectory, where the same argv can run a different script
+  const argv = pullConfigured(globalCfg) && cleanAtSubmit === true && realpathOr(cwd) === checkoutRoot ? receiptArgvFor(checkoutRoot, headTree, cmd) : undefined;
+  const receiptRepo = argv ? receiptRepoOf(submitRepoName, checkoutRoot) : undefined;
   const envRetry = (process.env.LANE_BROKER_RETRY_REASON ?? '').trim();
   const retryReason = (retryReasonFlag !== undefined ? retryReasonFlag.trim() : envRetry).slice(0, RETRY_REASON_MAX) || undefined;
   // A client-supplied --id or --dispatch-key may be a resubmission of a ticket that already ran: its idempotent answer is that ticket, never a history verdict.
@@ -846,33 +850,35 @@ export async function runCommand({
     // A detached caller waits on a ticket id, which a cached answer has none of, so it always runs (and still records its key).
     // `--no-cache` skips only the pass; the known-red refusal also covers detached runs and ignores `--no-cache`.
     const servePass = !detach && !noCache && process.env.LANE_BROKER_NO_CACHE !== '1';
+    // a row for a submission that started nothing: a cached pass or a known-red refusal
+    const unrunRow = (exit, extra) => ({
+      id: crypto.randomUUID(),
+      key: resolved.key,
+      repo: resolved.repoId,
+      lane: resolved.lane,
+      ...(resolved.configLane ? { configLane: resolved.configLane } : {}),
+      ...configProvenance,
+      weight,
+      command: cmd.join(' ').slice(0, HISTORY_COMMAND_MAX),
+      cmdFingerprint,
+      headSha,
+      headTree,
+      exit,
+      signal: null,
+      startedAt: now,
+      endedAt: now,
+      waitedMs: 0,
+      runMs: 0,
+      executor: 'local',
+      ...extra,
+    });
     const rows = readHistoryRows(paths(root).history);
     const decision = decideReuse(rows, { contentKey, now, passTtlMs: servePass ? passTtlMs : 0, redTtlMs });
     if (decision.action === 'refuse') {
       const red = decision.row;
       const redLog = [red.logPath, path.join(paths(root).logs, `${red.id}.log`)].find((candidate) => candidate && fs.existsSync(candidate)) ?? 'unavailable';
       process.stderr.write(`lane: identical content failed in ${red.id} at ${new Date(red.endedAt).toISOString()} (exit ${red.exit}, log ${redLog}); fix the cause, or pass --retry "<hypothesis>" to re-run\n`);
-      appendHistory(root, {
-        id: crypto.randomUUID(),
-        key: resolved.key,
-        repo: resolved.repoId,
-        lane: resolved.lane,
-        ...(resolved.configLane ? { configLane: resolved.configLane } : {}),
-        ...configProvenance,
-        weight,
-        command: cmd.join(' ').slice(0, HISTORY_COMMAND_MAX),
-        cmdFingerprint,
-        headSha,
-        headTree,
-        exit: REFUSED_KNOWN_RED_EXIT,
-        signal: null,
-        startedAt: now,
-        endedAt: now,
-        waitedMs: 0,
-        runMs: 0,
-        executor: 'local',
-        refusedFrom: red.id,
-      });
+      appendHistory(root, unrunRow(REFUSED_KNOWN_RED_EXIT, { refusedFrom: red.id }));
       return { exitCode: REFUSED_KNOWN_RED_EXIT };
     }
     const served = decision.action === 'serve' ? decision.row : null;
@@ -888,28 +894,10 @@ export async function runCommand({
         // The original run may have written to this very path, where its output is already.
         if (path.resolve(sourceLog) !== path.resolve(log)) fs.appendFileSync(log, fs.readFileSync(sourceLog));
       }
-      appendHistory(root, {
-        id: crypto.randomUUID(),
-        key: resolved.key,
-        repo: resolved.repoId,
-        lane: resolved.lane,
-        ...(resolved.configLane ? { configLane: resolved.configLane } : {}),
-        ...configProvenance,
-        weight,
-        command: cmd.join(' ').slice(0, HISTORY_COMMAND_MAX),
-        cmdFingerprint,
-        headSha,
-        headTree,
-        treeClean: cleanAtSubmit && hit.treeClean === true && hit.headTree === headTree,
-        exit: 0,
-        signal: null,
-        startedAt: now,
-        endedAt: now,
-        waitedMs: 0,
-        runMs: 0,
-        executor: 'local',
-        cachedFrom: hit.id,
-      });
+      const treeClean = cleanAtSubmit && hit.treeClean === true && hit.headTree === headTree;
+      // the key ignores TMPDIR prefixes and origin, so only what the original run recorded is vouched for
+      const sameReceipt = Boolean(argv) && hit.receiptRepo === receiptRepo && sameWords(hit.argv, argv);
+      appendHistory(root, unrunRow(0, { treeClean, ...(sameReceipt && treeClean && argv ? { argv, receiptRepo } : {}), cachedFrom: hit.id }));
       return { exitCode: 0 };
     }
   }
@@ -1022,6 +1010,8 @@ export async function runCommand({
     ...(headTree ? { headTree } : {}),
     ...(headSha ? { headSha } : {}),
     cleanAtSubmit,
+    // a marker, not argv: the ticket already holds `cmd`, and this object travels in one env string
+    ...(argv ? { receiptArgv: true, receiptRepo } : {}),
     ...(contentKey ? { contentKey } : {}),
     ...(contentKey && perRunTags.length > 0 ? { contentKeyTags: resolved.requiresTags } : {}),
     ...(retryReason ? { retryReason } : {}),

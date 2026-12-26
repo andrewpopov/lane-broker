@@ -130,10 +130,12 @@ test('MUTATION: tryStart ignoring reloadCfg (using globalCfg instead) makes the 
   // Copy the whole src/ tree so relative imports keep working, then mutate
   // ONLY the copy's scheduler.js to ignore reloadCfg — proving the guard in
   // the real scheduler.js is load-bearing, not decoration.
-  const mutantSrcDir = fs.realpathSync(makeTmpDir('lane-broker-mutant-src-'));
+  const mutantRoot = fs.realpathSync(makeTmpDir('lane-broker-mutant-'));
+  const mutantSrcDir = path.join(mutantRoot, 'src');
   fs.cpSync(srcDir, mutantSrcDir, { recursive: true });
-  // the copy lives outside the repo, so its package imports need the repo's node_modules
-  fs.symlinkSync(path.join(srcDir, '..', 'node_modules'), path.join(mutantSrcDir, 'node_modules'), 'dir');
+  // the copy lives outside the repo, so it needs the repo's node_modules and the package.json that repo-name.js reads
+  fs.symlinkSync(path.join(srcDir, '..', 'node_modules'), path.join(mutantRoot, 'node_modules'), 'dir');
+  fs.copyFileSync(path.join(srcDir, '..', 'package.json'), path.join(mutantRoot, 'package.json'));
 
   const schedulerPath = path.join(mutantSrcDir, 'scheduler.js');
   const source = fs.readFileSync(schedulerPath, 'utf8');
