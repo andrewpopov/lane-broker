@@ -161,7 +161,7 @@ the operator path; every other PR runs under main's copy of them.
 Given the train's re-run hint (`TRAIN_RERUN_FAILED=1`, `TRAIN_FAILED_FILES`) whose every line is an existing
 top-level `tests/*.test.js`, it lints and runs only those files instead; any other list runs as without it (PKG-298).
 A green run of named files prints `train-ran-files: <path> ...`, which the train needs to trust a green recheck; a red or retried run prints none (PKG-679).
-It names only a file with at least one test and no skipped or todo test (`scripts/ran-files-reporter.js`). `zz-tmp-leak-guard` is never named, and a skip reported from a helper names nothing.
+It names only a file that finished, with at least one test and no skipped or todo test (`scripts/ran-files-reporter.js`). A file that exits early is not named, and `NODE_OPTIONS` with a test filter names nothing. `zz-tmp-leak-guard` is never named, and a skip reported from a helper names nothing.
 Files go longest first to the shard with the least time so far, weighted by `tests/durations.json` (seconds
 per file, measured on a runner); a file missing from it counts as the median. Each shard runs its files through
 `scripts/test-run.sh` as `npm test` does: several at a time, then `zz-tmp-leak-guard` alone.
