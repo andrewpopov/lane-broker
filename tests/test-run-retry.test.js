@@ -14,7 +14,7 @@ test('${name}', () => { const m = new URL('../${name}.ran', import.meta.url); if
 function checkout(t, files) {
   const dir = makeTmpDir('test-run-', t);
   fs.mkdirSync(path.join(dir, 'scripts'));
-  for (const name of ['test-run.sh', 'failed-files-reporter.js']) fs.copyFileSync(path.join(root, 'scripts', name), path.join(dir, 'scripts', name));
+  for (const name of ['test-run.sh', 'failed-files-reporter.js', 'ran-files-reporter.js']) fs.copyFileSync(path.join(root, 'scripts', name), path.join(dir, 'scripts', name));
   fs.mkdirSync(path.join(dir, 'tests/helpers'), { recursive: true });
   fs.writeFileSync(path.join(dir, 'tests/helpers/hermetic-host.js'), '');
   for (const [name, body] of Object.entries(files)) fs.writeFileSync(path.join(dir, 'tests', name), body);
@@ -42,6 +42,32 @@ test('only a run green at once names its files for the train; a red one and one 
   const retried = run(dir, ['a.test.js', 'ok.test.js']);
   assert.equal(retried.status, 0, retried.stdout + retried.stderr);
   assert.doesNotMatch(retried.stdout, RAN);
+});
+
+test('a green run names only the files whose every test ran', (t) => {
+  const T = "import { describe, it, test } from 'node:test';\n";
+  const dir = checkout(t, {
+    'ok.test.js': `${T}describe('s', () => { it('ok', () => {}); });\n`,
+    'skip.test.js': `${T}test('ok', () => {}); test.skip('no db', () => {});\n`,
+    'suite.test.js': `${T}test('ok', () => {}); describe.skip('s', () => { it('x', () => {}); });\n`,
+    'inside.test.js': `${T}test('ok', () => {}); test('x', (c) => c.skip());\n`,
+    'todo.test.js': `${T}test('ok', () => {}); test('x', { todo: true }, () => {});\n`,
+    'empty.test.js': '',
+  });
+  const r = run(dir, ['ok.test.js', 'skip.test.js', 'suite.test.js', 'inside.test.js', 'todo.test.js', 'empty.test.js']);
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.equal(r.stdout.match(RAN)?.[0], 'train-ran-files: tests/ok.test.js');
+});
+
+test('a skip inside a helper-defined test cannot be traced to its file, so nothing is named', (t) => {
+  const dir = checkout(t, {
+    'ok.test.js': "import { test } from 'node:test'; test('ok', () => {});\n",
+    'h.test.js': "import { test } from 'node:test'; import { suite } from './helpers/suite.js'; test('own', () => {}); suite();\n",
+  });
+  fs.writeFileSync(path.join(dir, 'tests/helpers/suite.js'), "import { test } from 'node:test'; export const suite = () => test.skip('x', () => {});\n");
+  const r = run(dir, ['ok.test.js', 'h.test.js']);
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.doesNotMatch(r.stdout, RAN);
 });
 
 test('a green run given a file name that is a glob pattern names nothing', (t) => {
