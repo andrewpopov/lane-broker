@@ -33,6 +33,24 @@ test('a file red once and green on its retry passes the run and is named FLAKY; 
   assert.match(r.stdout, /^test-run: FLAKY \(red, then green on retry\): tests\/a\.test\.js$/m);
 });
 
+const RAN = /^train-ran-files:.*$/m;
+test('only a run green at once names its files for the train; a red one and one green on a retry do not', (t) => {
+  const OK = "import { test } from 'node:test'; test('ok', () => {});\n";
+  const dir = checkout(t, { 'ok.test.js': OK, 'ok2.test.js': OK, 'a.test.js': flaky('a'), 'b.test.js': FAILS });
+  assert.equal(run(dir, ['ok.test.js', 'ok2.test.js']).stdout.match(RAN)?.[0], 'train-ran-files: tests/ok.test.js tests/ok2.test.js');
+  assert.doesNotMatch(run(dir, ['ok.test.js', 'b.test.js']).stdout, RAN);
+  const retried = run(dir, ['a.test.js', 'ok.test.js']);
+  assert.equal(retried.status, 0, retried.stdout + retried.stderr);
+  assert.doesNotMatch(retried.stdout, RAN);
+});
+
+test('a green run given a file name that is a glob pattern names nothing', (t) => {
+  const OK = "import { test } from 'node:test'; test('ok', () => {});\n";
+  const r = run(checkout(t, { 'ok.test.js': OK, '[xy].test.js': FAILS }), ['[xy].test.js', 'ok.test.js']);
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.doesNotMatch(r.stdout, RAN);
+});
+
 test('a file red on its retry too fails the run', (t) => {
   const r = run(checkout(t, { 'b.test.js': FAILS }), ['b.test.js']);
   assert.equal(r.status, 1);
