@@ -10,7 +10,7 @@ RETRY_MAX=3
 # so a hung test is one red test, not a silent file until the train's 20-minute watchdog. Over 3x the slowest suite without its own timeout (186 s on zirkbot).
 TEST_TIMEOUT_MS=${LANE_BROKER_TEST_TIMEOUT_MS:-600000}
 files=${*:-$(node scripts/test-files.js)}
-rest=$(printf '%s\n' $files | grep -vxF "$LAST" || true)
+rest=$(printf '%s\n' $files | grep -vxF "$LAST") || [ $? -eq 1 ]
 conc=${LANE_BROKER_TEST_CONCURRENCY:-$(node -e 'const c = Number(process.argv[1]) || 2; console.log(Math.max(1, Math.min(4, Math.floor(c))))' "${LANE_BROKER_CPU_CORES:-}")}
 case $0 in /*) here=$(dirname "$0") ;; *) here=./$(dirname "$0") ;; esac
 failed_list=$(mktemp)
@@ -30,8 +30,12 @@ run_all() {
   return $rc
 }
 
-# The train's quick recheck counts only when the run names its files, so a green one does.
-if run_all; then [ "$#" -eq 0 ] || echo "train-ran-files: $(echo $files)"; exit 0; fi
+# The train's quick recheck counts only when the run names its files, so a green one does. Node reads a pattern as a glob
+# and may run other files, so a name with any unusual character is not vouched for.
+if run_all; then
+  case "$*" in '' | *[!A-Za-z0-9._/\ -]*) ;; *) echo "train-ran-files: $(echo $files)" ;; esac
+  exit 0
+fi
 [ "$LANE_BROKER_RETRY_FAILED" = 1 ] || exit 1
 retry=$(sort -u "$failed_list" | grep -vxF "$LAST" || true)
 count=$(printf '%s\n' $retry | grep -c . || true)

@@ -44,10 +44,11 @@ test('only a run green at once names its files for the train; a red one and one 
   assert.doesNotMatch(retried.stdout, RAN);
 });
 
-test('a file name that is a glob pattern names the file that ran, never the pattern', (t) => {
+test('a green run given a file name that is a glob pattern names nothing', (t) => {
   const OK = "import { test } from 'node:test'; test('ok', () => {});\n";
-  const r = run(checkout(t, { 'x.test.js': OK, '[x].test.js': FAILS }), ['[x].test.js']);
-  assert.doesNotMatch(r.stdout, /^train-ran-files:.*\[x\]/m);
+  const r = run(checkout(t, { 'ok.test.js': OK, '[xy].test.js': FAILS }), ['[xy].test.js', 'ok.test.js']);
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.doesNotMatch(r.stdout, RAN);
 });
 
 test('a file red on its retry too fails the run', (t) => {
