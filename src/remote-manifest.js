@@ -3,6 +3,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { applyRemoteExclude } from './remote-exclude.js';
+import { objectId, treeIdOf } from './receipt.js';
 
 /**
  * Thrown by `buildManifest` when a worktree cannot be safely snapshotted for
@@ -169,9 +170,10 @@ export function checkSymlinkEscape(relPath, target, symlinkPaths) {
 
 /** Build one canonical entry from a file/symlink already lstat'd. Shared by
  *  the git-driven builder and the git-less filesystem walk used to verify. */
-function computeEntry(absPath, relPath, st) {
+function computeEntry(absPath, relPath, st, withTreeId = false) {
   if (st.isSymbolicLink()) {
-    return { path: relPath, type: 'symlink', target: fs.readlinkSync(absPath) };
+    const target = fs.readlinkSync(absPath);
+    return { path: relPath, type: 'symlink', target, ...(withTreeId ? { oid: objectId('blob', Buffer.from(target)) } : {}) };
   }
   if (!st.isFile()) {
     throw new RemoteIneligibleError('special file', relPath);
@@ -179,7 +181,7 @@ function computeEntry(absPath, relPath, st) {
   const exec = (st.mode & 0o111) !== 0;
   const buf = fs.readFileSync(absPath);
   const sha256 = crypto.createHash('sha256').update(buf).digest('hex');
-  return { path: relPath, type: 'file', exec, size: buf.length, sha256 };
+  return { path: relPath, type: 'file', exec, size: buf.length, sha256, ...(withTreeId ? { oid: objectId('blob', buf) } : {}) };
 }
 
 /** Parse `git ls-files -z -s` NUL-terminated output into path -> mode string. */
@@ -218,8 +220,11 @@ function parsePathList(buf) {
  * `exclude` (BRAIN-642, a lane's `remoteExclude`): patterns whose paths are dropped before anything else looks at them
  * -- no lstat-for-type, hash, or eligibility check -- so an excluded `.env` is not a refusal. A summary of what was
  * dropped comes back as `excluded` (present only when `exclude` is given).
+ *
+ * `withTreeId` (PKG-562): also return `treeId`, the git tree id of the entries as read here (modes and bytes), so it
+ * differs from HEAD's tree whenever the snapshot does. Entries and `manifestHash` are the same either way.
  */
-export function buildManifest(worktreeRoot, { omitEscapingSymlinks = false, exclude = null } = {}) {
+export function buildManifest(worktreeRoot, { omitEscapingSymlinks = false, exclude = null, withTreeId = false } = {}) {
   const root = path.resolve(worktreeRoot);
   const env = scrubbedGitEnv();
   const common = { cwd: root, env, encoding: 'buffer', maxBuffer: 1024 * 1024 * 256 };
@@ -259,7 +264,7 @@ export function buildManifest(worktreeRoot, { omitEscapingSymlinks = false, excl
       continue; // staged-delete / unstaged-delete: not on disk -> not in the snapshot.
     }
     if (st.isDirectory()) throw new RemoteIneligibleError('directory entry', relPath);
-    rawEntries.push(computeEntry(absPath, relPath, st));
+    rawEntries.push(computeEntry(absPath, relPath, st, withTreeId));
   }
 
   // Escape checking runs as a second pass, once every symlink entry's path is
@@ -282,8 +287,9 @@ export function buildManifest(worktreeRoot, { omitEscapingSymlinks = false, excl
     kept.push(e);
   }
 
+  const treeId = withTreeId ? treeIdOf(kept.map((e) => ({ path: e.path, mode: e.type === 'symlink' ? '120000' : e.exec ? '100755' : '100644', oid: e.oid }))) : undefined;
   const entries = sortEntries(kept).map(canonicalizeEntry);
-  return { entries, manifestHash: manifestHashOf(entries), ...(omittedSymlinks.length > 0 ? { omittedSymlinks: omittedSymlinks.sort(comparePaths) } : {}), ...(excluded ? { excluded } : {}) };
+  return { entries, manifestHash: manifestHashOf(entries), ...(omittedSymlinks.length > 0 ? { omittedSymlinks: omittedSymlinks.sort(comparePaths) } : {}), ...(excluded ? { excluded } : {}), ...(treeId ? { treeId } : {}) };
 }
 
 function walkDir(root, ignoreRootGit) {

@@ -656,7 +656,7 @@ export function historyRow(ticket, result, { fallbackReason, lease, contentKey =
     // BRAIN-550: what admission was asked for (right-sized from history), and the declaration it replaced when they differ
     ...(Number.isFinite(ticket.resources?.cpuCores) ? { requestedCpuCores: ticket.resources.cpuCores } : {}),
     ...(ticket.declaredCpuCores !== undefined ? { declaredCpuCores: ticket.declaredCpuCores } : {}),
-    command: ticket.command,
+    command: ticket.command, ...(ticket.treeClean === true && ranToEnd(result) ? { argv: ticket.argv, receiptRepo: ticket.receiptRepo, snapshotTree: executor === 'remote' ? ticket.snapshotTree : undefined } : {}),
     ...(ticket.cmdFingerprint ? { cmdFingerprint: ticket.cmdFingerprint } : {}),
     headTree: ticket.headTree, headSha: ticket.headSha, treeClean: ranToEnd(result) ? ticket.treeClean : undefined,
     ...(contentKey ? { contentKey } : {}),
@@ -1225,7 +1225,7 @@ async function dispatchRemoteAttempt(root, enriched, globalCfg, abortSignal, reb
   // comment).
   let manifest;
   try {
-    manifest = buildManifest(enriched.remote.worktreeRoot, { omitEscapingSymlinks: enriched.remote.remoteOmitEscapingSymlinks === true, exclude: enriched.remote.remoteExclude ?? null });
+    manifest = buildManifest(enriched.remote.worktreeRoot, { omitEscapingSymlinks: enriched.remote.remoteOmitEscapingSymlinks === true, exclude: enriched.remote.remoteExclude ?? null, withTreeId: Boolean(enriched.argv) }); enriched.snapshotTree = manifest.treeId;
   } catch (err) {
     if (!(err instanceof RemoteIneligibleError)) throw err;
     return fallbackOrRefuse(null, err.message);
