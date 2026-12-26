@@ -160,8 +160,8 @@ that edits a `gatePaths` file (`scripts/train-gate.sh`, `.lane-broker.json`) is 
 the operator path; every other PR runs under main's copy of them.
 Given the train's re-run hint (`TRAIN_RERUN_FAILED=1`, `TRAIN_FAILED_FILES`) whose every line is an existing
 top-level `tests/*.test.js`, it lints and runs only those files instead; any other list runs as without it (PKG-298).
-`scripts/test-shard.sh` then prints `train-ran-files: <path> ...`, green or red. Without that line the train discards
-the result and runs the full selection (PKG-679).
+`scripts/test-run.sh` then prints `train-ran-files: <path> ...`, the named files that finished, green or red. Unless every
+hinted file is on it, the train discards the result and runs the full selection (PKG-679).
 Files go longest first to the shard with the least time so far, weighted by `tests/durations.json` (seconds
 per file, measured on a runner); a file missing from it counts as the median. Each shard runs its files through
 `scripts/test-run.sh` as `npm test` does: several at a time, then `zz-tmp-leak-guard` alone.

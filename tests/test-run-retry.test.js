@@ -33,6 +33,37 @@ test('a file red once and green on its retry passes the run and is named FLAKY; 
   assert.match(r.stdout, /^test-run: FLAKY \(red, then green on retry\): tests\/a\.test\.js$/m);
 });
 
+const ranLines = (r) => (r.stdout.match(/^train-ran-files:.*$/gm) ?? []);
+
+test('a named run lists the files that finished, red or green; a run of the whole shard lists none', (t) => {
+  const dir = checkout(t, { 'ok.test.js': "import { test } from 'node:test'; test('ok', () => {});\n", 'red.test.js': FAILS });
+  assert.deepEqual(ranLines(run(dir, ['red.test.js', 'ok.test.js'])), ['train-ran-files: tests/ok.test.js tests/red.test.js']);
+  assert.deepEqual(ranLines(run(dir, ['ok.test.js'])), ['train-ran-files: tests/ok.test.js']);
+  fs.writeFileSync(path.join(dir, 'scripts/test-files.js'), "console.log('tests/ok.test.js');\n");
+  const whole = run(dir, []);
+  assert.equal(whole.status, 0, whole.stdout + whole.stderr);
+  assert.deepEqual(ranLines(whole), []);
+});
+
+test('a runner killed after a flaky file keeps its exit code: no retry turns it green, and the file that never finished is not listed', (t) => {
+  const dir = checkout(t, {
+    'a.test.js': flaky('a'),
+    'z.test.js': "import { test } from 'node:test'; test('kills the runner', async () => { await new Promise((done) => setTimeout(done, 3000)); process.kill(process.ppid, 'SIGKILL'); });\n",
+  });
+  const r = run(dir, ['a.test.js', 'z.test.js']);
+  assert.equal(r.status, 137, r.stdout + r.stderr);
+  assert.doesNotMatch(r.stdout, /retrying once|FLAKY/);
+  assert.ok(ranLines(r).every((line) => !line.includes('z.test.js')), r.stdout);
+});
+
+test('a runner that never started lists nothing', (t) => {
+  const dir = checkout(t, { 'ok.test.js': "import { test } from 'node:test'; test('ok', () => {});\n" });
+  fs.rmSync(path.join(dir, 'tests/helpers/hermetic-host.js'));
+  const r = run(dir, ['ok.test.js']);
+  assert.notEqual(r.status, 0);
+  assert.deepEqual(ranLines(r), []);
+});
+
 test('a file red on its retry too fails the run', (t) => {
   const r = run(checkout(t, { 'b.test.js': FAILS }), ['b.test.js']);
   assert.equal(r.status, 1);
