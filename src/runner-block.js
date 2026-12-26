@@ -1,5 +1,6 @@
 import { parseArgs } from 'node:util';
-import { isSocketQueueUrl } from './config.js';
+import { isSocketQueueUrl, loadGlobalConfigOrError } from './config.js';
+import { HOST_ID_RE } from './placement.js';
 import { createQueueClient, QUEUE_PROBE } from './queue-client.js';
 import { parseDuration } from './run.js';
 import { clock } from './runner-unreachable.js';
@@ -12,11 +13,12 @@ const adminModule = () => import('../ops/runner/runner-block-admin.js');
 const stamp = (iso) => `${new Date(iso).toLocaleDateString('sv-SE')} ${clock(Date.parse(iso))}`;
 const untilText = (drainUntil) => (drainUntil === 'infinity' ? 'until lifted' : `until ${stamp(drainUntil)}`);
 
-function parseBlockArgs(sub, args, validateHost) {
+function parseBlockArgs(sub, args) {
   const options = sub === 'block-tests' ? { reason: { type: 'string' }, for: { type: 'string' } } : {};
   const { values, positionals } = parseArgs({ args, options, allowPositionals: true });
   if (positionals.length !== 1) throw new Error(`${sub} takes one host`);
-  const host = validateHost(positionals[0]);
+  const [host] = positionals;
+  if (!HOST_ID_RE.test(host)) throw new Error(`"${host}" is not a runner id (${HOST_ID_RE})`);
   if (sub === 'allow-tests') return { host };
   const reason = values.reason ?? '';
   if (!/\S/.test(reason) || [...reason].length > REASON_MAX || /\p{Cc}/u.test(reason)) throw new Error(`${sub} needs --reason "<why>": one line of 1 to ${REASON_MAX} characters`);
@@ -26,15 +28,18 @@ function parseBlockArgs(sub, args, validateHost) {
 }
 
 /** `lane runner block-tests|allow-tests`: a `usage` result is the caller's exit 2; success is printed only for a state the queue returned. */
-export async function runnerBlockCommand(sub, args, deps) {
-  const { allowRunner, blockRunner, operator, validateHost } = await adminModule();
+export async function runnerBlockCommand(sub, args, { exec, config } = {}) {
+  const { allowRunner, blockRunner, operator } = await adminModule();
   let parsed;
   try {
-    parsed = parseBlockArgs(sub, args, validateHost);
+    parsed = parseBlockArgs(sub, args);
   } catch (err) {
     return { usage: err.message };
   }
   try {
+    const loaded = config === undefined ? loadGlobalConfigOrError() : { config };
+    if (loaded.error) throw new Error(`global config unreadable: ${loaded.error}`);
+    const deps = { exec, queueUrl: loaded.config.laneQueueUrl };
     if (sub === 'allow-tests') {
       await allowRunner(parsed.host, deps);
       process.stdout.write(`runner ${parsed.host}: tests allowed; it takes new lanes again\n`);

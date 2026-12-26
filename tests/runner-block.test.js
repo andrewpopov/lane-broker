@@ -15,9 +15,10 @@ import { freshEnv, writeGlobalConfig, laneRun } from './helpers.js';
 /** PKG-628: `lane runner block-tests|allow-tests` and the BLOCKED block of `lane runner status`. */
 
 const DB = 'lane_queue_db';
+const QUEUE = 'postgres://lane_submit_s1@pitelite:5432/lane_queue_db?sslmode=verify-full';
 const answers = (stdout, code = 0) => async () => ({ code, stdout, stderr: code === 0 ? '' : 'ERROR:  boom\n' });
 const blocked = { host: 'a2', drain_until: 'infinity', reason: 'why', by: 'op@desk', since: '2030-01-01T00:00:00+00:00', leases: 0 };
-const block = (exec, forMs = null) => blockRunner({ host: 'a2', reason: 'why', by: 'op@desk', forMs }, { exec });
+const block = (exec, forMs = null) => blockRunner({ host: 'a2', reason: 'why', by: 'op@desk', forMs }, { exec, queueUrl: QUEUE });
 
 async function captured(fn) {
   const seen = { stdout: '', stderr: '' };
@@ -43,17 +44,43 @@ test('a block succeeds only on the row the queue returned for that host in that 
 
 test('allow succeeds only on an empty drain_until for that host', async () => {
   const open = { host: 'a2', drain_until: null, reason: null, by: null, since: null };
-  assert.deepEqual(await allowRunner('a2', { exec: answers(JSON.stringify(open)) }), open);
+  assert.deepEqual(await allowRunner('a2', { exec: answers(JSON.stringify(open)), queueUrl: QUEUE }), open);
   for (const [what, stdout] of [['empty output', ''], ['another host', JSON.stringify({ ...open, host: 'x' })], ['still blocked', JSON.stringify(blocked)]]) {
-    await assert.rejects(allowRunner('a2', { exec: answers(stdout) }), /queue (returned no row|did not confirm)/, what);
+    await assert.rejects(allowRunner('a2', { exec: answers(stdout), queueUrl: QUEUE }), /queue (returned no row|did not confirm)/, what);
   }
 });
 
 test('an unconfirmed change exits 1 and prints no success line', async () => {
   for (const [sub, args] of [['block-tests', ['a2', '--reason', 'why']], ['allow-tests', ['a2']]]) {
-    const out = await captured(() => runnerBlockCommand(sub, args, { exec: answers('') }));
+    const out = await captured(() => runnerBlockCommand(sub, args, { exec: answers(''), config: { laneQueueUrl: QUEUE } }));
     assert.deepEqual([out.result, out.stdout], [{ exitCode: 1 }, ''], sub);
     assert.match(out.stderr, new RegExp(`^lane runner ${sub}: the queue returned no row`));
+  }
+});
+
+test('a configured queue other than the one the write path reaches is refused before any ssh', async () => {
+  let calls = 0;
+  const exec = async () => { calls += 1; return { code: 0, stdout: '', stderr: '' }; };
+  const run = (laneQueueUrl) => captured(() => runnerBlockCommand('block-tests', ['a2', '--reason', 'why'], { exec, config: { laneQueueUrl } }));
+  for (const url of [undefined, 'postgres://u:hunter2@otherhost:5432/lane_queue_db', 'postgres://u@pitelite:5432/lane_queue', 'postgres://u@pitelite:6432/lane_queue_db',
+    'postgres://u@pitelite.example.com/lane_queue_db', 'postgres://u@%2Fvar%2Frun%2Fpostgresql/lane_queue_db']) {
+    const out = await run(url);
+    assert.deepEqual([out.result, out.stdout, calls], [{ exitCode: 1 }, '', 0], String(url));
+    assert.match(out.stderr, /refusing to write lane_queue_db on pitelite: (no laneQueueUrl is configured|the configured laneQueueUrl is \S+ on \S+)/);
+    assert.doesNotMatch(out.stderr, /hunter2/);
+  }
+  await assert.rejects(allowRunner('a2', { exec, queueUrl: 'postgres://u@otherhost/lane_queue_db' }), /otherhost/);
+  assert.equal(calls, 0);
+  for (const url of [QUEUE, 'postgres://u@pitelite.tail615381.ts.net/lane_queue_db']) await run(url);
+  assert.equal(calls, 2);
+});
+
+test('any runner id the queue accepts can be blocked and allowed', async () => {
+  for (const host of ['2nd-box', `a${'b'.repeat(54)}`]) {
+    let sql = '';
+    const exec = async (_cmd, _args, { input }) => { sql = input; return { code: 0, stdout: JSON.stringify({ host, drain_until: null }), stderr: '' }; };
+    const out = await captured(() => runnerBlockCommand('allow-tests', [host], { exec, config: { laneQueueUrl: QUEUE } }));
+    assert.deepEqual([out.result, sql], [{ exitCode: 0 }, `SELECT lane_dispatch.ld_clear_drain('${host}');\n`], out.stderr);
   }
 });
 
@@ -94,8 +121,12 @@ if (JSON.stringify(process.argv.slice(2)) !== ${JSON.stringify(JSON.stringify(['
 const [bin, ...args] = ${JSON.stringify(psql)};
 process.exit(spawnSync(bin, args, { stdio: 'inherit' }).status);
 `, { mode: 0o755 });
-    writeGlobalConfig(home, { laneQueueUrl: `postgres://${logins.s1}@${encodeURIComponent(cluster.dir)}:${cluster.port}/${DB}` });
-    return (...args) => laneRun(['runner', ...args], { env: { ...env, PATH: `${base}${path.delimiter}${env.PATH}` } });
+    const disposable = `postgres://${logins.s1}@${encodeURIComponent(cluster.dir)}:${cluster.port}/${DB}`;
+    // status reads the disposable queue over its socket; a write is allowed only for the queue the ssh path reaches, which the fake ssh stands for
+    return (...args) => {
+      writeGlobalConfig(home, { laneQueueUrl: args[0] === 'status' ? disposable : QUEUE });
+      return laneRun(['runner', ...args], { env: { ...env, PATH: `${base}${path.delimiter}${env.PATH}` } });
+    };
   }
 
   test('block, status, allow: the queue changes, the running test is counted, and status says who, why and until when', async () => {

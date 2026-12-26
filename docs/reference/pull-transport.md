@@ -75,8 +75,9 @@ Pull recovery surfaces (BRAIN-1036 R6). All act only on pull attempts that alrea
 
 `lane runner block-tests <host> --reason "<why>" [--for <duration>]` stops one pull runner claiming; `lane runner allow-tests <host>` lifts it, and `lane runner status` lists who is blocked ([commands](cli.md)). The block lives in the queue, so it holds across an agent restart, an install and a new registration.
 
-- **Blocked:** every new lane on that machine, whatever its class, including a simulation or build check submitted as a lane. It goes to another machine.
+- **Blocked:** every new lane on that machine, whatever its class, including a simulation or build check submitted as a lane. It moves only if another eligible machine exists: a lane pinned with `--runner`, or one that only this machine may run, waits until the block ends.
 - **Not blocked:** a test already running there, which finishes; and simulations or builds that run as their own services, which never claim a lane.
+- `block-tests` and `allow-tests` write `lane_queue_db` on `pitelite` over ssh, so they refuse (exit 1) unless `laneQueueUrl` names that queue (host `pitelite` or its tailnet name, port 5432); unset or a socket URL is refused too.
 - Push (ssh) runners are not covered; `lane runner offline <name>` is their switch.
 - One machine holds one block. A second `block-tests` replaces its reason, name and end, and `allow-tests` lifts it whoever set it, so read `lane runner status` first.
 

@@ -29,6 +29,8 @@ const H_UNTIL_LIFTED = 'a block until lifted still holds 30 days later while ano
 const I_REREGISTER = 'a block outlives a re-register with a new version and a second ld_set_principal';
 const J_ARGUMENTS = 'ld_set_drain refuses a missing or oversized reason, a missing name and a duration that is not positive, and has no upper limit';
 const K_SUBMIT = 'a submit login reads the blocks and cannot set or clear one';
+const L_OLD_CLAIM = 'a block is refused while the installed ld_claim does not read drain_until';
+const M_RELEASED = 'the released two-argument ld_set_drain still blocks, lifts and refuses a duration that is not positive';
 
 const GUARDS = {
   [A_DRAIN]: async (w) => {
@@ -175,6 +177,27 @@ const GUARDS = {
     await assert.rejects(call(s1, 'ld_set_drain', 'x', null, 'why', 'me'), /permission denied for function ld_set_drain/);
     await assert.rejects(call(s1, 'ld_clear_drain', 'a2'), /permission denied for function ld_clear_drain/);
     assert.deepEqual((await call(s1, 'ld_runner_drains')).map((e) => [e.host, e.drain_until, e.draining]), [['a2', 'infinity', true]]);
+  },
+
+  [L_OLD_CLAIM]: async (w) => {
+    const su = await w.su();
+    const { rows: [{ def }] } = await su.query("SELECT pg_get_functiondef(oid) AS def FROM pg_proc WHERE pronamespace = 'lane_dispatch'::regnamespace AND proname = 'ld_claim'");
+    const old = def.replace(GATE, '').replace(', r.drain_until INTO v_protocol, v_deny, v_drain_until', ' INTO v_protocol, v_deny').replace(' v_drain_until timestamptz;', '');
+    assert.doesNotMatch(old, /drain_until/);
+    await su.query(old);
+    await assert.rejects(drain(w, 'a2', null), (err) => err.code === '55000' && /functions\.sql/.test(err.message));
+    assert.deepEqual(await blockColumns(w, 'a2'), { drain_until: null, drain_reason: null, drain_by: null, drained_at: null });
+  },
+
+  [M_RELEASED]: async (w) => {
+    await queued(w, 1);
+    const admin = await w.as(logins.admin);
+    for (const bad of ['0 seconds', '-1 hour']) await assert.rejects(call(admin, 'ld_set_drain', 'a2', bad), (err) => err.code === '22023', bad);
+    const row = await call(admin, 'ld_set_drain', 'a2', '1 hour');
+    assert.deepEqual([row.reason, row.by, Date.parse(row.drain_until) - Date.parse(row.since)], ['set without a reason', logins.admin, HOUR]);
+    assert.equal((await claimAs(w, logins.a2)).draining, true);
+    assert.equal((await call(admin, 'ld_set_drain', 'a2', null)).drain_until, null);
+    assert.equal((await claimAs(w, logins.a2)).status, 'claimed');
   },
 };
 

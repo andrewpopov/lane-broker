@@ -1,8 +1,6 @@
 -- PKG-628: a block records who set it and why, and can last until lifted: drain_until 'infinity', which ld_claim's gate (functions.sql, unchanged) already reads as in the future.
 ALTER TABLE lane_dispatch.runners ADD COLUMN drain_reason text, ADD COLUMN drain_by text, ADD COLUMN drained_at timestamptz;
 
-DROP FUNCTION lane_dispatch.ld_set_drain(text, interval);
-
 -- Blocks a runner for p_for, or until lifted when p_for is NULL. Takes the same principals row lock ld_claim takes, so a claim and a block serialize.
 CREATE OR REPLACE FUNCTION lane_dispatch.ld_set_drain(p_host text, p_for interval, p_reason text, p_by text) RETURNS jsonb
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, lane_dispatch, pg_temp AS $$
@@ -17,6 +15,10 @@ BEGIN
   END IF;
   IF coalesce(p_by !~ '\S', true) THEN
     RAISE EXCEPTION 'a block needs the name of who sets it' USING ERRCODE = '22023';
+  END IF;
+  -- this migration commits before functions.sql is re-applied, and an older ld_claim would ignore the block
+  IF EXISTS (SELECT 1 FROM pg_proc f WHERE f.pronamespace = 'lane_dispatch'::regnamespace AND f.proname = 'ld_claim' AND f.prosrc NOT LIKE '%drain_until%') THEN
+    RAISE EXCEPTION 'the installed ld_claim does not read drain_until, so a block would do nothing: apply sql/lane/functions.sql first' USING ERRCODE = '55000';
   END IF;
   PERFORM 1 FROM lane_dispatch.principals p WHERE p.host = p_host AND p.kind = 'agent' FOR UPDATE;
   IF NOT FOUND THEN
@@ -52,6 +54,16 @@ BEGIN
 END $$;
 REVOKE ALL ON FUNCTION lane_dispatch.ld_clear_drain(text) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION lane_dispatch.ld_clear_drain(text) TO lane_admin;
+
+-- The form 019 released: NULL lifts the block, a duration blocks in the caller's login name.
+CREATE OR REPLACE FUNCTION lane_dispatch.ld_set_drain(p_host text, p_for interval) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, lane_dispatch, pg_temp AS $$
+BEGIN
+  IF p_for IS NULL THEN RETURN lane_dispatch.ld_clear_drain(p_host); END IF;
+  RETURN lane_dispatch.ld_set_drain(p_host, p_for, 'set without a reason', session_user::text);
+END $$;
+REVOKE ALL ON FUNCTION lane_dispatch.ld_set_drain(text, interval) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION lane_dispatch.ld_set_drain(text, interval) TO lane_admin;
 
 CREATE OR REPLACE FUNCTION lane_dispatch.ld_runner_drains(p_host text DEFAULT NULL) RETURNS jsonb
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, lane_dispatch, pg_temp AS $$
