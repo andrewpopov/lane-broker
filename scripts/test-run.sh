@@ -10,7 +10,9 @@ RETRY_MAX=3
 # A test still running after this fails by name (node's --test-timeout, the default for every test and suite with no timeout of its own),
 # so a hung test is one red test, not a silent file until the train's 20-minute watchdog. Over 3x the slowest suite without its own timeout (186 s on zirkbot).
 TEST_TIMEOUT_MS=${LANE_BROKER_TEST_TIMEOUT_MS:-600000}
-files=${*:-$(node scripts/test-files.js)}
+files=$(printf '%s\n' ${*:-$(node scripts/test-files.js)} | sed 's#^\./##')
+# node skips a missing file that is named beside an existing one, and passes.
+for file in $files; do [ -f "$file" ] || { echo "test-run: no such file $file"; exit 1; }; done
 rest=$(printf '%s\n' $files | grep -vxF "$LAST" || true)
 conc=${LANE_BROKER_TEST_CONCURRENCY:-$(node -e 'const c = Number(process.argv[1]) || 2; console.log(Math.max(1, Math.min(4, Math.floor(c))))' "${LANE_BROKER_CPU_CORES:-}")}
 case $0 in /*) here=$(dirname "$0") ;; *) here=./$(dirname "$0") ;; esac
@@ -44,13 +46,13 @@ all_ran() {
 rc=0
 # shellcheck disable=SC2086 # one path per word; test file names never contain spaces
 [ -z "$rest" ] || run $rest || rc=$?
-case " $(echo $files) " in *" $LAST "*) run "$LAST" || { last_rc=$?; [ "$rc" -gt 1 ] || rc=$last_rc; } ;; esac
+case " $(echo $files) " in *" $LAST "*) run "$LAST" || exit $? ;; esac
 [ "$rc" -ne 0 ] || exit 0
-# A retry replaces only the results of files that failed, so everything else must have finished, and the leak guard passed.
+# A retry replaces only the results of files that failed, so everything else must have finished.
 [ "$rc" -le 1 ] && [ "$LANE_BROKER_RETRY_FAILED" = 1 ] && all_ran $files || exit "$rc"
 retry=$(printf '%s\n' $failed | sort -u)
 count=$(printf '%s\n' $retry | grep -c . || true)
-if [ "$count" -eq 0 ] || [ "$count" -gt "$RETRY_MAX" ] || printf '%s\n' $retry | grep -qxF "$LAST"; then exit 1; fi
+if [ "$count" -eq 0 ] || [ "$count" -gt "$RETRY_MAX" ]; then exit 1; fi
 echo "test-run: retrying once, the failed files only: $(echo $retry)"
 first_ran=$ran; ran=''
 run $retry && all_ran $retry || { ran="$first_ran $ran"; exit 1; }

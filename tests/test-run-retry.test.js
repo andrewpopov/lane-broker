@@ -21,7 +21,7 @@ function checkout(t, files) {
   return dir;
 }
 
-const run = (dir, names, retry = true) => spawnSync('sh', ['scripts/test-run.sh', ...names.map((n) => `tests/${n}`)], {
+const run = (dir, names, retry = true, prefix = '') => spawnSync('sh', ['scripts/test-run.sh', ...names.map((n) => `${prefix}tests/${n}`)], {
   cwd: dir, encoding: 'utf8', env: { PATH: process.env.PATH, LANE_BROKER_TEST_CONCURRENCY: '2', ...(retry ? { LANE_BROKER_RETRY_FAILED: '1' } : {}) },
 });
 
@@ -74,6 +74,31 @@ for (const [name, body, status] of [['red', FAILS, 1], ['killed', "process.kill(
     assert.doesNotMatch(r.stdout, /retrying once|FLAKY/);
   });
 }
+
+test('a leak guard whose tests pass but whose process fails is not hidden by a flaky file', (t) => {
+  const r = run(checkout(t, { 'a.test.js': flaky('a'), [GUARD]: `${OK}process.exitCode = 1;\n` }), ['a.test.js', GUARD]);
+  assert.equal(r.status, 1, r.stdout + r.stderr);
+  assert.doesNotMatch(r.stdout, /FLAKY/);
+});
+
+test('a file whose tests pass but whose process fails is not hidden by a flaky file', (t) => {
+  const r = run(checkout(t, { 'a.test.js': flaky('a'), 'p.test.js': `${OK}process.exitCode = 1;\n` }), ['a.test.js', 'p.test.js']);
+  assert.equal(r.status, 1, r.stdout + r.stderr);
+  assert.doesNotMatch(r.stdout, /FLAKY/);
+});
+
+test('a missing file named beside a green one fails the run and lists nothing', (t) => {
+  const r = run(checkout(t, { 'ok.test.js': OK }), ['ok.test.js', 'gone.test.js']);
+  assert.equal(r.status, 1, r.stdout + r.stderr);
+  assert.match(r.stdout, /^test-run: no such file tests\/gone\.test\.js$/m);
+  assert.deepEqual(ranLines(r), []);
+});
+
+test('a green file with no tests, and a path given as ./, do not stop the retry of a flaky file', (t) => {
+  const r = run(checkout(t, { 'a.test.js': flaky('a'), 'empty.test.js': 'export {};\n' }), ['a.test.js', 'empty.test.js'], true, './');
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.deepEqual(ranLines(r), ['train-ran-files: tests/a.test.js tests/empty.test.js']);
+});
 
 test('a file killed on its retry keeps the run red', (t) => {
   const body = `import fs from 'node:fs'; import { test } from 'node:test';
