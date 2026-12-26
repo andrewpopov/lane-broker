@@ -6,7 +6,7 @@ import path from 'node:path';
 import { CORE_SCHEMA, load } from 'js-yaml';
 import { makeTmpDir } from './helpers/tmp.js';
 import { loadAgentConfig } from '../src/agent/config.js';
-import { UNSET, parseNodeSetupArgs, runNodeSetup } from '../src/node-setup.js';
+import { KEEP, UNSET, parseNodeSetupArgs, runNodeSetup } from '../src/node-setup.js';
 import { GITHUB_KNOWN_HOST } from '../src/ssh-hosts.js';
 
 const QUEUE_URL = 'postgres://lane_agent_wintop@pitelite.example.ts.net:5432/lane_queue_db';
@@ -26,7 +26,7 @@ const addRepoKey = (home, repo) => fs.writeFileSync(path.join(home, '.ssh', `${r
 const setup = (home, { mode = 'apply', ...params } = {}, deps = {}) => {
   const out = [];
   const err = [];
-  const args = { mode, laneQueueUrl: UNSET, runnerName: UNSET, rustfsEndpoint: UNSET, repos: UNSET, memoryReserveBytes: UNSET, deny: UNSET, path: null, browsers: null, ...params };
+  const args = { mode, laneQueueUrl: UNSET, runnerName: UNSET, rustfsEndpoint: UNSET, repos: UNSET, memoryReserveBytes: UNSET, deny: UNSET, firstWork: KEEP, path: null, browsers: null, ...params };
   const code = runNodeSetup(args, { home, out: (line) => out.push(line), err: (line) => err.push(line), run: () => 0, uid: 1000, ...deps });
   return { code, out: out.join('\n'), err: err.join('\n') };
 };
@@ -323,6 +323,7 @@ test('bosun appends --apply or --dry-run to the default params: every value stay
     const args = parseNodeSetupArgs([...defaults, flag]);
     assert.equal(args?.mode, mode);
     assert.deepEqual([args.laneQueueUrl, args.runnerName, args.rustfsEndpoint, args.repos, args.memoryReserveBytes, args.deny], [UNSET, UNSET, UNSET, UNSET, UNSET, UNSET]);
+    assert.equal(args.firstWork, KEEP);
     assert.deepEqual([args.path, args.browsers], ['/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin', 'false']);
   }
 });
@@ -433,5 +434,60 @@ test('BRAIN-2082 deny: the agent config loader refuses a deny that is not an arr
   for (const deny of ['repo:x', [1], ['repo:'], Array.from({ length: 33 }, (_, i) => `repo:r${i}`)]) {
     fs.writeFileSync(configFile(home), JSON.stringify({ ...JSON.parse(fs.readFileSync(configFile(home), 'utf8')), deny }), { mode: 0o600 });
     assert.throws(() => loadAgentConfig({ file: configFile(home), uid: process.getuid() }), /"deny"/, JSON.stringify(deny).slice(0, 30));
+  }
+});
+
+const WINDOW = { name: 'pla', leadMinutes: 30, schedule: { timezone: 'America/Los_Angeles', available: [{ days: ['mon'], from: '01:10', to: '07:00' }] } };
+const readAgentConfig = (home) => JSON.parse(fs.readFileSync(configFile(home), 'utf8'));
+
+test('PKG-646 firstWork: the flag parses, the list is written and loads, a second apply rewrites nothing, and "-" removes it', () => {
+  const firstWork = JSON.stringify([WINDOW]);
+  assert.equal(parseNodeSetupArgs(['--apply', '--first-work', firstWork]).firstWork, firstWork);
+  assert.equal(parseNodeSetupArgs(['--apply']).firstWork, KEEP);
+  const home = newHome();
+  const first = setup(home, { ...PARAMS, firstWork });
+  assert.equal(first.code, 0, first.err);
+  assert.deepEqual(readAgentConfig(home).firstWork, [WINDOW]);
+  assert.equal(loadAgentConfig({ file: configFile(home), uid: process.getuid() }).firstWork.length, 1);
+  const before = stamp(configFile(home));
+  assert.doesNotMatch(setup(home, { ...PARAMS, firstWork }).out, /wrote:/);
+  assert.equal(stamp(configFile(home)), before);
+  assert.equal(setup(home, { ...PARAMS, firstWork: UNSET, mode: 'check' }).code, 1, '"-" is drift while the config holds a list');
+  assert.equal(setup(home, { ...PARAMS, firstWork: UNSET }).code, 0);
+  assert.equal('firstWork' in readAgentConfig(home), false);
+});
+
+test('PKG-646 firstWork: not given keeps a held list and adds none', () => {
+  const home = newHome();
+  setup(home, PARAMS);
+  assert.equal('firstWork' in readAgentConfig(home), false);
+  fs.writeFileSync(configFile(home), JSON.stringify({ ...readAgentConfig(home), firstWork: [WINDOW] }), { mode: 0o600 });
+  const before = stamp(configFile(home));
+  assert.equal(setup(home, { ...PARAMS, mode: 'check' }).code, 0);
+  assert.equal(setup(home, PARAMS).code, 0);
+  assert.equal(stamp(configFile(home)), before);
+  assert.deepEqual(readAgentConfig(home).firstWork, [WINDOW]);
+});
+
+test('PKG-646 firstWork: bad JSON or a list the agent refuses is refused and the agent config is unchanged', () => {
+  const home = newHome();
+  setup(home, PARAMS);
+  const held = fs.readFileSync(configFile(home), 'utf8');
+  for (const [firstWork, why] of [['[{', /refused: firstWork .* is not JSON/], ['{}', /"firstWork" must be an array/], ['null', /"firstWork" must be an array/], [JSON.stringify([{ ...WINDOW, leadMinutes: 1 }]), /refused: agent config .*"firstWork" entry "pla"/]]) {
+    const { code, err } = setup(home, { ...PARAMS, firstWork });
+    assert.equal(code, 1, firstWork);
+    assert.match(err, why, firstWork);
+    assert.equal(fs.readFileSync(configFile(home), 'utf8'), held, firstWork);
+  }
+});
+
+test('PKG-646 firstWork: given without the three agent params, each missing one is a problem and nothing is written', () => {
+  for (const firstWork of [JSON.stringify([WINDOW]), UNSET]) {
+    const home = newHome();
+    const { code, out, err } = setup(home, { firstWork });
+    assert.equal(code, 1, firstWork);
+    for (const name of ['laneQueueUrl', 'runnerName', 'rustfsEndpoint']) assert.match(err, new RegExp(`missing: param ${name}`), firstWork);
+    assert.doesNotMatch(out, /skipped: agent config/);
+    assert.equal(fs.existsSync(configFile(home)), false);
   }
 });

@@ -12,7 +12,7 @@ import { clampQueuedWeight, queuedWeightLimit } from '../exclusive.js';
 import { readMemoryInfo } from '../cpu.js';
 import { admissibleMemoryBytes, detectResourceCapacity, cpuBudgetCores, effectiveWeightCapacity, leaseResources } from '../resources.js';
 import { PROBE_LOCK_WAIT_MS, probeCpuHeadroom, probeHeadroom } from '../remote-runner.js';
-import { clearPendingClaim, newExecutionRecord, readPendingClaim, recordClaimHold, writePendingClaim } from './store.js';
+import { clearPendingClaim, newExecutionRecord, readPendingClaim, recordClaimHold, releaseOutbox, writePendingClaim } from './store.js';
 import { reportReadiness } from '../runner-readiness.js';
 import { MAX_FACT_TEXT, evaluate } from './facts.js';
 
@@ -28,6 +28,8 @@ export const isDraining = (stateDir = stateHome()) => drainOwners(stateDir).leng
 /** The name of the first `firstWork` entry whose window has begun or begins within its lead, or null. */
 export const firstWorkHold = (firstWork = [], now = Date.now()) =>
   firstWork.find(({ schedule, leadMinutes }) => scheduleOverlaps(schedule, now, now + leadMinutes * 60_000))?.name ?? null;
+
+const isFirstWorkHold = (reason) => reason?.startsWith('first-work (') === true;
 
 /** Why this runner takes no new claim now, or null: a drain marker, a `firstWork` hold, outside its schedule window, too close to the window closing, or a closed device gate (the load gate not while `idle`, PKG-440). */
 export function claimBlock({ schedule, stopClaimingBeforeCloseMs, now = Date.now(), draining = isDraining, owners = () => [], deviceGates, firstWork, idle = false }) {
@@ -213,9 +215,14 @@ let fallbackLogged = false;
  * claim the lost answer carried. A `claimed` answer persists the execution record (adopting one that a replay already wrote) before the
  * request is deleted. Returns `{status}`: `claimed` (with `execId`), `none`, `upgrade` (this agent's protocol is below the queue's
  * minimum: claims must stop), or `skipped` (with `reason`). Only tickets whose required tools `tools()` names are offered.
+ * A `firstWork` hold makes no call unless a request is pending, which it replays so that a claim committed before a crash is recovered.
  */
 export async function claimOnce({ core, remoteRoot, figures = claimFigures, block, now = Date.now, replayOnly, tools = () => presentTools({ ld: core.ld, envPath: process.env.PATH }), log = () => {} }) {
-  const reason = block();
+  const blocked = block();
+  const recovering = isFirstWorkHold(blocked) && readPendingClaim(remoteRoot) !== null;
+  // The negative budget of a replay takes nothing new, so there is nothing to measure or offer.
+  if (recovering) [figures, tools, replayOnly] = [() => ({}), () => null, () => true];
+  const reason = recovering ? null : blocked;
   if (reason) return { status: 'skipped', reason };
   const offered = await figures({ executions: () => liveExecutions(core.table.all(), remoteRoot) });
   if (!offered) return { status: 'skipped', reason: 'no-headroom' };
@@ -227,12 +234,16 @@ export async function claimOnce({ core, remoteRoot, figures = claimFigures, bloc
   let execId;
   const capacity = claimCapacity(offered, core.table.all(), core.ld.registered);
   const answer = await core.ld.claim(req, offered.freeCpu, offered.freeMem, heldKeys, hasTools, {
-    live: () => block() === null,
+    live: () => {
+      const current = block();
+      return current === null || (recovering && isFirstWorkHold(current));
+    },
     replayOnly,
     persist: (a) => {
       if (a.status === 'claimed') {
         execId = executionIdOf(a.id, a.epoch);
-        if (!core.table.get(execId)) core.table.put(newExecutionRecord(a, { now: now() }));
+        // Recovered in a hold: it goes straight back, so nothing is fetched or leased for it.
+        if (!core.table.get(execId)) core.table.put({ ...newExecutionRecord(a, { now: now() }), ...(recovering ? releaseOutbox() : {}) });
       } else if (a.status !== 'none' && a.status !== 'upgrade') {
         throw new Error(`ld_claim answered ${JSON.stringify(a)}`);
       }

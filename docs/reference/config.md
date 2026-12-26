@@ -222,6 +222,8 @@ Windows in which this machine's own work runs. From `leadMinutes` before a windo
 - `leadMinutes`: a whole number up to `720`, default `30`, at least `fetchBudgetMs` plus 5 minutes (`15` with the default budget).
 - `schedule`: the shape of a runner's `schedule`.
 
+On a clock-change day a hold covers every instant the window could mean: a `from` that the clock reads twice starts at its first reading, a `to` read twice ends at its second, a time the clock skips counts as the instant of the jump, and a window wholly inside the skipped hour holds nothing.
+
 A started job is never stopped by a hold, so a job longer than the lead can overlap the window. A start already sent when the queue became unreachable can still go out after it returns.
 
 An agent older than this key refuses to start on it: update the agent before adding the key, and remove the key before rolling the agent back.

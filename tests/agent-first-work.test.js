@@ -61,11 +61,48 @@ const autumn = async (load) => {
   for (const t of [at(7, 40), at(8, 10), at(9, 0), at(9, 10)]) assert.equal(hold(sunday, t), 'sun', new Date(t).toISOString());
 };
 
+const BERLIN = 'Europe/Berlin';
+const sundayIn = (timezone, from, to) => [entry('w', ['sun'], from, to, { timezone })];
+
+/** Every minute of `[first, last]` holds exactly when it is in `[begin, end)`. */
+const holdsExactly = (hold, list, [first, last], [begin, end]) => {
+  for (let t = first; t <= last; t += 60_000) assert.equal(hold(list, t), t >= begin && t < end ? 'w' : null, new Date(t).toISOString());
+};
+
+// The clock jumps over 02:00-03:00 at 10:00Z on 2027-03-14 in Los Angeles and at 01:00Z on 2027-03-28 in Berlin.
+const SPRING = [[LA, (h, m) => Date.UTC(2027, 2, 14, h + 10, m)], [BERLIN, (h, m) => Date.UTC(2027, 2, 28, h + 1, m)]];
+
 const springGap = async (load) => {
   const hold = await holder(load);
-  const gap = [entry('gap', ['sun'], '02:30', '03:15')];
-  for (let t = Date.UTC(2027, 2, 14, 9); t < Date.UTC(2027, 2, 14, 11); t += 60_000) assert.equal(hold(gap, t), null, new Date(t).toISOString());
-  assert.equal(hold(gap, Date.UTC(2027, 2, 21, 9, 30)), 'gap', 'the next Sunday holds as usual');
+  for (const [zone, at] of SPRING) {
+    const gap = sundayIn(zone, '02:10', '02:20');
+    for (let t = at(-2, 0); t <= at(2, 0); t += 60_000) assert.equal(hold(gap, t), null, `${zone} ${new Date(t).toISOString()}`);
+  }
+  assert.equal(hold(sundayIn(LA, '02:10', '02:20'), Date.UTC(2027, 2, 21, 9, 0)), 'w', 'the next Sunday holds as usual');
+};
+
+const springPartial = async (load) => {
+  const hold = await holder(load);
+  for (const [zone, at] of SPRING) {
+    holdsExactly(hold, sundayIn(zone, '02:30', '03:15'), [at(-2, 0), at(2, 0)], [at(0, -30), at(0, 15)]);
+    holdsExactly(hold, sundayIn(zone, '01:50', '02:30'), [at(-2, 0), at(2, 0)], [at(0, -40), at(0, 0)]);
+  }
+};
+
+// Berlin reads 02:00-03:00 twice on 2026-10-25 (00:00Z and 01:00Z); Los Angeles reads 01:00-02:00 twice on 2026-11-01 (08:00Z and 09:00Z).
+const berlin = (h, m) => Date.UTC(2026, 9, 25, h, m);
+const losAngeles = (h, m) => Date.UTC(2026, 10, 1, h, m);
+
+const autumnStart = async (load) => {
+  const hold = await holder(load);
+  holdsExactly(hold, sundayIn(BERLIN, '02:10', '07:00'), [berlin(-2, 0), berlin(7, 0)], [berlin(0, -20), berlin(6, 0)]);
+  holdsExactly(hold, sundayIn(LA, '01:10', '07:00'), [losAngeles(6, 0), losAngeles(16, 0)], [losAngeles(7, 40), losAngeles(15, 0)]);
+};
+
+const autumnEnd = async (load) => {
+  const hold = await holder(load);
+  holdsExactly(hold, sundayIn(BERLIN, '01:00', '02:30'), [berlin(-2, 0), berlin(3, 0)], [berlin(-1, -30), berlin(1, 30)]);
+  holdsExactly(hold, sundayIn(LA, '00:00', '01:30'), [losAngeles(5, 0), losAngeles(11, 0)], [losAngeles(6, 30), losAngeles(9, 30)]);
 };
 
 const twoEntries = async (load) => {
@@ -122,10 +159,54 @@ test('holds from the lead edge to the window end, and not one minute outside', (
 test('holds across midnight, before and after it', () => midnight(realSrc));
 test('spring clock change: a window shorter than the lead leaves no gap', () => spring(realSrc));
 test('spring clock change: a window inside the skipped hour holds nothing', () => springGap(realSrc));
+test('spring clock change: a window partly inside the skipped hour holds its real part', () => springPartial(realSrc));
+test('autumn clock change: a repeated window start holds from its first reading', () => autumnStart(realSrc));
+test('autumn clock change: a repeated window end holds to its second reading', () => autumnEnd(realSrc));
 test('autumn clock change: the hold covers the first 01:10', () => autumn(realSrc));
 test('two entries: either holds, and the reason names it', () => twoEntries(realSrc));
 test('config refuses a bad window, a duplicate name and an unknown field', () => configRefusals(realSrc));
 test('config refuses a lead shorter than fetchBudgetMs plus 5 minutes, also when that budget is raised', () => shortLead(realSrc));
+
+/** `claimOnce` in a `reason` block with no headroom and an unusable tools check, over a queue that records what it was asked. */
+const claimInBlock = async (load, { pending, reason = 'first-work (now)' }) => {
+  const { claimOnce } = await load('agent/claims.js');
+  const { writePendingClaim, readPendingClaim } = await load('agent/store.js');
+  const remoteRoot = makeTmpDir('first-work-pending-');
+  if (pending) writePendingClaim(remoteRoot, pending);
+  const sent = [];
+  const claim = async (req, cpu, mem, held, tools, opts) => {
+    if (!opts.live()) return { skipped: 'not-live' };
+    sent.push({ req, replayOnly: opts.replayOnly() });
+    await opts.persist({ status: 'none' });
+    return { status: 'none' };
+  };
+  const core = { table: { all: () => [] }, ld: { registered: null, claim } };
+  const answer = await claimOnce({ core, remoteRoot, block: () => reason, figures: () => null, tools: () => { throw new Error('tools asked'); }, replayOnly: () => false });
+  return { answer, sent, pending: readPendingClaim(remoteRoot)?.req ?? null };
+};
+
+const REQ = '11111111-1111-4111-8111-111111111111';
+
+const pendingReplay = async (load) => {
+  const { answer, sent, pending } = await claimInBlock(load, { pending: REQ });
+  assert.deepEqual(sent, [{ req: REQ, replayOnly: true }], JSON.stringify(answer));
+  assert.equal(pending, null);
+};
+
+const nothingPending = async (load) => {
+  const { answer, sent, pending } = await claimInBlock(load, { pending: null });
+  assert.deepEqual(sent, []);
+  assert.deepEqual(answer, { status: 'skipped', reason: 'first-work (now)' });
+  assert.equal(pending, null);
+};
+
+test('a hold replays a pending request, with no headroom to offer', () => pendingReplay(realSrc));
+test('a hold with no pending request makes no ld_claim call', () => nothingPending(realSrc));
+test('a drain still leaves a pending request unsent', async () => {
+  const { sent, pending } = await claimInBlock(realSrc, { pending: REQ, reason: 'draining' });
+  assert.deepEqual(sent, []);
+  assert.equal(pending, REQ);
+});
 
 test('no firstWork: every result is as today', async () => {
   const { claimBlock, firstWorkHold } = await realSrc('agent/claims.js');
@@ -147,6 +228,13 @@ for (const [name, file, mutation, scenario] of [
   ['midnight', 'runner-schedule.js', ['[-1, 0, 1]', '[-1, 0]'], midnight],
   ['the spring clock change', 'runner-schedule.js', ['if (start <= to && from < end) return true;', 'if ((start <= from && from < end) || (start <= to && to < end)) return true;'], spring],
   ['the skipped hour', 'runner-schedule.js', ['    if (start >= end) continue; // wholly inside a spring-forward gap\n', ''], springGap],
+  ['the clock jump', 'runner-schedule.js', ['  return jump;\n', '  return instantOf(wall, timeZone);\n'], springGap],
+  ['the real part of a skipped window', 'runner-schedule.js', ['  return jump;\n', '  return instantOf(wall, timeZone);\n'], springPartial],
+  ['the first reading of a start', 'runner-schedule.js', ['Math.min(...reads)', 'Math.max(...reads)'], autumnStart],
+  ['the second reading of an end', 'runner-schedule.js', ['Math.max(...reads)', 'Math.min(...reads)'], autumnEnd],
+  ['the pending replay', 'agent/claims.js', ['isFirstWorkHold(blocked) && readPendingClaim(remoteRoot) !== null', 'false'], pendingReplay],
+  ['the replay staying live', 'agent/claims.js', [' || (recovering && isFirstWorkHold(current))', ''], pendingReplay],
+  ['the pending check', 'agent/claims.js', [' && readPendingClaim(remoteRoot) !== null', ''], nothingPending],
   ['two entries', 'agent/claims.js', ['firstWork.find(', 'firstWork.slice(0, 1).find('], twoEntries],
   ['config refusals', 'agent/config.js', ["parseFirstWork(cfg, positiveNumber(cfg, 'fetchBudgetMs')),", 'cfg.firstWork ?? [],'], configRefusals],
   ['the short lead', 'agent/config.js', ['    if (leadMinutes < minLead) refuse(', '    if (false) refuse('], shortLead],
@@ -163,6 +251,8 @@ const released = 'agent: a claimed, unstarted job goes back to the queue when a 
 const unsent = 'agent: a start still queued when a hold begins is not sent';
 const retried = 'agent: a claim retried during a hold takes no new ticket, and a committed one is still recovered';
 const restarted = 'agent: a restart in a hold releases a STARTING record, and finishes one whose start had committed';
+const recovered = 'agent: a restart in a hold recovers a claim whose answer was never saved, and releases it';
+const storeDown = 'agent: a claim recovered in a hold with the object store down is released, and nothing is fetched';
 const HOLD = entry('now', DAYS, '00:00', '23:59', { timezone: 'UTC' });
 
 /** A connection whose first `ld_claim` loses its reply, after the queue ran it (`commit`) or before. */
@@ -248,6 +338,33 @@ const scenarios = {
     assert.equal((await row(unstarted)).state, 'queued');
   },
 
+  [recovered]: async (w, rw, load) => {
+    const { readPendingClaim, writePendingClaim } = await load('agent/store.js');
+    const ticket = await rw.submit();
+    const req = '22222222-2222-4222-8222-222222222222';
+    assert.equal((await claim(await w.as(logins.a1), { req })).id, ticket.id);
+    writePendingClaim(rw.root, req);
+    const agent = await rw.agent({ load, config: { firstWork: [HOLD] } });
+    await happens('the claim is recovered and released', async () => (await w.ticket(ticket.id)).state === 'queued' && !readPendingClaim(rw.root));
+    assert.deepEqual(agent.callsTo('ld_claim').map((a) => a.slice(0, 3)), [[req, -1, '-1']]);
+    assert.deepEqual(agent.callsTo('ld_release').map((a) => a[3]), ['never-started']);
+    assert.equal(agent.callsTo('ld_start').length, 0);
+    assert.equal((await w.ticket(ticket.id)).epoch, 1);
+  },
+
+  [storeDown]: async (w, rw, load) => {
+    const { writePendingClaim } = await load('agent/store.js');
+    const ticket = await rw.submit();
+    const req = '33333333-3333-4333-8333-333333333333';
+    assert.equal((await claim(await w.as(logins.a1), { req })).id, ticket.id);
+    writePendingClaim(rw.root, req);
+    const down = recordingFetch(async (url) => (url.includes('/lane-snap/streams/') ? new Response('down', { status: 503 }) : undefined));
+    const agent = await rw.agent({ load, config: { firstWork: [HOLD] }, fetchImpl: down });
+    await happens('the claim is released or fetched', async () => down.count('GET', '/lane-snap/streams/') > 0 || (await w.ticket(ticket.id)).state === 'queued');
+    assert.equal(down.count('GET', '/lane-snap/streams/'), 0, 'nothing was fetched');
+    assert.deepEqual(agent.callsTo('ld_release').map((a) => a[3]), ['never-started']);
+  },
+
   [queued]: async (w, rw, load) => {
     const { readAgentStatus } = await load('agent/store.js');
     // a past date: the run guard compares this clock with real log mtimes
@@ -298,6 +415,8 @@ scenarioSuite('agent firstWork holds on a disposable Postgres', {
     [restarted, 'agent/execution.js', [' && !this.draining(),', ',']],
     [retried, 'agent/ld-client.js', ["(opts?.replayOnly?.() ? [req, -1, '-1', []] : full)", 'full']],
     [queued, 'agent/claims.js', [BLOCK_LINE, '']],
+    [storeDown, 'agent/claims.js', ['(recovering ? releaseOutbox() : {})', '{}']],
+    [recovered, 'agent/claims.js', ['isFirstWorkHold(blocked) && readPendingClaim(remoteRoot) !== null', 'false']],
     [released, 'agent/run.js', ['draining: () => isDrainingNow() || firstWorkHold(config.firstWork, now()) !== null,', 'draining: isDrainingNow,']],
   ],
 });

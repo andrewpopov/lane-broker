@@ -92,7 +92,7 @@ test('canary: a hook argv that does not name ${self} or ${node} fails the valida
 test('browsers is an overridable param, off by default, that setup passes on to the prerequisites script', () => {
   const { params, setup } = loadManifest();
   assert.deepEqual(params.browsers, { type: 'string', default: 'false', overridable: true });
-  assert.deepEqual(setup.argv.slice(3), ['--path', '${param:runnerPath}', '--browsers', '${param:browsers}', '--queue-url', '${param:laneQueueUrl}', '--runner-name', '${param:runnerName}', '--rustfs-endpoint', '${param:rustfsEndpoint}', '--repos', '${param:repos}', '--memory-reserve-bytes', '${param:memoryReserveBytes}', '--deny', '${param:deny}']);
+  assert.deepEqual(setup.argv.slice(3), ['--path', '${param:runnerPath}', '--browsers', '${param:browsers}', '--queue-url', '${param:laneQueueUrl}', '--runner-name', '${param:runnerName}', '--rustfs-endpoint', '${param:rustfsEndpoint}', '--repos', '${param:repos}', '--memory-reserve-bytes', '${param:memoryReserveBytes}', '--deny', '${param:deny}', '--first-work', '${param:firstWork}']);
 });
 
 test('L-1/L-4: the agent config and the repo read keys are overridable string params, unset by default, all handed to setup', () => {
@@ -101,6 +101,7 @@ test('L-1/L-4: the agent config and the repo read keys are overridable string pa
     assert.deepEqual(params[name], { type: 'string', default: '-', overridable: true }, name);
     assert.ok(setup.argv.includes(`\${param:${name}}`), `setup passes ${name}`);
   }
+  assert.deepEqual(params.firstWork, { type: 'string', default: 'keep', overridable: true }, 'unset keeps the config\'s own firstWork, so the default is not "-"');
 });
 
 // L-5: the bosun reference doc's pinned-package child for a root daemon is bosun's pinned form, and names no path into the package.
