@@ -3,6 +3,7 @@ import { paths, ensureStateDirs, withLock, LockTimeoutError } from './state.js';
 import { loadGlobalConfigOrError, noPushRunnersReason } from './config.js';
 import { runWithDeadline, sshArgv } from './remote-client.js';
 import { sweepOrphans } from './reconcile-sweep.js';
+import { blockedRunnersLines } from './runner-block.js';
 import { markOffline, clearOffline, readOfflineMarks, offlineMarksWarning } from './runner-offline.js';
 import { recordPings, runnersDueForPing, collectRunnerStates, renderRunnersLines } from './runner-unreachable.js';
 
@@ -73,7 +74,7 @@ export async function runnerWatchCommand() {
 }
 
 /** `lane runner [status] [--json]` */
-export function runnerStatusCommand({ json = false } = {}) {
+export async function runnerStatusCommand({ json = false } = {}) {
   const { root } = ensureStateDirs();
   process.stderr.write(offlineMarksWarning(root) ?? '');
   const { config, error } = loadGlobalConfigOrError();
@@ -83,7 +84,10 @@ export function runnerStatusCommand({ json = false } = {}) {
   }
   const runners = collectRunnerStates(root, config);
   if (json) say(JSON.stringify(runners, null, 2));
-  else say(runners.length === 0 ? noPushRunnersReason(config) : renderRunnersLines(runners).join('\n'));
+  else {
+    say(runners.length === 0 ? noPushRunnersReason(config) : renderRunnersLines(runners).join('\n'));
+    for (const line of await blockedRunnersLines(config)) say(line);
+  }
   return { exitCode: 0 };
 }
 

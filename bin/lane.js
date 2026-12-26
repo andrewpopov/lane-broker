@@ -34,6 +34,7 @@ import { parseReadinessArgs } from '../src/runner-readiness.js';
 import { gcCommand } from '../src/gc.js';
 import { loadGlobalConfig } from '../src/config.js';
 import { runnerWatchCommand, runnerStatusCommand, runnerMarkCommand } from '../src/runner-watch.js';
+import { runnerBlockCommand } from '../src/runner-block.js';
 import { runnerPrewarmCommand } from '../src/runner-prewarm.js';
 import { reconcileCommand } from '../src/reconcile-sweep.js';
 import { capabilitiesCommand } from '../src/capabilities.js';
@@ -85,6 +86,8 @@ function usage() {
   lane runner watch
   lane runner offline <name>
   lane runner online <name>
+  lane runner block-tests <host> --reason "<why>" [--for <duration>]
+  lane runner allow-tests <host>
   lane runner prewarm [--lane <name>] [--runner <name>] [--dry-run]
   lane report phases --repo <a[,b]> --since <iso> --until <iso> [--history <file>] [--json]
   lane report losses --since <iso> --until <iso> [--repo <a[,b]>] [--history <file>] [--json]
@@ -520,10 +523,14 @@ async function main() {
       if (sub === 'offline' || sub === 'online') {
         return args.length === 1 ? (await runnerMarkCommand(sub, args[0])).exitCode : bad(`${sub} takes one runner name`);
       }
+      if (sub === 'block-tests' || sub === 'allow-tests') {
+        const result = await runnerBlockCommand(sub, args);
+        return result.usage ? bad(result.usage) : result.exitCode;
+      }
       if (sub === 'status' || sub === '--json') {
         const flags = sub === '--json' ? ['--json', ...args] : args;
         const unknown = flags.find((a) => a !== '--json');
-        return unknown === undefined ? runnerStatusCommand({ json: flags.includes('--json') }).exitCode : bad(`unknown argument "${unknown}"`);
+        return unknown === undefined ? (await runnerStatusCommand({ json: flags.includes('--json') })).exitCode : bad(`unknown argument "${unknown}"`);
       }
       return bad(`unknown subcommand "${sub}"`);
     }

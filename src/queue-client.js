@@ -44,6 +44,7 @@ export const FUNCTIONS = {
   ld_placeable: { types: ['text', 'text[]', 'text', 'text', 'text[]'], idempotent: true },
   ld_placeable_detail: { types: ['text', 'text[]', 'text', 'text', 'text[]', 'real'], idempotent: true },
   ld_known_hosts: { types: [], idempotent: true },
+  ld_runner_drains: { types: ['text'], idempotent: true },
   // lane_admin only (`lane pull gc`); every one is safe to send again
   ld_prune_candidates: { types: ['interval', 'interval', 'timestamptz', 'uuid', 'int'], idempotent: true },
   ld_prune: { types: ['uuid[]', 'interval'], idempotent: true },
@@ -183,6 +184,8 @@ export function createQueueClient({
 
         /** Every host id the queue knows: current runners, and hosts on retained tickets and attempts. */
         knownHosts: (options) => invoke('ld_known_hosts', [], options),
+
+        runnerDrains: (options) => invoke('ld_runner_drains', [], options),
 
         get: (id) => invoke('ld_get', [id]),
 
