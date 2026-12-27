@@ -195,7 +195,7 @@ test('a runner refuses a snapshot whose repo config still carries remoteExclusiv
 // ---- the supervisor: deadline expiry ----
 
 test('deadline expiry ends the run with 124 even when the command traps TERM and exits 0; the lease is released and the row says so', async () => {
-  const ctx = setup({ extraEnv: { LANE_BROKER_TEST_EXCLUSIVE_DEADLINE_MS: String(TEST_DEADLINE_MS) } });
+  const ctx = setup({ extraEnv: { LANE_BROKER_TEST_EXCLUSIVE_DEADLINE_MS: String(TEST_DEADLINE_MS), LANE_BROKER_TEST_DEADLINE_MS: '200' } });
   const started = Date.now();
   const result = await laneRun(runArgs(EXCL, bash(TRAP_EXIT_ZERO)), { env: ctx.env, cwd: ctx.repoDir });
   assert.equal(result.code, 124, `stderr: ${result.stderr}`);

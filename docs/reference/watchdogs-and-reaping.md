@@ -73,18 +73,21 @@ No command process group was recorded within the window, so this is an infra out
 
 #### Run deadline
 
-Every run has a wall-clock deadline. In this release (R1) it is carried and validated but **nothing enforces it**: no timer starts and no run is killed by it; the kill arrives in a later release.
+Every run has a wall-clock limit: 1 hour, and at most 2 hours for a lane named as intentionally slow. The supervisor that executes the command (this host for a local run, the runner's for push and pull) starts the clock when it spawns the command, so time queued does not count; a submitter waiting on a remote run starts none. An exclusive run is ended by its own `exclusiveDeadlineMs` instead.
 
 | Setting | Where | Default | Meaning |
 |---|---|---|---|
-| `deadlineMs` | global `config.json` | `21600000` (6 h) | The deadline of a run whose lane and command line name none. An integer from `60000` to `86400000` (24 h); anything else, `0` and `null` included, fails the config load. |
+| `deadlineMs` | global `config.json` | `3600000` (1 h) | The deadline of a run that nothing else names one for. An integer from `60000` to `7200000` (2 h); anything else, `0` and `null` included, fails the config load. |
+| `laneDeadlines` | global `config.json` | `{}` | The host's named list of slow lanes: `{ "<owner>/<repo>/<lane>": <ms> }`, same range. The repo name is the one derived from `remote.origin.url`, lowercase (`adhoc` without one). Read on the submitting host. |
 | `deadlineMs` | a lane in `.lane-broker.json` | absent: the global value | Per-lane value in the same range (an undeclared lane inherits its `as` template's). An explicit `null` or `0` is refused: a lane cannot turn the deadline off, it can only omit the key. |
-| `deadlineEnforcement` | global `config.json` | `audit` | `audit` or `enforce`. Read only on the host that executes the run and never sent to a runner. In this release it changes nothing; the kill arrives in R2. |
+| `deadlineEnforcement` | global `config.json` | `enforce` | `enforce` kills; `audit` never does. Read only on the host that executes the run and never sent to a runner. |
 | `--deadline <dur>` | `lane run` | none | See the flags table; refused (exit `64`) inside an inherited lease. |
 
-The effective deadline is the first of `--deadline`, the lane's `deadlineMs`, the global `deadlineMs`. The ticket records it as `deadlineMs` with `deadlineSource` (`cli`, `lane` or `global`). It is not yet sent in the dispatch header.
+The effective deadline is the first of `--deadline`, `laneDeadlines`, the lane's `deadlineMs`, the global `deadlineMs`. The ticket records it as `deadlineMs` with `deadlineSource` (`cli`, `host-lane`, `lane` or `global`), and both travel in the dispatch header. A runner uses the header's values; a header without them (an older submitter) takes the runner's global `deadlineMs`, never its lane or `laneDeadlines` values. An older runner ignores the fields and enforces nothing.
 
-The agent's wall-clock kill (`maxRunMs`, below) settles as `exit: 124`, `reason: "run-limit"` with `runLimitMs`, and that reason now survives every hop, push and pull: the runner's result, the submitter's result, adoption by `lane reconcile` and the history row all carry it, so `lane result --json` shows `reason: "run-limit"` instead of a bare exit 124. The shared relay is `relayedSettlement` in `src/reasons.js`, which forwards `reason` with its window (`noProgressTimeoutMs`, `silenceTimeoutMs`, `runLimitMs` or `deadlineMs`) plus `deadline`, `guard` and `stopProven`; the reserved reason `deadline_exceeded` travels the same way.
+At the limit the process tree is stopped the way the silence watchdog stops it. The run settles `exit: 124`, `reason: "deadline_exceeded"` with `deadlineMs`, `deadlineSource`, `stopProven` (as for a watchdog kill) and `lastOutput`: the last non-empty output line, ANSI stripped, at most 300 characters, absent if there was none. The log gets `lane run: still running after 1h — killed (run deadline); last output: <line>`. A cancel recorded first still wins. The result, the queue's result record and the run-history row carry these fields; count deadline kills by the history row's `reason`, split by `deadlineSource`.
+
+The agent's wall-clock kill (`maxRunMs`, below) settles as `exit: 124`, `reason: "run-limit"` with `runLimitMs`, and that reason now survives every hop, push and pull: the runner's result, the submitter's result, adoption by `lane reconcile` and the history row all carry it, so `lane result --json` shows `reason: "run-limit"` instead of a bare exit 124. The shared relay is `relayedSettlement` in `src/reasons.js`, which forwards `reason` with its window (`noProgressTimeoutMs`, `silenceTimeoutMs`, `runLimitMs` or `deadlineMs`) plus `deadlineSource`, `lastOutput`, `deadline`, `guard` and `stopProven`.
 
 #### Pull-lane guard in the agent
 
@@ -101,6 +104,7 @@ from the agent recording the run: a runner slow to start the supervisor, or hold
 | Setting | Where | Default | Meaning |
 |---|---|---|---|
 | `noProgressTimeoutMs`, `silenceTimeoutMs` | the runner's global broker `config.json` | `0` | Used only when the dispatch header carries no value. An explicit `0` in the header is the lane's own "off" and is kept. `0` never kills. |
+| `deadlineMs`, `deadlineEnforcement` | the header's `deadlineMs`, else the runner's global one | `3600000`, `enforce` | The backstop for a hung supervisor: under `enforce`, a command still running its deadline plus 10 minutes after admission is killed with reason `run-limit`. The effective wall clock is the earlier of this and `maxRunMs`. |
 | `maxRunMs` | agent `config.json` | `21600000` (6 h) | Wall-clock backstop on a run, whatever its CPU and output do. It is not the stuck-run kill: silence is (a lane's `silenceTimeoutMs` resets on any log growth), so a run that stops writing dies at its silence window, and this limit only catches a run that keeps producing output forever. A long but live run (a full test suite printing results) is not cut off at a fixed 2 h. Anchored on `runningSince`, which is persisted when the run starts, on spawn recovery, and at the first guard observation of an older record, so an agent restart never resets it. |
 
 A kill appends the usual message to the lane log (`lane run: no progress for ...`, `... no output for ...`, or `lane run: still

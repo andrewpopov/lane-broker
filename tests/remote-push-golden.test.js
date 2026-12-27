@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import { dispatchRemote } from '../src/remote-client.js';
 import { tmpDir, makeFakeSshBin, makeRunner, clientEnv, makeGitWorktree, makeDispatchArgs } from './remote-harness.js';
 
-const PUSH_STDIN_SHA256 = '796eb4c85cef123efea7d09ecfbdaf976cba43ac1612322356bb849aecfaf07f';
+const PUSH_STDIN_SHA256 = '7ff506e0213723f78c4ee7ef39f08adad94f63feb5bece664718c918e0f6a0a7';
 
 /** Every optional header field set, so the golden covers the whole of `buildExecHeader`, not just the always-present ones. */
 const FULL_HEADER_ARGS = {
@@ -30,6 +30,8 @@ const FULL_HEADER_ARGS = {
   queueTimeoutMs: 5000,
   noProgressTimeoutMs: 6000,
   silenceTimeoutMs: 7000,
+  deadlineMs: 3_600_000,
+  deadlineSource: 'lane',
   laneClass: 'sim',
   classEnforcement: 'required',
   priorityRequested: 'high',
@@ -53,7 +55,7 @@ test('push golden: the bytes `remote-exec` receives on stdin (header line and sn
   const headerLine = bytes.subarray(0, bytes.indexOf(10)).toString('utf8');
   assert.equal(
     JSON.stringify(Object.keys(JSON.parse(headerLine))),
-    JSON.stringify(['protocol', 'ticketId', 'generation', 'repoKey', 'lane', 'weight', 'cpuCores', 'memoryBytes', 'argv', 'relCwd', 'runnerName', 'runnerSpeedFactor', 'remoteDeps', 'remoteSetup', 'remoteDepsCache', 'remoteDepsCacheRootScriptsSafe', 'remoteDepsCacheKeyFiles', 'remoteDepsCacheKeyFilesCoverInstallScripts', 'remoteArtifacts', 'remoteArtifactsOn', 'minCpuCores', 'maxExecutionCpuCores', 'queueTimeoutMs', 'noProgressTimeoutMs', 'silenceTimeoutMs', 'laneClass', 'classEnforcement', 'priorityRequested', 'priorityAccruedMs', 'group', 'manifest']),
+    JSON.stringify(['protocol', 'ticketId', 'generation', 'repoKey', 'lane', 'weight', 'cpuCores', 'memoryBytes', 'argv', 'relCwd', 'runnerName', 'runnerSpeedFactor', 'remoteDeps', 'remoteSetup', 'remoteDepsCache', 'remoteDepsCacheRootScriptsSafe', 'remoteDepsCacheKeyFiles', 'remoteDepsCacheKeyFilesCoverInstallScripts', 'remoteArtifacts', 'remoteArtifactsOn', 'minCpuCores', 'maxExecutionCpuCores', 'queueTimeoutMs', 'noProgressTimeoutMs', 'silenceTimeoutMs', 'deadlineMs', 'deadlineSource', 'laneClass', 'classEnforcement', 'priorityRequested', 'priorityAccruedMs', 'group', 'manifest']),
   );
   assert.equal(crypto.createHash('sha256').update(bytes).digest('hex'), PUSH_STDIN_SHA256);
 });

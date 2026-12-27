@@ -19,17 +19,23 @@ import { readOfflineMarks, applyOfflineMarks } from './runner-offline.js';
 /** The largest delay Node's setTimeout honours; above it the timer fires after 1 ms. */
 const MAX_TIMER_MS = 2_147_483_647;
 export const DEADLINE_MIN_MS = 60_000;
-export const DEADLINE_MAX_MS = 86_400_000;
+export const DEADLINE_MAX_MS = 7_200_000;
 export const DEADLINE_ENFORCEMENT_MODES = Object.freeze(['audit', 'enforce']);
+export const DEADLINE_SOURCES = Object.freeze(['cli', 'host-lane', 'lane', 'global']);
 
 /** The shape problem with a run deadline in ms, or null. */
 export function deadlineProblem(ms) {
   return Number.isInteger(ms) && ms >= DEADLINE_MIN_MS && ms <= DEADLINE_MAX_MS ? null : `must be an integer number of milliseconds from ${DEADLINE_MIN_MS} to ${DEADLINE_MAX_MS}`;
 }
 
-/** CLI beats lane beats global; each is ms or null/undefined when absent. */
-export function resolveDeadline({ cli, lane, global }) {
+/**
+ * CLI beats the host's `laneDeadlines` beats lane beats global; each is ms or null/undefined when absent.
+ * A runner-side run passes `submitted` (the header's `{ deadlineMs, deadlineSource }`, null from an older submitter): it then beats everything, and its absence means this host's global.
+ */
+export function resolveDeadline({ cli, submitted, host, lane, global }) {
+  if (submitted !== undefined) return submitted ?? { deadlineMs: global, deadlineSource: 'global' };
   if (cli != null) return { deadlineMs: cli, deadlineSource: 'cli' };
+  if (host != null) return { deadlineMs: host, deadlineSource: 'host-lane' };
   if (lane != null) return { deadlineMs: lane, deadlineSource: 'lane' };
   return { deadlineMs: global, deadlineSource: 'global' };
 }
@@ -218,10 +224,12 @@ export const DEFAULT_GLOBAL_CONFIG = {
   // 0 (the default) never kills: quiet work is legitimate, so the kill is opted into per lane (`noProgressTimeoutMs`).
   // The stall is recorded either way.
   noProgressTimeoutMs: 0,
-  // BRAIN-940: every run's wall-clock limit, from spawn; a lane (`deadlineMs`) or `--deadline` overrides it. 'audit' only records an overrun;
-  // 'enforce' (read on the executing host, never transported) kills it.
-  deadlineMs: 21_600_000,
-  deadlineEnforcement: 'audit',
+  // BRAIN-940: every run's wall-clock limit, from spawn; a lane (`deadlineMs`), `laneDeadlines` or `--deadline` overrides it. 'audit' never kills;
+  // 'enforce' (read on the executing host, never transported) does.
+  deadlineMs: 3_600_000,
+  deadlineEnforcement: 'enforce',
+  // the host's named list of intentionally slow lanes: `{ "<owner>/<repo>/<lane>": <ms> }`
+  laneDeadlines: {},
   // BRAIN-576: a run that wrote NO output for this long is killed whatever its CPU does (exit 124, reason 'silence').
   // 0 (the default) never kills; opt a lane in per lane (`silenceTimeoutMs`). Catches a spinning-but-wedged process the
   // no-progress watchdog (which needs CPU idle too) never fires on.
@@ -535,6 +543,8 @@ function validateGlobalConfig(cfg, sourcePath) {
   assert(Number.isInteger(cfg.silenceTimeoutMs) && cfg.silenceTimeoutMs >= 0, `${sourcePath}: "silenceTimeoutMs" must be a non-negative integer`);
   assert(Number.isInteger(cfg.spawnDeadlineMs) && cfg.spawnDeadlineMs >= 0, `${sourcePath}: "spawnDeadlineMs" must be a non-negative integer`);
   assert(deadlineProblem(cfg.deadlineMs) === null, `${sourcePath}: "deadlineMs" ${deadlineProblem(cfg.deadlineMs)}`);
+  assert(isPlainObject(cfg.laneDeadlines), `${sourcePath}: "laneDeadlines" must be an object`);
+  for (const [key, ms] of Object.entries(cfg.laneDeadlines)) assert(deadlineProblem(ms) === null, `${sourcePath}: "laneDeadlines.${key}" ${deadlineProblem(ms)}`);
   assert(DEADLINE_ENFORCEMENT_MODES.includes(cfg.deadlineEnforcement), `${sourcePath}: "deadlineEnforcement" must be ${DEADLINE_ENFORCEMENT_MODES.map((m) => `"${m}"`).join(' or ')}`);
   assert(Number.isInteger(cfg.hungAfterMs) && cfg.hungAfterMs > 0, `${sourcePath}: "hungAfterMs" must be a positive integer`);
   assert(Number.isFinite(cfg.hungCpuCores) && cfg.hungCpuCores >= 0, `${sourcePath}: "hungCpuCores" must be a non-negative number`);
