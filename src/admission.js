@@ -619,6 +619,11 @@ export function memoryDenial(f) {
   return (f.currentDecision === 'deny' && isMemoryReason(f.currentReason)) || (!f.admit && (isMemoryReason(f.reason) || isMemoryReason(f.memoryReason)));
 }
 
+/** PKG-697: whether the CPU projection held the candidate back; a cooldown is not a stall. */
+export function cpuDenial(f) {
+  return !f.admit && f.cpuReason === 'projected-over-budget';
+}
+
 /**
  * Write one admission-decision line, but only when this candidate's (decision, reason) differs from the last one
  * written for it (BRAIN-438: the line used to be appended per poll per candidate, ~200k lines of repeats). The last
@@ -636,7 +641,7 @@ export function logAdmissionDecision(root, fields, now = Date.now()) {
   writeBrokerLog(root, `${formatAdmissionLog(fields)}\n`, now);
   try {
     delete last[fields.candidateId];
-    if (!fields.admit || memoryDenial(fields)) last[fields.candidateId] = { signature, at: now, memoryDenied: memoryDenial(fields) };
+    if (!fields.admit || memoryDenial(fields)) last[fields.candidateId] = { signature, at: now, memoryDenied: memoryDenial(fields), cpuDenied: cpuDenial(fields) };
     const ids = Object.keys(last);
     for (const id of ids.slice(0, Math.max(0, ids.length - LAST_DECISION_MAX_ENTRIES))) delete last[id];
     atomicWriteJson(file, last);

@@ -9,7 +9,7 @@ import { collectStatus } from '../status.js';
 import { listLeases } from '../lease.js';
 import { HELD_STATES, listQueue } from '../scheduler.js';
 import { clampQueuedWeight, queuedWeightLimit } from '../exclusive.js';
-import { readMemoryInfo } from '../cpu.js';
+import { measureHostCpuReadOnly, readMemoryInfo } from '../cpu.js';
 import { admissibleMemoryBytes, detectResourceCapacity, cpuBudgetCores, effectiveWeightCapacity, leaseResources } from '../resources.js';
 import { PROBE_LOCK_WAIT_MS, probeCpuHeadroom, probeHeadroom } from '../remote-runner.js';
 import { clearPendingClaim, newExecutionRecord, readPendingClaim, recordClaimHold, releaseOutbox, writePendingClaim } from './store.js';
@@ -98,7 +98,7 @@ export function freeWeightOf({ capacity, used, queued, pendingWeights, cfg }) {
  * leased mid-call is charged exactly once. Active free memory is what this host's own admission would accept (`admissibleMemoryBytes`, over
  * the held leases) less the memory of locally queued lanes and of executions not yet queued, which neither the leases nor the OS's available figure show yet.
  */
-export async function claimFigures({ cfg = loadGlobalConfig(), host = detectResourceCapacity(), executions = () => [], memoryReader = readMemoryInfo } = {}) {
+export async function claimFigures({ cfg = loadGlobalConfig(), host = detectResourceCapacity(), executions = () => [], memoryReader = readMemoryInfo, measure = measureHostCpuReadOnly } = {}) {
   const budgetCpu = cpuBudgetCores(host, cfg);
   const capacity = effectiveWeightCapacity(cfg, host.cpuCores);
   const weightLimit = queuedWeightLimit(cfg.maxLaneWeight, capacity);
@@ -106,8 +106,10 @@ export async function claimFigures({ cfg = loadGlobalConfig(), host = detectReso
   const status = await collectStatus({ lockTimeoutMs: PROBE_LOCK_WAIT_MS });
   const brokerRoot = ensureStateDirs().root;
   const leases = listLeases(brokerRoot);
-  const cpuHeadroom = await probeCpuHeadroom(brokerRoot, cfg, leases.filter((l) => HELD_STATES.has(l.state)));
-  const headroom = probeHeadroom(status.resources, cfg, true, undefined, cpuHeadroom);
+  // PKG-697: at `host`'s capacity and budget, which may differ from what this process reads for itself.
+  const capacityCores = host.cpuCores;
+  const cpuHeadroom = await probeCpuHeadroom(brokerRoot, cfg, leases.filter((l) => HELD_STATES.has(l.state)), { capacityCores, measure: () => measure({ capacityCores }) });
+  const headroom = probeHeadroom(status.resources && { ...status.resources, cpuBudgetCores: budgetCpu }, cfg, true, undefined, cpuHeadroom);
   if (!headroom || !Number.isFinite(headroom.cpuCores)) return null;
   const heldLeases = leases.filter((l) => HELD_STATES.has(l.state));
   const admissibleMem = admissibleMemoryBytes({ memoryInfo: readMemoryOrNull(memoryReader), heldLeases, cfg });

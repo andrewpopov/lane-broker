@@ -124,7 +124,7 @@ const scenarios = {
     // every ping re-registers the runner, so the row is deleted again and again until the queue has answered `upgrade`
     const remove = setInterval(() => su.query("DELETE FROM lane_dispatch.runners WHERE host = 'a1'").catch(() => {}), 15);
     try {
-      await happens(`the upgrade answer is logged (calls ${agent.names().join(',')}; logs ${rw.logs.join(' | ')})`, () => rw.logs.some((l) => /UPGRADE REQUIRED/.test(l)), 4000);
+      await happens(`the upgrade answer is logged (calls ${agent.names().join(',')}; logs ${rw.logs.join(' | ')})`, () => rw.logs.some((l) => /UPGRADE REQUIRED/.test(l)));
     } finally {
       clearInterval(remove);
     }

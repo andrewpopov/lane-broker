@@ -1219,10 +1219,10 @@ export async function remoteArtifactsReleaseCommand(execId, { root = defaultRemo
  * broker ticket id has already been recorded, cancel it via the existing
  * `lane cancel` machinery. Idempotent: calling it twice, or before/after
  * `remote-id` exists, is always safe (BRAIN-319 C5's ordering guarantee).
- * `unlessLeased` (PKG-601) reads the broker ticket's lease under the same lock as the marker write and, when it is leased, cancels nothing and answers `leased: true`.
+ * `onlyQueued` (PKG-601/697) reads the broker ticket's place under the same lock as the marker write and, unless it is still queued, cancels nothing and answers `notQueued: true`: no lease alone is no proof, a finished lane has none before its result is published.
  * Returns what `lane remote-cancel` prints, plus `confirmedBy` (what made `cancelConfirmed` true, else null) and `remoteLaneId`.
  */
-export async function cancelRemoteExecution(execId, { root = defaultRemoteRoot(), unlessLeased = false } = {}) {
+export async function cancelRemoteExecution(execId, { root = defaultRemoteRoot(), onlyQueued = false } = {}) {
   root = path.resolve(root);
   const ticketDir = path.join(root, 'tickets', execId);
   if (!fs.existsSync(ticketDir)) {
@@ -1250,12 +1250,13 @@ export async function cancelRemoteExecution(execId, { root = defaultRemoteRoot()
   let remoteLaneId = null;
   // Only a genuine absence (ENOENT) is a proof of "no remote-id" / "not registered". A read that FAILS is an unknown, never a
   // confirmation: the ticket may exist and may run, so it stays unconfirmed (and registered-or-unknown goes through cancelCommand).
-  let leased = false;
+  let notQueued = false;
   await withLock(stateHome(), () => {
-    if (unlessLeased) {
+    if (onlyQueued) {
       const held = readIfExists(path.join(ticketDir, 'remote-id'))?.trim();
-      leased = isUuid(held) && readLease(ensureStateDirs().root, held) !== null;
-      if (leased) return;
+      const brokerRoot = ensureStateDirs().root;
+      notQueued = !isUuid(held) || readLease(brokerRoot, held) !== null || !listQueue(brokerRoot).some((t) => t?.id === held);
+      if (notQueued) return;
     }
     atomicWriteFile(path.join(ticketDir, 'cancelled'), String(Date.now()));
     let recorded;
@@ -1284,7 +1285,7 @@ export async function cancelRemoteExecution(execId, { root = defaultRemoteRoot()
       confirmedBy = 'not-registered';
     }
   });
-  if (leased) return { ticketId: execId, markedCancelled: false, cancelRequested: false, cancelConfirmed: false, registered: true, confirmedBy: null, remoteLaneId: null, leased: true };
+  if (notQueued) return { ticketId: execId, markedCancelled: false, cancelRequested: false, cancelConfirmed: false, registered: true, confirmedBy: null, remoteLaneId: null, notQueued: true };
   if (registered) {
     cancelConfirmed = (await cancelCommand(remoteLaneId)).exitCode === 0;
     if (cancelConfirmed) confirmedBy = 'broker-cancel';

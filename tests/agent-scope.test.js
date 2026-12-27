@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { EventEmitter } from 'node:events';
 import { spawn, spawnSync } from 'node:child_process';
@@ -261,4 +262,28 @@ setInterval(() => {}, 1000);
     agent.kill('SIGKILL');
     spawnSync('systemctl', ['--user', 'stop', unit], { env: systemdEnv, timeout: 15_000 });
   }
+});
+
+test('the supervisor host reads the CPU limit of the user manager cgroups, fresh, not the agent\'s own (PKG-697)', async (t) => {
+  const { ExecutionDriver } = await realSrc('agent/execution.js');
+  const uid = process.getuid();
+  let quota = '600000 100000';
+  const readFile = (file) => {
+    if (file === '/proc/self/cgroup') return '0::/system.slice/bosun.service\n';
+    if (file === `/sys/fs/cgroup/user.slice/user-${uid}.slice/cpu.max`) return quota;
+    throw new Error('ENOENT');
+  };
+  const driver = new ExecutionDriver({ core: {}, remoteRoot: '.', config: {}, probeScope: async () => ({ available: true, reason: 'ok' }) });
+  const cores = () => driver.supervisorHost({ platform: 'linux', parallelism: 18, testHostCores: null, readFile }).cpuCores;
+  assert.equal(cores(), 18, 'with no scope, the supervisors share the agent cgroup');
+  driver.watchScope();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(cores(), 6);
+  quota = '400000 100000';
+  assert.equal(cores(), 4);
+  t.mock.method(os, 'availableParallelism', () => 2);
+  t.mock.method(os, 'cpus', () => Array(18).fill({}));
+  quota = '800000 100000';
+  assert.equal(driver.supervisorHost({ platform: 'linux', testHostCores: null, readFile }).cpuCores, 8, 'nor the 2 cores Node reports under the agent quota');
+  await driver.close();
 });

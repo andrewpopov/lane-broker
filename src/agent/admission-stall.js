@@ -6,10 +6,12 @@ export const ADMISSION_POLL_MS = 5000;
 export const RESOURCE_DENIAL_PASSES = 60;
 export const RESOURCE_DENIAL_RELEASE_MS = ADMISSION_POLL_MS * RESOURCE_DENIAL_PASSES;
 
-/** Whether local admission's latest decision for the broker ticket `localId` is a fresh memory denial (admission-last.json refreshes an unchanged denial every `ADMISSION_LOG_REFRESH_MS`). */
-export function memoryDeniedNow(localId, { root = ensureStateDirs().root, now = Date.now() } = {}) {
+/** What local admission's latest decision for the broker ticket `localId` denied it for, `'memory'` (also when CPU said no too), `'cpu'` or null; admission-last.json refreshes an unchanged denial every `ADMISSION_LOG_REFRESH_MS`. */
+export function resourceDeniedNow(localId, { root = ensureStateDirs().root, now = Date.now() } = {}) {
   const entry = readJsonSafe(paths(root).admissionLast)?.[localId];
-  return entry?.memoryDenied === true && now - entry.at < 2 * ADMISSION_LOG_REFRESH_MS;
+  if (!(now - entry?.at < 2 * ADMISSION_LOG_REFRESH_MS)) return null;
+  if (entry.memoryDenied === true) return 'memory';
+  return entry.cpuDenied === true ? 'cpu' : null;
 }
 
 /** How long each execution has been denied without a pause; a pass that is not denied starts it over. */
