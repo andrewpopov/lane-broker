@@ -29,15 +29,13 @@ export function deadlineProblem(ms) {
 }
 
 /**
- * CLI beats the host's `laneDeadlines` beats lane beats global; each is ms or null/undefined when absent.
+ * The host's `laneDeadlines` beats lane beats global; each is ms or null/undefined when absent. The CLI may only shorten that: a longer run is one its lane is named for.
  * A runner-side run passes `submitted` (the header's `{ deadlineMs, deadlineSource }`, null from an older submitter): it then beats everything, and its absence means this host's global.
  */
 export function resolveDeadline({ cli, submitted, host, lane, global }) {
   if (submitted !== undefined) return submitted ?? { deadlineMs: global, deadlineSource: 'global' };
-  if (cli != null) return { deadlineMs: cli, deadlineSource: 'cli' };
-  if (host != null) return { deadlineMs: host, deadlineSource: 'host-lane' };
-  if (lane != null) return { deadlineMs: lane, deadlineSource: 'lane' };
-  return { deadlineMs: global, deadlineSource: 'global' };
+  const own = host != null ? { deadlineMs: host, deadlineSource: 'host-lane' } : lane != null ? { deadlineMs: lane, deadlineSource: 'lane' } : { deadlineMs: global, deadlineSource: 'global' };
+  return cli != null && cli < own.deadlineMs ? { deadlineMs: cli, deadlineSource: 'cli' } : own;
 }
 
 export const DEFAULT_GLOBAL_CONFIG = {

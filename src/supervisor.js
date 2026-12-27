@@ -274,8 +274,9 @@ class CappedLogWriter {
   }
 
   /** Returns false when the caller should pause its source until 'drain' fires. */
-  write(chunk) {
+  write(data) {
     if (this.truncated || this.failed) return true;
+    const chunk = typeof data === 'string' ? Buffer.from(data) : data;
     if (this.bytes + chunk.length > this.capBytes) {
       const remaining = this.capBytes - this.bytes;
       if (remaining > 0) this.stream.write(chunk.subarray(0, remaining));
@@ -2552,7 +2553,7 @@ async function main() {
   });
   watchdog.start();
   // BRAIN-940: the test seam lets a test use a deadline under the public minimum
-  const deadline = new RunDeadline({ ms: Number(process.env.LANE_BROKER_TEST_DEADLINE_MS) || ticket.deadlineMs || globalCfg.deadlineMs, source: ticket.deadlineSource ?? 'global', enforce: globalCfg.deadlineEnforcement === 'enforce' });
+  const deadline = new RunDeadline({ ms: Math.min(Number(process.env.LANE_BROKER_TEST_DEADLINE_MS) || Infinity, ticket.deadlineMs || globalCfg.deadlineMs), source: ticket.deadlineSource ?? 'global', enforce: globalCfg.deadlineEnforcement === 'enforce' });
   child.stdout.on('data', (c) => {
     watchdog.noteOutput(c.length);
     deadline.noteOutput('stdout', c);

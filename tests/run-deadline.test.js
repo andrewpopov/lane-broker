@@ -57,10 +57,10 @@ test('audit mode never kills', async () => {
 test('lastOutput is the newest non-empty line of either stream, cut to 300 characters, and relays with the reason', async () => {
   const deadline = new RunDeadline({ ms: 60_000, source: 'lane', enforce: true });
   deadline.noteOutput('stdout', Buffer.from('older\n'));
-  deadline.noteOutput('stderr', Buffer.from(`${'x'.repeat(400)}\r\n\n`));
+  deadline.noteOutput('stderr', Buffer.from(`${'x'.repeat(298)}\0${'😀'.repeat(9)}\r\n\n`));
   await new Promise((resolve) => deadline.arm(0, resolve));
   const { fields } = deadline.settlement();
-  assert.deepEqual(fields, { deadlineMs: 60_000, deadlineSource: 'lane', lastOutput: 'x'.repeat(300) });
+  assert.deepEqual(fields, { deadlineMs: 60_000, deadlineSource: 'lane', lastOutput: `${'x'.repeat(298)} 😀` });
   assert.deepEqual(relayedSettlement({ kind: 'completed', reason: 'deadline_exceeded', ...fields }), { reason: 'deadline_exceeded', ...fields });
 });
 

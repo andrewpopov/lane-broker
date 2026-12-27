@@ -89,6 +89,7 @@ test('a runner-side run takes the submitted deadline, else its own global, never
 
 test('resolveDeadline: CLI over lane over global, each with its source', () => {
   assert.deepEqual(resolveDeadline({ cli: 1, lane: 2, global: 3 }), { deadlineMs: 1, deadlineSource: 'cli' });
+  assert.deepEqual(resolveDeadline({ cli: 9, lane: 2, global: 3 }), { deadlineMs: 2, deadlineSource: 'lane' }, 'the CLI never lengthens a run');
   assert.deepEqual(resolveDeadline({ cli: null, lane: 2, global: 3 }), { deadlineMs: 2, deadlineSource: 'lane' });
   assert.deepEqual(resolveDeadline({ cli: null, lane: null, global: 3 }), { deadlineMs: 3, deadlineSource: 'global' });
 });

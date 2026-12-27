@@ -1341,7 +1341,7 @@ export function shutdownStopReason({ cancelled, shutdownMarked, refusedAtStart, 
   if (refusedAtStart) return { reason: RUNNER_SHUTDOWN_REASON, proof: 'refused-at-start' };
   if (unstarted) return { reason: RUNNER_SHUTDOWN_REASON, proof: 'dequeued' };
   if (neverStarted) return { reason: RUNNER_SHUTDOWN_REASON, proof: 'never-started' };
-  if (structured?.stopProven === true) return { reason: RUNNER_SHUTDOWN_REASON, proof: 'stop-proven' };
+  if (structured?.stopProven === true && structured.cancelled === true) return { reason: RUNNER_SHUTDOWN_REASON, proof: 'stop-proven' };
   if (!structured || structured.cancelled === true) return { reason: RUNNER_SHUTDOWN_UNPROVEN_REASON, proof: null };
   return null;
 }

@@ -15,7 +15,11 @@ export function hostLaneDeadline(laneDeadlines, lane, findRoot) {
 
 export const deadlineMessage = (deadlineMs, lastOutput) => `lane run: still running after ${formatWindow(deadlineMs)} — killed (run deadline); last output: ${lastOutput || '(none)'}\n`;
 
-const lastLine = (tail) => stripVTControlCharacters(tail.toString('utf8')).split(/[\r\n]/).map((line) => line.trim()).filter(Boolean).at(-1)?.slice(0, LAST_OUTPUT_MAX) ?? '';
+// the queue stores this as JSONB, which refuses NUL and half a surrogate pair
+const lastLine = (tail) => {
+  const line = stripVTControlCharacters(tail.toString('utf8')).split(/[\r\n]/).map((text) => text.replace(/\p{Cc}/gu, ' ').trim()).filter(Boolean).at(-1) ?? '';
+  return [...line].slice(0, LAST_OUTPUT_MAX).join('');
+};
 
 /** The run deadline of the supervisor that executes a command: its timer, and the output line it names when it kills. */
 export class RunDeadline {
