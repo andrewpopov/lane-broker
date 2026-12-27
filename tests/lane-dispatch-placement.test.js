@@ -165,7 +165,7 @@ const GUARDS = {
     assert.deepEqual(await placementColumns(), ['avoid_hosts', 'capability_class', 'class_platform', 'platform']);
     await downgradeToV14(w);
     await su.query('DROP TABLE lane_dispatch.receipts CASCADE');
-    await su.query('ALTER TABLE lane_dispatch.cluster DROP COLUMN focus_repos, DROP COLUMN focus_set_at');
+    await su.query('ALTER TABLE lane_dispatch.cluster DROP COLUMN focus_repos, DROP COLUMN focus_set_at, DROP COLUMN focus_ttl_s');
     await su.query('DELETE FROM lane.schema_version WHERE version >= 18');
     assert.deepEqual(await placementColumns(), [], 'a v14 schema has no placement column');
     assert.deepEqual((await applyMigrations(su)).applied, REAL_MIGRATIONS.slice(14));
