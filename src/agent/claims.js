@@ -100,9 +100,10 @@ export function freeWeightOf({ capacity, used, queued, pendingWeights, cfg }) {
  */
 export async function claimFigures({ cfg = loadGlobalConfig(), host = detectResourceCapacity(), executions = () => [], memoryReader = readMemoryInfo } = {}) {
   const budgetCpu = cpuBudgetCores(host, cfg);
+  const budgetMem = clampMem(host.memoryBytes - cfg.memoryReserveBytes);
   const capacity = effectiveWeightCapacity(cfg, host.cpuCores);
   const weightLimit = queuedWeightLimit(cfg.maxLaneWeight, capacity);
-  if (cfg.schedulerMode !== 'active') return { freeCpu: budgetCpu, freeMem: clampMem(host.memoryBytes - cfg.memoryReserveBytes), budgetCpu, freeWeight: capacity, weightLimit };
+  if (cfg.schedulerMode !== 'active') return { freeCpu: budgetCpu, freeMem: budgetMem, budgetCpu, budgetMem, freeWeight: capacity, weightLimit };
   const status = await collectStatus({ lockTimeoutMs: PROBE_LOCK_WAIT_MS });
   const brokerRoot = ensureStateDirs().root;
   const leases = listLeases(brokerRoot);
@@ -119,11 +120,11 @@ export async function claimFigures({ cfg = loadGlobalConfig(), host = detectReso
   const freeWeight = freeWeightOf({ capacity: status.capacity, used, queued, pendingWeights: pending.map((e) => e.weight), cfg });
   const queuedMem = queued.filter(Boolean).reduce((sum, t) => sum + leaseResources(t, cfg).memoryBytes, 0);
   const pendingMem = pending.reduce((sum, e) => sum + e.memoryBytes, 0);
-  return { freeCpu: headroom.cpuCores, freeMem: clampMem(admissibleMem - queuedMem - pendingMem), budgetCpu, freeWeight, weightLimit };
+  return { freeCpu: headroom.cpuCores, freeMem: clampMem(admissibleMem - queuedMem - pendingMem), budgetCpu, budgetMem, freeWeight, weightLimit };
 }
 
 /**
- * BRAIN-1099: what this runner could offer once its own claims end, its free figures plus what those claims hold (CPU capped at the budget). Outside
+ * BRAIN-1099: what this runner could offer once its own claims end, its free figures plus what those claims hold (CPU and memory capped at their budgets). Outside
  * load stays counted, so the queue holds back only for a head this runner can really reach. Null unless the queue supports the reservation.
  */
 export function claimCapacity(offered, records, registered) {
@@ -132,7 +133,7 @@ export function claimCapacity(offered, records, registered) {
   const heldCpu = live.reduce((sum, r) => sum + (r.claim.cpuCores ?? r.claim.header?.cpuCores ?? 0), 0);
   const heldMem = live.reduce((sum, r) => sum + (r.claim.header?.memoryBytes ?? 0), 0);
   const weight = registered.claim_weight === true && Number.isFinite(offered.freeWeight) ? { freeWeight: offered.freeWeight, weightLimit: offered.weightLimit } : {};
-  return { cpu: Math.min(offered.budgetCpu, offered.freeCpu + heldCpu), mem: clampMem(offered.freeMem + heldMem), ...weight };
+  return { cpu: Math.min(offered.budgetCpu, offered.freeCpu + heldCpu), mem: Math.min(offered.budgetMem ?? MAX_FREE_MEM, clampMem(offered.freeMem + heldMem)), ...weight };
 }
 
 /** PKG-529: the lane keys this runner's live claims have filled to their ceiling (the header's `maxConcurrent`, else 1), the keys `ld_claim` must not offer again. */

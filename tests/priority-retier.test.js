@@ -88,7 +88,7 @@ test('usage: missing or extra arguments exit 2, an invalid tier exits 64, and ne
   await assertRefusal(fx, [], 2, /usage/);
   await assertRefusal(fx, ['a'], 2, /usage/);
   await assertRefusal(fx, ['a', 'high', 'extra'], 2, /usage/);
-  await assertRefusal(fx, ['a', 'urgent'], 64, /invalid tier "urgent"/);
+  await assertRefusal(fx, ['a', 'critical'], 64, /invalid tier "critical"/);
 });
 
 // ---- refusals, each with its exact exit code ----

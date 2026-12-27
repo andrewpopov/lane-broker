@@ -121,6 +121,17 @@ describe('focus repos are claimed first (PKG-702) on a disposable Postgres', { s
     assert.deepEqual(await take(w, tight), { status: 'none', reserved_for: tid(2) });
   });
 
+  test('the list is refused while the installed ld_claim does not read it', async () => {
+    const w = await World.create(cluster);
+    const su = await w.su();
+    const { rows: [{ def }] } = await su.query("SELECT pg_get_functiondef(oid) AS def FROM pg_proc WHERE pronamespace = 'lane_dispatch'::regnamespace AND proname = 'ld_claim'");
+    const old = def.replace('c.focus_repos INTO', "'{}'::text[] INTO");
+    assert.doesNotMatch(old, /focus_repos/);
+    await su.query(old);
+    await assert.rejects(setFocus(w), (err) => err.code === '55000' && /functions\.sql/.test(err.message));
+    assert.deepEqual((await call(await w.as(logins.admin), 'ld_focus')).repos, []);
+  });
+
   test('only the admin can set the list', async () => {
     const w = await World.create(cluster);
     for (const login of [logins.s1, logins.a1, logins.reader]) {

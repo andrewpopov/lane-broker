@@ -101,7 +101,7 @@ const loadWith = (extra) => {
 };
 
 test('priorityNice config: unknown tier and bad values are refused by name', () => {
-  for (const [value, needle] of [[{ urgent: 5 }, 'priorityNice.urgent'], [{ high: 20 }, 'priorityNice.high'], [{ high: 'x' }, 'priorityNice.high'], [[5], '"priorityNice" must be an object']]) {
+  for (const [value, needle] of [[{ critical: 5 }, 'priorityNice.critical'], [{ high: 20 }, 'priorityNice.high'], [{ high: 'x' }, 'priorityNice.high'], [[5], '"priorityNice" must be an object']]) {
     assert.throws(() => loadWith({ priorityNice: value }), (err) => err instanceof ConfigError && err.message.includes(needle), JSON.stringify(value));
   }
   assert.deepEqual(loadWith({ priorityNice: {} }).priorityNice, {});

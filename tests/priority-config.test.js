@@ -104,7 +104,7 @@ test('resolvePriority: --priority beats env, env beats config, config beats the 
 
 test('resolvePriority validates only the source that applies', () => {
   assert.equal(resolvePriority({ cli: 'low', env: 'bogus' }), 'low', 'a lower-precedence bad value does not matter once overridden');
-  for (const bad of ['urgent', 'HIGH', '', ' high']) {
+  for (const bad of ['critical', 'HIGH', '', ' high']) {
     assert.throws(() => resolvePriority({ cli: bad }), ConfigError, `cli ${JSON.stringify(bad)}`);
     assert.throws(() => resolvePriority({ env: bad }), ConfigError, `env ${JSON.stringify(bad)}`);
   }
@@ -131,7 +131,7 @@ test('the undeclaredLanes template passes its priority to an ad-hoc lane (explic
 });
 
 test('an invalid lane priority in .lane-broker.json is a ConfigError naming the lane', () => {
-  for (const bad of ['urgent', '', 2, null, true]) {
+  for (const bad of ['critical', '', 2, null, true]) {
     const { base } = freshEnv();
     const repoDir = repoWith(base, { default: { weight: 1, priority: bad } });
     assert.throws(() => resolveTicketConfig({ cwd: repoDir, repo: 'r', lane: 'default' }), (err) => err instanceof ConfigError && /lane "default"\.priority/.test(err.message), JSON.stringify(bad));
@@ -150,10 +150,10 @@ const probe = ['sh', '-c', 'echo "prio=$LANE_BROKER_PRIORITY"'];
 
 test('lane run --priority with an invalid or missing value exits 64 and enqueues nothing', async () => {
   const { env, repoDir } = setup();
-  for (const args of [['--priority', 'urgent'], ['--priority', 'HIGH'], ['--priority', ''], ['--priority']]) {
+  for (const args of [['--priority', 'critical'], ['--priority', 'HIGH'], ['--priority', ''], ['--priority']]) {
     const result = await laneRun(['run', '--repo', 'r', ...args, '--', 'true'], { env, cwd: repoDir });
     assert.equal(result.code, 64, `${JSON.stringify(args)}: ${result.stderr}`);
-    assert.match(result.stderr, /--priority must be one of low, medium, high/);
+    assert.match(result.stderr, /--priority must be one of low, medium, high, urgent/);
   }
 });
 
@@ -170,7 +170,7 @@ test('lane run --group with an invalid or missing value exits 64; a valid one ru
 
 test('an invalid LANE_BROKER_PRIORITY exits 64; --priority overrides it', async () => {
   const { env, repoDir } = setup();
-  const bad = { ...env, LANE_BROKER_PRIORITY: 'urgent' };
+  const bad = { ...env, LANE_BROKER_PRIORITY: 'critical' };
   const refused = await laneRun(['run', '--repo', 'r', '--', ...probe], { env: bad, cwd: repoDir });
   assert.equal(refused.code, 64, refused.stderr);
   assert.match(refused.stderr, /LANE_BROKER_PRIORITY must be one of/);
@@ -180,7 +180,7 @@ test('an invalid LANE_BROKER_PRIORITY exits 64; --priority overrides it', async 
 });
 
 test('an invalid .lane-broker.json priority exits 64', async () => {
-  const { env, repoDir } = setup({ default: { weight: 1, priority: 'urgent' } });
+  const { env, repoDir } = setup({ default: { weight: 1, priority: 'critical' } });
   const result = await laneRun(['run', '--repo', 'r', '--', 'true'], { env, cwd: repoDir });
   assert.equal(result.code, 64, result.stderr);
   assert.match(result.stderr, /lane "default"\.priority/);
@@ -188,7 +188,7 @@ test('an invalid .lane-broker.json priority exits 64', async () => {
 
 test('the invalid value exits 64 even on the reentrant path (validated before the reentrancy check)', async () => {
   const { env, repoDir } = setup();
-  const nested = [process.execPath, BIN, 'run', '--repo', 'r', '--priority', 'urgent', '--', 'true'];
+  const nested = [process.execPath, BIN, 'run', '--repo', 'r', '--priority', 'critical', '--', 'true'];
   const result = await laneRun(['run', '--repo', 'r', '--', ...nested], { env, cwd: repoDir });
   assert.equal(result.code, 64, `the outer run surfaces the nested exit code; stderr: ${result.stderr}`);
   assert.match(result.stderr, /--priority must be one of/);

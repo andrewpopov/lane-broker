@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { claimCapacity } from '../src/agent/claims.js';
+import { claimCapacity, claimFigures } from '../src/agent/claims.js';
 import { claimCpuArgs } from '../src/agent/execution.js';
 import { newExecutionRecord } from '../src/agent/store.js';
 
@@ -16,6 +16,12 @@ test('capacity is the free figures plus what this runner\'s own live claims hold
   ];
   assert.deepEqual(claimCapacity({ freeCpu: 1, freeMem: 2 * GIB, budgetCpu: 12 }, records, reserving), { cpu: 9, mem: 7 * GIB });
   assert.equal(claimCapacity({ freeCpu: 6, freeMem: 0, budgetCpu: 12 }, records, reserving).cpu, 12);
+});
+
+test('capacity never advertises more memory than the budget', async () => {
+  const cfg = { schedulerMode: 'shadow', cpuReserveCores: 1, cpuAdmissionPercent: 100, memoryReserveBytes: GIB };
+  const offered = await claimFigures({ cfg, host: { cpuCores: 16, memoryBytes: 17 * GIB } });
+  assert.equal(claimCapacity(offered, [record({ header: { memoryBytes: 4 * GIB } })], reserving).mem, 16 * GIB);
 });
 
 test('a queue that does not offer the reservation (v8, no head_reserve) gets no capacity, so the claim keeps its old arguments', () => {

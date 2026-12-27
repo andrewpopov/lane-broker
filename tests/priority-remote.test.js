@@ -89,7 +89,7 @@ test('remote-probe advertises priority/1 next to elastic-claims/1', () => {
 
 test('validators: an unknown tier is medium; accrued wait must be an integer in [0, 24h], otherwise 0', () => {
   for (const tier of ['high', 'medium', 'low']) assert.equal(remotePriorityFrom({ priorityRequested: tier }).priority, tier);
-  for (const bad of ['urgent', 'HIGH', '', null, undefined, 2, {}, ['high']]) assert.equal(remotePriorityFrom({ priorityRequested: bad }).priority, 'medium', String(bad));
+  for (const bad of ['critical', 'HIGH', '', null, undefined, 2, {}, ['high']]) assert.equal(remotePriorityFrom({ priorityRequested: bad }).priority, 'medium', String(bad));
   assert.equal(remotePriorityFrom({}).priority, 'medium');
   assert.equal(remotePriorityFrom(undefined).accruedMs, 0);
   for (const ok of [0, 1, 90_000, 86_400_000]) assert.equal(sanitizeAccruedMs(ok), ok);
@@ -166,7 +166,7 @@ const historyRows = (state) => fs.readFileSync(paths(state).history, 'utf8').tri
 
 test('runner: invalid priority fields fall back to medium and zero accrued wait', async () => {
   const { env, state, root } = runnerEnvAndRoot();
-  const run = await remoteExec({ priorityRequested: 'urgent', priorityAccruedMs: 86_400_001 }, { env, root });
+  const run = await remoteExec({ priorityRequested: 'critical', priorityAccruedMs: 86_400_001 }, { env, root });
   assert.equal(run.code, 0, run.err);
   const [row] = historyRows(state);
   assert.deepEqual([row.priorityRequested, row.priorityAdmitted], ['medium', 'medium']);
