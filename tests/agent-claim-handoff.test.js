@@ -107,6 +107,23 @@ const scenarios = {
     assert.equal(typeof calls.find(([n]) => n === 'ld_claim')[1][2], 'string');
   },
 
+  'a machine with room for one 4-core test claims one while it is not yet admitted, and two with room for two (PKG-697)': async (w, rw, load) => {
+    const { claimOnce, claimFigures } = await load('agent/claims.js');
+    const s1 = await w.as(logins.s1);
+    for (const n of [1, 2]) {
+      await call(s1, 'ld_enqueue', tid(n), 'repoA', 'default', `lk${n}`, { protocol: 1 }, { cpuCores: 4 }, { key: 'k', sha256: 'x', bytes: 1, blobs: [] }, [], 4, 2 ** 20, 0);
+    }
+    writeGlobalConfig(rw.ctx.home, { schedulerMode: 'active', cpuAdmissionPercent: 100, cpuReserveCores: 1, memoryReserveBytes: 0 });
+    const core = await coreFor(rw, load, []);
+    const attempt = (cores) => claimOnce({ core, remoteRoot: rw.root, block: open, figures: (ask) => claimFigures({
+      ...ask, host: { cpuCores: cores, memoryBytes: 2 ** 36 }, measure: async () => ({ hostBusyCores: 0, cores }), memoryReader: () => ({ totalBytes: 2 ** 36, availableBytes: 2 ** 35, macPressure: null }),
+    }) });
+    assert.equal((await attempt(5)).status, 'claimed');
+    assert.equal((await attempt(5)).status, 'none', 'the first claim holds all 4 cores before it is admitted');
+    assert.equal((await w.ticket(tid(2))).state, 'queued');
+    assert.equal((await attempt(9)).status, 'claimed');
+  },
+
   'none leaves no pending req, and upgrade is answered, clears the req and is not an error': async (w, rw, load) => {
     const { claimOnce } = await load('agent/claims.js');
     const { readPendingClaim } = await load('agent/store.js');

@@ -79,7 +79,7 @@ export const readLaneId = (remoteRoot, execId) => {
 };
 
 export const liveExecutions = (records, remoteRoot) => records.filter((r) => UNADMITTED_SUBPHASES.has(r.subphase))
-  .map((r) => ({ weight: Number(r.claim?.header?.weight) || 0, memoryBytes: Number(r.claim?.header?.memoryBytes) || 0, laneId: readLaneId(remoteRoot, r.execId) }));
+  .map((r) => ({ weight: Number(r.claim?.header?.weight) || 0, cpuCores: Number(r.claim?.cpuCores ?? r.claim?.header?.cpuCores) || 0, memoryBytes: Number(r.claim?.header?.memoryBytes) || 0, laneId: readLaneId(remoteRoot, r.execId) }));
 
 export const unadmittedExecutions = (executions, knownLaneIds) => executions.filter((e) => e.laneId === null || !knownLaneIds.has(e.laneId));
 
@@ -95,7 +95,8 @@ export function freeWeightOf({ capacity, used, queued, pendingWeights, cfg }) {
  * The free CPU, memory and weight a claim offers, the CPU budget and the broker's per-ticket weight limit. Active mode measures this host as
  * `remote-probe` does and answers null (skip the tick) when the measurement is missing; shadow mode offers the static budget, which is finite.
  * `executions` is read after the lease and queue snapshots, and `used` comes from that same lease snapshot, so an execution that is enqueued or
- * leased mid-call is charged exactly once. Active free memory is what this host's own admission would accept (`admissibleMemoryBytes`, over
+ * leased mid-call is charged exactly once. Active free CPU is admission's headroom less the cores of locally queued lanes (an elastic one at its
+ * declaration, the most it can be granted) and of executions not yet queued. Active free memory is what this host's own admission would accept (`admissibleMemoryBytes`, over
  * the held leases) less the memory of locally queued lanes and of executions not yet queued, which neither the leases nor the OS's available figure show yet.
  */
 export async function claimFigures({ cfg = loadGlobalConfig(), host = detectResourceCapacity(), executions = () => [], memoryReader = readMemoryInfo, measure = measureHostCpuReadOnly } = {}) {
@@ -119,9 +120,12 @@ export async function claimFigures({ cfg = loadGlobalConfig(), host = detectReso
   const used = heldLeases.reduce((sum, l) => sum + (l.weight || 0), 0);
   const pending = unadmittedExecutions(executions(), known);
   const freeWeight = freeWeightOf({ capacity: status.capacity, used, queued, pendingWeights: pending.map((e) => e.weight), cfg });
-  const queuedMem = queued.filter(Boolean).reduce((sum, t) => sum + leaseResources(t, cfg).memoryBytes, 0);
+  const queuedNeeds = queued.filter(Boolean).map((t) => leaseResources(t, cfg));
+  const queuedCpu = queuedNeeds.reduce((sum, r) => sum + r.cpuCores, 0);
+  const queuedMem = queuedNeeds.reduce((sum, r) => sum + r.memoryBytes, 0);
+  const pendingCpu = pending.reduce((sum, e) => sum + e.cpuCores, 0);
   const pendingMem = pending.reduce((sum, e) => sum + e.memoryBytes, 0);
-  return { freeCpu: headroom.cpuCores, freeMem: clampMem(admissibleMem - queuedMem - pendingMem), budgetCpu, freeWeight, weightLimit };
+  return { freeCpu: Math.max(0, headroom.cpuCores - queuedCpu - pendingCpu), freeMem: clampMem(admissibleMem - queuedMem - pendingMem), budgetCpu, freeWeight, weightLimit };
 }
 
 /**
