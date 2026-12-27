@@ -113,19 +113,50 @@ describe('focus repos are claimed first (PKG-702) on a disposable Postgres', { s
     assert.equal((await take(other, tight)).id, tid(2), 'an urgent focus head never holds back another urgent test');
   });
 
-  test('an urgent head that does not fit reserves at once', async () => {
+  test('an urgent head that does not fit reserves at once, only while a list is in force', async () => {
     const w = await World.create(cluster);
     await busy(w);
+    await setFocus(w);
     await add(w, 1, 1);
     await add(w, 2, 2, { cpu: 8, priority: 9 });
     assert.deepEqual(await take(w, tight), { status: 'none', reserved_for: tid(2) });
+    await setFocus(w, []);
+    assert.equal((await take(w, tight)).id, tid(1), 'clearing the list undoes it');
+  });
+
+  test('a focus test holds nothing back from another focus test', async () => {
+    const w = await World.create(cluster);
+    await busy(w);
+    await setFocus(w);
+    await add(w, 1, 1, { repoName: FOCUS, cpu: 8, priority: 7 });
+    await add(w, 2, 2, { repoName: FOCUS });
+    await add(w, 2, 3);
+    assert.equal(await run(w, tight), tid(2));
+    assert.deepEqual(await take(w, tight), { status: 'none', reserved_for: tid(1) });
+  });
+
+  test('a list nobody sets again lapses', async () => {
+    const w = await World.create(cluster);
+    await openRepoMode(w, logins.a1);
+    await setNow(w, at(0));
+    await setFocus(w);
+    await add(w, 1, 1, { priority: 7 });
+    await add(w, 2, 2, { repoName: FOCUS, priority: 4 });
+    const active = async () => (await call(await w.as(logins.s1), 'ld_focus')).active;
+    await setNow(w, at(361));
+    assert.equal(await active(), false);
+    assert.equal(await run(w), tid(1));
+    await add(w, 361, 3, { priority: 7 });
+    await setFocus(w);
+    assert.equal(await active(), true);
+    assert.equal((await take(w)).id, tid(2));
   });
 
   test('the list is refused while the installed ld_claim does not read it', async () => {
     const w = await World.create(cluster);
     const su = await w.su();
     const { rows: [{ def }] } = await su.query("SELECT pg_get_functiondef(oid) AS def FROM pg_proc WHERE pronamespace = 'lane_dispatch'::regnamespace AND proname = 'ld_claim'");
-    const old = def.replace('c.focus_repos INTO', "'{}'::text[] INTO");
+    const old = def.replaceAll('c.focus_repos', "'{}'::text[]");
     assert.doesNotMatch(old, /focus_repos/);
     await su.query(old);
     await assert.rejects(setFocus(w), (err) => err.code === '55000' && /functions\.sql/.test(err.message));

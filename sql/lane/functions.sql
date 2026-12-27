@@ -1334,7 +1334,7 @@ END $$;
 -- p_capacity_cpu / p_capacity_mem: what this runner could offer once its own claims end (BRAIN-1099). A runner that sends them holds back: while the top
 -- ticket it could ever fit has waited age_horizon_s and does not fit now, and the runner holds a claim whose end frees room, it claims nothing past it.
 -- p_free_weight / p_weight_limit: the weight its broker can admit now and the most it charges one ticket (BRAIN-1106); the head must fit it too.
--- PKG-702: a focus repo's or a priority 9 ticket at that top reserves at once, against anything below priority 9.
+-- PKG-702: while a focus list is in force, a ticket at that top reserves at once against any of a lower focus_rank. A list not set again for focus_ttl_s counts as empty.
 -- p_has_tools: the ld_needed_tools names on the agent's PATH; a 4-argument claim (an agent older than BRAIN-1135) never takes a ticket that requires a tool.
 CREATE OR REPLACE FUNCTION lane_dispatch.ld_claim(p_req uuid, p_free_cpu real, p_free_mem bigint, p_held_keys text[] DEFAULT '{}', p_has_tools text[] DEFAULT '{}',
                                                   p_capacity_cpu real DEFAULT NULL, p_capacity_mem bigint DEFAULT NULL,
@@ -1361,10 +1361,10 @@ BEGIN
   END IF;
   v_now := lane_dispatch.now();
   IF v_drain_until > v_now THEN RETURN jsonb_build_object('status', 'none', 'draining', true, 'drain_until', v_drain_until); END IF;
-  SELECT make_interval(secs => c.avoid_grace_s), make_interval(secs => c.elastic_floor_after_s), c.focus_repos INTO v_avoid_grace, v_floor_after, v_focus FROM lane_dispatch.cluster c WHERE c.id = 1;
+  SELECT make_interval(secs => c.avoid_grace_s), make_interval(secs => c.elastic_floor_after_s), CASE WHEN c.focus_set_at > v_now - make_interval(secs => c.focus_ttl_s) THEN c.focus_repos ELSE '{}' END INTO v_avoid_grace, v_floor_after, v_focus FROM lane_dispatch.cluster c WHERE c.id = 1;
   SELECT count(*) INTO v_held FROM lane_dispatch.tickets t WHERE t.host = v_me.host AND t.state IN ('claimed','running');
   IF v_held >= v_me.max_claims THEN RETURN jsonb_build_object('status', 'none'); END IF;
-  SELECT t.id, t.priority, t.cpu_cores, lane_dispatch.claim_need(t.cpu_cores, t.min_cpu_cores, v_now - t.created_at, v_floor_after) AS need INTO v_t FROM lane_dispatch.tickets t
+  SELECT t.id, lane_dispatch.focus_rank(t.priority, lane_dispatch.ticket_repo(t.header), v_focus) AS focus_rank, t.cpu_cores, lane_dispatch.claim_need(t.cpu_cores, t.min_cpu_cores, v_now - t.created_at, v_floor_after) AS need INTO v_t FROM lane_dispatch.tickets t
    WHERE t.state = 'queued' AND NOT t.cancel_requested AND t.min_protocol <= v_protocol AND t.not_before <= v_now
      AND lane_dispatch.eligible(t.requires_tags, lane_dispatch.ticket_repo(t.header), v_me.tags, v_me.allowed_repos, v_me.repo_mode)
      AND lane_dispatch.placeable_on(t.class_platform, t.avoid_hosts, v_me.host, v_me.platform)
@@ -1381,9 +1381,8 @@ BEGIN
   IF NOT FOUND THEN RETURN jsonb_build_object('status', 'none'); END IF;
   v_token := gen_random_uuid();
   IF p_capacity_cpu IS NOT NULL AND v_held > 0 THEN
-    SELECT t.id, t.priority, lane_dispatch.claim_need(t.cpu_cores, t.min_cpu_cores, v_now - t.created_at, v_floor_after) AS need, t.memory_bytes,
-           lane_dispatch.ticket_weight(t.header, p_weight_limit) AS weight, CASE WHEN t.ages THEN v_now - t.created_at ELSE interval '0' END AS credited,
-           lower(lane_dispatch.ticket_repo(t.header)) = ANY (v_focus) AS focus INTO v_head FROM lane_dispatch.tickets t
+    SELECT t.id, lane_dispatch.focus_rank(t.priority, lane_dispatch.ticket_repo(t.header), v_focus) AS focus_rank, lane_dispatch.claim_need(t.cpu_cores, t.min_cpu_cores, v_now - t.created_at, v_floor_after) AS need, t.memory_bytes,
+           lane_dispatch.ticket_weight(t.header, p_weight_limit) AS weight, CASE WHEN t.ages THEN v_now - t.created_at ELSE interval '0' END AS credited INTO v_head FROM lane_dispatch.tickets t
    WHERE t.state = 'queued' AND NOT t.cancel_requested AND t.min_protocol <= v_protocol AND t.not_before <= v_now
      AND lane_dispatch.eligible(t.requires_tags, lane_dispatch.ticket_repo(t.header), v_me.tags, v_me.allowed_repos, v_me.repo_mode)
      AND lane_dispatch.placeable_on(t.class_platform, t.avoid_hosts, v_me.host, v_me.platform)
@@ -1396,7 +1395,7 @@ BEGIN
             lane_dispatch.eff_score(t.priority, t.ages, extract(epoch FROM v_now - t.created_at)) DESC,
             lane_dispatch.fifo_since(t.priority, t.ages, t.created_at, v_now) NULLS LAST,
             lane_dispatch.scarcity(t.requires_tags, lane_dispatch.ticket_repo(t.header), t.class_platform, t.avoid_hosts), t.created_at, t.id LIMIT 1;
-    IF FOUND AND (extract(epoch FROM v_head.credited) >= lane_dispatch.age_horizon_s() OR ((v_head.priority >= 9 OR v_head.focus) AND v_t.priority < 9))
+    IF FOUND AND (extract(epoch FROM v_head.credited) >= lane_dispatch.age_horizon_s() OR (cardinality(v_focus) > 0 AND v_head.focus_rank > v_t.focus_rank))
        AND NOT (v_head.need <= p_free_cpu AND v_head.memory_bytes <= p_free_mem AND v_head.weight <= coalesce(p_free_weight::numeric, 'Infinity'::numeric)) THEN
       RETURN jsonb_build_object('status', 'none', 'reserved_for', v_head.id);
     END IF;

@@ -1,11 +1,13 @@
 -- PKG-702: the focus list. A waiting test of a listed repo is claimed before other repos' tests (ld_claim, functions.sql); priority 9 stays first. Empty, the default, changes nothing.
-ALTER TABLE lane_dispatch.cluster ADD COLUMN focus_repos text[] NOT NULL DEFAULT '{}', ADD COLUMN focus_set_at timestamptz;
+-- Its publisher sets it again every hour; after focus_ttl_s without that it lapses, so a dead publisher cannot hold other projects back for good.
+ALTER TABLE lane_dispatch.cluster ADD COLUMN focus_repos text[] NOT NULL DEFAULT '{}', ADD COLUMN focus_set_at timestamptz,
+  ADD COLUMN focus_ttl_s int NOT NULL DEFAULT 21600 CHECK (focus_ttl_s > 0);
 
 CREATE OR REPLACE FUNCTION lane_dispatch.ld_focus() RETURNS jsonb
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, lane_dispatch, pg_temp AS $$
 BEGIN
   PERFORM lane_dispatch.ld_entry();
-  RETURN (SELECT jsonb_build_object('repos', to_jsonb(c.focus_repos), 'set_at', c.focus_set_at, 'age_s', floor(extract(epoch FROM lane_dispatch.now() - c.focus_set_at))::bigint)
+  RETURN (SELECT jsonb_build_object('repos', to_jsonb(c.focus_repos), 'set_at', c.focus_set_at, 'active', cardinality(c.focus_repos) > 0 AND coalesce(c.focus_set_at > lane_dispatch.now() - make_interval(secs => c.focus_ttl_s), false), 'age_s', floor(extract(epoch FROM lane_dispatch.now() - c.focus_set_at))::bigint)
             FROM lane_dispatch.cluster c WHERE c.id = 1);
 END $$;
 REVOKE ALL ON FUNCTION lane_dispatch.ld_focus() FROM PUBLIC;

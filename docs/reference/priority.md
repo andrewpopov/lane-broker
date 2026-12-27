@@ -248,14 +248,16 @@ nothing here claims it: compare wait distributions by tier, and do not read a ca
 The queue holds one focus list of `owner/name` repos (migration 021), matched against the repo name a submitter stamps
 on its ticket. `ld_set_focus(text[])` replaces it (`lane_admin` only, `'{}'` clears it) and `ld_focus()` reads it
 (submitters and admins). Setting it is refused while the installed `ld_claim` does not read the list: apply
-`sql/lane/functions.sql` first.
+`sql/lane/functions.sql` first. Its publisher sets it again every hour; a list not set for `cluster.focus_ttl_s` (6 h)
+counts as empty, and `ld_focus()` then says `active: false`.
 
 - **Order.** A runner claims priority 9 first, then focus repos, then the rest; the usual queue order holds inside each
   group. Running and claimed tests are never touched, and an empty list leaves the order as it was.
 - **Reserve.** When the first ticket a runner could ever fit is priority 9 or a focus repo's and does not fit now, the
   runner holds back at once instead of after an hour, but only while it runs a claim of its own whose end can make room,
-  and this immediate hold is never placed against a priority 9 ticket. A ticket the runner cannot run (tags, tools,
-  repo, class, total size) holds nothing. The priority 9 part applies with an empty focus list too.
+  and only against a lower group: focus tests never hold each other back this way, and nothing holds back
+  priority 9. A ticket the runner cannot run (tags, tools,
+  repo, class, total size) holds nothing. With no list in force there is no immediate hold.
 - **`urgent`.** `lane run --priority urgent` is priority 9 in the pull queue. It is for release tests and fixes that
   keep a live service up, nothing else. A caller checks for the `priority-urgent/1` capability first: an older
   lane-broker refuses the word. On the submitting host it ranks as `high`,
