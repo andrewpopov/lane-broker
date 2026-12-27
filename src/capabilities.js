@@ -51,10 +51,14 @@ export const RESULT_READ_CAPABILITY = 'result/1';
 // BRAIN-1853: `lane doctor --dispatch-only` checks a node's submitter; a caller probes this before running it.
 export const DOCTOR_DISPATCH_ONLY_CAPABILITY = 'doctor-dispatch-only/1';
 
+// PKG-702: `--priority urgent` is accepted; an older lane-broker refuses the word, so a caller checks this before sending it.
+export const PRIORITY_URGENT_CAPABILITY = 'priority-urgent/1';
+
 /** The ONE list: `lane remote-probe` advertises it and `lane capabilities --json` prints it. */
 export const CAPABILITIES = [
   ELASTIC_CLAIMS_CAPABILITY,
   PRIORITY_CAPABILITY,
+  PRIORITY_URGENT_CAPABILITY,
   ARTIFACTS_CAPABILITY,
   SIM_SAFE_BACKFILL_CAPABILITY,
   LANE_AGING_CAPABILITY,

@@ -120,7 +120,7 @@ test('enqueue persists the priority fields: requested, admitted (== requested in
   const plain = await enqueue(state, ticket('m'));
   assert.equal(plain.priorityRequested, 'medium');
   assert.equal(plain.priorityAdmitted, 'medium');
-  const bogus = await enqueue(state, ticket('x', { priorityRequested: 'urgent' }));
+  const bogus = await enqueue(state, ticket('x', { priorityRequested: 'critical' }));
   assert.equal(bogus.priorityRequested, 'medium', 'an unknown tier is medium');
   assert.deepEqual(listQueue(state).map((t) => t.id), ['h', 'm', 'x'], 'queue order stays FIFO by seq');
 });

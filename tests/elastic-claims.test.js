@@ -520,6 +520,7 @@ test('remote-probe advertises elastic-claims/1', () => {
   assert.deepEqual(JSON.parse(res.stdout).capabilities, [
     ELASTIC_CLAIMS_CAPABILITY,
     PRIORITY_CAPABILITY,
+    'priority-urgent/1',
     ARTIFACTS_CAPABILITY,
     'sim-safe-backfill/1',
     'lane-aging/1',
