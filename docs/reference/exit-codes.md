@@ -20,7 +20,7 @@ summary: The exit codes lane run and the other lane and lane-store commands retu
 | `77` | BRAIN-769: a ticket that fell back from a remote attempt to a local run failed to prepare the tree (`remoteDeps` install or `remoteSetup`); the command never ran, or the tree stayed held by another run past `localTreeLockWaitMs` (global config, positive integer ms, default 6 h). Prints `lane: local-setup failed (<phase>) — infrastructure, not the command`. |
 | `79` | BRAIN-700: refused to re-run byte-identical content that already failed ("Known-red refusal"); pass `--retry "<why>"`. |
 | `80` | `lane priority` without `--reason` (with it: 1 refused or not confirmed, 2 usage): no such ticket, or it already finished (result, cancel, expire or withdraw marker). |
-| `81` | `lane priority`: the ticket is in the wrong state: running, or queued on a runner / owned by a submitter (cancel and resubmit with `--priority`). |
+| `81` | `lane priority` without `--reason` (with it: 1): the ticket is in the wrong state: running, or queued on a runner / owned by a submitter (cancel and resubmit with `--priority`). |
 | `82` | `lane result`: the id is a known job (queued, running, or settling) with no result yet. |
 | `83` | `lane result`: no such job: the id is neither queued, leased, attempted nor resulted. |
 | `84` | `lane result`: the result file or a live record for the id is malformed or unreadable; absence is not claimed. |
