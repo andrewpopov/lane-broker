@@ -8,6 +8,12 @@ reference restates it as of the installed 0.34.0.** Its release commits
 (`lane-broker <version> (...)`) are the other release-by-release source; this
 changelog keeps the fleet-specific incidents and install notes that are not there.
 
+## 0.148.0
+
+- `lane runner block-tests <host> --reason "<why>" [--for <duration>]` stops a pull runner taking new tests until lifted or for a duration, `lane runner allow-tests <host>` lifts it, and `lane runner status` shows who blocked which machine and why. Needs queue migration 020. (#417)
+- Set activeHeartbeatMs to cap the running lane heartbeat interval independently of queue polling. (#418)
+- A green re-run of failed test files no longer reports a file as run when any of its tests was skipped or todo. (#416)
+
 ## 0.147.0
 
 - `lane node-setup` takes `--first-work <json>`, and `bosun/lane.yaml` a `firstWork` param, to set the runner's `firstWork` list (`-` removes it; the default `keep` leaves the config as it is). Update a node's package before setting it. (#411)
