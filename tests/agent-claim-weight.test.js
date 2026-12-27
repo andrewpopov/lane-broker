@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { makeTmpDir } from './helpers/tmp.js';
 import { freshEnv, writeGlobalConfig } from './helpers.js';
@@ -208,4 +209,19 @@ test('free weight: canaries on the weight arithmetic', async () => {
   await assertCanaryFails(CLAIMS, ['const queuedWeight = queued.filter(Boolean)', 'const queuedWeight = [].filter(Boolean)'], freeWeightCase('a ticket queued in the local broker is charged'));
   await assertCanaryFails(CLAIMS, ['(Number(clampQueuedWeight(t, cfg, capacity).weight) || 0)', '(Number(t.weight) || 0)'], freeWeightCase('an oversized queued ticket is charged at the broker limit'));
   await assertCanaryFails(CLAIMS, ['sum + Math.min(w, limit)', 'sum + w'], freeWeightCase('an oversized pending execution is charged at the broker limit'));
+});
+
+test('an offer is measured at the given host capacity and capped at its budget (PKG-697)', async (t) => {
+  const { claimFigures } = await realSrc(CLAIMS);
+  const { state, home } = freshEnv();
+  const keys = ['LANE_BROKER_HOME', 'LANE_BROKER_STATE', 'LANE_BROKER_TEST_HOST_CORES'];
+  const saved = keys.map((key) => process.env[key]);
+  Object.assign(process.env, { LANE_BROKER_HOME: home, LANE_BROKER_STATE: state, LANE_BROKER_TEST_HOST_CORES: '18' });
+  t.after(() => keys.forEach((key, i) => { if (saved[i] === undefined) delete process.env[key]; else process.env[key] = saved[i]; }));
+  writeGlobalConfig(home, { schedulerMode: 'active', cpuReserveCores: 0, cpuAdmissionPercent: 75 });
+  const cfg = loadGlobalConfig({ home });
+  const offer = async (measure) => (await claimFigures({ cfg, host: { cpuCores: 8, memoryBytes: 64 * GIB }, measure, memoryReader: () => ({ availableBytes: 32 * GIB, totalBytes: 64 * GIB }) })).freeCpu;
+  assert.equal(await offer(async () => ({ hostBusyCores: 4, cores: 18 })), 2, 'busy cores come off the 8-core budget, not the 18 the agent sees');
+  t.mock.method(os, 'loadavg', () => [0, 0, 0]);
+  assert.ok(await offer(async () => null) <= 6, 'the unmeasured fallback is capped at the local budget');
 });

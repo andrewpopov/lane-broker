@@ -9,7 +9,7 @@ import { collectStatus } from '../status.js';
 import { listLeases } from '../lease.js';
 import { HELD_STATES, listQueue } from '../scheduler.js';
 import { clampQueuedWeight, queuedWeightLimit } from '../exclusive.js';
-import { readMemoryInfo } from '../cpu.js';
+import { measureHostCpuReadOnly, readMemoryInfo } from '../cpu.js';
 import { admissibleMemoryBytes, detectResourceCapacity, cpuBudgetCores, effectiveWeightCapacity, leaseResources } from '../resources.js';
 import { PROBE_LOCK_WAIT_MS, probeCpuHeadroom, probeHeadroom } from '../remote-runner.js';
 import { clearPendingClaim, newExecutionRecord, readPendingClaim, recordClaimHold, releaseOutbox, writePendingClaim } from './store.js';
@@ -98,7 +98,7 @@ export function freeWeightOf({ capacity, used, queued, pendingWeights, cfg }) {
  * leased mid-call is charged exactly once. Active free memory is what this host's own admission would accept (`admissibleMemoryBytes`, over
  * the held leases) less the memory of locally queued lanes and of executions not yet queued, which neither the leases nor the OS's available figure show yet.
  */
-export async function claimFigures({ cfg = loadGlobalConfig(), host = detectResourceCapacity(), executions = () => [], memoryReader = readMemoryInfo } = {}) {
+export async function claimFigures({ cfg = loadGlobalConfig(), host = detectResourceCapacity(), executions = () => [], memoryReader = readMemoryInfo, measure = measureHostCpuReadOnly } = {}) {
   const budgetCpu = cpuBudgetCores(host, cfg);
   const capacity = effectiveWeightCapacity(cfg, host.cpuCores);
   const weightLimit = queuedWeightLimit(cfg.maxLaneWeight, capacity);
@@ -106,7 +106,12 @@ export async function claimFigures({ cfg = loadGlobalConfig(), host = detectReso
   const status = await collectStatus({ lockTimeoutMs: PROBE_LOCK_WAIT_MS });
   const brokerRoot = ensureStateDirs().root;
   const leases = listLeases(brokerRoot);
-  const cpuHeadroom = await probeCpuHeadroom(brokerRoot, cfg, leases.filter((l) => HELD_STATES.has(l.state)));
+  // PKG-697: measured at `host`'s capacity, which may be narrower than what this process reads for itself.
+  const measureAtHost = async () => {
+    const sample = await measure();
+    return sample && { ...sample, cores: host.cpuCores, hostBusyCores: Math.min(sample.hostBusyCores, host.cpuCores) };
+  };
+  const cpuHeadroom = await probeCpuHeadroom(brokerRoot, cfg, leases.filter((l) => HELD_STATES.has(l.state)), { capacityCores: host.cpuCores, measure: measureAtHost });
   const headroom = probeHeadroom(status.resources, cfg, true, undefined, cpuHeadroom);
   if (!headroom || !Number.isFinite(headroom.cpuCores)) return null;
   const heldLeases = leases.filter((l) => HELD_STATES.has(l.state));
@@ -119,7 +124,7 @@ export async function claimFigures({ cfg = loadGlobalConfig(), host = detectReso
   const freeWeight = freeWeightOf({ capacity: status.capacity, used, queued, pendingWeights: pending.map((e) => e.weight), cfg });
   const queuedMem = queued.filter(Boolean).reduce((sum, t) => sum + leaseResources(t, cfg).memoryBytes, 0);
   const pendingMem = pending.reduce((sum, e) => sum + e.memoryBytes, 0);
-  return { freeCpu: headroom.cpuCores, freeMem: clampMem(admissibleMem - queuedMem - pendingMem), budgetCpu, freeWeight, weightLimit };
+  return { freeCpu: Math.min(headroom.cpuCores, budgetCpu), freeMem: clampMem(admissibleMem - queuedMem - pendingMem), budgetCpu, freeWeight, weightLimit };
 }
 
 /**
