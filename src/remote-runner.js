@@ -528,11 +528,10 @@ export async function remoteExecCommand({ root = defaultRemoteRoot(), stdin = pr
   else delete process.env.LANE_BROKER_RUNNER;
   if (header.runnerSpeedFactor !== undefined) process.env.LANE_BROKER_RUNNER_SPEED_FACTOR = String(header.runnerSpeedFactor);
   else delete process.env.LANE_BROKER_RUNNER_SPEED_FACTOR;
+  // PKG-705: the jobs of one runner user share a browser folder, and an install deletes every version whose install folder is gone.
+  process.env.PLAYWRIGHT_SKIP_BROWSER_GC ??= '1';
 
   const workDir = path.join(ticketDir, 'work');
-  // Every phase env is derived from this process's env (buildDepsEnv, the
-  // pipeline's setup/command children, and a protocol-1 argv via runCommand),
-  // so setting it once here covers them all.
   const tmpDir = createOwnedTmpDir(execId);
   atomicWriteFile(path.join(ticketDir, 'tmp-dir'), tmpDir);
   Object.assign(process.env, tmpEnv(tmpDir));
