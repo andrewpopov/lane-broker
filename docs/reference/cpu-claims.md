@@ -139,7 +139,7 @@ still apply below it, down to `minCpuCores`. A run granted less than it requeste
 (`mean / granted x requested`), so a throttled run cannot talk the lane down further. With fewer than 5 samples nothing changes.
 
 Never right-sized: an explicit `--cpu`, an `exclusive` lane, a lane with `rightSize: false`, and every lane when the global
-`rightSizeFromHistory` is `false` (default `true`). Memory and weight are untouched. Because the request follows the grant, a
+`rightSizeFromHistory` is `false` (default `true`). Weight is untouched; memory is learned separately (below). Because the request follows the grant, a
 lane whose workers size from `LANE_BROKER_CPU_CORES` can only drift down while its p90 mean stays under the request divided by 1.2;
 set `rightSize: false` (or `--cpu`) on a lane that must keep its declared width.
 
@@ -147,6 +147,36 @@ set `rightSize: false` (or `--cpu`) on a lane that must keep its declared width.
 `grantedCpuCores` and `rightSized`. The history row records `requestedCpuCores` (what admission was asked for) and, only
 when it differs from the declaration, `declaredCpuCores`. `lane suggest` reads `resources.cpuCores`, which is now the right-sized
 request, so its `declared=` column shows that request once a lane is right-sized.
+
+#### Learned memory reservations (PKG-716)
+
+The same switches size memory. Once a (repo, lane) has **5 passing runs with a memory peak** (exit 0, no signal, not cancelled)
+among its most recent 50 in the last 14 days, `lane run` reserves
+
+    learned = max(1.5 x p90 peak, 1.15 x highest peak), at least 512 MiB
+
+instead of the declared `memoryBytes`. A run's peak is `observedCgroupMemoryPeakBytes`, else `observedRssPeakBytes`. The
+learned value may be below or above the declaration. A value below it is used as is. A value above it is capped, so a raise
+never causes a refusal or a ticket that waits forever:
+
+- **There** (a remote-eligible run): the largest reservation any passing pull-queue run held in the last 14 days on a runner
+  where this lane also passed a pull-queue run, counting only runs that held at least this claim's smallest CPU at the same time.
+- **Here** (unless this machine only dispatches): what this machine could ever admit once its own leases drain: total memory
+  minus `memoryReserveBytes`, bounded by available memory plus what live leases observably hold, minus the reserve. Memory held
+  by other processes is not counted. A sim lane under active `classes` caps is also held to `classes.sim.capMemoryBytes`.
+- A run that can go to either place gets the smaller limit. A limit is never below the declaration.
+- A run that asks for certain machines (`--runner`, `--tag`, `--avoid-host`, `--class`) is never raised above its declaration.
+
+When the reservation changes, stderr says `lane run: memory <declared> -> <learned> (history, <n> runs)`. The learned value is
+what admission charges, what the lease and history row record in `resources.memoryBytes`, what a remote runner is asked to
+reserve and what the child sees in `LANE_BROKER_MEMORY_BYTES`. A change of memory alone writes no `declaredCpuCores`.
+
+Not learned: an explicit `--memory`, an `exclusive` lane, a runner's own intake (it takes the submitter's figures) and a nested
+run. A nested run (inside a live lease, `LANE_BROKER_LEASE` naming a lease that exists) with no `--memory` reserves the smaller
+of its declaration and its parent's reservation, so a parent that learned a smaller figure does not refuse its own nested run.
+A nested `--memory` above the parent's is still refused (exit 64). A `LANE_BROKER_LEASE` that names no lease is a fresh run.
+
+To turn it off: `rightSize: false` on a lane, or `rightSizeFromHistory: false` on a machine. Both also stop CPU right-sizing.
 
 ### Unapproved CPU cap (`maxUnapprovedCpuCores`)
 

@@ -3,12 +3,11 @@ import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { supervisorNodeFlags } from './supervisor-node-flags.js';
-import { spawn, execFileSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { ensureStateDirs, writeReleasedMarkerFile, withLock, paths, stateHome, readJsonSafe, appendHistory, LockTimeoutError, MigrationInProgressError, assertNotMigrating, isUuid, canonicalTicketId } from './state.js';
 import { classTransportMismatch } from './classes.js';
 import { remoteExcludePreflight } from './remote-exclude.js';
-import { MIN_CPU_GRANT_CORES } from './cpu-limit.js';
 import { resolveTicketConfig, reloadGlobalConfig, isDispatchOnly, pullConfigured, resolvePriority, assertHostConfigHookless, ConfigError, CONFIG_FROM_ENV, deadlineProblem, resolveDeadline } from './config.js';
 import { isPidAlive, readLease, LEASE_STATE, NOT_FOUND_GRACE_MS } from './lease.js';
 import { listQueue } from './scheduler.js';
@@ -24,13 +23,12 @@ import { DUPLICATE_SUBMISSION_EXIT, readAttempt } from './attempts.js';
 import { waitCommand } from './wait.js';
 import { stampPriorityOrigin } from './priority-clock.js';
 import { isValidGroupId } from './priority.js';
-import { NO_RUNNER_EXIT_CODE, detectResourceCapacity, leaseResources, resolveTicketResources, capUnapprovedCpu, checkResourceBudget, localSimRefusal, dispatchOnlyRefusal, locallyRefusedNow } from './resources.js';
+import { NO_RUNNER_EXIT_CODE, detectResourceCapacity, leaseResources, checkResourceBudget, localSimRefusal, dispatchOnlyRefusal, locallyRefusedNow } from './resources.js';
 import { hostOnlyPaths, hostPathsRefusal } from './host-paths.js';
 import { acceptedLocalReason, LOCAL_REASON_CATEGORIES, localReasonRefusal } from './local-reason.js';
 import { argvFingerprint } from './cpu-estimates.js';
 import { readHistoryRows } from './suggest.js';
-import { rightSizedCpuCores } from './right-size.js';
-import { scrubbedGitEnv } from './remote-manifest.js';
+import { resolveClaim } from './claim-size.js';
 import { repoName, originUrlOf } from './repo-name.js';
 import { isExclusive, oversizedWeight, oversizedWeightMessage, EXCLUSIVE_PURPOSES, exclusiveDeadlineProblem } from './exclusive.js';
 import { parseScrubCommandEnv, scrubCommandEnv, SCRUB_COMMAND_ENV_VAR } from './scrub-command-env.js';
@@ -120,32 +118,6 @@ export function waitForStreamEnd(stream, idleMs = 2000) {
     stream.once('close', done);
     stream.once('error', done);
   });
-}
-
-/** BRAIN-552: the approval a parsed committed `.lane-broker.json` gives `lane`. An explicit lane with no cpuCores claims its weight, as resolveTicketResources does. */
-function laneApprovalFrom(committed, lane) {
-  const declared = committed?.lanes && Object.prototype.hasOwnProperty.call(committed.lanes, lane) ? committed.lanes[lane] : null;
-  if (declared === null || typeof declared !== 'object') return { ceiling: null, reason: `lane "${lane}" is not declared in the committed .lane-broker.json` };
-  const ceiling = declared.cpuCores ?? declared.weight;
-  return Number.isFinite(ceiling) ? { ceiling, reason: `the committed .lane-broker.json declares lane "${lane}" at cpu ${ceiling}` } : { ceiling: null, reason: `lane "${lane}" declares no cpu in the committed .lane-broker.json` };
-}
-
-/**
- * BRAIN-552: the cpuCores `lane` declares under `lanes` in the COMMITTED `.lane-broker.json`, or why it is not approved. When the config
- * came from the default branch (BRAIN-713) that text is the committed one; otherwise `git show HEAD:` (never the working tree).
- */
-function committedLaneApproval(checkoutRoot, lane, configSource) {
-  if (configSource.from === 'default-branch') return laneApprovalFrom(JSON.parse(configSource.text), lane);
-  if (!checkoutRoot) return { ceiling: null, reason: 'there is no git checkout' };
-  let committed;
-  try {
-    committed = JSON.parse(
-      execFileSync('git', ['show', 'HEAD:.lane-broker.json'], { cwd: checkoutRoot, encoding: 'utf8', env: scrubbedGitEnv(), stdio: ['ignore', 'pipe', 'ignore'], timeout: 5000 }),
-    );
-  } catch {
-    return { ceiling: null, reason: 'there is no committed .lane-broker.json' };
-  }
-  return laneApprovalFrom(committed, lane);
 }
 
 /** git's toplevel is realpath'd, so the fingerprint's cwd must be too; a vanished cwd keeps its given path. */
@@ -596,59 +568,18 @@ export async function runCommand({
   const cmdFingerprint = fingerprintRoot
     ? argvFingerprint(cmd, { root: fingerprintRoot, cwd: realpathOr(cwd), tmp: process.env.TMPDIR || os.tmpdir() })
     : undefined;
-  // an exclusive claims the whole budget, so an elastic floor means nothing
-  const requestedMinCpuCores = exclusive ? undefined : minCpuOverride ?? resolved.minCpuCores ?? undefined;
-  // BRAIN-552: client side only. A runner (configRoot) takes the cores the submitting client already capped, from a snapshot with no git;
-  // an exclusive claims the whole budget by design, so it is not capped here.
-  let requestedCpuCores = cpuOverride ?? resolved.cpuCores ?? weight;
-  // an unset cpuCores resolves to weight, so a weight under the minimum grant is a CPU claim no quota can express
-  if (!exclusive && requestedCpuCores < MIN_CPU_GRANT_CORES) {
-    process.stderr.write(`lane run: --weight must be >= ${MIN_CPU_GRANT_CORES} when it is the CPU claim (no --cpu or cpuCores; got ${weight})\n`);
-    return { exitCode: 2 };
-  }
-  let cappedMinCpuCores = requestedMinCpuCores;
-  if (!runnerIntake && !exclusive) {
-    const approval = committedLaneApproval(checkoutRoot, resolved.lane, resolved.configSource);
-    const cap = capUnapprovedCpu({
-      cpuCores: requestedCpuCores,
-      minCpuCores: requestedMinCpuCores,
-      approvedCeiling: approval.ceiling,
-      maxUnapprovedCpuCores: globalCfg.maxUnapprovedCpuCores,
-    });
-    if (cap.capped) {
-      process.stderr.write(
-        `lane run: cpu ${requestedCpuCores} -> ${cap.cpuCores} (lane "${resolved.lane}": ${approval.reason}; maxUnapprovedCpuCores ${globalCfg.maxUnapprovedCpuCores})\n`,
-      );
-      requestedCpuCores = cap.cpuCores;
-      cappedMinCpuCores = cap.minCpuCores;
-    }
-  }
-  const declaredResources = resolveTicketResources({
-    weight,
-    cpuCores: requestedCpuCores,
-    minCpuCores: cappedMinCpuCores,
-    memoryBytes: memoryOverride ?? resolved.memoryBytes,
-    defaultMemoryBytesPerWeight: globalCfg.defaultMemoryBytesPerWeight,
-  });
-  // BRAIN-550: an explicit --cpu is the caller's own claim, and an exclusive claims the whole budget; neither is right-sized
-  const rightSized =
-    globalCfg.rightSizeFromHistory && resolved.rightSize && !exclusive && cpuOverride === undefined
-      ? rightSizedCpuCores(readHistoryRows(paths(stateHome()).history), {
-          repoId: resolved.repoId,
-          lane: resolved.configLane ?? resolved.lane,
-          declared: declaredResources.cpuCores,
-          floor: declaredResources.minCpuCores ?? 1,
-        })
-      : null;
-  const resources =
-    rightSized && rightSized.cpuCores < declaredResources.cpuCores
-      ? resolveTicketResources({ weight, cpuCores: rightSized.cpuCores, minCpuCores: declaredResources.minCpuCores, memoryBytes: declaredResources.memoryBytes })
-      : declaredResources;
   const inheritedLease = process.env.LANE_BROKER_LEASE;
   const inheritedKey = process.env.LANE_BROKER_KEY;
+  // PKG-716: only a lease that exists makes this a nested run; a stale/forged LANE_BROKER_LEASE is sized and acquired as a fresh run
+  const inheritedLeaseRecord = inheritedLease ? readLease(ensureStateDirs().root, inheritedLease) : null;
+  const claim = resolveClaim({
+    weight, cpuOverride, minCpuOverride, memoryOverride, resolved, globalCfg, exclusive, runnerIntake, checkoutRoot, remote: remoteEligible, dispatchOnly,
+    pinned: perRunTags.length > 0 || placement !== null,
+    inheritedMemoryBytes: inheritedLeaseRecord ? leaseResources(inheritedLeaseRecord, globalCfg).memoryBytes : null,
+  });
+  if (claim.exitCode !== undefined) return { exitCode: claim.exitCode };
+  const { resources, declaredResources, minCpuCores: cappedMinCpuCores } = claim;
   if (inheritedLease) {
-    const root = ensureStateDirs().root;
-    const inheritedLeaseRecord = readLease(root, inheritedLease);
     if (inheritedLeaseRecord) {
       if (cliDeadlineMs !== null) {
         process.stderr.write('lane run: --deadline is refused on a run inside a lease (the enclosing run owns the deadline)\n');
@@ -963,7 +894,8 @@ export async function runCommand({
     weight,
     resources,
     ...(maxExecutionCpuCores !== undefined ? { maxExecutionCpuCores } : {}),
-    ...(resources !== declaredResources ? { declaredCpuCores: declaredResources.cpuCores } : {}),
+    // PKG-716: only a CPU change; a learned memory alone must not make `lane status` call the CPU right-sized
+    ...(resources.cpuCores !== declaredResources.cpuCores ? { declaredCpuCores: declaredResources.cpuCores } : {}),
     nice,
     // BRAIN-506: only the lane's own override; a remote ticket runs at it, else at the RUNNER's laneNice (never this host's), which the runner-room check needs to know
     ...(resolved.nice !== undefined && resolved.nice !== null ? { niceOverride: resolved.nice } : {}),

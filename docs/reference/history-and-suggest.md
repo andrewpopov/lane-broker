@@ -84,7 +84,10 @@ things are now kept from it, report-only: **nothing here is read by admission**.
   with memory peaks and no CPU group is listed in `memoryGroups` in `--json`. The text
   output prints each group's memory as its own `mem declared→suggested (p90/max, n)
   verdict` line after the unchanged CPU line (`!` marks an outlier), and memory-only
-  lanes after the groups. Lane memory is retuned by hand in config; this is the report.
+  lanes after the groups. Since PKG-716 `lane run` reserves memory from the same peaks
+  ([cpu-claims.md](cpu-claims.md#learned-memory-reservations-pkg-716)), and the
+  declared figure here is the newest row's `resources.memoryBytes`, so once a lane has
+  learned its memory `declared` shows the learned reservation, not the config value.
   An ad-hoc lane name that inherits a declared lane (`undeclaredLanes: {"as": ...}`)
   records `configLane` on its history row (only when it differs from `lane`), and
   `lane suggest` groups by `configLane ?? lane`, reporting how many ad-hoc names were
