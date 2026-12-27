@@ -259,7 +259,8 @@ export function hostCpuLoad(cpuSample, heldLeases, cfg, now = Date.now()) {
   const budget = cpuBudget(cpuSample, cfg);
   // Under a CPU quota the budget can exceed our own cap: the difference is never ours, so it counts as taken by others.
   const externalFloor = Math.max(0, budget - (cpuSample.capCores ?? cpuSample.cores));
-  return { externalBusy: Math.max(externalFloor, nonPreemptibleBusy(cpuSample, cfg) - brokerObserved), externalFloor, budget };
+  const measuredExternal = Math.max(0, nonPreemptibleBusy(cpuSample, cfg) - brokerObserved);
+  return { externalBusy: Math.max(externalFloor, measuredExternal), measuredExternal, externalFloor, budget };
 }
 
 /**
@@ -360,7 +361,7 @@ export function evaluateCpuAdmission({ cpuSample, heldLeases, candidateWeight, c
     return { admit: false, reason: 'sample-unavailable-held', externalBusy: null, projectedBusy: null, budget: null };
   }
 
-  const { externalBusy, budget } = hostCpuLoad(cpuSample, heldLeases, cfg, now);
+  const { externalBusy, measuredExternal, budget } = hostCpuLoad(cpuSample, heldLeases, cfg, now);
   const { cores: candidateEstimate, source: candidateEstimateSource } = cpuEstimateBasis(candidateRef, candidateResources?.cpuCores ?? candidateWeight, cfg, now, heldLeases.length > 0 ? budget : undefined);
   const candidatePriority = candidatePriorityOf(candidateRef);
   const projectedBusy = projectBusy(externalBusy, heldLeases, candidateEstimate, now, cfg, budget, candidatePriority);
@@ -376,7 +377,7 @@ export function evaluateCpuAdmission({ cpuSample, heldLeases, candidateWeight, c
     return { admit: false, reason: 'cooldown', externalBusy, projectedBusy, budget, leaseDemands, leaseCharges, preemptibleLeaseCores, candidateEstimate, candidateEstimateSource };
   }
   if (projectedBusy > budget) {
-    return { admit: false, reason: 'projected-over-budget', externalBusy, projectedBusy, budget, leaseDemands, leaseCharges, preemptibleLeaseCores, candidateEstimate, candidateEstimateSource };
+    return { admit: false, reason: 'projected-over-budget', externalBusy, measuredExternal, projectedBusy, budget, leaseDemands, leaseCharges, preemptibleLeaseCores, candidateEstimate, candidateEstimateSource };
   }
   return { admit: true, reason: 'ok', externalBusy, projectedBusy, budget, leaseDemands, leaseCharges, preemptibleLeaseCores, candidateEstimate, candidateEstimateSource };
 }

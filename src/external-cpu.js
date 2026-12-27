@@ -149,7 +149,7 @@ export const starvedStaleMs = (cfg) => Math.max(30_000, 6 * cfg.sampleMs);
 export function recordExternalDenial(root, cfg, cpuDecision, now) {
   try {
     const file = paths(root).externalStarved;
-    const external = cpuDecision.externalBusy;
+    const external = cpuDecision.measuredExternal ?? cpuDecision.externalBusy;
     if (!(cpuDecision.budget > 0) || !Number.isFinite(external) || external < STARVED_BUSY_SHARE * cpuDecision.budget) {
       fs.rmSync(file, { force: true });
       return;

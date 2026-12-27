@@ -745,6 +745,12 @@ test('under a quota our own leases plus the candidate stay within the own cap', 
   assert.equal(cpuHeadroomCores({ hostBusyCores: 10, cores: 16, capCores: 12 }, held, cfg), 2);
 });
 
+test('under a quota a denial by the own cap reports the measured outside load, not the cap', () => {
+  const held = [{ id: 'own', weight: 10, resources: { cpuCores: 10 }, observedCpuCores: 10, observedAt: Date.now() }];
+  const denied = quotaAdmit({ ...QUOTA_CFG, cpuReserveCores: 0 }, 9, held, 3);
+  assert.deepEqual([denied.reason, denied.externalBusy, denied.measuredExternal], ['projected-over-budget', 4, 0]);
+});
+
 test('under a quota the CPU gate is a percent of host cores', () => {
   const { state } = freshEnv();
   assert.equal(sampleAndUpdateCpuGate(state, CPU_CFG, { hostBusyCores: 13.6, cores: 16, capCores: 12 }).closed, false);
@@ -753,7 +759,7 @@ test('under a quota the CPU gate is a percent of host cores', () => {
 test('without a quota capCores changes neither the figures nor the log line', () => {
   const load = (sample) => hostCpuLoad(sample, [], QUOTA_CFG);
   assert.deepEqual(load({ hostBusyCores: 3, cores: 16, capCores: 16 }), load({ hostBusyCores: 3, cores: 16 }));
-  assert.deepEqual(load({ hostBusyCores: 3, cores: 16, capCores: 16 }), { externalBusy: 3, externalFloor: 0, budget: 10 });
+  assert.deepEqual(load({ hostBusyCores: 3, cores: 16, capCores: 16 }), { externalBusy: 3, measuredExternal: 3, externalFloor: 0, budget: 10 });
   assert.doesNotMatch(formatAdmissionLog(admissionLogFields({ cores: 16, capCores: 16 })), /capCores=/);
   assert.match(formatAdmissionLog(admissionLogFields({ cores: 16, capCores: 12 })), / cores=16 capCores=12 /);
 });
