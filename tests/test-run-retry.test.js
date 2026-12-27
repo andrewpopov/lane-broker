@@ -87,7 +87,8 @@ test('a test file that takes a skipped test from another test file is not named'
   assert.deepEqual(named(r), []);
 });
 
-test('a skip inside a helper-defined test cannot be traced to its file, so nothing is named', (t) => {
+// Node 26 says which test file ran a helper's test; before that the skip cannot be traced, so no file is named.
+test('a file whose helper-defined test is skipped is not named', (t) => {
   const dir = checkout(t, {
     'ok.test.js': "import { test } from 'node:test'; test('ok', () => {});\n",
     'h.test.js': "import { test } from 'node:test'; import { suite } from './helpers/suite.js'; test('own', () => {}); suite();\n",
@@ -95,7 +96,7 @@ test('a skip inside a helper-defined test cannot be traced to its file, so nothi
   fs.writeFileSync(path.join(dir, 'tests/helpers/suite.js'), "import { test } from 'node:test'; export const suite = () => test.skip('x', () => {});\n");
   const r = run(dir, ['ok.test.js', 'h.test.js']);
   assert.equal(r.status, 0, r.stdout + r.stderr);
-  assert.doesNotMatch(r.stdout, RAN);
+  assert.deepEqual(named(r), Number(process.versions.node.split('.')[0]) >= 26 ? ['train-ran-files: tests/ok.test.js'] : []);
 });
 
 test('a green run given a file name that is a glob pattern names nothing', (t) => {
