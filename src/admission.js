@@ -74,8 +74,7 @@ export function freshObservedCores(lease, now = Date.now()) {
   return fresh && Number.isFinite(observed) && observed >= 0 ? observed : null;
 }
 
-/** BRAIN-354: how many observations a lease keeps (src/supervisor.js's applyHeartbeatObservation). */
-export const OBSERVED_HISTORY_MAX = 64;
+export { OBSERVED_HISTORY_MAX } from './observed.js';
 
 /** Current observation plus the trailing history within windowMs, as plain core readings. */
 function recentObservedCores(lease, now, windowMs, current) {

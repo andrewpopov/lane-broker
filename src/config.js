@@ -391,17 +391,16 @@ export function validateHostAliases(aliases, sourcePath) {
 function validateGlobalConfig(cfg, sourcePath) {
   assert(cfg && typeof cfg === 'object', `${sourcePath}: config must be an object`);
   assert(Number.isInteger(cfg.version), `${sourcePath}: "version" must be an integer`);
-  assert(
-    cfg.capacity === 'auto' || (Number.isFinite(cfg.capacity) && cfg.capacity > 0),
-    `${sourcePath}: "capacity" must be "auto" or a positive number`,
-  );
+  assert(cfg.capacity === 'auto' || (Number.isFinite(cfg.capacity) && cfg.capacity > 0), `${sourcePath}: "capacity" must be "auto" or a positive number`);
   assert(Number.isFinite(cfg.loadClose) && cfg.loadClose > 0, `${sourcePath}: "loadClose" must be a positive number`);
   assert(Number.isFinite(cfg.loadOpen) && cfg.loadOpen > 0, `${sourcePath}: "loadOpen" must be a positive number`);
   assert(cfg.loadOpen < cfg.loadClose, `${sourcePath}: "loadOpen" must be less than "loadClose"`);
   assert(Number.isInteger(cfg.loadOpenSamples) && cfg.loadOpenSamples > 0, `${sourcePath}: "loadOpenSamples" must be a positive integer`);
+  const { activeHeartbeatMs } = cfg;
+  assert(activeHeartbeatMs === undefined || (Number.isInteger(activeHeartbeatMs) && activeHeartbeatMs >= 5000 && activeHeartbeatMs <= MAX_TIMER_MS),
+    `${sourcePath}: "activeHeartbeatMs" must be an integer from 5000 to ${MAX_TIMER_MS}`);
   assert(Number.isFinite(cfg.sampleMs) && cfg.sampleMs > 0, `${sourcePath}: "sampleMs" must be a positive number`);
-  assert(
-    Number.isFinite(cfg.cpuClosePercent) && cfg.cpuClosePercent > 0 && cfg.cpuClosePercent <= 100,
+  assert(Number.isFinite(cfg.cpuClosePercent) && cfg.cpuClosePercent > 0 && cfg.cpuClosePercent <= 100,
     `${sourcePath}: "cpuClosePercent" must be a number in [0.01, 100]`,
   );
   assert(

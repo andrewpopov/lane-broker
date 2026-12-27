@@ -68,7 +68,7 @@ import { DEPS_KEY_FILES_CAPABILITY, DEPS_KEY_FILES_COVER_CAPABILITY, EXECUTION_C
 import { SNAPSHOT_GZIP_CAPABILITY, TRANSFER_GZIP } from './remote-gzip.js';
 import { BLOB_CACHE_CAPABILITY } from './remote-blobs.js';
 import { createAttempt, readAttempt, updateAttempt, runnerPhaseRecorder, fallbackToLocal, publishTerminal, remoteCancelledResult, remoteCancelExitDeadlineMs, REMOTE_CANCEL_ABANDONED_EXIT, DUPLICATE_SUBMISSION_EXIT, CANCELLING_LOCK_TIMEOUT_MS } from './attempts.js';
-import { writeBrokerLog, OBSERVED_HISTORY_MAX, hostCpuLoad, ticketCpuEstimate } from './admission.js';
+import { writeBrokerLog, hostCpuLoad, ticketCpuEstimate } from './admission.js';
 import { relayedUsage, relayedDeps, relayedEvidence, relayedTransfer, snapshotLine } from './remote-relay.js';
 import { ranOnLine, ranOnRecord, relayedRanOn } from './ran-on.js';
 import { relayedSettlement } from './reasons.js';
@@ -77,7 +77,7 @@ import { EXCLUSIVE_DEADLINE_EXIT, EXCLUSIVE_DEADLINE_REASON, exclusiveDeadlineEx
 import { NoProgressWatchdog, NO_PROGRESS_EXIT, NO_PROGRESS_REASON, SILENCE_REASON, noProgressMessage, silenceMessage } from './no-progress.js';
 import { settleRun, isCleanPass, ranToEnd } from './result-cache.js';
 import { scrubCommandEnv } from './scrub-command-env.js';
-import { observedLeaseFields, summarizeObservedCpu, sanitizeRssPeak, integratedCpuSeconds } from './observed.js';
+import { applyHeartbeatObservation, summarizeObservedCpu, sanitizeRssPeak, integratedCpuSeconds } from './observed.js';
 
 const LOG_CAP_BYTES = 50 * 1024 * 1024;
 const LOG_TRUNCATION_MARKER = '\n[lane-broker] log truncated at 50MB\n';
@@ -535,24 +535,7 @@ export function childEnv(ticket, baseEnv = process.env, grantedCpuCores = ticket
   return scrubCommandEnv(env, ticket.scrubCommandEnv);
 }
 
-export function applyHeartbeatObservation(lease, observed, now = Date.now(), observedMemoryBytes = null, maxGapMs, idle = null) {
-  const update = { ...lease, heartbeatAt: now };
-  if (Number.isFinite(observed)) {
-    update.observedCpuCores = observed;
-    update.observedAt = now;
-    // BRAIN-354: bounded trailing history for admission's settled-demand peak.
-    update.observedCpuHistory = [...(Array.isArray(lease.observedCpuHistory) ? lease.observedCpuHistory : []), { at: now, cores: observed }].slice(-OBSERVED_HISTORY_MAX);
-  }
-  if (Number.isFinite(observedMemoryBytes)) {
-    update.observedMemoryBytes = observedMemoryBytes;
-    update.observedAt = now;
-  }
-  // BRAIN-361: report-only usage telemetry, isolated so it can never cost the lease its heartbeat.
-  const { fields, drop } = observedLeaseFields(lease, observed, observedMemoryBytes, now, maxGapMs, idle);
-  for (const key of drop) delete update[key];
-  Object.assign(update, fields);
-  return update;
-}
+export { applyHeartbeatObservation };
 
 /** BRAIN-425: the first CPU sample is taken this long after spawn (capped at sampleMs), so a short run is still observed. */
 const EARLY_SAMPLE_MS = 1000;
@@ -2613,7 +2596,8 @@ async function main() {
     killPromise ??= killTree(reason);
   }
 
-  // BRAIN-425: one observation, shared by the heartbeat and an early sample, so a run shorter than sampleMs still gets a
+  const heartbeatMs = Math.min(globalCfg.sampleMs, globalCfg.activeHeartbeatMs ?? globalCfg.sampleMs);
+  // BRAIN-425: one observation, shared by the heartbeat and an early sample, so a run shorter than a heartbeat still gets a
   // CPU reading. Never taken on the exit path: reap and lease release must not wait on telemetry.
   function observeLease() {
     let idleMs = 0;
@@ -2633,17 +2617,18 @@ async function main() {
         const observedMemory = tree?.memoryBytes ?? null;
         const cgroupPeak = memoryPeak.sample();
         const now = Date.now();
-        const overBudget = overBudgetShadow(lease, { cores: observed, memoryBytes: observedMemory, now, sampleMs: globalCfg.sampleMs });
+        const overBudget = overBudgetShadow(lease, { cores: observed, memoryBytes: observedMemory, now, sampleMs: heartbeatMs });
         if (overBudget.line) writeBrokerLog(root, overBudget.line);
         // a gap of more than two heartbeats between good readings ends an overrun streak
         writeLease(root, {
-          ...applyHeartbeatObservation(lease, observed, now, observedMemory, 2 * globalCfg.sampleMs, {
+          ...applyHeartbeatObservation(lease, observed, now, observedMemory, 2 * heartbeatMs, {
             intervalCores: watchdog.lastIntervalCores,
             belowFraction: globalCfg.idleCreditBelowFraction,
             hungCores: globalCfg.hungCpuCores,
           }),
           ...(cgroupPeak === null ? {} : { observedCgroupMemoryPeakBytes: Math.max(lease.observedCgroupMemoryPeakBytes ?? 0, cgroupPeak) }),
           ...overBudget.fields,
+          heartbeatMs,
           descendants: descendants.snapshot(),
           leader: descendants.leader() ?? lease.leader ?? null,
           noProgressSinceMs: Math.round(idleMs),
@@ -2676,7 +2661,7 @@ async function main() {
     : null;
   const earlySample = setTimeout(() => {
     if (!finished) observeLease();
-  }, Math.min(EARLY_SAMPLE_MS, globalCfg.sampleMs));
+  }, Math.min(EARLY_SAMPLE_MS, heartbeatMs));
 
   const heartbeat = setInterval(() => {
     if (finished) return;
@@ -2689,7 +2674,7 @@ async function main() {
       cancelling = true;
       reap();
     }
-  }, globalCfg.sampleMs);
+  }, heartbeatMs);
 
   const onCancelSignal = () => {
     if (!cancelling && !finished) {

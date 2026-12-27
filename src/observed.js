@@ -131,7 +131,8 @@ function applyIdleAnchors(lease, idle, now, maxGapMs, fields, drop) {
 export function leaseSilence(lease, now, cfg) {
   const silentSince = isNum(lease.lastOutputAt) ? lease.lastOutputAt : lease.startedAt;
   const silentMs = isNum(silentSince) ? Math.max(0, now - silentSince) : 0;
-  const fresh = (lastKey) => isNum(lease[lastKey]) && now - lease[lastKey] <= 3 * cfg.sampleMs;
+  const interval = isNum(lease.heartbeatMs) && lease.heartbeatMs > 0 ? lease.heartbeatMs : cfg.sampleMs;
+  const fresh = (lastKey) => isNum(lease[lastKey]) && now - lease[lastKey] <= 3 * interval;
   const streak = (sinceKey, lastKey) => (fresh(lastKey) && isNum(lease[sinceKey]) ? lease[lastKey] - lease[sinceKey] : 0);
   const silent = silentMs >= cfg.hungAfterMs;
   const idleMs = streak('cpuIdleSince', 'cpuIdleLastAt');
@@ -173,4 +174,25 @@ export function observedLeaseFields(lease, observed, observedMemoryBytes, now, m
   } catch {
     return { fields: {}, drop: ['observedCpuStats', ...IDLE_ANCHOR_FIELDS, 'overrunSince', 'overrunPeak', 'overrunLastAt', 'observedRssPeakBytes'] };
   }
+}
+
+export const OBSERVED_HISTORY_MAX = 64;
+
+export function applyHeartbeatObservation(lease, observed, now = Date.now(), observedMemoryBytes = null, maxGapMs, idle = null) {
+  const update = { ...lease, heartbeatAt: now };
+  if (Number.isFinite(observed)) {
+    update.observedCpuCores = observed;
+    update.observedAt = now;
+    // BRAIN-354: bounded trailing history for admission's settled-demand peak.
+    update.observedCpuHistory = [...(Array.isArray(lease.observedCpuHistory) ? lease.observedCpuHistory : []), { at: now, cores: observed }].slice(-OBSERVED_HISTORY_MAX);
+  }
+  if (Number.isFinite(observedMemoryBytes)) {
+    update.observedMemoryBytes = observedMemoryBytes;
+    update.observedAt = now;
+  }
+  // BRAIN-361: report-only usage telemetry, isolated so it can never cost the lease its heartbeat.
+  const { fields, drop } = observedLeaseFields(lease, observed, observedMemoryBytes, now, maxGapMs, idle);
+  for (const key of drop) delete update[key];
+  Object.assign(update, fields);
+  return update;
 }
