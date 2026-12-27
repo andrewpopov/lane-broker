@@ -163,9 +163,11 @@ never causes a refusal or a ticket that waits forever:
   where this lane also passed a pull-queue run, counting only runs that held at least this claim's smallest CPU at the same time.
 - **Here** (unless this machine only dispatches): what this machine could ever admit once its own leases drain: total memory
   minus `memoryReserveBytes`, bounded by available memory plus what live leases observably hold, minus the reserve. Memory held
-  by other processes is not counted. A sim lane under active `classes` caps is also held to `classes.sim.capMemoryBytes`.
+  by other processes is not counted.
 - A run that can go to either place gets the smaller limit. A limit is never below the declaration.
 - A run that asks for certain machines (`--runner`, `--tag`, `--avoid-host`, `--class`) is never raised above its declaration.
+- A `class: sim` lane is never raised above its declaration. Each machine has its own `classes.sim.capMemoryBytes`, which the
+  submitter cannot see, and a sim above it is refused for good. It may still go lower.
 
 When the reservation changes, stderr says `lane run: memory <declared> -> <learned> (history, <n> runs)`. The learned value is
 what admission charges, what the lease and history row record in `resources.memoryBytes`, what a remote runner is asked to

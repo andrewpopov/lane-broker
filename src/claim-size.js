@@ -5,7 +5,6 @@ import { capUnapprovedCpu, detectResourceCapacity, resolveTicketResources } from
 import { scrubbedGitEnv } from './remote-manifest.js';
 import { readHistoryRows } from './suggest.js';
 import { listLeases } from './lease.js';
-import { enforcementAvailable, resolveClasses } from './classes.js';
 import { fmtMB } from './memory.js';
 import { localMemoryBudgetBytes, memoryCapBytes, rightSizedCpuCores, rightSizedMemoryBytes } from './right-size.js';
 
@@ -35,15 +34,9 @@ function committedLaneApproval(checkoutRoot, lane, configSource) {
   return laneApprovalFrom(committed, lane);
 }
 
-/** PKG-716: what this machine could ever admit for this lane (a sim lane is also held to the active sim memory cap). */
-function localBudgetFor(resolved, globalCfg) {
-  const classes = resolveClasses(globalCfg, null);
-  return localMemoryBudgetBytes({
-    host: detectResourceCapacity(),
-    memoryReserveBytes: globalCfg.memoryReserveBytes,
-    heldLeases: listLeases(stateHome()),
-    simCapBytes: resolved.class === 'sim' && enforcementAvailable(classes) ? classes.sim.capMemoryBytes : null,
-  });
+/** PKG-716: what this machine could ever admit. */
+function localBudgetFor(globalCfg) {
+  return localMemoryBudgetBytes({ host: detectResourceCapacity(), memoryReserveBytes: globalCfg.memoryReserveBytes, heldLeases: listLeases(stateHome()) });
 }
 
 /**
@@ -104,15 +97,16 @@ export function resolveClaim({ weight, cpuOverride, minCpuOverride, memoryOverri
   if (learned) {
     const declared = declaredResources.memoryBytes;
     // the cap is never below the declared value, so it only matters (and the host is only measured) for a raise
-    memoryBytes = learned.memoryBytes <= declared
-      ? learned.memoryBytes
+    // a sim is never raised: each machine has its own sim memory cap, which the submitter cannot see and which refuses a larger sim for good
+    memoryBytes = learned.memoryBytes <= declared || resolved.class === 'sim'
+      ? Math.min(learned.memoryBytes, declared)
       : Math.min(learned.memoryBytes, memoryCapBytes(rows, {
         repoId: resolved.repoId,
         lane,
         declared,
         cpuCores: Math.ceil(declaredResources.minCpuCores !== undefined ? Math.min(cpuCores, declaredResources.minCpuCores) : cpuCores),
         remote,
-        localBudget: dispatchOnly ? null : localBudgetFor(resolved, globalCfg),
+        localBudget: dispatchOnly ? null : localBudgetFor(globalCfg),
         pinned,
       }));
     if (memoryBytes !== declared) process.stderr.write(`lane run: memory ${fmtMB(declared)} -> ${fmtMB(memoryBytes)} (history, ${learned.runs} runs)\n`);

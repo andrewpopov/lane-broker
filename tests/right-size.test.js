@@ -246,14 +246,13 @@ test('cap here: the budget, or the declared value when that is larger', () => {
   assert.equal(cap([], { remote: false, localBudget: 6 * GIB, declared: 10 * GIB }), 10 * GIB);
 });
 
-test('local budget: memory held outside the broker is never counted, broker leases are, and an active sim cap bounds it', () => {
+test('local budget: memory held outside the broker is never counted, and broker leases are', () => {
   const host = { memoryBytes: 32 * GIB, availableMemoryBytes: 10 * GIB };
   const budget = (over = {}) => localMemoryBudgetBytes({ host, memoryReserveBytes: 2 * GIB, now: NOW, ...over });
   assert.equal(budget(), 8 * GIB);
   assert.equal(budget({ heldLeases: [{ observedMemoryBytes: 4 * GIB, observedAt: NOW - 1000 }] }), 12 * GIB);
   assert.equal(budget({ heldLeases: [{ observedMemoryBytes: 4 * GIB, observedAt: NOW - 60_000 }] }), 8 * GIB, 'a stale observation is not counted');
   assert.equal(budget({ host: { memoryBytes: 32 * GIB, availableMemoryBytes: 40 * GIB } }), 30 * GIB, 'never above the static budget');
-  assert.equal(budget({ simCapBytes: 3 * GIB }), 3 * GIB);
 });
 
 const BIG_HOST = { LANE_BROKER_TEST_HOST_MEMORY: `${64 * GIB},${64 * GIB}` };

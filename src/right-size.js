@@ -111,13 +111,12 @@ export function memoryCapBytes(rows, { repoId, lane, declared, cpuCores, remote,
 /**
  * Pure: the most memory a claim could ever be admitted with here once the broker's own leases drain (BRAIN-653's
  * probeAdmissibleMemoryBytes): the static budget, bounded by what is available plus what live leases observably hold, minus the
- * reserve, so memory held outside the broker never counts. `simCapBytes` bounds a sim lane under active class caps.
+ * reserve, so memory held outside the broker never counts.
  */
-export function localMemoryBudgetBytes({ host, memoryReserveBytes, heldLeases = [], simCapBytes = null, now = Date.now() }) {
+export function localMemoryBudgetBytes({ host, memoryReserveBytes, heldLeases = [], now = Date.now() }) {
   const reserve = Number.isFinite(memoryReserveBytes) ? memoryReserveBytes : 0;
   const fresh = (l) => Number.isFinite(l?.observedMemoryBytes) && Number.isFinite(l.observedAt) && now - l.observedAt <= 30_000;
   const brokerHeld = heldLeases.reduce((sum, l) => sum + (fresh(l) ? l.observedMemoryBytes : 0), 0);
   const admissible = Number.isFinite(host.availableMemoryBytes) ? Math.max(0, host.availableMemoryBytes + brokerHeld - reserve) : 0;
-  const budget = Math.min(Math.max(0, host.memoryBytes - reserve), admissible);
-  return Number.isFinite(simCapBytes) ? Math.min(budget, simCapBytes) : budget;
+  return Math.min(Math.max(0, host.memoryBytes - reserve), admissible);
 }
