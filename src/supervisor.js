@@ -2588,6 +2588,8 @@ async function main() {
   let leaderExited = false; // set on 'exit', before stdio drains: a command that ended on its own is never expired by its deadline
   let leaderExitedBeforeCancel = false; // BRAIN-350: a cancel that lands while a finished command drains its output stopped nothing
   let reapComplete = null; // BRAIN-350: the reap's own verdict (every tracked descendant confirmed gone), null until one ran
+  // a cancel after the deadline began the kill does not rewrite it: read as a cancel, a runner's shutdown would run the job again
+  const deadlineKilled = () => watchdogKill === DEADLINE_EXCEEDED_REASON;
   let watchdogKill = null; // BRAIN-431/576: the watchdog reason (no-progress | silence) that began the reap; the first one wins
   let watchdogLeaderAlive = false; // BRAIN-1421: the leader was still running when the watchdog fired, so the watchdog's own reap is what stopped it (`leaderExited` alone is also set by the watchdog's signal)
   let killPromise = null;
@@ -2693,14 +2695,14 @@ async function main() {
     // terminal write below decides on it -- clearing it here (as this used
     // to, the instant it was observed) let a child that exits 0 on TERM
     // race ahead of `finalizeAndExit`'s own check and publish green.
-    if (!cancelling && cancelRequested(root, ticket.id)) {
+    if (!cancelling && !deadlineKilled() && cancelRequested(root, ticket.id)) {
       cancelling = true;
       reap();
     }
   }, heartbeatMs);
 
   const onCancelSignal = () => {
-    if (!cancelling && !finished) {
+    if (!cancelling && !finished && !deadlineKilled()) {
       cancelling = true;
       reap();
     }

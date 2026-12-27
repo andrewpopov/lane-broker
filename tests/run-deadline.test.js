@@ -54,6 +54,18 @@ test('audit mode never kills', async () => {
   assert.equal(result.code, 0, result.stderr);
 });
 
+test('a cancel that lands while the deadline kill is under way does not rewrite it', async () => {
+  const s = setup({ deadlineMs: 2000 });
+  const term = path.join(s.repoDir, 'got-term');
+  const running = run(s, node(`process.on('SIGTERM', () => { require('fs').writeFileSync(${JSON.stringify(term)}, ''); setTimeout(() => process.exit(0), 2000); }); setInterval(() => {}, 1000);`));
+  while (!fs.existsSync(term)) await new Promise((resolve) => { setTimeout(resolve, 50); });
+  const [lease] = fs.readdirSync(paths(s.state).leases).filter((name) => name.endsWith('.json'));
+  await laneRun(['cancel', path.basename(lease, '.json')], { env: s.env, cwd: s.repoDir });
+  assert.equal((await running).code, 124);
+  const [row] = historyOf(s.state);
+  assert.deepEqual([row.exit, row.reason, row.cancelled], [124, 'deadline_exceeded', undefined]);
+});
+
 test('lastOutput is the newest non-empty line of either stream, cut to 300 characters, and relays with the reason', async () => {
   const deadline = new RunDeadline({ ms: 60_000, source: 'lane', enforce: true });
   deadline.noteOutput('stdout', Buffer.from('older\n'));
