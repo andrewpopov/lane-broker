@@ -185,6 +185,7 @@ test('shutdownStopReason: only a proven stop yields runner-shutdown, and names i
   assert.deepEqual(shutdownStopReason({ ...base, structured: { cancelled: true, startedAt: 1, exit: 130, stopProven: true } }), proven('stop-proven'), 'cancel ended it, reap complete');
   assert.deepEqual(shutdownStopReason({ ...base, structured: { cancelled: true, startedAt: 1, exit: 130 } }), unproven, 'incomplete reap, or the command had already exited');
   assert.equal(shutdownStopReason({ ...base, structured: { cancelled: false, startedAt: 1, exit: 0 } }), null, 'completed on its own keeps its record');
+  assert.equal(shutdownStopReason({ ...base, structured: { startedAt: 1, exit: 124, reason: 'deadline_exceeded', stopProven: true } }), null, 'a run its deadline ended is not run again');
   assert.equal(shutdownStopReason({ ...base, cancelled: true, refusedAtStart: true, structured: null }), null, 'a user cancel wins');
   assert.equal(shutdownStopReason({ ...base, shutdownMarked: false, unstarted: true, structured: null }), null, 'no shutdown, no say');
 });

@@ -71,7 +71,8 @@ import { createAttempt, readAttempt, updateAttempt, runnerPhaseRecorder, fallbac
 import { writeBrokerLog, hostCpuLoad, ticketCpuEstimate } from './admission.js';
 import { relayedUsage, relayedDeps, relayedEvidence, relayedTransfer, snapshotLine } from './remote-relay.js';
 import { ranOnLine, ranOnRecord, relayedRanOn } from './ran-on.js';
-import { relayedSettlement } from './reasons.js';
+import { relayedSettlement, DEADLINE_EXCEEDED_REASON } from './reasons.js';
+import { RunDeadline, deadlineMessage } from './run-deadline.js';
 import { maybeDailyGc, createLeaseTmpDir, retireLeaseTmpDir, tmpEnv } from './gc.js';
 import { EXCLUSIVE_DEADLINE_EXIT, EXCLUSIVE_DEADLINE_REASON, exclusiveDeadlineExpiredMessage } from './exclusive.js';
 import { NoProgressWatchdog, NO_PROGRESS_EXIT, NO_PROGRESS_REASON, SILENCE_REASON, noProgressMessage, silenceMessage } from './no-progress.js';
@@ -273,8 +274,9 @@ class CappedLogWriter {
   }
 
   /** Returns false when the caller should pause its source until 'drain' fires. */
-  write(chunk) {
+  write(data) {
     if (this.truncated || this.failed) return true;
+    const chunk = typeof data === 'string' ? Buffer.from(data) : data;
     if (this.bytes + chunk.length > this.capBytes) {
       const remaining = this.capBytes - this.bytes;
       if (remaining > 0) this.stream.write(chunk.subarray(0, remaining));
@@ -1320,6 +1322,8 @@ async function dispatchRemoteAttempt(root, enriched, globalCfg, abortSignal, reb
       generation: gen,
       noProgressTimeoutMs: enriched.noProgressTimeoutMs ?? globalCfg.noProgressTimeoutMs,
       silenceTimeoutMs: enriched.silenceTimeoutMs ?? globalCfg.silenceTimeoutMs,
+      deadlineMs: enriched.deadlineMs ?? globalCfg.deadlineMs,
+      deadlineSource: enriched.deadlineSource ?? 'global',
       priorityRequested: enriched.priorityRequested,
       group: enriched.group,
       ...classTransport(enriched, resolveClasses(globalCfg, root)),
@@ -1665,6 +1669,8 @@ async function dispatchRemoteAttempt(root, enriched, globalCfg, abortSignal, reb
       queueTimeoutMs: queueTimeoutFor(enriched, globalCfg, cpuLimit),
       noProgressTimeoutMs: enriched.noProgressTimeoutMs ?? globalCfg.noProgressTimeoutMs,
       silenceTimeoutMs: enriched.silenceTimeoutMs ?? globalCfg.silenceTimeoutMs,
+      deadlineMs: enriched.deadlineMs ?? globalCfg.deadlineMs,
+      deadlineSource: enriched.deadlineSource ?? 'global',
       // BRAIN-380 §6: the tier BEFORE any cap, and the wait this ticket has accrued on THIS host's priority clock. The
       // runner re-anchors from the wait, never from our timestamps, so clock skew between hosts cannot matter.
       priorityRequested: enriched.priorityRequested,
@@ -1903,6 +1909,11 @@ async function dispatchRemoteAttempt(root, enriched, globalCfg, abortSignal, reb
     const silence = dispatch.result.reason === SILENCE_REASON && Number.isFinite(dispatch.result.silenceTimeoutMs);
     if (silence) {
       const message = silenceMessage(dispatch.result.silenceTimeoutMs);
+      process.stderr.write(message);
+      writeBrokerLog(root, message);
+    }
+    if (dispatch.result.reason === DEADLINE_EXCEEDED_REASON && Number.isFinite(dispatch.result.deadlineMs)) {
+      const message = deadlineMessage(dispatch.result.deadlineMs, dispatch.result.lastOutput);
       process.stderr.write(message);
       writeBrokerLog(root, message);
     }
@@ -2516,6 +2527,7 @@ async function main() {
     await refuseLocalAndExit({ exitCode: LOCAL_REFUSED_EXIT_CODE, message: `lane run: ${err.message}\n` }, { lease: true });
   }
   const { child, unit: cpuScope } = scopedChild;
+  const spawnedAt = Date.now();
   // BRAIN-695: memory is measured through the same scope; without one (cpuLimit off, macOS) there is no cgroup to read
   const memoryReader = cpuScope && cpuLimit?.memory?.available === true ? scopeMemoryPeakReader(cpuScope, { pid: child.pid }) : null;
   // the --collect scope vanishes with its last process, so the peak is also read at leader exit and at finalize, not just on heartbeats
@@ -2540,8 +2552,11 @@ async function main() {
     silenceTimeoutMs: ticket.silenceTimeoutMs ?? globalCfg.silenceTimeoutMs,
   });
   watchdog.start();
+  // BRAIN-940: the test seam lets a test use a deadline under the public minimum
+  const deadline = new RunDeadline({ ms: Math.min(Number(process.env.LANE_BROKER_TEST_DEADLINE_MS) || Infinity, ticket.deadlineMs || globalCfg.deadlineMs), source: ticket.deadlineSource ?? 'global', enforce: globalCfg.deadlineEnforcement === 'enforce' });
   child.stdout.on('data', (c) => {
     watchdog.noteOutput(c.length);
+    deadline.noteOutput('stdout', c);
     const loggedOk = logWriter.write(c);
     const forwardedOk = stdoutForward ? stdoutForward.write(c) : true;
     if (!loggedOk) logWriter.pauseUntilDrain(stdoutGate);
@@ -2549,6 +2564,7 @@ async function main() {
   });
   child.stderr.on('data', (c) => {
     watchdog.noteOutput(c.length);
+    deadline.noteOutput('stderr', c);
     const loggedOk = logWriter.write(c);
     const forwardedOk = stderrForward ? stderrForward.write(c) : true;
     if (!loggedOk) logWriter.pauseUntilDrain(stderrGate);
@@ -2572,6 +2588,8 @@ async function main() {
   let leaderExited = false; // set on 'exit', before stdio drains: a command that ended on its own is never expired by its deadline
   let leaderExitedBeforeCancel = false; // BRAIN-350: a cancel that lands while a finished command drains its output stopped nothing
   let reapComplete = null; // BRAIN-350: the reap's own verdict (every tracked descendant confirmed gone), null until one ran
+  // a cancel after the deadline began the kill does not rewrite it: read as a cancel, a runner's shutdown would run the job again
+  const deadlineKilled = () => watchdogKill === DEADLINE_EXCEEDED_REASON;
   let watchdogKill = null; // BRAIN-431/576: the watchdog reason (no-progress | silence) that began the reap; the first one wins
   let watchdogLeaderAlive = false; // BRAIN-1421: the leader was still running when the watchdog fired, so the watchdog's own reap is what stopped it (`leaderExited` alone is also set by the watchdog's signal)
   let killPromise = null;
@@ -2659,6 +2677,13 @@ async function main() {
         reap(EXCLUSIVE_DEADLINE_REASON);
       }, Math.max(0, startedAt + exclusiveDeadlineMs - Date.now())) // from the recorded start, not from after the initial scan
     : null;
+  // an exclusive run is ended by the deadline it had to name, never by the default
+  if (!exclusiveDeadlineMs) deadline.arm(spawnedAt, () => {
+    if (finished || leaderExited || cancelling || killPromise || cancelRequested(root, ticket.id)) return;
+    watchdogKill = DEADLINE_EXCEEDED_REASON;
+    watchdogLeaderAlive = true;
+    reap(watchdogKill);
+  });
   const earlySample = setTimeout(() => {
     if (!finished) observeLease();
   }, Math.min(EARLY_SAMPLE_MS, heartbeatMs));
@@ -2670,14 +2695,14 @@ async function main() {
     // terminal write below decides on it -- clearing it here (as this used
     // to, the instant it was observed) let a child that exits 0 on TERM
     // race ahead of `finalizeAndExit`'s own check and publish green.
-    if (!cancelling && cancelRequested(root, ticket.id)) {
+    if (!cancelling && !deadlineKilled() && cancelRequested(root, ticket.id)) {
       cancelling = true;
       reap();
     }
   }, heartbeatMs);
 
   const onCancelSignal = () => {
-    if (!cancelling && !finished) {
+    if (!cancelling && !finished && !deadlineKilled()) {
       cancelling = true;
       reap();
     }
@@ -2699,6 +2724,7 @@ async function main() {
     clearInterval(heartbeat);
     clearTimeout(earlySample);
     clearTimeout(exclusiveDeadlineTimer);
+    deadline.disarm();
     // killGroup must be awaited on every path: if the group leader exited
     // but a TERM-resistant descendant is still alive, we must not write the
     // result / release the lease until the whole group is confirmed gone.
@@ -2727,15 +2753,10 @@ async function main() {
       const silent = watchdogKill === SILENCE_REASON;
       // BRAIN-1421: same proof as a cancel, so a runner does not park its record waiting on a run the watchdog already stopped
       const stopProven = watchdogLeaderAlive && reapComplete === true;
-      result = {
-        ...result,
-        exit: NO_PROGRESS_EXIT,
-        signal: null,
-        reason: watchdogKill,
-        ...(stopProven ? { stopProven: true } : {}),
-        ...(silent ? { silenceTimeoutMs: watchdog.silenceTimeoutMs } : { noProgressTimeoutMs: watchdog.timeoutMs }),
-      };
-      const message = silent ? silenceMessage(watchdog.silenceTimeoutMs) : noProgressMessage(watchdog.timeoutMs);
+      const { fields, message } = watchdogKill === DEADLINE_EXCEEDED_REASON ? deadline.settlement()
+        : silent ? { fields: { silenceTimeoutMs: watchdog.silenceTimeoutMs }, message: silenceMessage(watchdog.silenceTimeoutMs) }
+          : { fields: { noProgressTimeoutMs: watchdog.timeoutMs }, message: noProgressMessage(watchdog.timeoutMs) };
+      result = { ...result, exit: NO_PROGRESS_EXIT, signal: null, reason: watchdogKill, ...(stopProven ? { stopProven: true } : {}), ...fields };
       logWriter.write(message);
       stderrForward?.write(message);
     }
