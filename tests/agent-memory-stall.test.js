@@ -55,7 +55,7 @@ async function releaseScenario(load, stalledOn = 'memory') {
     assert.deepEqual([subphase, outbox?.kind, outbox?.result.kind, outbox?.result.reason, outbox?.result.neverStarted], ['OUTBOX', 'finish', 'unfinished', 'admission-memory-stalled', true]);
     assert.equal(outbox.result.stalledOn, stalledOn, 'the result names what it stalled on');
     assert.equal(run.cancels.length, 1, 'the local queue entry is cancelled exactly once');
-    assert.equal(run.cancels[0][1].unlessLeased, true, 'and only if the lease check under the broker lock finds no lease');
+    assert.equal(run.cancels[0][1].onlyQueued, true, 'and only if the queue check under the broker lock still finds it queued');
   } finally {
     await run.close();
   }
@@ -70,7 +70,7 @@ test('canary: with the streak never reaching the window, the release scenario fa
 
 async function keptScenario(load) {
   const interrupted = await stalledDriver(load, { denied: (clock) => (clock.at === 1_000_000 + RELEASE_MS - 5 ? null : 'memory') });
-  const leased = await stalledDriver(load, { answer: { leased: true, cancelConfirmed: false } });
+  const leased = await stalledDriver(load, { answer: { notQueued: true, cancelConfirmed: false } });
   const unconfirmed = await stalledDriver(load, { answer: { cancelConfirmed: false } });
   try {
     for (const run of [interrupted, leased, unconfirmed]) {
@@ -81,7 +81,7 @@ async function keptScenario(load) {
     }
     assert.equal(interrupted.outcome().subphase === 'OUTBOX', true, 'a streak broken once starts over, then completes in the next full window');
     assert.equal(leased.outcome().subphase, 'RUNNING', 'a ticket the local broker leased is never returned');
-    assert.equal(leased.outcome().subphase === 'RUNNING' && leased.cancels.every((c) => c[1].unlessLeased), true, 'a leased ticket is never cancelled');
+    assert.equal(leased.outcome().subphase === 'RUNNING' && leased.cancels.every((c) => c[1].onlyQueued), true, 'a leased ticket is never cancelled');
     assert.equal(unconfirmed.outcome().subphase, 'RUNNING', 'a cancel that does not confirm releases nothing');
   } finally {
     await Promise.all([interrupted.close(), leased.close(), unconfirmed.close()]);
@@ -90,13 +90,13 @@ async function keptScenario(load) {
 
 test('a broken streak starts over, a leased ticket and an unconfirmed cancel are never returned', () => keptScenario(realSrc));
 
-test('canary: asking for the lease check is what keeps a leased ticket', () => assertCanaryFails('agent/execution.js',
-  ['{ root: this.remoteRoot, unlessLeased: true }', '{ root: this.remoteRoot }'], releaseScenario, null, /lease check/));
+test('canary: asking for the queue check is what keeps a leased ticket', () => assertCanaryFails('agent/execution.js',
+  ['{ root: this.remoteRoot, onlyQueued: true }', '{ root: this.remoteRoot }'], releaseScenario, null, /queue check/));
 
 async function cancelUnderLock(load) {
   const { cancelRemoteExecution } = await load('remote-runner.js');
   const { writeLease, LEASE_STATE } = await load('lease.js');
-  const { bootId, ensureStateDirs, executionIdOf } = await load('state.js');
+  const { bootId, ensureStateDirs, executionIdOf, paths } = await load('state.js');
   const state = makeTmpDir('agent-memory-cancel-state-');
   const remoteRoot = makeTmpDir('agent-memory-cancel-root-');
   const saved = process.env.LANE_BROKER_STATE;
@@ -111,12 +111,17 @@ async function cancelUnderLock(load) {
       return execId;
     };
     const leasedExec = exec(true);
-    const answer = await cancelRemoteExecution(leasedExec, { root: remoteRoot, unlessLeased: true });
-    assert.equal(answer.leased, true, 'a leased ticket is reported leased');
+    const answer = await cancelRemoteExecution(leasedExec, { root: remoteRoot, onlyQueued: true });
+    assert.equal(answer.notQueued, true, 'a leased ticket is reported not queued');
     assert.equal(fs.existsSync(path.join(remoteRoot, 'tickets', leasedExec, 'cancelled')), false, 'and no lease check cancel marker lands on it');
+    const ranExec = exec(false);
+    const ran = await cancelRemoteExecution(ranExec, { root: remoteRoot, onlyQueued: true });
+    assert.deepEqual([ran.notQueued, ran.cancelConfirmed], [true, false], 'a lane that ran and released its lease is not confirmed cancelled');
     const queuedExec = exec(false);
-    const queued = await cancelRemoteExecution(queuedExec, { root: remoteRoot, unlessLeased: true });
-    assert.deepEqual([queued.leased, queued.cancelConfirmed], [undefined, true], 'an unleased ticket is cancelled and confirmed');
+    const laneId = fs.readFileSync(path.join(remoteRoot, 'tickets', queuedExec, 'remote-id'), 'utf8');
+    fs.writeFileSync(path.join(paths(ensureStateDirs().root).queue, `000000000001-${laneId}.json`), JSON.stringify({ id: laneId, seq: 1 }));
+    const queued = await cancelRemoteExecution(queuedExec, { root: remoteRoot, onlyQueued: true });
+    assert.deepEqual([queued.notQueued, queued.cancelConfirmed], [undefined, true], 'a queued ticket is cancelled and confirmed');
     assert.equal(fs.existsSync(path.join(remoteRoot, 'tickets', queuedExec, 'cancelled')), true);
   } finally {
     if (saved === undefined) delete process.env.LANE_BROKER_STATE;
@@ -124,10 +129,10 @@ async function cancelUnderLock(load) {
   }
 }
 
-test('a ticket admitted before the cancel takes the broker lock is reported leased and keeps its lane', () => cancelUnderLock(realSrc));
+test('a ticket admitted before the cancel takes the broker lock, or one that already ran, is left alone', () => cancelUnderLock(realSrc));
 
-test('canary: without the lease read under the lock, a leased ticket is cancelled', () => assertCanaryFails('remote-runner.js',
-  ['      if (leased) return;\n', ''], cancelUnderLock, null, /cancel marker/));
+test('canary: without the place read under the lock, a leased ticket is cancelled', () => assertCanaryFails('remote-runner.js',
+  ['      if (notQueued) return;\n', ''], cancelUnderLock, null, /cancel marker/));
 
 test('resourceDeniedNow follows the lines the real admission writer stores, for memory and CPU denials and only those', async () => {
   const { resourceDeniedNow } = await realSrc('agent/admission-stall.js');

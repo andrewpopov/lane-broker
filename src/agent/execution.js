@@ -400,8 +400,8 @@ export class ExecutionDriver {
   }
 
   /**
-   * PKG-601/697: a claim local admission keeps refusing for memory or CPU goes back to the shared queue. Only a ticket that never leased in the local broker is returned,
-   * through the finish the queue requeues without counting a failure and after a cooldown; the lease is read under the lock that writes the cancel marker, so a ticket admitted meanwhile is left alone; anything else keeps running or settles as before.
+   * PKG-601/697: a claim local admission keeps refusing for memory or CPU goes back to the shared queue. Only a ticket still queued in the local broker is returned,
+   * through the finish the queue requeues without counting a failure and after a cooldown; its place is read under the lock that writes the cancel marker, so a ticket admitted meanwhile is left alone; anything else keeps running or settles as before.
    */
   async #releaseStalled(record) {
     const { execId } = record;
@@ -410,8 +410,8 @@ export class ExecutionDriver {
     const stalledOn = this.resourceDenied(laneId, { now: this.now() });
     if (!this.denials.observe(execId, stalledOn !== null, this.now())) return false;
     this.denials.forget(execId);
-    const cancel = await this.cancelExecution(execId, { root: this.remoteRoot, unlessLeased: true });
-    if (cancel.leased || !cancel.cancelConfirmed || this.#resultExists(execId)) return false;
+    const cancel = await this.cancelExecution(execId, { root: this.remoteRoot, onlyQueued: true });
+    if (cancel.notQueued || !cancel.cancelConfirmed || this.#resultExists(execId)) return false;
     this.log(`${execId}: local admission refused it for ${stalledOn} for ${Math.round(this.denials.releaseMs / 60_000)} min; returning it to the queue`);
     // The queue requeues uncounted only on this reason, so a CPU stall sends it too.
     const result = buildResult(headerOf(record), this.#ticketDir(execId), { kind: 'unfinished', reason: MEMORY_STALLED_REASON, settlement: { stalledOn }, remoteLaneId: laneId, neverStarted: true });

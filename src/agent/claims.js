@@ -106,13 +106,10 @@ export async function claimFigures({ cfg = loadGlobalConfig(), host = detectReso
   const status = await collectStatus({ lockTimeoutMs: PROBE_LOCK_WAIT_MS });
   const brokerRoot = ensureStateDirs().root;
   const leases = listLeases(brokerRoot);
-  // PKG-697: measured at `host`'s capacity, which may be narrower than what this process reads for itself.
-  const measureAtHost = async () => {
-    const sample = await measure();
-    return sample && { ...sample, cores: host.cpuCores, hostBusyCores: Math.min(sample.hostBusyCores, host.cpuCores) };
-  };
-  const cpuHeadroom = await probeCpuHeadroom(brokerRoot, cfg, leases.filter((l) => HELD_STATES.has(l.state)), { capacityCores: host.cpuCores, measure: measureAtHost });
-  const headroom = probeHeadroom(status.resources, cfg, true, undefined, cpuHeadroom);
+  // PKG-697: at `host`'s capacity and budget, which may differ from what this process reads for itself.
+  const capacityCores = host.cpuCores;
+  const cpuHeadroom = await probeCpuHeadroom(brokerRoot, cfg, leases.filter((l) => HELD_STATES.has(l.state)), { capacityCores, measure: () => measure({ capacityCores }) });
+  const headroom = probeHeadroom(status.resources && { ...status.resources, cpuBudgetCores: budgetCpu }, cfg, true, undefined, cpuHeadroom);
   if (!headroom || !Number.isFinite(headroom.cpuCores)) return null;
   const heldLeases = leases.filter((l) => HELD_STATES.has(l.state));
   const admissibleMem = admissibleMemoryBytes({ memoryInfo: readMemoryOrNull(memoryReader), heldLeases, cfg });
@@ -124,7 +121,7 @@ export async function claimFigures({ cfg = loadGlobalConfig(), host = detectReso
   const freeWeight = freeWeightOf({ capacity: status.capacity, used, queued, pendingWeights: pending.map((e) => e.weight), cfg });
   const queuedMem = queued.filter(Boolean).reduce((sum, t) => sum + leaseResources(t, cfg).memoryBytes, 0);
   const pendingMem = pending.reduce((sum, e) => sum + e.memoryBytes, 0);
-  return { freeCpu: Math.min(headroom.cpuCores, budgetCpu), freeMem: clampMem(admissibleMem - queuedMem - pendingMem), budgetCpu, freeWeight, weightLimit };
+  return { freeCpu: headroom.cpuCores, freeMem: clampMem(admissibleMem - queuedMem - pendingMem), budgetCpu, freeWeight, weightLimit };
 }
 
 /**

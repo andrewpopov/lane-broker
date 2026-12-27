@@ -8,6 +8,7 @@ import { freshEnv, writeGlobalConfig } from './helpers.js';
 import { makeStubPg } from './helpers/stub-pg.js';
 import { LdClient } from '../src/agent/ld-client.js';
 import { realSrc, assertCanaryFails } from './helpers/mutant-module.js';
+import { measureHostCpuReadOnly } from '../src/cpu.js';
 import { DEFAULT_GLOBAL_CONFIG, loadGlobalConfig } from '../src/config.js';
 import { enqueue } from '../src/scheduler.js';
 import { writeLease, LEASE_STATE } from '../src/lease.js';
@@ -220,8 +221,22 @@ test('an offer is measured at the given host capacity and capped at its budget (
   t.after(() => keys.forEach((key, i) => { if (saved[i] === undefined) delete process.env[key]; else process.env[key] = saved[i]; }));
   writeGlobalConfig(home, { schedulerMode: 'active', cpuReserveCores: 0, cpuAdmissionPercent: 75 });
   const cfg = loadGlobalConfig({ home });
-  const offer = async (measure) => (await claimFigures({ cfg, host: { cpuCores: 8, memoryBytes: 64 * GIB }, measure, memoryReader: () => ({ availableBytes: 32 * GIB, totalBytes: 64 * GIB }) })).freeCpu;
-  assert.equal(await offer(async () => ({ hostBusyCores: 4, cores: 18 })), 2, 'busy cores come off the 8-core budget, not the 18 the agent sees');
-  t.mock.method(os, 'loadavg', () => [0, 0, 0]);
-  assert.ok(await offer(async () => null) <= 6, 'the unmeasured fallback is capped at the local budget');
+  // `busy` cores of an 18-core machine, read by an agent that itself sees `agentCores`.
+  const sampled = (busy) => {
+    let reads = 0;
+    const readCpus = () => {
+      const ticks = 1000 * reads++;
+      return Array.from({ length: 18 }, (_, i) => ({ times: { user: i < busy ? ticks : 0, nice: 0, sys: 0, idle: i < busy ? 0 : ticks, irq: 0 } }));
+    };
+    let at = 1_000_000;
+    return (options) => measureHostCpuReadOnly({ ...options, readCpus, readRows: () => [], sleep: async () => { at += 1000; }, clock: () => at });
+  };
+  const offer = async (measure, agentCores) => {
+    process.env.LANE_BROKER_TEST_HOST_CORES = String(agentCores);
+    return (await claimFigures({ cfg, host: { cpuCores: 8, memoryBytes: 64 * GIB }, measure, memoryReader: () => ({ availableBytes: 32 * GIB, totalBytes: 64 * GIB }) })).freeCpu;
+  };
+  assert.equal(await offer(sampled(4), 18), 2, 'busy cores come off the 8-core budget, not the 18 the agent sees');
+  assert.equal(await offer(sampled(5), 2), 1, 'nor are they cut to the 2 cores the agent sees');
+  t.mock.method(os, 'loadavg', () => [4, 0, 0]);
+  assert.equal(await offer(async () => null, 18), 2, 'the unmeasured fallback takes the load off the local budget');
 });

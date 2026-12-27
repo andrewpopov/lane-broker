@@ -144,7 +144,7 @@ function countersUnchanged(prev, snapshot) {
  * sampleHostCpu it writes nothing, so it can never move admission's baseline in cpu-sample.json. Null when the counters
  * cannot give a valid delta; `procWindow` is null when the process table is unreadable (nothing then counts as preemptible).
  */
-export async function measureHostCpuReadOnly({ readCpus = os.cpus, readRows = readProcCpuRows, gapMs = 250, sleep = (ms) => new Promise((r) => setTimeout(r, ms)), clock = Date.now } = {}) {
+export async function measureHostCpuReadOnly({ readCpus = os.cpus, readRows = readProcCpuRows, gapMs = 250, sleep = (ms) => new Promise((r) => setTimeout(r, ms)), clock = Date.now, capacityCores = null } = {}) {
   const override = readCpuBusyOverride();
   if (override) return { hostBusyCores: override.hostBusyCores, cores: override.cores, procWindow: null };
   try {
@@ -166,7 +166,7 @@ export async function measureHostCpuReadOnly({ readCpus = os.cpus, readRows = re
     }
     const { hostBusyCores, stale } = computeBusyCores(first, second);
     if (stale || !Number.isFinite(hostBusyCores)) return null;
-    const cores = detectResourceCapacity({ parallelism: firstCpus.length }).cpuCores;
+    const cores = capacityCores ?? detectResourceCapacity({ parallelism: firstCpus.length }).cpuCores;
     const procWindow = firstRows && secondRows ? { rows: withDeltas(secondRows, procSnapshot(firstRows)), windowMs: second.at - first.at } : null;
     return { hostBusyCores: Math.min(hostBusyCores, cores), cores, procWindow };
   } catch {
