@@ -52,7 +52,7 @@ const GUARDS = {
     const repo = repoName('https://github.com/popovlabs/towerpower.git');
     for (const [n, entry] of [[1, `lane:${repo}/test`], [2, `repo:${repo}`]]) {
       assert.equal(denyEntryProblem(entry), null, entry);
-      await enqueue(await w.as(logins.s1), tid(n), { repo });
+      await enqueue(await w.as(logins.s1), tid(n), { repo: 'towerpower', repoName: repo });
       await report(w, logins.a2, { deny: [entry] });
       assert.equal((await claimAs(w, logins.a2)).status, 'none', entry);
     }
