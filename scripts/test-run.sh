@@ -14,12 +14,14 @@ rest=$(printf '%s\n' $files | grep -vxF "$LAST") || [ $? -eq 1 ]
 conc=${LANE_BROKER_TEST_CONCURRENCY:-$(node -e 'const c = Number(process.argv[1]) || 2; console.log(Math.max(1, Math.min(4, Math.floor(c))))' "${LANE_BROKER_CPU_CORES:-}")}
 case $0 in /*) here=$(dirname "$0") ;; *) here=./$(dirname "$0") ;; esac
 failed_list=$(mktemp)
-trap 'rm -f "$failed_list"' EXIT
+ran_list=$(mktemp)
+trap 'rm -f "$failed_list" "$ran_list"' EXIT
 
 run() {
   node --test --test-timeout="$TEST_TIMEOUT_MS" --test-concurrency="$conc" --import ./tests/helpers/hermetic-host.js \
     --test-reporter=spec --test-reporter-destination=stdout \
-    --test-reporter="$here/failed-files-reporter.js" --test-reporter-destination="$failed_list" "$@"
+    --test-reporter="$here/failed-files-reporter.js" --test-reporter-destination="$failed_list" \
+    --test-reporter="$here/ran-files-reporter.js" --test-reporter-destination="$ran_list" "$@"
 }
 
 run_all() {
@@ -30,10 +32,11 @@ run_all() {
   return $rc
 }
 
-# The train's quick recheck counts only when the run names its files, so a green one does. Node reads a pattern as a glob
-# and may run other files, so a name with any unusual character is not vouched for.
+# The train's quick recheck counts only when the run names its files, so a green one does: those with no test skipped
+# ($LAST has no reporter, so is never named). Node reads a pattern as a glob, so an unusual name vouches for nothing.
 if run_all; then
-  case "$*" in '' | *[!A-Za-z0-9._/\ -]*) ;; *) echo "train-ran-files: $(echo $files)" ;; esac
+  ran=$(printf '%s\n' $files | grep -xF -f "$ran_list" || true)
+  case "$*" in '' | *[!A-Za-z0-9._/\ -]*) ;; *) [ -z "$ran" ] || echo "train-ran-files: $(echo $ran)" ;; esac
   exit 0
 fi
 [ "$LANE_BROKER_RETRY_FAILED" = 1 ] || exit 1
