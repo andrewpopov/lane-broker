@@ -8,6 +8,11 @@ reference restates it as of the installed 0.34.0.** Its release commits
 (`lane-broker <version> (...)`) are the other release-by-release source; this
 changelog keeps the fleet-specific incidents and install notes that are not there.
 
+## 0.148.1
+
+- A job on a runner no longer deletes other projects' Playwright browsers when it installs its own (PKG-705). The runner sets `PLAYWRIGHT_SKIP_BROWSER_GC=1` unless its environment already sets it. (#421)
+- A pull runner returns a claim its local admission has refused for CPU (`projected-over-budget`) for 5 minutes, as it already did for memory, and the result names what it stalled on (`stalledOn`). On Linux the CPU it offers is now measured from the user manager's cgroups, where its supervisors run local admission, instead of the agent's own. (#420)
+
 ## 0.148.0
 
 - `lane runner block-tests <host> --reason "<why>" [--for <duration>]` stops a pull runner taking new tests until lifted or for a duration, `lane runner allow-tests <host>` lifts it, and `lane runner status` shows who blocked which machine and why. Needs queue migration 020. (#417)
