@@ -2,6 +2,8 @@
 import { describe, test, before, after, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { pgSkipOption } from './lane-db-harness.js';
+import { denyEntryProblem } from '../src/agent/facts.js';
+import { repoName } from '../src/repo-name.js';
 import { startDispatchCluster, World, logins, call, enqueue, claim, finish, setNow, openRepoMode, tid } from './lane-dispatch-fixture.js';
 
 /** BRAIN-2082: a runner's deny list (runners.deny, reported by ld_report_facts) is honoured by discovery, claim selection and the head reservation through one predicate. */
@@ -16,6 +18,7 @@ const invalid = (pattern) => (err) => err.code === '22023' && pattern.test(err.m
 
 const DENY_REPO = 'a runner that denies repo:repoB never claims a repoB ticket, and still claims the repoA ticket behind it';
 const DENY_LANE = 'lane:<repo>/<lane> denies exactly that lane';
+const STAMPED = 'the name a submitter stamps is one a deny entry may hold, and the queue matches it';
 const DENY_REQ = 'a deny entry equal to a requirement of the ticket denies the ticket';
 const HEAD = 'a denied aged head neither reserves nor blocks: the permitted work behind it claims, and without the deny the head still reserves';
 const EMPTY = 'an empty deny, and a runner that never reported, behave as before';
@@ -43,6 +46,19 @@ const GUARDS = {
     await enqueue(await w.as(logins.s1), tid(2));
     await report(w, logins.a2, { deny: ['lane:repoA/test'] });
     assert.equal((await claimAs(w, logins.a2)).status, 'none');
+  },
+
+  [STAMPED]: async (w) => {
+    const repo = repoName('https://github.com/popovlabs/towerpower.git');
+    for (const [n, entry] of [[1, `lane:${repo}/test`], [2, `repo:${repo}`]]) {
+      assert.equal(denyEntryProblem(entry), null, entry);
+      await enqueue(await w.as(logins.s1), tid(n), { repo });
+      await report(w, logins.a2, { deny: [entry] });
+      assert.equal((await claimAs(w, logins.a2)).status, 'none', entry);
+    }
+    assert.equal(denyEntryProblem('repo:adhoc'), null);
+    assert.match(denyEntryProblem('lane:towerpower/test'), /full lowercase repo name/, 'a short name would never match');
+    assert.match(denyEntryProblem('repo:towerpower'), /full lowercase repo name/);
   },
 
   [DENY_REQ]: async (w) => {
