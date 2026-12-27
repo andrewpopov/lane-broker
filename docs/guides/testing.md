@@ -11,7 +11,7 @@ summary: Testing hooks, verifying an install and running this repo's own tests
 - `LANE_BROKER_LOADAVG_FILE` — if set, `lane` reads the 1-minute load from the
   first line of this file instead of `os.loadavg()`, for deterministic gate
   tests.
-- `LANE_BROKER_CPU_BUSY_FILE` — `hostBusy,cores[,preemptibleBusy]` replaces every host CPU reading (PKG-498): admission's
+- `LANE_BROKER_CPU_BUSY_FILE` — `hostBusy,cores[,preemptibleBusy[,capCores]]` (`capCores` defaults to `cores`) replaces every host CPU reading (PKG-498): admission's
   sample, the `cpuSample` sidecar it persists (which the supervisor's `localBlocked` and the runner probe's stored headroom
   read), and the probe's read-only measure. The read-only measure ignores `preemptibleBusy`. Unset, nothing changes.
 - `LANE_BROKER_TEST_HOST_CORES` — the CPU core count `detectResourceCapacity()` reports instead of

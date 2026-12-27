@@ -100,7 +100,7 @@ export function freeWeightOf({ capacity, used, queued, pendingWeights, cfg }) {
  */
 export async function claimFigures({ cfg = loadGlobalConfig(), host = detectResourceCapacity(), executions = () => [], memoryReader = readMemoryInfo, measure = measureHostCpuReadOnly } = {}) {
   const budgetCpu = cpuBudgetCores(host, cfg);
-  const capacity = effectiveWeightCapacity(cfg, host.cpuCores);
+  const capacity = effectiveWeightCapacity(cfg, host);
   const weightLimit = queuedWeightLimit(cfg.maxLaneWeight, capacity);
   if (cfg.schedulerMode !== 'active') return { freeCpu: budgetCpu, freeMem: clampMem(host.memoryBytes - cfg.memoryReserveBytes), budgetCpu, freeWeight: capacity, weightLimit };
   const status = await collectStatus({ lockTimeoutMs: PROBE_LOCK_WAIT_MS });

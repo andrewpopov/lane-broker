@@ -19,7 +19,7 @@ import { reportReadiness } from './runner-readiness.js';
 import { relayedSettlement } from './reasons.js';
 import { artifactLimitsOf, collectArtifacts, encodeArtifacts, pruneStaleArtifacts } from './remote-artifacts.js';
 import { isValidGroupId, remotePriorityFrom } from './priority.js';
-import { detectResourceCapacity, effectiveWeightCapacity, cpuBudgetCores } from './resources.js';
+import { detectResourceCapacity, effectiveWeightCapacity, cpuBudgetCores, sampleAtCapacity } from './resources.js';
 import { makeReader, readHeaderLine, extractFrames, MAX_HEADER_BYTES } from './remote-stream.js';
 import { runCommand } from './run.js';
 import { cancelCommand } from './cancel.js';
@@ -868,15 +868,15 @@ export function probeAdmissibleMemoryBytes(resources, cfg, enforced, running = [
  * leaseDemand. The sample is the supervisor's when fresh (an idle runner has no polling supervisor, so it goes stale) else
  * `measure`, a read-only window that never writes cpu-sample.json. Null when no host-counter sample exists. Returns the discounted and the undiscounted figure.
  */
-export async function probeCpuHeadroom(root, cfg, heldLeases, { now = Date.now(), measure = measureHostCpuReadOnly, capacityCores = detectResourceCapacity().cpuCores } = {}) {
+export async function probeCpuHeadroom(root, cfg, heldLeases, { now = Date.now(), measure = measureHostCpuReadOnly, host = detectResourceCapacity(), capacityCores = host.cpuCores } = {}) {
   const stored = readJsonSafe(paths(root).cpuSample)?.lastValid;
-  const storedFresh = Number.isFinite(stored?.at) && now - stored.at <= starvedStaleMs(cfg) && Number.isFinite(stored.hostBusyCores) && stored.cores === capacityCores; // the supervisor's own guard: a sample taken at another capacity is not reused
+  const storedFresh = Number.isFinite(stored?.at) && now - stored.at <= starvedStaleMs(cfg) && Number.isFinite(stored.hostBusyCores) && sampleAtCapacity(stored, { cpuCores: capacityCores, hostCpuCores: Math.max(capacityCores, host.hostCpuCores ?? capacityCores) }); // the supervisor's own guard: a sample taken at another capacity is not reused
   const base = storedFresh ? stored : await measure();
   if (!base || !Number.isFinite(base.hostBusyCores)) return null;
   const discountable = base.procWindow && cfg.preemptibleNiceMin > 0;
   // a partial process table can only shrink the discount; the busy baseline is always the host counters
   const preemptible = discountable ? Math.min(preemptibleCores({ ...base.procWindow, laneNice: cfg.laneNice, niceMin: cfg.preemptibleNiceMin, heldLeases }), base.hostBusyCores) : 0;
-  const headroomAt = (preemptibleBusyCores) => cpuHeadroomCores({ hostBusyCores: base.hostBusyCores, preemptibleBusyCores, cores: base.cores }, heldLeases, cfg, now);
+  const headroomAt = (preemptibleBusyCores) => cpuHeadroomCores({ hostBusyCores: base.hostBusyCores, preemptibleBusyCores, cores: base.cores, capCores: base.capCores }, heldLeases, cfg, now);
   return { cpuCores: headroomAt(preemptible), cpuCoresUndiscounted: headroomAt(0) };
 }
 
@@ -989,7 +989,7 @@ export async function remoteProbeCommand({ root = defaultRemoteRoot(), measure, 
     // BRAIN-405: what a new ticket could be given RIGHT NOW (unlike `capacity`, which is static); null where unmeasurable
     headroom: probeHeadroom(status.resources, globalCfg, enforced, undefined, enforced ? cpuHeadroom : null),
     capacity: {
-      weight: effectiveWeightCapacity(globalCfg, host.cpuCores),
+      weight: effectiveWeightCapacity(globalCfg, host),
       cpuCores: enforced ? cpuBudgetCores(host, globalCfg) : null,
       memoryBytes: enforced ? host.memoryBytes : null,
       memoryReserveBytes: enforced ? globalCfg.memoryReserveBytes : null,

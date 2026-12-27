@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { freshEnv, writeGlobalConfig } from './helpers.js';
 import {
+  hostCpuLoad,
+  cpuHeadroomCores,
   coldStartEstimate,
   leaseDemand,
   updateCpuGateState,
@@ -723,4 +725,35 @@ test('applyHeartbeatObservation appends a bounded observation history', () => {
   for (let i = 0; i < OBSERVED_HISTORY_MAX + 10; i++) lease = applyHeartbeatObservation(lease, 1, i * 1000);
   assert.equal(lease.observedCpuHistory.length, OBSERVED_HISTORY_MAX);
   assert.deepEqual(lease.observedCpuHistory.at(-1), { at: (OBSERVED_HISTORY_MAX + 9) * 1000, cores: 1 });
+});
+
+// PKG-697: a 12-CPU quota on a 16-core machine.
+const QUOTA_CFG = { ...DEFAULT_GLOBAL_CONFIG, cpuAdmissionPercent: 100, cpuReserveCores: 6 };
+const quotaAdmit = (cfg, hostBusyCores, heldLeases, cpuCores) =>
+  evaluateCpuAdmission({ cpuSample: { hostBusyCores, cores: 16, capCores: 12 }, heldLeases, candidateWeight: cpuCores, candidateResources: { cpuCores }, cpuGateState: { closed: false }, cooldownBlocked: false, cfg });
+
+test('under a quota the reserve comes off the host, so other work is measured against host cores', () => {
+  assert.equal(quotaAdmit(QUOTA_CFG, 6, [], 4).admit, true);
+  assert.equal(quotaAdmit(QUOTA_CFG, 6, [], 5).reason, 'projected-over-budget');
+});
+
+test('under a quota our own leases plus the candidate stay within the own cap', () => {
+  const cfg = { ...QUOTA_CFG, cpuReserveCores: 0 };
+  const held = [{ id: 'own', weight: 10, resources: { cpuCores: 10 }, observedCpuCores: 10, observedAt: Date.now() }];
+  assert.equal(quotaAdmit(cfg, 10, held, 2).admit, true);
+  assert.equal(quotaAdmit(cfg, 10, held, 3).reason, 'projected-over-budget');
+  assert.equal(cpuHeadroomCores({ hostBusyCores: 10, cores: 16, capCores: 12 }, held, cfg), 2);
+});
+
+test('under a quota the CPU gate is a percent of host cores', () => {
+  const { state } = freshEnv();
+  assert.equal(sampleAndUpdateCpuGate(state, CPU_CFG, { hostBusyCores: 13.6, cores: 16, capCores: 12 }).closed, false);
+});
+
+test('without a quota capCores changes neither the figures nor the log line', () => {
+  const load = (sample) => hostCpuLoad(sample, [], QUOTA_CFG);
+  assert.deepEqual(load({ hostBusyCores: 3, cores: 16, capCores: 16 }), load({ hostBusyCores: 3, cores: 16 }));
+  assert.deepEqual(load({ hostBusyCores: 3, cores: 16, capCores: 16 }), { externalBusy: 3, externalFloor: 0, budget: 10 });
+  assert.doesNotMatch(formatAdmissionLog(admissionLogFields({ cores: 16, capCores: 16 })), /capCores=/);
+  assert.match(formatAdmissionLog(admissionLogFields({ cores: 16, capCores: 12 })), / cores=16 capCores=12 /);
 });

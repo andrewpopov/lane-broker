@@ -2,13 +2,13 @@ import fs from 'node:fs';
 import os from 'node:os';
 import { execFileSync } from 'node:child_process';
 import { paths, atomicWriteJson, readJsonSafe } from './state.js';
-import { detectResourceCapacity } from './resources.js';
+import { detectResourceCapacity, sampleAtCapacity } from './resources.js';
 import { readProcCpuRows, procSnapshot, withDeltas, preemptibleCores } from './preemptible.js';
 
 /**
  * Test-only override, the CPU-gate equivalent of load.js's readLoadAvg /
  * LANE_BROKER_LOADAVG_FILE: when LANE_BROKER_CPU_BUSY_FILE is set, its first
- * line is "hostBusyCores,cores[,preemptibleBusyCores]" and sampleHostCpu returns that directly
+ * line is "hostBusyCores,cores[,preemptibleBusyCores[,capCores]]" and sampleHostCpu returns that directly
  * instead of diffing real os.cpus() snapshots. Real integration tests spawn
  * an actual detached supervisor (a separate process), so there is no way to
  * inject a fake cpuSampler function across that boundary — this lets the
@@ -20,12 +20,12 @@ function readCpuBusyOverride() {
   if (!file) return null;
   try {
     const first = fs.readFileSync(file, 'utf8').split('\n')[0].trim();
-    const [busyStr, coresStr, preemptibleStr] = first.split(',');
+    const [busyStr, coresStr, preemptibleStr, capStr] = first.split(',');
     const hostBusyCores = Number(busyStr);
     const cores = Number(coresStr);
     const preemptibleBusyCores = preemptibleStr === undefined ? 0 : Number(preemptibleStr);
     if (Number.isFinite(hostBusyCores) && Number.isFinite(cores) && cores > 0 && Number.isFinite(preemptibleBusyCores)) {
-      return { hostBusyCores, preemptibleBusyCores, cores, stale: false, sampledAt: Date.now() };
+      return { hostBusyCores, preemptibleBusyCores, cores, capCores: Number(capStr) || cores, stale: false, sampledAt: Date.now() };
     }
   } catch {
     // fall through to the real sampler
@@ -146,7 +146,7 @@ function countersUnchanged(prev, snapshot) {
  */
 export async function measureHostCpuReadOnly({ readCpus = os.cpus, readRows = readProcCpuRows, gapMs = 250, sleep = (ms) => new Promise((r) => setTimeout(r, ms)), clock = Date.now, capacityCores = null } = {}) {
   const override = readCpuBusyOverride();
-  if (override) return { hostBusyCores: override.hostBusyCores, cores: override.cores, procWindow: null };
+  if (override) return { hostBusyCores: override.hostBusyCores, cores: override.cores, capCores: override.capCores, procWindow: null };
   try {
     const firstCpus = readCpus();
     const first = { at: clock(), cpus: firstCpus.map(cpuTimes) };
@@ -166,9 +166,11 @@ export async function measureHostCpuReadOnly({ readCpus = os.cpus, readRows = re
     }
     const { hostBusyCores, stale } = computeBusyCores(first, second);
     if (stale || !Number.isFinite(hostBusyCores)) return null;
-    const cores = capacityCores ?? detectResourceCapacity({ parallelism: firstCpus.length }).cpuCores;
+    const capacity = detectResourceCapacity({ parallelism: firstCpus.length });
+    const capCores = capacityCores ?? capacity.cpuCores;
+    const cores = Math.max(capCores, capacity.hostCpuCores);
     const procWindow = firstRows && secondRows ? { rows: withDeltas(secondRows, procSnapshot(firstRows)), windowMs: second.at - first.at } : null;
-    return { hostBusyCores: Math.min(hostBusyCores, cores), cores, procWindow };
+    return { hostBusyCores: Math.min(hostBusyCores, cores), cores, capCores, procWindow };
   } catch {
     return null;
   }
@@ -189,12 +191,12 @@ function persistSample(file, snapshot) {
  * `preemptible` (BRAIN-428, src/preemptible.js): `{ laneNice, niceMin, heldLeases }`, absent = nothing preemptible.
  * The per-process readings ride in the same sidecar as the host counters, so both deltas cover the SAME window.
  */
-export function sampleHostCpu(root, cpus = os.cpus(), { reuseWindowMs = 0, preemptible = null, readProcs = readProcCpuRows } = {}) {
+export function sampleHostCpu(root, cpus = os.cpus(), { reuseWindowMs = 0, preemptible = null, readProcs = readProcCpuRows, detect = detectResourceCapacity } = {}) {
   const override = readCpuBusyOverride();
   const file = paths(root).cpuSample;
   if (override) {
     const at = Date.now();
-    persistSample(file, { at, cpus: cpus.map(cpuTimes), lastValid: { hostBusyCores: override.hostBusyCores, preemptibleBusyCores: override.preemptibleBusyCores, cores: override.cores, at } });
+    persistSample(file, { at, cpus: cpus.map(cpuTimes), lastValid: { hostBusyCores: override.hostBusyCores, preemptibleBusyCores: override.preemptibleBusyCores, cores: override.cores, capCores: override.capCores, at } });
     return override;
   }
   const prev = readJsonSafe(file);
@@ -210,8 +212,9 @@ export function sampleHostCpu(root, cpus = os.cpus(), { reuseWindowMs = 0, preem
     }
     snapshot.procs = procSnapshot(procRows);
   }
-  const capacity = detectResourceCapacity({ parallelism: cpus.length });
-  const measured = Number.isFinite(hostBusyCores) ? Math.min(hostBusyCores, capacity.cpuCores) : hostBusyCores;
+  const capacity = detect({ parallelism: cpus.length });
+  const { cpuCores: capCores, hostCpuCores: cores = capCores } = capacity;
+  const measured = Number.isFinite(hostBusyCores) ? Math.min(hostBusyCores, cores) : hostBusyCores;
   // BRAIN-346: the head and a backfill candidate now sample back to back, and os.cpus() counters
   // advance in coarse ticks, so the second poll often sees no advance and reads "stale" — which
   // admission treats as "unavailable, admit on an idle broker". Carry the last VALID measurement
@@ -227,24 +230,25 @@ export function sampleHostCpu(root, cpus = os.cpus(), { reuseWindowMs = 0, preem
   const procWindow = !stale && preemptible && procRows && prev?.procs ? { rows: withDeltas(procRows, prev.procs), windowMs: now - prev.at } : null;
   const discount = (window, opts, busy) => (window && opts && Number.isFinite(busy) ? Math.min(preemptibleCores({ ...window, ...opts }), busy) : 0);
   const preemptibleBusyCores = discount(procWindow, preemptible, measured);
-  const lastValid = !stale && Number.isFinite(measured) ? { hostBusyCores: measured, preemptibleBusyCores, cores: capacity.cpuCores, at: now, ...(procWindow ? { procWindow } : {}) } : unchanged ? prev.lastValid : undefined;
+  const lastValid = !stale && Number.isFinite(measured) ? { hostBusyCores: measured, preemptibleBusyCores, cores, capCores, at: now, ...(procWindow ? { procWindow } : {}) } : unchanged ? prev.lastValid : undefined;
   if (lastValid) snapshot.lastValid = lastValid;
   persistSample(file, snapshot);
   const reusable =
     unchanged &&
     prev.lastValid &&
     Number.isFinite(prev.lastValid.hostBusyCores) &&
-    prev.lastValid.cores === capacity.cpuCores &&
+    sampleAtCapacity(prev.lastValid, capacity) &&
     Number.isFinite(prev.lastValid.at) &&
     now - prev.lastValid.at >= 0 &&
     now - prev.lastValid.at < reuseWindowMs;
   if (reusable) {
-    return { hostBusyCores: prev.lastValid.hostBusyCores, preemptibleBusyCores: discount(prev.lastValid.procWindow, preemptible, prev.lastValid.hostBusyCores), cores: capacity.cpuCores, stale: false, reused: true, sampledAt: now, source: capacity.source };
+    return { hostBusyCores: prev.lastValid.hostBusyCores, preemptibleBusyCores: discount(prev.lastValid.procWindow, preemptible, prev.lastValid.hostBusyCores), cores, capCores, stale: false, reused: true, sampledAt: now, source: capacity.source };
   }
   return {
     hostBusyCores: measured,
     preemptibleBusyCores,
-    cores: capacity.cpuCores,
+    cores,
+    capCores,
     stale,
     sampledAt: now,
     source: capacity.source,

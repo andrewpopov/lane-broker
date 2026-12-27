@@ -284,12 +284,12 @@ test('live reload, admission: capacity, schedulerMode and the CPU and memory bud
   inEnv(env, () => {
     const request = { resources: { cpuCores: 6, memoryBytes: 1_000_000_000 }, host: HOST };
     let cfg = loadGlobalConfig();
-    assert.equal(effectiveWeightCapacity(cfg, HOST.cpuCores), 7);
+    assert.equal(effectiveWeightCapacity(cfg, HOST), 7);
     assert.equal(checkResourceBudget({ ...request, globalCfg: cfg }).ok, true);
 
     writeOverlay(env.home, '50-bosun.json', { capacity: 3, cpuReserveCores: 4 });
     cfg = reloadGlobalConfig(cfg);
-    assert.equal(effectiveWeightCapacity(cfg, HOST.cpuCores), 3);
+    assert.equal(effectiveWeightCapacity(cfg, HOST), 3);
     assert.equal(checkResourceBudget({ ...request, globalCfg: cfg }).ok, false, 'the larger reserve leaves 4 cores');
 
     writeOverlay(env.home, '90-human.json', { schedulerMode: 'shadow' });

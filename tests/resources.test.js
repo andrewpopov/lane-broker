@@ -3,6 +3,9 @@ import assert from 'node:assert/strict';
 import { readMemoryInfo } from '../src/cpu.js';
 import {
   detectResourceCapacity,
+  sampleAtCapacity,
+  effectiveWeightCapacity,
+  cpuBudgetCores,
   parseTestHostMemory,
   evaluateMemoryAdmission,
   parseByteSize,
@@ -41,6 +44,7 @@ test('Linux capacity honors cgroup v2 CPU, cpuset, and memory limits', () => {
     },
   });
   assert.equal(snapshot.cpuCores, 2.5);
+  assert.equal(snapshot.hostCpuCores, 16);
   assert.equal(snapshot.memoryBytes, 8 * 1024 ** 3);
   assert.equal(snapshot.availableMemoryBytes, 5 * 1024 ** 3);
 });
@@ -259,4 +263,23 @@ test('the env hook reaches readMemoryInfo, the default memoryReader of tryStart'
   } finally {
     delete process.env.LANE_BROKER_TEST_HOST_MEMORY;
   }
+});
+
+test('the static budget of our own work is min(own cap, host - reserve, percent of host)', () => {
+  const host = { cpuCores: 12, hostCpuCores: 16 };
+  const budget = (cpuReserveCores, cpuAdmissionPercent) => cpuBudgetCores(host, { cpuReserveCores, cpuAdmissionPercent });
+  assert.equal(budget(6, 100), 10);
+  assert.equal(budget(0, 100), 12);
+  assert.equal(budget(0, 50), 8);
+  assert.equal(effectiveWeightCapacity({ capacity: 'auto', cpuReserveCores: 6 }, host), 10);
+  assert.equal(effectiveWeightCapacity({ capacity: 'auto', cpuReserveCores: 0 }, host), 12);
+  assert.equal(cpuBudgetCores({ cpuCores: 16 }, { cpuReserveCores: 6, cpuAdmissionPercent: 100 }), 10);
+});
+
+test('a sample persisted without capCores, or at another capacity, does not match this one', () => {
+  const host = { cpuCores: 12, hostCpuCores: 16 };
+  assert.equal(sampleAtCapacity({ cores: 16, capCores: 12 }, host), true);
+  assert.equal(sampleAtCapacity({ cores: 16 }, host), false);
+  assert.equal(sampleAtCapacity({ cores: 12 }, host), false);
+  assert.equal(sampleAtCapacity({ cores: 16, capCores: 8 }, host), false);
 });

@@ -32,7 +32,7 @@ export function idleCreditCores(heldLeases, cpuSample, cfg, now = Date.now()) {
         raw += credit;
       }
     }
-    const cap = Math.max(0, cpuSample.cores - budget);
+    const cap = Math.max(0, (cpuSample.capCores ?? cpuSample.cores) - budget);
     return { total: Math.min(raw, cap), perLease };
   }
   return { total: 0, perLease };

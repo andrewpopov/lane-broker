@@ -313,3 +313,35 @@ test('readMemoryInfo never throws and reports a numeric availableBytes', () => {
   // macPressure is best-effort: a string on macOS when the probe succeeds, null otherwise.
   assert.ok(info.macPressure === null || typeof info.macPressure === 'string');
 });
+
+const quotaHost = () => ({ cpuCores: 2, hostCpuCores: 4, source: 'test' });
+const idleCounters = () => fakeCpus(Array.from({ length: 4 }, () => ({ idle: 100, total: 200 })));
+const allBusy = () => fakeCpus(Array.from({ length: 4 }, () => ({ idle: 100, total: 1200 })));
+
+test('under a quota the sampler reports host cores, own capCores, and busy clamped to the host', () => {
+  const { state } = freshEnv();
+  sampleHostCpu(state, idleCounters(), { detect: quotaHost });
+  const got = sampleHostCpu(state, allBusy(), { detect: quotaHost });
+  assert.deepEqual({ busy: got.hostBusyCores, cores: got.cores, capCores: got.capCores }, { busy: 4, cores: 4, capCores: 2 });
+  const stored = JSON.parse(fs.readFileSync(paths(state).cpuSample, 'utf8')).lastValid;
+  assert.deepEqual({ cores: stored.cores, capCores: stored.capCores }, { cores: 4, capCores: 2 });
+});
+
+test('the read-only measure reports host cores above a smaller capacityCores', async () => {
+  const reads = [idleCounters(), allBusy()];
+  const got = await measureHostCpuReadOnly({ readCpus: () => reads.shift(), readRows: () => [], sleep: async () => {}, capacityCores: 2 });
+  assert.deepEqual({ busy: got.hostBusyCores, cores: got.cores, capCores: got.capCores }, { busy: 4, cores: 4, capCores: 2 });
+});
+
+test('a sample persisted by the old version is not reused on an unchanged counter read', () => {
+  const read = (lastValid) => {
+    const { state } = freshEnv();
+    const at = Date.now();
+    sampleHostCpu(state, idleCounters(), { detect: quotaHost });
+    const file = paths(state).cpuSample;
+    fs.writeFileSync(file, JSON.stringify({ ...JSON.parse(fs.readFileSync(file, 'utf8')), lastValid: { hostBusyCores: 1, at, ...lastValid } }));
+    return sampleHostCpu(state, idleCounters(), { detect: quotaHost, reuseWindowMs: 60_000 });
+  };
+  assert.equal(read({ cores: 4, capCores: 2 }).reused, true);
+  assert.equal(read({ cores: 4 }).reused, undefined);
+});

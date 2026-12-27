@@ -15,8 +15,9 @@ const BUDGET = 12; // min(0.75 * 16, 16 - 1)
 const row = (pid, nice, deltaSec) => ({ pid, ppid: 1, pgid: pid, nice, token: `t${pid}`, deltaSec });
 const window = (...rows) => ({ rows: [row(1, 0, 0), ...rows], windowMs: 1000 });
 const measuring = (hostBusyCores, procWindow = null) => async () => ({ hostBusyCores, cores: CORES, procWindow });
+const HOST = { cpuCores: CORES, hostCpuCores: CORES };
 const never = async () => assert.fail('a fresh stored sample must not be re-measured');
-const headroomBoth = async (root, held, measure, now = Date.now(), capacityCores = CORES) => probeCpuHeadroom(root, cfg, held, { now, measure, capacityCores });
+const headroomBoth = async (root, held, measure, now = Date.now(), capacityCores = CORES) => probeCpuHeadroom(root, cfg, held, { now, measure, host: HOST, capacityCores });
 const headroom = async (root, held, measure, now, capacityCores) => (await headroomBoth(root, held, measure, now, capacityCores))?.cpuCores ?? null;
 
 test('a runner loaded with preemptible processes reports positive headroom', async () => {
@@ -74,7 +75,7 @@ test('(c) a stored discount computed for another candidate nice does not leak', 
   const { state } = freshEnv();
   const now = Date.now();
   // stored for a nice-0 candidate: the nice-5 sim counted as 11 preemptible cores. A default remote ticket runs at laneNice 10, so it is not preemptible.
-  atomicWriteJson(paths(state).cpuSample, { at: now, cpus: [], lastValid: { hostBusyCores: 12, preemptibleBusyCores: 11, cores: CORES, at: now, procWindow: window(row(4242, 5, 11)) } });
+  atomicWriteJson(paths(state).cpuSample, { at: now, cpus: [], lastValid: { hostBusyCores: 12, preemptibleBusyCores: 11, cores: CORES, capCores: CORES, at: now, procWindow: window(row(4242, 5, 11)) } });
   assert.equal(await headroom(state, [], never, now), 0);
 });
 
@@ -131,7 +132,7 @@ test('(e) a probe from a runner without the new fields behaves as before, and an
 test('(f) a stored sample taken at another capacity is not used', async () => {
   const { state } = freshEnv();
   const now = Date.now();
-  atomicWriteJson(paths(state).cpuSample, { at: now, cpus: [], lastValid: { hostBusyCores: 12, preemptibleBusyCores: 0, cores: CORES, at: now } });
+  atomicWriteJson(paths(state).cpuSample, { at: now, cpus: [], lastValid: { hostBusyCores: 12, preemptibleBusyCores: 0, cores: CORES, capCores: CORES, at: now } });
   assert.equal(await headroom(state, [], never, now, CORES), 0, 'same capacity: stored sample used');
   let measured = false;
   const got = await headroom(state, [], async () => { measured = true; return { hostBusyCores: 2, cores: 8, procWindow: null }; }, now, 8);
@@ -142,7 +143,7 @@ test('(f) a stored sample taken at another capacity is not used', async () => {
 test('(g) the submitter global laneNice never travels: no lane override is judged at the runner laneNice', async () => {
   const { state } = freshEnv();
   const runnerCfg = { ...cfg, laneNice: 0 }; // wintop
-  const both = await probeCpuHeadroom(state, runnerCfg, [], { measure: measuring(14, window(row(4242, 15, 11))), capacityCores: CORES });
+  const both = await probeCpuHeadroom(state, runnerCfg, [], { measure: measuring(14, window(row(4242, 15, 11))), host: HOST });
   const probe = { headroom: probeHeadroom({ cpuBudgetCores: BUDGET, reservedCpuCores: 0 }, runnerCfg, true, 0, both) };
   assert.equal(probe.headroom.laneNice, 0);
   assert.equal(runnerRoom({ cpuCores: 2 }, probe).room, true, 'no lane override (submitter nice 10 is not sent): discounted figure');

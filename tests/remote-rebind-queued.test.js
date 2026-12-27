@@ -281,7 +281,7 @@ const cmd = argv[argv.length - 1] || '';
 test('BRAIN-746: blocked local rebind queues on zero-headroom empty runner exactly once', { timeout: 120_000 }, async () => {
   const ctx = queuedRunnerCtx({ config: { remoteRebindMinLocalWaitMs: 600_000, maxRemoteQueue: 2 } });
   const ran = path.join(tmpDir('queued-ran'), 'ran');
-  const { cpuCores } = detectResourceCapacity();
+  const { cpuCores, hostCpuCores } = detectResourceCapacity();
   const runnerPause = path.join(ctx.runnerState, 'PAUSE');
   fs.mkdirSync(ctx.runnerState, { recursive: true });
   fs.writeFileSync(runnerPause, 'hold runner admission');
@@ -292,7 +292,7 @@ test('BRAIN-746: blocked local rebind queues on zero-headroom empty runner exact
   await sleep(1200);
   assert.deepEqual(queuedIds(ctx.state), [id], 'without external CPU evidence the ticket stays local');
   assert.equal(ctx.execCommands().length, 0);
-  fs.writeFileSync(paths(ctx.state).cpuSample, JSON.stringify({ lastValid: { at: Date.now(), hostBusyCores: cpuCores, cores: cpuCores } }));
+  fs.writeFileSync(paths(ctx.state).cpuSample, JSON.stringify({ lastValid: { at: Date.now(), hostBusyCores: hostCpuCores, cores: hostCpuCores, capCores: cpuCores } }));
   fs.writeFileSync(paths(ctx.state).cpuGate, JSON.stringify({ closed: true, consecutiveUnder: 0 }));
   try {
     await waitFor(() => ctx.execCommands().length === 1, { timeoutMs: 60_000 });
