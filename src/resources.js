@@ -105,7 +105,8 @@ export function detectResourceCapacity({
   testHostCores = Number(process.env.LANE_BROKER_TEST_HOST_CORES) || null,
   testHostMemory = parseTestHostMemory(process.env.LANE_BROKER_TEST_HOST_MEMORY),
 } = {}) {
-  const machineCores = typeof os.availableParallelism === 'function' ? os.availableParallelism() : os.cpus().length;
+  // availableParallelism already applies this process's own quota, which says nothing about another cgroup
+  const machineCores = cgroup === null && typeof os.availableParallelism === 'function' ? os.availableParallelism() : os.cpus().length;
   let cpuCores = Math.max(1, Number(parallelism ?? testHostCores ?? machineCores) || 1);
   let memoryBytes = Math.max(1, Number(testHostMemory?.totalBytes ?? totalMemory) || 1);
   let availableMemoryBytes = Math.max(0, Number(testHostMemory?.availableBytes ?? freeMemory) || 0);

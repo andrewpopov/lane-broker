@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { EventEmitter } from 'node:events';
 import { spawn, spawnSync } from 'node:child_process';
@@ -263,7 +264,7 @@ setInterval(() => {}, 1000);
   }
 });
 
-test('the supervisor host reads the CPU limit of the user manager cgroups, fresh, not the agent\'s own (PKG-697)', async () => {
+test('the supervisor host reads the CPU limit of the user manager cgroups, fresh, not the agent\'s own (PKG-697)', async (t) => {
   const { ExecutionDriver } = await realSrc('agent/execution.js');
   const uid = process.getuid();
   let quota = '600000 100000';
@@ -280,5 +281,9 @@ test('the supervisor host reads the CPU limit of the user manager cgroups, fresh
   assert.equal(cores(), 6);
   quota = '400000 100000';
   assert.equal(cores(), 4);
+  t.mock.method(os, 'availableParallelism', () => 2);
+  t.mock.method(os, 'cpus', () => Array(18).fill({}));
+  quota = '800000 100000';
+  assert.equal(driver.supervisorHost({ platform: 'linux', testHostCores: null, readFile }).cpuCores, 8, 'nor the 2 cores Node reports under the agent quota');
   await driver.close();
 });
