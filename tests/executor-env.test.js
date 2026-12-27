@@ -44,6 +44,19 @@ test('on a runner configured with a speedFactor, remoteSetup and the command see
   assert.equal(read(commandFile).speedFactor, '0.5', 'command');
 });
 
+test("on a runner, no phase lets a playwright install delete other projects' browsers; the runner's own setting wins", async () => {
+  for (const [own, expected] of [[{}, '1'], [{ PLAYWRIGHT_SKIP_BROWSER_GC: '0' }, '0']]) {
+    const { env, repoDir } = setup();
+    delete env.PLAYWRIGHT_SKIP_BROWSER_GC;
+    const dir = tmpDir('executor-env-browsers');
+    const dump = (name) => ['node', '-e', `require('fs').writeFileSync(${JSON.stringify(path.join(dir, name))}, String(process.env.PLAYWRIGHT_SKIP_BROWSER_GC))`];
+    writeRepoConfig(repoDir, { version: 1, lanes: { default: { weight: 1, remote: true, remoteSetup: [dump('setup')] } } });
+    const { waited } = await detachAndWait(['run', '--repo', 'r', '--lane', 'default', '--detach', '--', ...dump('command')], { ...env, ...own }, repoDir);
+    assert.equal(waited.code, 0, waited.stderr);
+    assert.deepEqual(['setup', 'command'].map((name) => fs.readFileSync(path.join(dir, name), 'utf8')), [expected, expected]);
+  }
+});
+
 test('a local run sees LANE_BROKER_EXECUTOR=local and no LANE_BROKER_RUNNER, even when the caller\'s shell exported both', async () => {
   const { env, repoDir } = setup();
   writeRepoConfig(repoDir, { version: 1, lanes: { default: { weight: 1 } } });
