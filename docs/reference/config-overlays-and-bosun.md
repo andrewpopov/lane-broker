@@ -32,11 +32,21 @@ agent, and `lane config effective` prints it as `WARNING:` (`warnings` in `--jso
 `config.json` itself is not contained: supervisors and the agent keep their last good config, as they always have, and a fresh
 process with no earlier config falls back to defaults.
 
+**`expiresAt` (PKG-714).** An overlay may name its end time with a top-level `"expiresAt"`: ISO 8601 with `Z` or an offset,
+such as `"2026-12-31T18:00:00Z"`. From that moment the next config reload ignores the overlay, with no restart and no warning
+(`loadEffectiveGlobalConfig` lists it under `expired`, and each active overlay's end under `expires`). A bad `expiresAt` (no
+zone, not a time) drops the whole overlay with a warning, like any bad overlay. Only overlays have an end time; `config.json`
+has none. While `config.json` itself cannot be read, the last good config stays whole, as above, including an overlay whose
+end has passed; the next good reload drops it. An overlay that sets `capacity` or `cpuAdmissionPercent` with no `expiresAt`
+still applies, and `lane config effective` warns that it stays until removed. That notice is not a failed config: `lane status`,
+the supervisors and the agent do not report it. **Update first:** a lane-broker older than this drops a whole overlay that has
+`expiresAt` (as a key it cannot set), so update a machine's lane-broker before writing one there.
+
 **`_` keys.** A top-level key that starts with `_` is ignored in every config file. Use it for notes and for provenance such as
 `"_writtenBy": "bosun"`. Nested keys are data, so a lane named `_lint` keeps its entry in `lanePull.queuedTimeoutMsByLane`.
 
 **`lane config effective [--json]`** prints the merged config and, for each top-level key, the file that set it: `config.json`,
-`config.d/<name>` or `default`. `--json` prints `{home, files, config, sources, liveReload}`. It reads the files and changes none
+`config.d/<name>` or `default`. `--json` prints `{home, files, warnings, config, sources, liveReload}`. It reads the files and changes none
 of them.
 
 **Live reload.** Overlays are re-read wherever `config.json` is, so every live-reload key below takes effect without restarting

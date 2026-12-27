@@ -113,6 +113,7 @@ Every key the loader (`src/config.js`) accepts, with its type or range and its d
 | `localFallbackWhenUnreachable` | boolean | `false` |
 | `localFallbackAfterMs` | positive integer | `600000` |
 | `blobGc`, `budgetEnforce` | boolean | `true`, `false` |
+| `budgetFallback` | object `{cpuCores, memoryBytes}`, each optional: `cpuCores` a number above 0 (a decimal such as `2.5` is fine), `memoryBytes` a positive integer. Per machine. Under `budgetEnforce`, a runner under bosun whose grant is missing or expired claims within it ([Pull agent client core](pull-transport.md#pull-agent-client-core), *Claims*) | unset: each missing figure is half of the standalone budget |
 | `blobRefreshAfterDays` | positive integer | `7` |
 | `rowRetentionMs` | positive integer | `604800000` |
 | `ledgerRetentionMs` | integer of at least `3024000000` (35 days) | `3888000000` |

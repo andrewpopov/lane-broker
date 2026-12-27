@@ -15,6 +15,7 @@ import { deviceGatesProblem } from './device-gates.js';
 import { HOST_ID_RE } from './placement.js';
 import { CPU_LIMIT_MODES, MEMORY_LIMIT_MODES, MIN_CPU_GRANT_CORES } from './cpu-limit.js';
 import { readOfflineMarks, applyOfflineMarks } from './runner-offline.js';
+import { CONFIG_OVERLAY_DIR, LIVE_RELOAD_KEYS, isPlainObject, loadOverlayLayers, noEndNotices, overlaysSetting, parseConfigFile } from './config-overlays.js';
 
 /** The largest delay Node's setTimeout honours; above it the timer fires after 1 ms. */
 const MAX_TIMER_MS = 2_147_483_647;
@@ -601,8 +602,6 @@ function validateGlobalConfig(cfg, sourcePath) {
   }
 }
 
-const isPlainObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
-
 // lane_queue_db is the name after the BRAIN-1098 rename; both are accepted until every host has moved.
 export const LANE_QUEUE_DATABASES = Object.freeze(['lane_queue', 'lane_queue_db']);
 const LANE_QUEUE_PRIMARY_LABEL = 'pg-primary';
@@ -667,6 +666,12 @@ function validateLanePull(cfg, sourcePath) {
   assert(typeof pull.enabled === 'boolean', `${sourcePath}: "lanePull.enabled" must be a boolean`);
   assert(typeof pull.blobGc === 'boolean', `${sourcePath}: "lanePull.blobGc" must be a boolean`);
   assert(typeof pull.budgetEnforce === 'boolean', `${sourcePath}: "lanePull.budgetEnforce" must be a boolean`);
+  if (pull.budgetFallback !== undefined) {
+    const fallback = pull.budgetFallback;
+    assert(isPlainObject(fallback) && Object.keys(fallback).every((key) => key === 'cpuCores' || key === 'memoryBytes'), `${sourcePath}: "lanePull.budgetFallback" must be an object with only "cpuCores" and "memoryBytes"`);
+    assert(fallback.cpuCores === undefined || (Number.isFinite(fallback.cpuCores) && fallback.cpuCores > 0), `${sourcePath}: "lanePull.budgetFallback.cpuCores" must be a number above 0 (a decimal such as 2.5 is fine)`);
+    assert(fallback.memoryBytes === undefined || (Number.isInteger(fallback.memoryBytes) && fallback.memoryBytes > 0), `${sourcePath}: "lanePull.budgetFallback.memoryBytes" must be a positive integer`);
+  }
   assert(typeof pull.localFallbackWhenUnreachable === 'boolean', `${sourcePath}: "lanePull.localFallbackWhenUnreachable" must be a boolean`);
   for (const field of LANE_PULL_NUMBERS) assert(Number.isInteger(pull[field]) && pull[field] > 0, `${sourcePath}: "lanePull.${field}" must be a positive integer`);
   assert(pull.ledgerRetentionMs >= LEDGER_RETENTION_FLOOR_MS, `${sourcePath}: "lanePull.ledgerRetentionMs" must be at least ${LEDGER_RETENTION_FLOOR_MS} (35 days, the queue's backup retention)`);
@@ -1122,43 +1127,7 @@ export function resolvePriority({ cli, env, configTier, exclusive = false }) {
   return configTier ?? (exclusive ? 'high' : DEFAULT_PRIORITY);
 }
 
-export const CONFIG_OVERLAY_DIR = 'config.d';
-
-export const LIVE_RELOAD_KEYS = Object.freeze(['capacity', 'cpuAdmissionPercent', 'cpuReserveCores', 'memoryReserveBytes', 'schedulerMode', 'sampleMs', 'laneNice', 'priorityNice', 'localExecution', 'deviceGates']);
-
-const withoutUnderscoreKeys = (obj) => (isPlainObject(obj) ? Object.fromEntries(Object.entries(obj).filter(([key]) => !key.startsWith('_'))) : obj);
-
-function parseConfigFile(file, text) {
-  try {
-    return withoutUnderscoreKeys(JSON.parse(text));
-  } catch (err) {
-    throw new ConfigError(`${file}: invalid JSON (${err.message})`);
-  }
-}
-
-const overlayNames = (home) => {
-  try {
-    return fs.readdirSync(path.join(home, CONFIG_OVERLAY_DIR)).filter((name) => name.endsWith('.json')).sort();
-  } catch (err) {
-    if (err.code === 'ENOENT' || err.code === 'ENOTDIR') return [];
-    throw new ConfigError(`${path.join(home, CONFIG_OVERLAY_DIR)}: unreadable (${err.code ?? err.message})`);
-  }
-};
-
-function readOverlay(home, name) {
-  const file = path.join(home, CONFIG_OVERLAY_DIR, name);
-  let text;
-  try {
-    text = fs.readFileSync(file, 'utf8');
-  } catch (err) {
-    throw new ConfigError(`${file}: unreadable (${err.code ?? err.message})`);
-  }
-  const parsed = parseConfigFile(file, text);
-  if (!isPlainObject(parsed)) throw new ConfigError(`${file}: overlay must be a JSON object`);
-  const outside = Object.keys(parsed).find((key) => !LIVE_RELOAD_KEYS.includes(key));
-  if (outside !== undefined) throw new ConfigError(`${file}: "${outside}" cannot be set in an overlay (only ${LIVE_RELOAD_KEYS.join(', ')}); keep it in config.json`);
-  return { source: `${CONFIG_OVERLAY_DIR}/${name}`, file, parsed };
-}
+export { CONFIG_OVERLAY_DIR, LIVE_RELOAD_KEYS };
 
 function mergeNestedDefaults(cfg, parsed) {
   // A partial `priorityWeights` overrides only the weights it names; the age cap follows the aging step unless set.
@@ -1177,12 +1146,13 @@ function mergeNestedDefaults(cfg, parsed) {
   }
 }
 
-const overlaysSetting = (message, layers, keySource) => layers.filter((layer) => layer.source !== 'config.json' && Object.entries(keySource).some(([key, source]) => source === layer.source && message.includes(`"${key}`)));
-
-export function loadEffectiveGlobalConfig({ home = brokerHome() } = {}) {
+/**
+ * The config in force at `now`: `warnings` holds `faults` (each overlay dropped whole, with why), then a notice per limit an active overlay sets with
+ * no end (PKG-714). Only `faults` say a reload failed. `expires` maps each active overlay to its end, `expired` lists those whose end has passed.
+ */
+export function loadEffectiveGlobalConfig({ home = brokerHome(), now = Date.now() } = {}) {
   const file = path.join(home, 'config.json');
   const layers = [];
-  const warnings = [];
   let missing = false;
   try {
     layers.push({ source: 'config.json', file, parsed: parseConfigFile(file, fs.readFileSync(file, 'utf8')) });
@@ -1194,14 +1164,9 @@ export function loadEffectiveGlobalConfig({ home = brokerHome() } = {}) {
     // thrown, so `reloadGlobalConfig` keeps the PREVIOUS config's other settings (capacity, reserves, runners) and marks only the class policy invalid
     else throw new ConfigError(`${file}: unreadable (${err.code ?? err.message})`);
   }
-  for (const name of overlayNames(home)) {
-    try {
-      layers.push(readOverlay(home, name));
-    } catch (err) {
-      if (!(err instanceof ConfigError)) throw err;
-      warnings.push(err.message);
-    }
-  }
+  const overlays = loadOverlayLayers(home, now);
+  layers.push(...overlays.layers);
+  const faults = overlays.warnings;
   let active = layers;
   let parsed;
   let keySource;
@@ -1223,7 +1188,7 @@ export function loadEffectiveGlobalConfig({ home = brokerHome() } = {}) {
     } catch (err) {
       const blamed = err instanceof ConfigError ? overlaysSetting(err.message, active, keySource) : [];
       if (blamed.length === 0) throw err;
-      warnings.push(`${blamed.map((layer) => layer.file).join(', ')}${err.message.slice(file.length)}; ignored`);
+      faults.push(`${blamed.map((layer) => layer.file).join(', ')}${err.message.slice(file.length)}; ignored`);
       active = active.filter((layer) => !blamed.includes(layer));
     }
   }
@@ -1242,12 +1207,16 @@ export function loadEffectiveGlobalConfig({ home = brokerHome() } = {}) {
   }
   setClassesFence(cfg.classes !== undefined || cfg.classesInvalid !== undefined);
   const config = applyOfflineMarks(cfg, readOfflineMarks(stateHome()));
-  return { config, warnings, sources: Object.fromEntries(Object.keys(config).map((key) => [key, keySource[key] ?? 'default'])), files: active.map((layer) => layer.source) };
+  return {
+    config, faults, warnings: [...faults, ...noEndNotices(active)],
+    sources: Object.fromEntries(Object.keys(config).map((key) => [key, keySource[key] ?? 'default'])), files: active.map((layer) => layer.source),
+    expires: Object.fromEntries(active.filter((layer) => layer.expiresAt !== undefined).map((layer) => [layer.source, layer.expiresAt])), expired: overlays.expired,
+  };
 }
 
 export function loadGlobalConfig({ home = brokerHome() } = {}) {
-  const { config, warnings } = loadEffectiveGlobalConfig({ home });
-  return warnings.length ? { ...config, overlayWarnings: warnings } : config;
+  const { config, faults } = loadEffectiveGlobalConfig({ home });
+  return faults.length ? { ...config, overlayWarnings: faults } : config;
 }
 
 const classesFenceFile = () => paths(stateHome()).classesConfigured;

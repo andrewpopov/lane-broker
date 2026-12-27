@@ -5,7 +5,7 @@ import { ExecutionDriver } from './execution.js';
 import { createS3Client } from '../s3-client.js';
 import { Waker } from './waker.js';
 import { writeAgentMetrics } from './metrics.js';
-import { capByGrant, openBudgetShadow } from './budget.js';
+import { openBudgetShadow } from './budget.js';
 import { userManagerEnv } from '../cpu-limit.js';
 import { loadApproaching, sampleDevice, updateDeviceGates } from '../device-gates.js';
 
@@ -33,10 +33,12 @@ export async function startAgent({ remoteRoot, config, version, log = (line) => 
   Object.assign(process.env, brokerEnv);
   const readBrokerConfig = brokerConfigReader({ log });
   let budget;
-  const claimFiguresOf = figures ?? (async (pending) => {
+  // PKG-714: every offer, the injected ones too, is capped by the budget in force, which `replayOnly` checks again at each send.
+  const claimFiguresOf = async (pending) => {
     const cfg = readBrokerConfig();
-    return capByGrant(await claimFigures({ cfg, host: driver.supervisorHost(), ...pending }), budget.enforced(cfg), core.table.all());
-  });
+    const offered = figures ? await figures(pending) : await claimFigures({ cfg, host: driver.supervisorHost(), ...pending });
+    return budget.cap(offered, cfg);
+  };
   const isDrainingNow = draining ?? (() => isDraining(config.stateDir));
   const waker = new Waker();
   let driver;
@@ -79,7 +81,8 @@ export async function startAgent({ remoteRoot, config, version, log = (line) => 
   };
   const block = () => stopped ? 'stopping' : driver.scopeBlock() ?? claimBlock({ schedule: config.schedule, stopClaimingBeforeCloseMs: config.stopClaimingBeforeCloseMs, now: now(), draining: isDrainingNow, owners: () => drainOwners(config.stateDir), deviceGates, firstWork: config.firstWork, idle: !core.table.all().some((r) => r.subphase !== 'DONE') });
 
-  const replayOnly = () => firstWorkHold(config.firstWork, now()) !== null;
+  // A send whose offer the budget has since overtaken (PKG-714) asks for nothing new: it gets back only what its request already committed.
+  const replayOnly = () => firstWorkHold(config.firstWork, now()) !== null || budget.overtaken(readBrokerConfig());
 
   const reloadDeviceGatesConfig = () => { deviceGatesConfig = readBrokerConfig().deviceGates ?? null; };
 

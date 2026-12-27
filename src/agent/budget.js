@@ -37,13 +37,16 @@ export function rootsReader({ startsOf, lstartsOf = processStartTimes, pidAlive 
   };
 }
 
+const CAPPING_SOURCES = new Set(['bosun', 'fallback']);
+
 /**
  * M6b: an enforced bosun grant caps what a claim offers. Bosun's `free` trails the last usage heartbeat, so each figure is also capped at the ceiling
- * less what this agent's live claims hold now, or a burst of claims would spend one grant several times. A standalone budget (no bosun, or an expired
- * grant) leaves the claim as admission computed it, so enforcement never fails closed.
+ * less what this agent's live claims hold now, or a burst of claims would spend one grant several times. PKG-714: a fallback budget (bosun set up
+ * but its grant missing or expired) caps the same way; a standalone one (no bosun) leaves the claim as admission computed it. Each figure is the
+ * smaller of the two, so a cap never raises a limit.
  */
 export function capByGrant(offered, budget, records = []) {
-  if (!offered || budget?.source !== 'bosun') return offered;
+  if (!offered || !CAPPING_SOURCES.has(budget?.source)) return offered;
   const { held } = usageOf(records);
   return {
     ...offered,
@@ -94,22 +97,69 @@ export function openBudgetShadow({ readConfig, records, log, now = Date.now, env
       return null;
     }
   };
+  // PKG-714: under bosun (all three variables set) a missing or expired grant caps claims at the fallback; with no bosun nothing changes.
+  const supervised = Boolean(env[ENV.socket] && env[ENV.module] && env[ENV.token]);
+  const fallbackOf = (cfg) => {
+    const set = cfg.lanePull?.budgetFallback ?? {};
+    let alone;
+    const halfOf = (figure) => {
+      if (alone === undefined) {
+        try {
+          alone = standaloneBudget({ cfg, host: capacity ??= host() });
+        } catch (err) {
+          report(`budget unreadable: ${err.message}`);
+          alone = null;
+        }
+      }
+      return alone === null ? 0 : alone[figure].ceiling / 2;
+    };
+    const cpu = set.cpuCores ?? halfOf('cpu');
+    const mem = clampMem(set.memoryBytes ?? halfOf('mem'));
+    const halved = set.cpuCores === undefined || set.memoryBytes === undefined;
+    return { source: 'fallback', cpu: { free: cpu, ceiling: cpu }, mem: { free: mem, ceiling: mem }, gates: [], halved };
+  };
   let lastEnforced = false;
+  let lastEnforcedSource = null;
   const enforced = (cfg) => {
     const on = budgetEnforced(cfg);
     if (on !== lastEnforced) log(`budget: claims ${on ? 'capped by the bosun grant' : 'no longer capped by bosun'}`);
     lastEnforced = on;
-    if (!on) return null;
-    try {
-      return client.current();
-    } catch (err) {
-      report(`budget unreadable: ${err.message}`);
+    if (!on) {
+      lastEnforcedSource = null;
       return null;
     }
+    let budget = null;
+    try {
+      budget = client.current();
+    } catch (err) {
+      report(`budget unreadable: ${err.message}`);
+    }
+    if (!supervised || budget?.source === 'bosun') {
+      lastEnforcedSource = budget?.source ?? null;
+      return budget;
+    }
+    const { halved, ...fallback } = fallbackOf(cfg);
+    if (lastEnforcedSource !== 'fallback') log(`budget: no bosun grant, claims capped at the fallback of ${fallback.cpu.ceiling} cores and ${fallback.mem.ceiling} bytes${halved ? ' (default: half of the standalone budget where lanePull.budgetFallback sets no figure)' : ''}`);
+    lastEnforcedSource = 'fallback';
+    return fallback;
+  };
+  // PKG-714: the last offer and what it was capped to, so a send can tell that the budget has since fallen below it.
+  let lastOffer = null;
+  const cap = (offered, cfg) => {
+    const capped = capByGrant(offered, enforced(cfg), records());
+    lastOffer = offered ? { offered, capped } : null;
+    return capped;
+  };
+  const overtaken = (cfg) => {
+    if (!lastOffer) return false;
+    const now = capByGrant(lastOffer.offered, enforced(cfg), records());
+    return ['freeCpu', 'freeMem', 'budgetCpu'].some((figure) => now[figure] < lastOffer.capped[figure]);
   };
   return {
     shadow,
     enforced,
+    cap,
+    overtaken,
     heartbeat() {
       if (inFlight || now() - lastBeatAt < heartbeatMs) return inFlight ?? Promise.resolve();
       lastBeatAt = now();
