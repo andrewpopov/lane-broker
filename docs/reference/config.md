@@ -17,6 +17,7 @@ Every key the loader (`src/config.js`) accepts, with its type or range and its d
 | `loadClose`, `loadOpen` | positive number, `loadOpen` < `loadClose` | `15`, `11` | [history](history-and-suggest.md) |
 | `loadOpenSamples` | positive integer | `3` | |
 | `sampleMs` | positive number | `5000` | |
+| `activeHeartbeatMs` | integer 5000–2147483647 | unset | Cap the existing local heartbeat interval for running lanes only. Set to 5000 on hosts with a slower `sampleMs` to measure CPU and memory every five seconds. The same heartbeat checks watchdogs and cancellation. No change to admission, queued retries, worker network requests or idle hosts. Applies when a lane starts. |
 | `cpuClosePercent`, `cpuOpenPercent` | number in [0.01, 100], open < close | `90`, `70` | |
 | `cpuAdmissionPercent` | number in [0.01, 100] | `75` | |
 | `cpuOpenSamples` | positive integer | `3` | |
