@@ -1,0 +1,26 @@
+-- PKG-702: the focus list. A waiting test of a listed repo is claimed before other repos' tests (ld_claim, functions.sql); priority 9 stays first. Empty, the default, changes nothing.
+ALTER TABLE lane_dispatch.cluster ADD COLUMN focus_repos text[] NOT NULL DEFAULT '{}', ADD COLUMN focus_set_at timestamptz;
+
+CREATE OR REPLACE FUNCTION lane_dispatch.ld_focus() RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, lane_dispatch, pg_temp AS $$
+BEGIN
+  PERFORM lane_dispatch.ld_entry();
+  RETURN (SELECT jsonb_build_object('repos', to_jsonb(c.focus_repos), 'set_at', c.focus_set_at, 'age_s', floor(extract(epoch FROM lane_dispatch.now() - c.focus_set_at))::bigint)
+            FROM lane_dispatch.cluster c WHERE c.id = 1);
+END $$;
+REVOKE ALL ON FUNCTION lane_dispatch.ld_focus() FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION lane_dispatch.ld_focus() TO lane_submit, lane_admin;
+
+-- Replaces the whole list; '{}' clears it.
+CREATE OR REPLACE FUNCTION lane_dispatch.ld_set_focus(p_repos text[]) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, lane_dispatch, pg_temp AS $$
+BEGIN
+  PERFORM lane_dispatch.ld_entry();
+  IF p_repos IS NULL OR cardinality(p_repos) > 32 OR EXISTS (SELECT 1 FROM unnest(p_repos) AS g(repo) WHERE coalesce(g.repo !~ '\S', true) OR length(g.repo) > 200) THEN
+    RAISE EXCEPTION 'the focus list is at most 32 repo names of 1 to 200 characters' USING ERRCODE = '22023';
+  END IF;
+  UPDATE lane_dispatch.cluster SET focus_repos = ARRAY(SELECT lower(g.repo) FROM unnest(p_repos) AS g(repo)), focus_set_at = lane_dispatch.now() WHERE id = 1;
+  RETURN lane_dispatch.ld_focus();
+END $$;
+REVOKE ALL ON FUNCTION lane_dispatch.ld_set_focus(text[]) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION lane_dispatch.ld_set_focus(text[]) TO lane_admin;

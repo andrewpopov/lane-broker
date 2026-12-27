@@ -243,9 +243,26 @@ selection does not change. If the remote attempt falls back to local, the local 
 logged. Tier and rank describe what the scheduler saw. They cannot show how much time a tier saved anyone, and
 nothing here claims it: compare wait distributions by tier, and do not read a causal effect into them.
 
+### Focus repos and `urgent` (pull queue)
+
+The queue holds one focus list of `owner/name` repos (migration 021), matched against the repo name a submitter stamps
+on its ticket. `ld_set_focus(text[])` replaces it (`lane_admin` only, `'{}'` clears it) and `ld_focus()` reads it
+(submitters and admins).
+
+- **Order.** A runner claims priority 9 first, then focus repos, then the rest; the usual queue order holds inside each
+  group. Running and claimed tests are never touched, and an empty list leaves the order as it was.
+- **Reserve.** When the first ticket a runner could ever fit is priority 9 or a focus repo's and does not fit now, the
+  runner holds back at once instead of after an hour, but only while it runs a claim of its own whose end can make room,
+  and never against a priority 9 ticket. A ticket the runner cannot run (tags, tools, repo, class, total size) holds
+  nothing. The priority 9 part applies with an empty focus list too.
+- **`urgent`.** `lane run --priority urgent` is priority 9 in the pull queue. It is for release tests and fixes that
+  keep a live service up, nothing else. A caller checks for the `priority-urgent/1` capability first: an older
+  lane-broker refuses the word. On the submitting host it ranks as `high`,
+  outside the high cap, and uses `priorityNice.high` unless `priorityNice.urgent` is set.
+
 ### Re-tiering a queued ticket
 
-`lane priority <id> high|medium|low` changes the tier of a ticket that is still waiting in this broker's queue, without
+`lane priority <id> urgent|high|medium|low` changes the tier of a ticket that is still waiting in this broker's queue, without
 a cancel and resubmit. It rewrites the queue record in place, under the same lock `enqueue` and admission use, and logs
 `lane-broker-priority event=retier ticket=<id> repo=<repo> seq=<n> from=<req>/<adm> requested=<t> admitted=<t> demoted=<bool>`
 to `admission-decisions.log`. It prints `lane priority: <id> <old> -> <new>` (or `already <tier>; nothing changed` with

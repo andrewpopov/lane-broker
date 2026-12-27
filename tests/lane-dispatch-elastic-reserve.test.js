@@ -171,7 +171,7 @@ const CANARIES = [
     "coalesce(p_requires, '{}'), CASE WHEN p_min_cpu_cores < p_cpu_cores THEN p_min_cpu_cores END,", "coalesce(p_requires, '{}'), p_min_cpu_cores,"],
   ['a runner holds back for an aged head it could fit: no backfill until the head fits, then it takes the head', RESERVE, ''],
   ['the reservation holds only on a runner that could fit the head, holds a claim, reports its budget, and only for an aged head',
-    'IF FOUND AND extract(epoch FROM v_head.credited) >= lane_dispatch.age_horizon_s()', 'IF FOUND'],
+    'IF FOUND AND (extract(epoch FROM v_head.credited) >= lane_dispatch.age_horizon_s() OR ((v_head.priority >= 9 OR v_head.focus) AND v_t.priority < 9))', 'IF FOUND'],
   ['the reservation holds only on a runner that could fit the head, holds a claim, reports its budget, and only for an aged head', CAPACITY_FIT, 'true'],
   ['a head this runner could never fit on memory holds nothing, so the runner backfills', 'AND t.memory_bytes <= coalesce(p_capacity_mem, p_free_mem)', ''],
   ['a head too big for this runner is passed over, and the reservation goes to the next aged ticket it could fit', CAPACITY_FIT, 'true AND t.memory_bytes <= coalesce(p_capacity_mem, p_free_mem)'],

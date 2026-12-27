@@ -348,7 +348,7 @@ export async function collectStatus({ lockTimeoutMs = 5000, scanExternal = false
       ...(classPolicy.capEnforced.has(t.id) ? { classDenied: classPolicy.capEnforced.get(t.id) } : {}),
       ...(t.exclusive === true ? { exclusive: true } : {}),
       ...(t.exclusive !== true && cfg.expressMaxMs > 0 && expressVerdict(expressTable, t, cfg) ? { express: true } : {}),
-      ...(tierName(rank) !== tier ? { effectiveRank: tierName(rank) } : {}),
+      ...(tierName(rank) !== tier && tier !== 'urgent' ? { effectiveRank: tierName(rank) } : {}),
       resources: leaseResources(t, cfg),
       cpuEstimate: ticketCpuEstimateBasis(t, cfg, now, held.length > 0 ? cpuBudget({ cores: resourceCapacity.cpuCores }, cfg) : undefined),
       remoteOwner: remoteOwners.get(t.id) ?? null,
