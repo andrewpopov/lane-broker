@@ -259,7 +259,7 @@ test('--detach keeps the deadline: the detached supervisor ends the run at 124, 
 });
 
 test('a nested same-lane run lives inside the parent: the parent deadline ends both, with no second timer or reset', async () => {
-  const ctx = setup({ extraEnv: { LANE_BROKER_TEST_EXCLUSIVE_DEADLINE_MS: String(TEST_DEADLINE_MS) } });
+  const ctx = setup({ extraEnv: { LANE_BROKER_TEST_EXCLUSIVE_DEADLINE_MS: '15000' } });
   const pidFile = path.join(ctx.base, 'nested.pid');
   const script = `node ${JSON.stringify(BIN)} run --repo r --lane default --exclusive --exclusive-purpose upgrade --exclusive-deadline 1m -- bash -c 'echo $$ > ${pidFile}; while :; do sleep 0.1; done'`;
   const result = await laneRun(runArgs(EXCL, bash(script)), { env: ctx.env, cwd: ctx.repoDir });
