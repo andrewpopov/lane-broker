@@ -186,7 +186,7 @@ async function planScenario(load) {
 test('claimOnce asks the figures with the live executions and passes the weights inside the capacity', () => planScenario(realSrc));
 
 test('canary: claimOnce that never asks with the live executions fails the plan test', () => assertCanaryFails(CLAIMS,
-  ['await figures({ executions: () => liveExecutions(core.table.all(), remoteRoot) })', 'await figures()'], planScenario));
+  ['await figures({ executions: () => liveExecutions(counted = core.table.all(), remoteRoot) })', 'await figures()'], planScenario));
 
 async function fallbackScenario(load) {
   const logs = [];
