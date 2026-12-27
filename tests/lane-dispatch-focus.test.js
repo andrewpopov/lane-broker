@@ -45,6 +45,7 @@ describe('focus repos are claimed first (PKG-702) on a disposable Postgres', { s
   test('focus before older non-focus high', async () => {
     const w = await World.create(cluster);
     await openRepoMode(w, logins.a1);
+    await setNow(w, at(0));
     await setFocus(w, ['Acme/Focus']);
     await add(w, 0, 1, { priority: 7 });
     await add(w, 120, 2, { repoName: FOCUS, priority: 4 });
@@ -55,6 +56,7 @@ describe('focus repos are claimed first (PKG-702) on a disposable Postgres', { s
   test('urgent before focus', async () => {
     const w = await World.create(cluster);
     await openRepoMode(w, logins.a1);
+    await setNow(w, at(0));
     await setFocus(w);
     await add(w, 0, 1, { repoName: FOCUS, priority: 7 });
     await add(w, 200, 2, { priority: 9 });
