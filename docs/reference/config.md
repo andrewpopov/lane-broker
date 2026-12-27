@@ -202,7 +202,7 @@ Every key the loader (`src/config.js`) accepts, with its type or range and its d
 | `brokerHome`, `stateDir` | absolute path | `~/.config/lane-broker`, `~/.cache/lane-broker` |
 | `metricsTextfileDir` | absolute path | unset |
 | `schedule` | same shape as a runner's `schedule` | unset |
-| `deny` | array of at most `32` entries: `repo:<name>`, `lane:<repo>/<lane>` or a requirement | `[]` |
+| `deny` | array of at most `32` entries: `repo:<owner>/<name>`, `lane:<owner>/<name>/<lane>` or a requirement | `[]` |
 | `firstWork` | array of `{ name, leadMinutes, schedule }`: see [below](#firstwork) | `[]` |
 | `stopClaimingBeforeCloseMs` | positive number | `1800000` |
 | `pollMs` | number in (0, `15000`] | `15000` |
