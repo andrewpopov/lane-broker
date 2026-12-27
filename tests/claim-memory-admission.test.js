@@ -30,8 +30,8 @@ async function figuresFor(load, { total, available, reserve, leases, queued = []
     writeGlobalConfig(home, { ...GLOBAL, memoryReserveBytes: reserve });
     const held = leases.map((spec, i) => lease(`held${i}`, spec));
     held.forEach((l) => writeLease(state, l));
-    for (const [id, memoryBytes, cpuCores = 1, minCpuCores] of queued) {
-      await enqueue(state, { id, key: `r:${id}`, repoId: id, weight: 1, resources: { cpuCores, minCpuCores, memoryBytes }, cwd: process.cwd(), cmd: ['true'], supervisorPid: process.pid, supervisorStart: null, logPath: '/dev/null', resultPath: '/dev/null' });
+    for (const [id, memoryBytes, cpuCores = 1] of queued) {
+      await enqueue(state, { id, key: `r:${id}`, repoId: id, weight: 1, resources: { cpuCores, memoryBytes }, cwd: process.cwd(), cmd: ['true'], supervisorPid: process.pid, supervisorStart: null, logPath: '/dev/null', resultPath: '/dev/null' });
     }
     const cfg = loadGlobalConfig({ home });
     // `cores` fixes the machine and leaves it idle, so the free CPU is exact: cores less the 1-core reserve and the leases.
@@ -145,22 +145,33 @@ async function pendingCpuScenario(load) {
 test('a claimed execution not yet admitted is charged against the offered CPU (PKG-697)', () => pendingCpuScenario(realSrc));
 
 test('canary: not charging unadmitted executions fails the pending-CPU test', () => assertCanaryFails(CLAIMS,
-  ['headroom.cpuCores - queuedCpu - pendingCpu', 'headroom.cpuCores - queuedCpu'], pendingCpuScenario));
+  ['headroom.cpuCores - unleasedCpu', 'headroom.cpuCores'], pendingCpuScenario));
 
 async function countedOnceCpuScenario(load) {
   const roomForTwo = { ...ONE_TEST, cores: 9 };
   const leased = { ...roomForTwo, leases: [{ requested: GIB, observed: GIB, cpuCores: 4 }] };
   assert.equal((await figuresFor(load, leased, claimed('held0'))).freeCpu, 4, 'an execution that is a lease is charged by the lease alone');
   const waiting = { ...roomForTwo, queued: [['q1', GIB, 4]] };
-  assert.equal((await figuresFor(load, waiting, claimed('q1'))).freeCpu, 4, 'an execution in the local queue is charged by the queue alone');
-  const elastic = { ...roomForTwo, queued: [['q1', GIB, 4, 2]] };
-  assert.equal((await figuresFor(load, elastic)).freeCpu, 4, 'a queued elastic lane is charged its declaration, the most it can be granted');
+  assert.equal((await figuresFor(load, waiting, claimed('q1'))).freeCpu, 4, "this runner's own execution in the local queue is charged once");
 }
 
 test('a claimed execution that is leased or queued locally is charged its CPU once (PKG-697)', () => countedOnceCpuScenario(realSrc));
 
-test('canary: not charging locally queued lanes fails the counted-once CPU test', () => assertCanaryFails(CLAIMS,
-  ['headroom.cpuCores - queuedCpu - pendingCpu', 'headroom.cpuCores - pendingCpu'], countedOnceCpuScenario));
+test('canary: dropping own locally queued executions from the CPU charge fails the counted-once test', () => assertCanaryFails(CLAIMS,
+  ['unadmittedExecutions(own, new Set(leases.map((l) => l.id)))', 'unadmittedExecutions(own, known)'], countedOnceCpuScenario));
+
+async function otherQueueScenario(load) {
+  const { claimCapacity } = await load(CLAIMS);
+  const waiting = { ...ONE_TEST, queued: [['other', GIB, 4]] };
+  const { offered } = await figuresFor(load, waiting);
+  assert.equal(offered.freeCpu, 4, "a queued lane that is not this runner's claim does not lower the offered CPU");
+  assert.equal(claimCapacity(offered, [], { head_reserve: true }).cpu, offered.budgetCpu, 'nor the capacity reported to the queue');
+}
+
+test('a local queue row the agent does not own is not charged for CPU (PKG-697)', () => otherQueueScenario(realSrc));
+
+test('canary: charging every local queue row fails the foreign-row test', () => assertCanaryFails(CLAIMS,
+  ['headroom.cpuCores - unleasedCpu', 'headroom.cpuCores - unleasedCpu - queued.filter(Boolean).reduce((sum, t) => sum + leaseResources(t, cfg).cpuCores, 0)'], otherQueueScenario));
 
 async function recordScenario(load) {
   const { claimCapacity, liveExecutions } = await load(CLAIMS);
@@ -174,5 +185,10 @@ async function recordScenario(load) {
   assert.equal(claimCapacity(full, records, { head_reserve: true }).cpu, full.budgetCpu, 'the held claims come back, up to the budget');
   assert.equal(claimCapacity(await offer(records.slice(0, 1)), records.slice(0, 1), { head_reserve: true }).cpu, full.budgetCpu, 'and are not counted twice');
 }
+
+test('an execution without cpuCores gives a finite offer (PKG-697)', async () => {
+  const { freeCpu } = await figuresFor(realSrc, ONE_TEST, () => [{ weight: 1, memoryBytes: GIB, laneId: null }]);
+  assert.equal(freeCpu, 4);
+});
 
 test('the offered CPU counts live claims at their grant and the reservation adds them back (PKG-697)', () => recordScenario(realSrc));
