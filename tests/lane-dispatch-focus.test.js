@@ -68,9 +68,9 @@ describe('focus repos are claimed first (PKG-702) on a disposable Postgres', { s
     assert.equal((await take(w, { cpu: 12, capacity: 12 })).id, tid(99));
     await setFocus(w);
     const focus = { repoName: FOCUS };
-    await add(w, 1, 1, { ...focus, tags: ['gpu'] });
-    await add(w, 1, 2, { ...focus, requires: ['nvcc'] });
-    await add(w, 1, 3, { ...focus, capabilityClass: 'darwin' });
+    await add(w, 1, 1, { ...focus, cpu: 8, tags: ['gpu'] });
+    await add(w, 1, 2, { ...focus, cpu: 8, requires: ['nvcc'] });
+    await add(w, 1, 3, { ...focus, cpu: 8, capabilityClass: 'darwin' });
     await add(w, 1, 4, { ...focus, cpu: 16 });
     await add(w, 2, 5);
     assert.equal(await run(w, tight), tid(5));
