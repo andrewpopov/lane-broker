@@ -78,8 +78,11 @@ export const readLaneId = (remoteRoot, execId) => {
   }
 };
 
+// PKG-697: a sim holds no cores before its lease: this host's sim cap may keep it waiting for hours, and tests go past it meanwhile.
+const claimedCores = ({ cpuCores, header }) => (header?.laneClass === 'sim' ? 0 : Number(cpuCores ?? header?.cpuCores) || 0);
+
 export const liveExecutions = (records, remoteRoot) => records.filter((r) => UNADMITTED_SUBPHASES.has(r.subphase))
-  .map((r) => ({ weight: Number(r.claim?.header?.weight) || 0, cpuCores: Number(r.claim?.cpuCores ?? r.claim?.header?.cpuCores) || 0, memoryBytes: Number(r.claim?.header?.memoryBytes) || 0, laneId: readLaneId(remoteRoot, r.execId) }));
+  .map((r) => ({ weight: Number(r.claim?.header?.weight) || 0, cpuCores: claimedCores(r.claim ?? {}), memoryBytes: Number(r.claim?.header?.memoryBytes) || 0, laneId: readLaneId(remoteRoot, r.execId) }));
 
 export const unadmittedExecutions = (executions, knownLaneIds) => executions.filter((e) => e.laneId === null || !knownLaneIds.has(e.laneId));
 
@@ -95,8 +98,8 @@ export function freeWeightOf({ capacity, used, queued, pendingWeights, cfg }) {
  * The free CPU, memory and weight a claim offers, the CPU budget and the broker's per-ticket weight limit. Active mode measures this host as
  * `remote-probe` does and answers null (skip the tick) when the measurement is missing; shadow mode offers the static budget, which is finite.
  * `executions` is read after the lease and queue snapshots, and `used` comes from that same lease snapshot, so an execution that is enqueued or
- * leased mid-call is charged exactly once. Active free CPU is admission's headroom less the cores of this runner's own executions that hold no
- * lease yet, queued locally or not; other local queue rows are not charged. Active free memory is what this host's own admission would accept (`admissibleMemoryBytes`, over
+ * leased mid-call is charged exactly once. Active free CPU is admission's headroom less the cores of this runner's own test executions that
+ * hold no lease yet, queued locally or not; other local queue rows are not charged. Active free memory is what this host's own admission would accept (`admissibleMemoryBytes`, over
  * the held leases) less the memory of locally queued lanes and of executions not yet queued, which neither the leases nor the OS's available figure show yet.
  */
 export async function claimFigures({ cfg = loadGlobalConfig(), host = detectResourceCapacity(), executions = () => [], memoryReader = readMemoryInfo, measure = measureHostCpuReadOnly } = {}) {
@@ -229,7 +232,8 @@ export async function claimOnce({ core, remoteRoot, figures = claimFigures, bloc
   if (recovering) [figures, tools, replayOnly] = [() => ({}), () => null, () => true];
   const reason = recovering ? null : blocked;
   if (reason) return { status: 'skipped', reason };
-  const offered = await figures({ executions: () => liveExecutions(core.table.all(), remoteRoot) });
+  let counted = null;
+  const offered = await figures({ executions: () => liveExecutions(counted = core.table.all(), remoteRoot) });
   if (!offered) return { status: 'skipped', reason: 'no-headroom' };
   const hasTools = await tools();
   const pending = readPendingClaim(remoteRoot);
@@ -237,7 +241,7 @@ export async function claimOnce({ core, remoteRoot, figures = claimFigures, bloc
   if (!pending) writePendingClaim(remoteRoot, req);
   const heldKeys = saturatedKeys(core.table.all());
   let execId;
-  const capacity = claimCapacity(offered, core.table.all(), core.ld.registered);
+  const capacity = claimCapacity(offered, counted ?? core.table.all(), core.ld.registered);
   const answer = await core.ld.claim(req, offered.freeCpu, offered.freeMem, heldKeys, hasTools, {
     live: () => {
       const current = block();

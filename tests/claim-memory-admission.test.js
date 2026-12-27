@@ -179,6 +179,7 @@ async function recordScenario(load) {
   const offer = async (records) => (await figuresFor(load, { ...ONE_TEST, cores: 9 }, () => liveExecutions(records, '/nonexistent'))).offered;
   assert.equal((await offer([record('DONE')])).freeCpu, 8, 'a DONE execution holds nothing');
   assert.equal((await offer([record('FETCHING', { cpuCores: 3 })])).freeCpu, 5, "the queue's grant is charged, not the header's declaration");
+  assert.equal((await offer([record('FETCHING', { header: { cpuCores: 4, memoryBytes: GIB, laneClass: 'sim' } })])).freeCpu, 8, 'a sim holds no cores before its lease');
   const records = [record('FETCHING'), record('STARTING'), record('DONE')];
   const full = await offer(records);
   assert.equal(full.freeCpu, 0);
