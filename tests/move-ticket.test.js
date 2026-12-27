@@ -1,11 +1,13 @@
 // @requires pg
 import { describe, test, before, after, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 import { moveTicket } from '../ops/runner/runner-block-admin.js';
 import { moveTicketCommand } from '../src/move-ticket.js';
 import { pgSkipOption } from './lane-db-harness.js';
 import { startDispatchCluster, World, logins, call, enqueue, claim, start, finish, tid } from './lane-dispatch-fixture.js';
-import { freshEnv, laneRun } from './helpers.js';
+import { freshEnv, laneRun, writeGlobalConfig } from './helpers.js';
 
 /** PKG-702: `lane priority <id> <tier> --reason`, which moves one waiting test in the pull queue. */
 
@@ -30,7 +32,8 @@ test('a move succeeds only on the row that matches the request', async () => {
   const move = (row) => moveTicket({ id: ID, priority: 9, reason: 'why', by: 'op@desk' }, { exec: answers(row), queueUrl: QUEUE });
   assert.deepEqual(await move(JSON.stringify(moved)), moved);
   for (const [what, patch] of [['another ticket', { id: tid(2) }], ['another priority', { to: 7 }], ['another reason', { reason: 'old' }], ['another author', { by: 'else' }],
-    ['no moved flag', { moved: undefined }], ['unmoved from another priority', { moved: false }]]) {
+    ['no moved flag', { moved: undefined }], ['unmoved from another priority', { moved: false }],
+    ['no from', { from: undefined }], ['a null from', { from: null }], ['a text from', { from: '0' }]]) {
     await assert.rejects(move(JSON.stringify({ ...moved, ...patch })), /did not confirm/, what);
   }
   await assert.rejects(move(''), /returned no row/);
@@ -45,11 +48,12 @@ test('an unconfirmed answer exits 1 and prints no success', async () => {
 });
 
 test('the tier becomes the queue priority, the id is lowercased, and another queue is refused before any ssh', async () => {
+  const id = 'abcdef01-2345-4678-9abc-def012345678';
   const sent = [];
   const exec = async (_cmd, _args, { input }) => { sent.push(input); return { code: 0, stdout: '', stderr: '' }; };
-  const run = (tier, laneQueueUrl) => captured(() => moveTicketCommand([ID.toUpperCase(), tier, '--reason=why'], { exec, config: { laneQueueUrl } }));
+  const run = (tier, laneQueueUrl) => captured(() => moveTicketCommand([id.toUpperCase(), tier, '--reason=why'], { exec, config: { laneQueueUrl } }));
   for (const tier of ['urgent', 'high', 'medium', 'low']) await run(tier, QUEUE);
-  assert.deepEqual(sent.map((sql) => sql.match(/ld_move_ticket\('([^']+)', (\d),/).slice(1)), [[ID, '9'], [ID, '7'], [ID, '4'], [ID, '0']]);
+  assert.deepEqual(sent.map((sql) => sql.match(/ld_move_ticket\('([^']+)', (\d),/).slice(1)), [[id, '9'], [id, '7'], [id, '4'], [id, '0']]);
   assert.match((await run('low', 'postgres://u@otherhost/lane_queue_db')).stderr, /refusing to write/);
   assert.equal(sent.length, 4);
 });
@@ -65,6 +69,23 @@ test('with --reason usage errors exit 2; without it the local command answers', 
   const local = await lane(ID, 'high');
   assert.equal(local.code, 89, local.stderr);
   assert.match(local.stderr, /^lane priority: refused /);
+});
+
+test('lane priority --reason sends the move over ssh and reports what the queue confirmed', async () => {
+  const { base, home, env } = freshEnv();
+  writeGlobalConfig(home, { laneQueueUrl: QUEUE });
+  const bin = path.join(base, 'bin');
+  fs.mkdirSync(bin);
+  fs.writeFileSync(path.join(base, 'row.json'), JSON.stringify({ ...moved, by: 'BY' }));
+  // answers with the operator name it was sent, since that is this machine's own
+  fs.writeFileSync(path.join(bin, 'ssh'), `#!${process.execPath}
+const fs = require('node:fs');
+const by = fs.readFileSync(0, 'utf8').match(/'([^']+)'\\);/)[1];
+process.stdout.write(fs.readFileSync(${JSON.stringify(path.join(base, 'row.json'))}, 'utf8').replace('BY', by));
+`, { mode: 0o755 });
+  const out = await laneRun(['priority', ID, 'urgent', '--reason', 'why'], { env: { ...env, PATH: bin } });
+  assert.equal(out.code, 0, out.stderr);
+  assert.match(out.stdout, new RegExp(`^lane priority: ${ID} \\(o/r test\\) queue priority 0 -> 9 by \\S+ \\(why\\)\\n$`));
 });
 
 describe('ld_move_ticket against a disposable Postgres', { skip: pgSkipOption, timeout: 600000 }, () => {
@@ -115,6 +136,22 @@ describe('ld_move_ticket against a disposable Postgres', { skip: pgSkipOption, t
     await assert.rejects(move(w, tid(3)), /is queued with a cancel requested,/);
     await assert.rejects(move(w, tid(9)), /no ticket/);
     assert.deepEqual(await log(w), []);
+  });
+
+  test('a move that meets a claim in progress waits for it and is then refused', async () => {
+    const w = await World.create(cluster);
+    await enqueue(await w.as(logins.s1), ID);
+    const a2 = await w.as(logins.a2);
+    await a2.query('BEGIN');
+    assert.equal((await claim(a2)).id, ID);
+    const refused = assert.rejects(move(w, ID), /is claimed,/);
+    const su = await w.su();
+    const waiting = async () => (await su.query("SELECT 1 FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE '%ld_move_ticket%'")).rowCount > 0;
+    for (let i = 0; i < 100 && !(await waiting()); i += 1) await new Promise((resolve) => { setTimeout(resolve, 50); });
+    assert.ok(await waiting(), 'the move waits for the claim');
+    await a2.query('COMMIT');
+    await refused;
+    assert.deepEqual([(await w.ticket(ID)).priority, await log(w)], [0, []]);
   });
 
   test('a priority off the four bands or an empty or long reason is refused', async () => {
