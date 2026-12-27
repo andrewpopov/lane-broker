@@ -42,3 +42,12 @@ export async function allowRunner(host, deps = {}) {
   if (row?.host !== host || row.drain_until !== null) throw unconfirmed(host, row);
   return row;
 }
+
+export async function moveTicket({ id, priority, reason, by }, deps = {}) {
+  const row = await queueRow(deps, `ld_move_ticket(${sqlLit(id)}, ${priority}, ${sqlLit(reason)}, ${sqlLit(by)})`);
+  const changed = typeof row?.moved === 'boolean' && Number.isInteger(row.from) && row.moved === (row.from !== row.to);
+  if (row?.id !== id || row.to !== priority || row.reason !== reason || row.by !== by || !changed) {
+    throw new Error(`the queue did not confirm the move of ${id}; it returned ${JSON.stringify(row)}`);
+  }
+  return row;
+}

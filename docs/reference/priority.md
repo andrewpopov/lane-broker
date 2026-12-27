@@ -263,6 +263,16 @@ counts as empty, and `ld_focus()` then says `active: false`.
   lane-broker refuses the word. On the submitting host it ranks as `high`,
   outside the high cap, and uses `priorityNice.high` unless `priorityNice.urgent` is set.
 
+### Moving one waiting test (pull queue)
+
+`lane priority <id> urgent|high|medium|low --reason "<why>"` changes the queue priority (9, 7, 4 or 0) of one ticket that
+waits in the pull queue; without `--reason` the command re-tiers this broker's local queue (next section). Only a `queued`
+ticket with no cancel request moves (`ld_move_ticket`, migration 022, `lane_admin` only). Its age is kept. Every change is
+logged in `lane_dispatch.ticket_moves` (ticket, time, from, to, reason, who); the same priority again changes and logs
+nothing. The write goes over ssh to the database host, as for `lane runner block-tests`, and is refused unless
+`laneQueueUrl` names that queue. The tier in the ticket's header is not rewritten, so the runner's nice and local tier
+stay as submitted. Exit 0 done, 1 refused or not confirmed, 2 usage.
+
 ### Re-tiering a queued ticket
 
 `lane priority <id> urgent|high|medium|low` changes the tier of a ticket that is still waiting in this broker's queue, without
