@@ -318,6 +318,13 @@ const quotaHost = () => ({ cpuCores: 2, hostCpuCores: 4, source: 'test' });
 const idleCounters = () => fakeCpus(Array.from({ length: 4 }, () => ({ idle: 100, total: 200 })));
 const allBusy = () => fakeCpus(Array.from({ length: 4 }, () => ({ idle: 100, total: 1200 })));
 
+test('a live sample takes its own cap from the process limits (affinity), not from the visible CPU count', () => {
+  const { state } = freshEnv();
+  const asked = [];
+  const sample = sampleHostCpu(state, undefined, { detect: (options) => (asked.push(options), { cpuCores: 4, hostCpuCores: 16, source: 'test' }) });
+  assert.deepEqual([asked, sample.cores, sample.capCores], [[{}], 16, 4]);
+});
+
 test('under a quota the sampler reports host cores, own capCores, and busy clamped to the host', () => {
   const { state } = freshEnv();
   sampleHostCpu(state, idleCounters(), { detect: quotaHost });

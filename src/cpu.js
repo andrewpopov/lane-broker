@@ -166,7 +166,7 @@ export async function measureHostCpuReadOnly({ readCpus = os.cpus, readRows = re
     }
     const { hostBusyCores, stale } = computeBusyCores(first, second);
     if (stale || !Number.isFinite(hostBusyCores)) return null;
-    const capacity = detectResourceCapacity({ parallelism: firstCpus.length });
+    const capacity = detectResourceCapacity(readCpus === os.cpus ? {} : { parallelism: firstCpus.length });
     const capCores = capacityCores ?? capacity.cpuCores;
     const cores = Math.max(capCores, capacity.hostCpuCores);
     const procWindow = firstRows && secondRows ? { rows: withDeltas(secondRows, procSnapshot(firstRows)), windowMs: second.at - first.at } : null;
@@ -191,7 +191,8 @@ function persistSample(file, snapshot) {
  * `preemptible` (BRAIN-428, src/preemptible.js): `{ laneNice, niceMin, heldLeases }`, absent = nothing preemptible.
  * The per-process readings ride in the same sidecar as the host counters, so both deltas cover the SAME window.
  */
-export function sampleHostCpu(root, cpus = os.cpus(), { reuseWindowMs = 0, preemptible = null, readProcs = readProcCpuRows, detect = detectResourceCapacity } = {}) {
+export function sampleHostCpu(root, givenCpus, { reuseWindowMs = 0, preemptible = null, readProcs = readProcCpuRows, detect = detectResourceCapacity } = {}) {
+  const cpus = givenCpus ?? os.cpus();
   const override = readCpuBusyOverride();
   const file = paths(root).cpuSample;
   if (override) {
@@ -212,7 +213,7 @@ export function sampleHostCpu(root, cpus = os.cpus(), { reuseWindowMs = 0, preem
     }
     snapshot.procs = procSnapshot(procRows);
   }
-  const capacity = detect({ parallelism: cpus.length });
+  const capacity = detect(givenCpus ? { parallelism: cpus.length } : {});
   const { cpuCores: capCores, hostCpuCores: cores = capCores } = capacity;
   const measured = Number.isFinite(hostBusyCores) ? Math.min(hostBusyCores, cores) : hostBusyCores;
   // BRAIN-346: the head and a backfill candidate now sample back to back, and os.cpus() counters
