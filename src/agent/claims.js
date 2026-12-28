@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { drainBlocksIntake, executionIdOf, readDrainMarker, readDrainMarkers, stateHome, ensureStateDirs } from '../state.js';
+import { drainBlocksIntake, executionIdOf, readDrainMarker, readDrainMarkers, stateHome, ensureStateDirs, withLock } from '../state.js';
 import { runnerAvailability, scheduleOverlaps } from '../runner-schedule.js';
 import { closedGateReason } from '../device-gates.js';
 import { loadGlobalConfig, reloadGlobalConfig } from '../config.js';
@@ -128,12 +128,37 @@ export async function claimFigures({ cfg = loadGlobalConfig(), host = detectReso
   const queuedMem = queued.filter(Boolean).reduce((sum, t) => sum + leaseResources(t, cfg).memoryBytes, 0);
   const unleasedCpu = unadmittedExecutions(own, new Set(leases.map((l) => l.id))).reduce((sum, e) => sum + (Number(e.cpuCores) || 0), 0);
   const pendingMem = pending.reduce((sum, e) => sum + e.memoryBytes, 0);
-  return { freeCpu: Math.max(0, headroom.cpuCores - unleasedCpu), freeMem: clampMem(admissibleMem - queuedMem - pendingMem), budgetCpu, budgetMem, freeWeight, weightLimit, leasedLaneIds: new Set(heldLeases.map((l) => l.id)) };
+  // PKG-716: one snapshot taken after the measurement, so a lease released or a ticket leased meanwhile is seen once
+  const drainedMem = await withLock(brokerRoot, () => {
+    const ownLaneIds = new Set(executions().map((e) => e.laneId).filter((id) => id !== null));
+    const heldNow = listLeases(brokerRoot).filter((l) => HELD_STATES.has(l.state));
+    return drainedMemoryBytes({ heldLeases: heldNow, queued: listQueue(brokerRoot), memoryInfo: readMemoryOrNull(memoryReader), ownLaneIds, cfg });
+  }, { timeoutMs: PROBE_LOCK_WAIT_MS }).catch(() => null);
+  // No round without it: a claim with no capacity would also drop the weight figures
+  if (drainedMem === null) return null;
+  return { freeCpu: Math.max(0, headroom.cpuCores - unleasedCpu), freeMem: clampMem(admissibleMem - queuedMem - pendingMem), budgetCpu, budgetMem, freeWeight, weightLimit, leasedLaneIds: new Set(heldLeases.map((l) => l.id)), drainedMem };
+}
+
+/**
+ * PKG-716: pure. The memory this host could admit once this runner's own claims (`ownLaneIds`, the lanes of its live executions) have ended:
+ * `admissibleMemoryBytes` over the held leases that stay, with the available memory raised by what the leaving leases are freshly seen to use
+ * (the 30 s rule of the growth reserve), less the memory of the queued tickets that stay. A lease's learned figure counts as it does in admission,
+ * so a lowered or a raised lease is right. Null when the available memory is unknown.
+ */
+export function drainedMemoryBytes({ heldLeases, queued, memoryInfo, ownLaneIds, cfg, now = Date.now() }) {
+  if (!memoryInfo || !Number.isFinite(memoryInfo.availableBytes)) return null;
+  const leaving = heldLeases.filter((l) => ownLaneIds.has(l.id));
+  const freed = leaving.reduce((sum, l) => sum + (Number.isFinite(l.observedAt) && now - l.observedAt <= 30_000 && Number.isFinite(l.observedMemoryBytes) ? l.observedMemoryBytes : 0), 0);
+  const staying = heldLeases.filter((l) => !ownLaneIds.has(l.id));
+  const admissible = admissibleMemoryBytes({ memoryInfo: { ...memoryInfo, availableBytes: memoryInfo.availableBytes + freed }, heldLeases: staying, cfg, now });
+  const waiting = queued.filter((t) => t && !ownLaneIds.has(t.id)).reduce((sum, t) => sum + leaseResources(t, cfg).memoryBytes, 0);
+  return Math.max(0, admissible - waiting);
 }
 
 /**
  * BRAIN-1099: what this runner could offer once its own claims end, its free figures plus what those claims hold (CPU and memory capped at their budgets). Outside
  * load stays counted, so the queue holds back only for a head this runner can really reach. Null unless the queue supports the reservation.
+ * PKG-716: memory is `drainedMem` when active mode measured it (a lease may hold a learned figure, not its claim's declaration).
  */
 export function claimCapacity(offered, records, registered, remoteRoot) {
   if (registered?.head_reserve !== true || !Number.isFinite(offered.budgetCpu)) return null;
@@ -143,7 +168,7 @@ export function claimCapacity(offered, records, registered, remoteRoot) {
   const heldCpu = charged.reduce((sum, r) => sum + (r.claim.cpuCores ?? r.claim.header?.cpuCores ?? 0), 0);
   const heldMem = live.reduce((sum, r) => sum + (r.claim.header?.memoryBytes ?? 0), 0);
   const weight = registered.claim_weight === true && Number.isFinite(offered.freeWeight) ? { freeWeight: offered.freeWeight, weightLimit: offered.weightLimit } : {};
-  return { cpu: Math.min(offered.budgetCpu, offered.grantCapacityCpu ?? Infinity, (offered.localFreeCpu ?? offered.freeCpu) + heldCpu), mem: Math.min(offered.budgetMem ?? MAX_FREE_MEM, clampMem(offered.freeMem + heldMem)), ...weight };
+  return { cpu: Math.min(offered.budgetCpu, offered.grantCapacityCpu ?? Infinity, (offered.localFreeCpu ?? offered.freeCpu) + heldCpu), mem: Math.min(offered.budgetMem ?? MAX_FREE_MEM, clampMem(offered.drainedMem ?? offered.freeMem + heldMem)), ...weight };
 }
 
 /** PKG-529: the lane keys this runner's live claims have filled to their ceiling (the header's `maxConcurrent`, else 1), the keys `ld_claim` must not offer again. */

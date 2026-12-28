@@ -245,10 +245,10 @@ async function endGrant({ fake, clock, logs }) {
 }
 
 /** A shadow under the fake bosun; `grant: false` points it at a socket nobody serves, so no grant ever comes. `inNextClockRead(fn)` runs fn inside the next clock read, bosun's `current()`. */
-async function grantHarness(t, { grant = true, bosun = true, readConfig = () => CFG, host = () => HOST, records = () => [] } = {}) {
+async function grantHarness(t, { grant = true, bosun = true, readConfig = () => CFG, host = () => HOST, records = () => [], budget = ROOMY } = {}) {
   const clock = scheduler();
   const socketPath = join(makeTmpDir('lb-budget-', t), 'b.sock');
-  const fake = grant ? await createFakeBudget({ socketPath, elastic: ['lane'], token: 'tok', timers: clock, budget: ROOMY }) : null;
+  const fake = grant ? await createFakeBudget({ socketPath, elastic: ['lane'], token: 'tok', timers: clock, budget }) : null;
   const env = bosun ? { BOSUN_SOCKET: socketPath, BOSUN_MODULE: 'lane', BOSUN_TOKEN: 'tok', BOSUN_INCARNATION: '7' } : {};
   let pending = null;
   const now = () => {
@@ -316,6 +316,17 @@ test('PKG-723 any config change before the send overtakes the offer, though the 
     assert.equal(shadow.overtaken(() => measured), false, 'nothing changed');
     assert.equal(shadow.overtaken(() => now), true, JSON.stringify(now));
   }
+});
+
+test('PKG-716 a fall in drainedMem alone overtakes the offer', async (t) => {
+  let claims = 3;
+  const records = () => Array.from({ length: claims }, () => ({ subphase: 'FETCHING', claim: { header: { memoryBytes: 4 * GIB } } }));
+  const budget = { cpu: ROOMY.cpu, mem: { free: 2 * GIB, ceiling: 16 * GIB } };
+  const { shadow } = await grantHarness(t, { records, budget });
+  assert.equal(shadow.cap({ ...OFFER, drainedMem: 20 * GIB }, ENFORCE).drainedMem, 14 * GIB);
+  assert.equal(shadow.overtaken(() => ENFORCE), false, 'nothing changed');
+  claims = 2;
+  assert.equal(shadow.overtaken(() => ENFORCE), true);
 });
 
 test('PKG-723 an overlay that goes away overtakes the offer though the agent sees 2 processors and the limit it computes is the same', async (t) => {

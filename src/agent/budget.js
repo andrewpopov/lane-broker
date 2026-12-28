@@ -42,6 +42,7 @@ export function rootsReader({ startsOf, lstartsOf = processStartTimes, pidAlive 
  * less what this agent's live claims hold now, or a burst of claims would spend one grant several times. A standalone budget (no bosun, or an expired
  * grant) leaves the claim as admission computed it, so enforcement never fails closed.
  * PKG-697: `freeCpu` has every live claim off it, an unleased sim too, so `claimCapacity` gets this host's own figure and the grant's limit apart.
+ * PKG-716: `drainedMem` is capped at what bosun would grant once the claims end, and at its ceiling.
  * PKG-723: a `fallback` budget (under bosun, the grant missing or expired) caps alike. Its processor figures are rounded down to a quarter as the
  * last step, after the held claims are off, so the queue's Postgres `real` holds them exactly. A bosun grant is never rounded.
  */
@@ -57,12 +58,14 @@ export function capByGrant(offered, budget, records = []) {
     budgetMem: Math.min(offered.budgetMem ?? Infinity, clampMem(budget.mem.ceiling)),
     localFreeCpu: offered.freeCpu,
     grantCapacityCpu: Math.max(0, budget.cpu.free + held.cpu),
+    // PKG-716: what this host could admit once its claims end is no more than bosun grants then; `held` is declared, as bosun's figures are
+    ...(Number.isFinite(offered.drainedMem) ? { drainedMem: Math.min(offered.drainedMem, clampMem(budget.mem.free + held.mem), clampMem(budget.mem.ceiling)) } : {}),
   };
 }
 
 const CAPPING_SOURCES = new Set(['bosun', 'fallback']);
 const toQuarter = (x) => Math.floor(x * 4) / 4;
-const CAPPED_FIGURES = ['freeCpu', 'freeMem', 'budgetCpu', 'budgetMem'];
+const CAPPED_FIGURES = ['freeCpu', 'freeMem', 'budgetCpu', 'budgetMem', 'drainedMem'];
 
 /** PKG-723: the limit of a runner under bosun without a live grant: `lanePull.budgetFallback`, a figure not configured half the standalone one. */
 export function fallbackBudget(cfg, standalone) {

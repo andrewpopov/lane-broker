@@ -10,7 +10,7 @@ import { loadGlobalConfig } from '../src/config.js';
 import { writeLease, LEASE_STATE } from '../src/lease.js';
 import { bootId } from '../src/state.js';
 import { evaluateMemoryAdmission } from '../src/resources.js';
-import { enqueue } from '../src/scheduler.js';
+import { enqueue, dequeueSync } from '../src/scheduler.js';
 
 const CLAIMS = 'agent/claims.js';
 const GIB = 2 ** 30;
@@ -23,7 +23,7 @@ const lease = (id, { requested, observed, observedAgeMs = 0, cpuCores = 1 }) => 
   ...(observed === undefined ? {} : { observedMemoryBytes: observed, observedAt: Date.now() - observedAgeMs }),
 });
 
-async function figuresFor(load, { total, available, reserve, leases, queued = [], cores }, executions = () => []) {
+async function figuresFor(load, { total, available, reserve, leases, queued = [], cores, during, drainUnreadable }, executions = () => []) {
   const { claimFigures } = await load(CLAIMS);
   const { state, home } = freshEnv();
   const saved = [process.env.LANE_BROKER_HOME, process.env.LANE_BROKER_STATE];
@@ -38,8 +38,12 @@ async function figuresFor(load, { total, available, reserve, leases, queued = []
     }
     const cfg = loadGlobalConfig({ home });
     // `cores` fixes the machine and leaves it idle, so the free CPU is exact: cores less the 1-core reserve and the leases.
-    const cpu = cores === undefined ? {} : { host: { cpuCores: cores, memoryBytes: total }, measure: async () => ({ hostBusyCores: 0, cores }) };
-    const offered = await claimFigures({ cfg, executions, memoryReader: () => ({ totalBytes: total, availableBytes: available, macPressure: null }), ...cpu });
+    // `during` runs inside the CPU measurement, as a lease or queue change that lands while the figures are read (PKG-716).
+    const cpu = cores === undefined ? {} : { host: { cpuCores: cores, memoryBytes: total }, measure: async () => { await during?.(); return { hostBusyCores: 0, cores }; } };
+    let reads = 0;
+    const memoryReader = () => (drainUnreadable && ++reads > 1 ? null : { totalBytes: total, availableBytes: available, macPressure: null });
+    const offered = await claimFigures({ cfg, executions, memoryReader, ...cpu });
+    if (drainUnreadable) return { offered };
     assert.notEqual(offered, null, 'headroom could be measured');
     const admits = (candidateBytes) => evaluateMemoryAdmission({
       memoryInfo: { totalBytes: total, availableBytes: available }, heldLeases: held, candidateResources: { cpuCores: 1, memoryBytes: candidateBytes }, cfg,
@@ -255,3 +259,80 @@ test('the capacity claimOnce hands to ld.claim leaves out an unleased simulation
   assert.equal(sent[0][1], 1, 'free CPU');
   assert.equal(sent[0][6].cpu, 4, 'capacity');
 });
+
+// PKG-716: a lease may hold a learned figure, lower or higher than its claim declared, so what this runner frees when its claims end is
+// worked out from the leases that stay, not from the declarations.
+const DRAIN_CFG = { memoryReserveBytes: GIB, defaultMemoryBytesPerWeight: GIB };
+const claimLease = (id, spec, learned) => ({ ...lease(id, spec), ...(learned === undefined ? {} : { learnedMemoryBytes: learned }) });
+
+async function drainedPureScenario(load) {
+  const { drainedMemoryBytes } = await load(CLAIMS);
+  const drained = (heldLeases, availableBytes, { totalBytes = 64 * GIB, queued = [], own = ['c'], cfg = DRAIN_CFG } = {}) =>
+    drainedMemoryBytes({ heldLeases, queued, memoryInfo: { totalBytes, availableBytes }, ownLaneIds: new Set(own), cfg });
+  const two = ['c1', 'c2'].map((id) => claimLease(id, { requested: 8 * GIB, observed: GIB }, GIB));
+  assert.equal(drained(two, 10 * GIB, { totalBytes: 12 * GIB, own: ['c1', 'c2'], cfg: { ...DRAIN_CFG, memoryReserveBytes: 0 } }), 12 * GIB, 'budget 12, two claims declared 8 on leases of 1: 12');
+  assert.equal(drained([claimLease('c', { requested: 4 * GIB, observed: 3 * GIB }, GIB)], 13 * GIB), 15 * GIB, 'a lease of 1 seen using 3 frees 3: 16 less the reserve');
+  assert.equal(drained([claimLease('c', { requested: 8 * GIB, observed: 3 * GIB })], 13 * GIB), 15 * GIB, 'a lease of 8 seen using 3 frees the same 3');
+  assert.equal(drained([claimLease('c', { requested: 4 * GIB, observed: 3 * GIB, observedAgeMs: 60_000 }, GIB)], 13 * GIB), 12 * GIB, 'an old reading frees nothing');
+  const queued = [{ id: 'c', weight: 1, resources: { cpuCores: 1, memoryBytes: 2 * GIB } }, { id: 'local', weight: 1, resources: { cpuCores: 1, memoryBytes: 3 * GIB } }, null];
+  assert.equal(drained([], 13 * GIB, { queued }), 9 * GIB, "the claim's own queued ticket is not subtracted; a local one is");
+}
+
+test('drainedMemoryBytes: the leases that stay, the observed use of those that leave, less the queue that stays', () => drainedPureScenario(realSrc));
+test('canary: leaving out the observed memory fails the drained test', () => assertCanaryFails(CLAIMS,
+  ['l.observedMemoryBytes : 0), 0);', '0 : 0), 0);'], drainedPureScenario));
+test('canary: dropping the 30 s rule fails the drained test', () => assertCanaryFails(CLAIMS,
+  ['now - l.observedAt <= 30_000', 'true'], drainedPureScenario));
+test('canary: subtracting the whole queue fails the drained test', () => assertCanaryFails(CLAIMS,
+  ['queued.filter((t) => t && !ownLaneIds.has(t.id))', 'queued.filter((t) => t)'], drainedPureScenario));
+
+const claimRecord = (subphase, execId) => ({ subphase, execId, claim: { header: { cpuCores: 1, memoryBytes: 4 * GIB } } });
+const DRAIN_HOST = { total: 64 * GIB, available: 40 * GIB, reserve: GIB, cores: 9 };
+
+async function drainedRootScenario(load) {
+  const { liveExecutions } = await load(CLAIMS);
+  // held0 is a local run; held1's claim is DONE, held2's SETTLING (both still lease), held3's RUNNING.
+  const root = remoteRootWith({ done: 'held1', settling: 'held2', running: 'held3' });
+  const records = [claimRecord('DONE', 'done'), claimRecord('SETTLING', 'settling'), claimRecord('RUNNING', 'running')];
+  const leases = [0, 1, 2, 3].map(() => ({ requested: 4 * GIB, observed: GIB }));
+  const { offered } = await figuresFor(load, { ...DRAIN_HOST, leases }, () => liveExecutions(records, root));
+  // 40 available + the 1 GiB held3 uses, less the growth reserve of the three that stay (3 x 3) and the 1 GiB reserve
+  assert.equal(offered.drainedMem, 31 * GIB, 'a local lease, a DONE claim and a SETTLING claim with a lease stay held; only the running claim leaves');
+  const queueRoot = remoteRootWith({ fetching: 'q-own' });
+  const queuedOffer = (await figuresFor(load, { ...DRAIN_HOST, leases: [], queued: [['q-own', 2 * GIB], ['q-local', 3 * GIB]] }, () => liveExecutions([claimRecord('FETCHING', 'fetching')], queueRoot))).offered;
+  assert.equal(queuedOffer.drainedMem, 36 * GIB, "a claim's own queued ticket is not subtracted, a local one is");
+}
+
+test('on a real state root, drainedMem keeps every lease but those of running claims, and the queue but their tickets', () => drainedRootScenario(realSrc));
+test('canary: taking out every lease fails the real-root drained test', () => assertCanaryFails(CLAIMS,
+  ['const leaving = heldLeases.filter((l) => ownLaneIds.has(l.id));', 'const leaving = heldLeases;'], drainedRootScenario));
+
+async function midMeasureScenario(load) {
+  // A claim's lease is released while the CPU is measured and its record goes SETTLING: it is counted nowhere, and the available memory has it.
+  let released = false;
+  const releasing = {
+    ...DRAIN_HOST, leases: [{ requested: 4 * GIB, observed: GIB }],
+    during: () => { writeLease(process.env.LANE_BROKER_STATE, { ...lease('held0', { requested: 4 * GIB, observed: GIB }), state: LEASE_STATE.DONE }); released = true; },
+  };
+  const own = () => (released ? [] : [{ weight: 1, cpuCores: 1, memoryBytes: 4 * GIB, laneId: 'held0' }]);
+  assert.equal((await figuresFor(load, releasing, own)).offered.drainedMem, 39 * GIB, 'a lease released during the measurement is not added back');
+  // A local ticket goes from queued to leased while the CPU is measured: it is charged once, as a lease.
+  const leasing = {
+    ...DRAIN_HOST, leases: [], queued: [['q-local', 3 * GIB]],
+    during: () => { dequeueSync(process.env.LANE_BROKER_STATE, 'q-local'); writeLease(process.env.LANE_BROKER_STATE, lease('q-local', { requested: 3 * GIB })); },
+  };
+  assert.equal((await figuresFor(load, leasing)).offered.drainedMem, 36 * GIB, 'a ticket leased during the measurement is charged once, as a lease');
+}
+
+test('drainedMem is read after the measurement: a lease released and a ticket leased meanwhile are each seen once', () => midMeasureScenario(realSrc));
+test('canary: drainedMem from the leases read before the measurement fails the mid-measure test', () => assertCanaryFails(CLAIMS,
+  [['const heldNow = listLeases(brokerRoot).filter((l) => HELD_STATES.has(l.state));', 'const heldNow = heldLeases;'], ['queued: listQueue(brokerRoot), memoryInfo', 'queued, memoryInfo']], midMeasureScenario));
+
+async function unreadableDrainScenario(load) {
+  const { offered } = await figuresFor(load, { ...DRAIN_HOST, leases: [], drainUnreadable: true });
+  assert.equal(offered, null, 'no claim round, so none goes out without its weight figures');
+}
+
+test('a failed drained-memory reading skips the claim round', () => unreadableDrainScenario(realSrc));
+test('canary: offering without the drained reading fails the skipped-round test', () => assertCanaryFails(CLAIMS,
+  ['if (drainedMem === null) return null;', ''], unreadableDrainScenario));

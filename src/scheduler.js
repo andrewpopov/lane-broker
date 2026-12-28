@@ -6,7 +6,8 @@ import { sampleAndUpdateGate, readGateState } from './load.js';
 import { readMemoryGate, sampleMemoryGate } from './device-gates.js';
 import { patchAttemptLocked, readAttempt } from './attempts.js';
 import { listLeases, readLease, reapAll, leaseOwner, writeLease, isSupervisorAlive, LEASE_STATE } from './lease.js';
-import { refreshCpuEstimates } from './cpu-estimates.js';
+import { refreshCpuEstimates, peekMemoryNeeds } from './cpu-estimates.js';
+import { memoryGrant } from './right-size.js';
 import { recordTicketWait, pruneTicketWaits } from './ticket-wait.js';
 import { evaluateCpuAdmission, freshObservedCores, evaluateNewAdmission, decideAdmission, evaluateElasticAdmission, cooldownActive, sampleCpuSafe, logAdmissionDecision, appendRotatingLog, logHeadBlock, logCapacityBlock, logResourceEvent, writeBrokerLog, projectBusy, ticketCpuEstimate, headClearWithoutBypass } from './admission.js';
 import { readMemoryInfo } from './cpu.js';
@@ -28,6 +29,9 @@ import { detectResourceCapacity, effectiveWeightCapacity, exclusiveBudget, cpuBu
 /** Leases that hold their key: RUNNING and ORPHANED both represent real,
  *  possibly-running work and must count against both conflicts and capacity. */
 export const HELD_STATES = new Set([LEASE_STATE.RUNNING, LEASE_STATE.ORPHANED]);
+
+/** A ticket's declared claim, resolved. */
+const ticketResources = (t, cfg) => resolveTicketResources({ weight: t.weight, cpuCores: t.resources?.cpuCores, memoryBytes: t.resources?.memoryBytes, defaultMemoryBytesPerWeight: cfg.defaultMemoryBytesPerWeight });
 
 function nextSeq(root) {
   const file = paths(root).seq;
@@ -663,13 +667,7 @@ function localGates(root, cfg, ticket, held, memoryReader, { cooldown }) {
   if (cfg.schedulerMode === 'active') {
     if (cooldown && cooldownActive(held, cfg)) return { admit: false, reason: 'cooldown' };
     if (memInfo) {
-      const candidateResources = resolveTicketResources({
-        weight: ticket.weight,
-        cpuCores: ticket.resources?.cpuCores,
-        memoryBytes: ticket.resources?.memoryBytes,
-        defaultMemoryBytesPerWeight: cfg.defaultMemoryBytesPerWeight,
-      });
-      const memory = evaluateMemoryAdmission({ memoryInfo: memInfo, heldLeases: held, candidateResources, cfg });
+      const memory = evaluateMemoryAdmission({ memoryInfo: memInfo, heldLeases: held, candidateResources: ticketResources(ticket, cfg), cfg });
       if (!memory.admit) return { admit: false, reason: memory.reason };
     }
   }
@@ -950,12 +948,7 @@ function headFutility(cfg, headTicket, held, cpuSample, cpuDecision, memInfo, no
   // Futile = does not fit even on a DRAINED broker, where nothing is held and so (BRAIN-454) no history raise applies.
   const headCpu = ticketCpuFloor(headTicket, cfg);
   const sampledAt = Number.isFinite(cpuSample?.sampledAt) ? cpuSample.sampledAt : now;
-  const resources = resolveTicketResources({
-    weight: headTicket.weight,
-    cpuCores: headTicket.resources?.cpuCores,
-    memoryBytes: headTicket.resources?.memoryBytes,
-    defaultMemoryBytesPerWeight: cfg.defaultMemoryBytesPerWeight,
-  });
+  const resources = ticketResources(headTicket, cfg);
   if (memInfo && Number.isFinite(memInfo.availableBytes)) {
     const occupied = held.reduce((sum, lease) => {
       const fresh = Number.isFinite(lease.observedAt) && now - lease.observedAt <= 30_000;
@@ -1120,8 +1113,7 @@ export function selectResourceCandidate(queue, held, runningWeight, weightCapaci
     const claim = ticketCpuFloor(t, cfg, record.budget, held, record.budget - projectBusy(record.externalBusy, view, 0, now, cfg, record.budget));
     if (projectBusy(record.externalBusy, view, claim, now, cfg, record.budget) > record.budget) continue;
     if (record.memInfo) {
-      const candidateResources = resolveTicketResources({ weight: t.weight, cpuCores: t.resources?.cpuCores, memoryBytes: t.resources?.memoryBytes, defaultMemoryBytesPerWeight: cfg.defaultMemoryBytesPerWeight });
-      if (!evaluateMemoryAdmission({ memoryInfo: record.memInfo, heldLeases: view, candidateResources, cfg, now }).admit) continue;
+      if (!evaluateMemoryAdmission({ memoryInfo: record.memInfo, heldLeases: view, candidateResources: ticketResources(t, cfg), cfg, now }).admit) continue;
     }
     if (claim < bestClaim) {
       best = t;
@@ -1749,7 +1741,7 @@ export async function tryStart(root, submitted, globalCfg, loadSampler, cpuSampl
     const simGrant = classOf(ticket) === 'sim' && classes.valid && classes.mode !== 'off'
       ? exclusiveGrant
         ? { cores: exclusiveGrant.cpuBudget, memoryBytes: exclusiveGrant.memoryBudgetBytes }
-        : { cores: grantedCpuCores, memoryBytes: resolveTicketResources({ weight: ticket.weight, memoryBytes: ticket.resources?.memoryBytes, defaultMemoryBytesPerWeight: cfg.defaultMemoryBytesPerWeight }).memoryBytes }
+        : { cores: grantedCpuCores, memoryBytes: ticketResources(ticket, cfg).memoryBytes }
       : null;
     const grantCapReason = simGrant ? simCapReason(classes, booked, simGrant, classHost, cfg) : null;
     const logBase = {
@@ -1953,6 +1945,10 @@ export async function tryStart(root, submitted, globalCfg, loadSampler, cpuSampl
     // BRAIN-380 §8: what the scheduler saw at admission, from this ticket's own queue record (the supervisor's copy of
     // the ticket predates the cap), carried on the lease and then into its terminal history row.
     const queued = queue[position];
+    // PKG-716: the running machine sizes a learned ticket's memory from its own history; placement and admission above used the declaration
+    const memGrant = submitted.learnMemory === true && cfg.schedulerMode === 'active' && cfg.rightSizeFromHistory && classOf(ticket) !== 'sim' && !isExclusive(ticket)
+      ? memoryGrant({ ticket: submitted, cfg, needs: peekMemoryNeeds(cfg, now), memoryInfo: memInfo, others: [...held, ...rawQueue.filter((t) => t && t.id !== ticket.id)], now })
+      : null;
     const lease = {
       id: ticket.id,
       priorityRequested: isPriorityTier(queued.priorityRequested) ? queued.priorityRequested : DEFAULT_PRIORITY,
@@ -1984,6 +1980,7 @@ export async function tryStart(root, submitted, globalCfg, loadSampler, cpuSampl
       ...(submitted.resources?.minCpuCores !== undefined ? { grantedCpuCores } : {}),
       // BRAIN-550: the declaration a right-sized request replaced, so a held-lease view can show declared -> granted
       ...(submitted.declaredCpuCores !== undefined ? { declaredCpuCores: submitted.declaredCpuCores } : {}),
+      ...(memGrant && memGrant.granted !== memGrant.declared ? { learnedMemoryBytes: memGrant.granted } : {}),
       // BRAIN-255: carried onto the lease (not just the ticket) so a
       // held-lease-only view — status.js's report, or a later poll's
       // `blockedBy` call against a DIFFERENT ticket of the same key — can
@@ -2035,6 +2032,7 @@ export async function tryStart(root, submitted, globalCfg, loadSampler, cpuSampl
     if (submitted.resources?.minCpuCores !== undefined && grantedCpuCores < submitted.resources.cpuCores) {
       events.push(['elastic-grant', { candidateId: ticket.id, declared: submitted.resources.cpuCores, granted: grantedCpuCores, min: submitted.resources.minCpuCores }]);
     }
+    if (memGrant && (memGrant.learned !== memGrant.declared || memGrant.granted !== memGrant.declared)) events.push(['memory-learned', { candidateId: ticket.id, ...memGrant }]);
     if (bypassAdmit) events.push(['queue-bypass', { headId: headTicket.id, candidateId: ticket.id, expectedMs: bypass.ms, source: bypass.source, inWindow: `${bypassInWindow + 1}/${cfg.queueBypassCap}`, cpuReason: cpuDecision.cpuReason }]);
     if (floorAdmit) events.push(['floor-slot', { headId: headTicket.id, candidateId: ticket.id, overshoot: (cpuDecision.projectedBusy - cpuDecision.budget).toFixed(2), laneOvershoot: (cpuDecision.projectedBusy - cpuDecision.externalBusy - cpuDecision.budget).toFixed(2) }]);
     if (idleExempt) {

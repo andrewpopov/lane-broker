@@ -143,7 +143,7 @@ still apply below it, down to `minCpuCores`. A run granted less than it requeste
 (`mean / granted x requested`), so a throttled run cannot talk the lane down further. With fewer than 5 samples nothing changes.
 
 Never right-sized: an explicit `--cpu`, an `exclusive` lane, a lane with `rightSize: false`, and every lane when the global
-`rightSizeFromHistory` is `false` (default `true`). Memory and weight are untouched. Because the request follows the grant, a
+`rightSizeFromHistory` is `false` (default `true`). Weight is untouched; memory is learned separately, below. Because the request follows the grant, a
 lane whose workers size from `LANE_BROKER_CPU_CORES` can only drift down while its p90 mean stays under the request divided by 1.2;
 set `rightSize: false` (or `--cpu`) on a lane that must keep its declared width.
 
@@ -151,6 +151,35 @@ set `rightSize: false` (or `--cpu`) on a lane that must keep its declared width.
 `grantedCpuCores` and `rightSized`. The history row records `requestedCpuCores` (what admission was asked for) and, only
 when it differs from the declaration, `declaredCpuCores`. `lane suggest` reads `resources.cpuCores`, which is now the right-sized
 request, so its `declared=` column shows that request once a lane is right-sized.
+
+#### Learned memory (PKG-716)
+
+The machine that runs a test sizes its memory reservation, when it starts the run, from what that lane used **on that
+machine** before. Placement does not change: the queue, a runner's claim and admission all use the declared memory, so a
+learned figure never makes the ticket itself wait or be refused.
+
+    learned = 1.15 x the highest cgroup memory peak of the lane's last 50 passing local runs in 14 days, at least 512 MiB
+
+It needs 5 such runs, each with 3 or more heartbeat readings. RSS never counts, so a machine with no cgroup peak (a Mac)
+learns nothing. When the broker grants the run it writes the figure on the lease as `learnedMemoryBytes`; every reader of a
+held lease's memory (`leaseResources`) then charges it. A smaller figure always applies. A larger one applies only up to the
+room left after every running ticket and every other ticket in this machine's queue (also those held back for now), each at
+its own memory, and never below the declared figure. A lane that, in the window, failed with a peak above its figure, or was
+killed (SIGKILL, exit 137, its group reaped or `memory-killed`) without a cgroup peak, keeps at least the declared figure. The event `memory-learned`
+in the admission log shows `declared`, `learned` and `granted`. The history row, `lane status` and the command's
+`LANE_BROKER_MEMORY_BYTES` keep the declared figure, and a nested `lane run` is compared with the parent's declared memory.
+
+Not learned: a sim, an exclusive run, a memory that is not the lane's own declared one (`--memory`, or a larger retry; a
+`--memory` equal to the declaration counts as declared), a lane with `rightSize: false`, shadow mode, and every lane when
+`rightSizeFromHistory` is `false` (also when it is turned off while the ticket waits). It reads the same history snapshot as
+history-informed CPU, so it needs `historyDemandEnabled`, but re-reads its memory figures as soon as the history changes. Turn it off on a machine with `rightSizeFromHistory: false`, which
+also stops CPU right-sizing. Nothing kills a run at its reservation, so the over-budget shadow (`src/over-budget.js`) may
+note more runs above their reservation and still stops none.
+
+A runner's capacity report (`claimCapacity`) counts what the leases that stay hold, not the declared memory of its own
+claims, so a lowered or raised lease is offered right; with `lanePull.budgetEnforce` it is also capped at bosun's free
+memory plus the declared memory of those claims, and at bosun's ceiling. A runner that cannot read that memory in time
+claims nothing that round.
 
 ### Unapproved CPU cap (`maxUnapprovedCpuCores`)
 
