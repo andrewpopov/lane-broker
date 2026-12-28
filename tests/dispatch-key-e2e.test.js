@@ -194,6 +194,7 @@ const SCENARIOS = {
 };
 
 const run = (from, to) => ['run.js', [from, to]];
+const keyedEnqueue = (from, to) => ['keyed-enqueue.js', [from, to]];
 const supervisor = (from, to) => ['supervisor.js', [from, to]];
 const pullEnqueue = (from, to) => ['pull-enqueue.js', [from, to]];
 const UNSEEN = 'a key the queue holds for a ticket this machine never submitted ends 73 with its id, state and host printed, and writes, polls and starts nothing';
@@ -208,12 +209,12 @@ const CANARIES = [
   [DETACH, ...run('      if (detach) {\n        process.stdout.write(`${held.id}\\n`);', '      if (false) {\n        process.stdout.write(`${held.id}\\n`);')],
   [UNSEEN, ...run('      if (!heldLocally(probeRoot, held.id)) {', '      if (false) {')],
   [ADOPTED, ...run('      if (!heldLocally(probeRoot, held.id)) {', '      if (false) {')],
-  [REMOTE_LOSER, ...run('      return heldLocally(root, ack.ticketId) ? { id: ack.ticketId } : {', '      return true ? { id: ack.ticketId } : {')],
+  [REMOTE_LOSER, ...keyedEnqueue('      return heldLocally(root, ack.ticketId) ? { id: ack.ticketId } : {', '      return true ? { id: ack.ticketId } : {')],
   [REMOTE_LOSER, ...run('      if (collided?.ticketId && collided.ticketId !== id) {', '      if (false) {')],
   [UNSEEN, ...run('    const probeRoot = stateHome();', '    const probeRoot = ensureStateDirs().root;')],
   [KEYED_REFUSAL, ...supervisor('    await testHoldAt(\'keyed-refusal\');\n    await publishAndExit(gen, () => localRefusalResult(enriched, refusal));', '    await fallbackToLocal(root, enriched.id, reason);\n    await testHoldAt(\'keyed-refusal\');\n    await publishAndExit(gen + 1, () => localRefusalResult(enriched, refusal));')],
   ['two detached callers racing on one key print the same ticket id, and the command is queued once', ...run('      printedId = answer.id;', '      printedId = id;')],
-  ['two detached callers racing on one key print the same ticket id, and the command is queued once', ...run('      return heldLocally(root, ack.ticketId) ? { id: ack.ticketId } : {', '      return heldLocally(root, ack.ticketId) ? { id } : {')],
+  ['two detached callers racing on one key print the same ticket id, and the command is queued once', ...keyedEnqueue('      return heldLocally(root, ack.ticketId) ? { id: ack.ticketId } : {', '      return heldLocally(root, ack.ticketId) ? { id } : {')],
   ['a keyed run that would run locally is refused 76 "dispatch key needs the pull queue" and nothing runs or queues', ...supervisor('    if (isPullOnly(enriched)) return refusePullOnly(reason);', '    if (false) return refusePullOnly(reason);')],
   ['a keyed run a push runner would take is refused 76 and the runner is never used', ...supervisor("if (enriched.dispatchKey && route.route !== 'pull')", 'if (false)')],
   ['a keyed run with pull dispatch off is refused 76 before a supervisor starts', ...run('if (!remoteEligible || !pullConfigured(globalCfg)) {', 'if (false) {')],
