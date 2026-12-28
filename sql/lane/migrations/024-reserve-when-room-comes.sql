@@ -1,6 +1,6 @@
 -- PKG-745: ld_claim keeps room for the head only while that room can come free soon. A claim of this runner's that began reserve_run_s ago or earlier is old: it
 -- promises nothing, so its room counts only as capacity less the old claims. The head's room comes soon when it fits the larger of free + the young claims and
--- capacity - the old claims (processors, memory), and free weight + the young claims' weight. A head that has waited 12 * reserve_run_s is held for as before,
+-- capacity - the old claims (processors, memory), and free weight + the young claims' weight (4 decimals: real::numeric keeps 6 digits). A head that has waited 12 * reserve_run_s is held for as before,
 -- so small runs cannot starve it. reserve_run_s = 0 gives the old rule back. The function lives here because functions.sql may not grow; only ld_claim calls it.
 ALTER TABLE lane_dispatch.cluster ADD COLUMN reserve_run_s int NOT NULL DEFAULT 1800 CHECK (reserve_run_s >= 0);
 
@@ -22,7 +22,7 @@ BEGIN
   v_short := concat_ws(', ',
     CASE WHEN p_need > greatest(p_free_cpu + v_room.young_cpu, p_capacity_cpu - v_room.old_cpu) THEN 'processors' END,
     CASE WHEN p_mem > greatest(p_free_mem + v_room.young_mem, p_capacity_mem - v_room.old_mem) THEN 'memory' END,
-    CASE WHEN p_weight > p_free_weight::numeric + v_room.young_weight THEN 'weight' END);
+    CASE WHEN round(p_weight, 4) > round(p_free_weight::numeric + v_room.young_weight, 4) THEN 'weight' END);
   IF v_short = '' THEN RETURN true; END IF;
   RAISE LOG 'reserve-soon: runner % does not wait for head %: no room soon for %', p_host, p_head, v_short;
   RETURN false;

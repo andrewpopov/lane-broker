@@ -113,7 +113,9 @@ claim of this runner's whose run began `reserve_run_s` (cluster, 1,800 s) ago or
 earlier, counted from `started_at` or else its claim, is old: it promises nothing.
 The head must fit, on processors and memory, the larger of free plus the young
 claims and capacity less the old claims (memory: the first alone when no memory
-capacity is sent), and on weight the free weight plus the young claims' weight.
+capacity is sent, and a head short of free memory is then already passed over when
+the head is picked), and on weight the free weight plus the young claims' weight,
+compared at 4 decimals.
 Otherwise the runner takes the ticket that fits now, and the Postgres log gets
 `reserve-soon: runner <host> does not wait for head <id>: no room soon for <what>`.
 A head that has waited 12 times `reserve_run_s` (6 hours, from `created_at`) is

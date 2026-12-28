@@ -98,11 +98,11 @@ async function oldRunOfThree(w) {
   await enqueue(await w.as(logins.s1), S, { cpu: 1 });
 }
 
-/** A head of weight 3 and a run R of weight 2 claimed at `runAtMs`; at 2 hours 1 weight is free and a small test of weight 1 is queued. */
-async function weightRun(w, runAtMs) {
+/** A head of weight `head` and a run R of weight 2 claimed at `runAtMs`; at 2 hours 1 weight is free and a small test of weight 1 is queued. */
+async function weightRun(w, runAtMs, head = 3) {
   await raise(w);
   await setNow(w, at(0));
-  await enqueue(await w.as(logins.s1), H, { cpu: 1, weight: 3 });
+  await enqueue(await w.as(logins.s1), H, { cpu: 1, weight: head });
   await enqueue(await w.as(logins.s1), R, { cpu: 1, weight: 2 });
   await setNow(w, at(runAtMs));
   await claimed(w, R, { cpu: 1, freeWeight: 2, weightLimit: 4 });
@@ -160,6 +160,7 @@ const SIX_HOURS = 'the 6-hour limit counts from the head\'s enqueue: at 5:59:59 
 const WEIGHT_OLD = 'only weight short because of an old run: a small test is handed out';
 const CPU_OLD = 'only processors short because of an old run: a small test is handed out';
 const WEIGHT_YOUNG = 'weight short only until a young run ends: the room is kept';
+const WEIGHT_FRACTION = 'a head of weight 3.3333333333 fits free 1.3333333333 and a young run of 2 exactly: the room is kept';
 const FOCUS_HEAD = 'a head of a better focus group behind an old run keeps no room: a small test of another project is handed out';
 const RUN_AGE = 'a run\'s age counts from its claim when it has not started: 29:59 old holds, 30:00 old does not, though it was enqueued 2 hours before';
 const OFF = 'reserve_run_s = 0 gives the old rule back: the WinTop head is held for';
@@ -319,6 +320,11 @@ const GUARDS = {
     assert.deepEqual(await claim(await w.as(logins.a1), WEIGHT_CLAIM), { status: 'none', reserved_for: H });
   },
 
+  [WEIGHT_FRACTION]: async (w) => {
+    await weightRun(w, 110 * MINUTE, 3.3333333333);
+    assert.deepEqual(await claim(await w.as(logins.a1), { ...WEIGHT_CLAIM, freeWeight: 1.3333333333 }), { status: 'none', reserved_for: H });
+  },
+
   [FOCUS_HEAD]: async (w) => {
     await raise(w);
     await openRepoMode(w, logins.a1);
@@ -377,7 +383,7 @@ const LIMIT = 'IF v_run_s = 0 OR v_created <= p_now - make_interval(secs => 12.0
 const SHORT = `  v_short := concat_ws(', ',
     CASE WHEN p_need > greatest(p_free_cpu + v_room.young_cpu, p_capacity_cpu - v_room.old_cpu) THEN 'processors' END,
     CASE WHEN p_mem > greatest(p_free_mem + v_room.young_mem, p_capacity_mem - v_room.old_mem) THEN 'memory' END,
-    CASE WHEN p_weight > p_free_weight::numeric + v_room.young_weight THEN 'weight' END);`;
+    CASE WHEN round(p_weight, 4) > round(p_free_weight::numeric + v_room.young_weight, 4) THEN 'weight' END);`;
 const RAISE = "  RAISE LOG 'reserve-soon: runner % does not wait for head %: no room soon for %', p_host, p_head, v_short;\n";
 const CANARIES = [
   [WINTOP, HOOK, ''],
@@ -395,6 +401,7 @@ const CANARIES = [
   [WEIGHT_OLD, SHORT, "  v_short := concat_ws(', ', CASE WHEN p_mem > greatest(p_free_mem + v_room.young_mem, p_capacity_mem - v_room.old_mem) THEN 'memory' END);"],
   [CPU_OLD, SHORT, "  v_short := concat_ws(', ', CASE WHEN p_mem > greatest(p_free_mem + v_room.young_mem, p_capacity_mem - v_room.old_mem) THEN 'memory' END);"],
   [WEIGHT_YOUNG, 'p_free_weight::numeric + v_room.young_weight', 'p_free_weight::numeric'],
+  [WEIGHT_FRACTION, 'round(p_weight, 4)', 'p_weight'],
   [FOCUS_HEAD, HOOK, ` AND (extract(epoch FROM v_head.credited) < lane_dispatch.age_horizon_s() OR${HOOK.slice(4)})`],
   [RUN_AGE, OLD, 't.created_at <= p_now - make_interval(secs => v_run_s) AS old'],
   [RUN_AGE, OLD, 'coalesce(t.started_at, t.status_changed_at) < p_now - make_interval(secs => v_run_s) AS old'],
