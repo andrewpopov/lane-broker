@@ -36,7 +36,7 @@ function fixture(t, { job = 'deep', def = jobDef(), lane = JOB_LANE, files = FIL
   return root;
 }
 
-const check = (root, { job = 'deep', globalCfg = {} } = {}) => loadJob({ root, job, globalCfg });
+const check = (root, { job = 'deep', globalCfg = { maxLaneWeight: 4 } } = {}) => loadJob({ root, job, globalCfg });
 const assertProblem = (result, fragment) => assert.ok(result.problems.some((p) => p.includes(fragment)), `expected a problem with ${JSON.stringify(fragment)}, got ${JSON.stringify(result.problems)}`);
 
 test('a valid file passes; each package lists its files sorted, one argument each', (t) => {
@@ -193,7 +193,7 @@ test('a lane that is not remote, or returns artifacts, is refused', (t) => {
 });
 
 test('a smallest grant above 2 cores needs "wide"; an elastic floor counts, rounded up', (t) => {
-  const wideLane = { weight: 8, cpuCores: 8, minCpuCores: 4, remote: true };
+  const wideLane = { weight: 4, cpuCores: 8, minCpuCores: 4, remote: true };
   assertProblem(check(fixture(t, { lane: wideLane })), 'smallest grant is 4 cores');
   assert.deepEqual(check(fixture(t, { lane: wideLane, def: jobDef({ wide: 'the replay suite needs 4 cores' }) })).problems, []);
   const elastic = check(fixture(t, { lane: { weight: 4, cpuCores: 4, minCpuCores: 2, remote: true } }));
@@ -251,6 +251,69 @@ test('a missing package file and an unknown job are usage errors, not problems',
   assert.throws(() => check(root, { job: 'sweep' }), (err) => err instanceof JobUsageError && /unknown job "sweep"; .* has: deep/.test(err.message));
   fs.rmSync(path.join(root, PACKAGE_FILE));
   assert.throws(() => check(root), (err) => err instanceof JobUsageError && err.message.includes('cannot read'));
+});
+
+test('a job may name its own inventory; without one it takes the top-level one', (t) => {
+  const root = fixture(t);
+  const top = jobDef({ inventory: ['tests/*.test.js'], packages: { top: { match: ['tests/*.test.js'] } } });
+  const sub = jobDef({ inventory: ['tests/sub/**/*.test.js'], packages: { sub: { match: ['tests/sub/**/*.test.js'] } } });
+  const whole = jobDef({ packages: { top: { match: ['tests/*.test.js'] } } });
+  const bad = jobDef({ inventory: [] });
+  fs.writeFileSync(path.join(root, PACKAGE_FILE), JSON.stringify({ version: 1, inventory: ['tests/**/*.test.js'], jobs: { top, sub, whole, bad } }));
+  for (const job of ['top', 'sub']) assert.deepEqual(check(root, { job }).problems, []);
+  assert.deepEqual(check(root, { job: 'whole' }).problems, ['file tests/sub/c.test.js: is in no package']);
+  assert.deepEqual(check(root, { job: 'bad' }).problems, ['job "bad": inventory must be a non-empty array of patterns']);
+});
+
+test('an exclusive lane is refused', (t) => {
+  const lane = { ...JOB_LANE, exclusive: true, exclusivePurpose: 'calibration', exclusiveDeadlineMs: 60000 };
+  assert.deepEqual(check(fixture(t, { lane })).problems, ['lane "job-deep": is exclusive; an exclusive lane runs locally only']);
+});
+
+test('a lane heavier than maxLaneWeight is refused, "wide" or not', (t) => {
+  const lane = { weight: 8, cpuCores: 8, minCpuCores: 4, remote: true };
+  const result = check(fixture(t, { lane, def: jobDef({ wide: 'the replay suite needs 4 cores' }) }));
+  assert.equal(result.problems.length, 1);
+  assertProblem(result, 'maxLaneWeight is 4');
+});
+
+test('a malformed package does not hide what the other packages show', (t) => {
+  const packages = { bad: { match: [] }, out: { match: ['tests/b.test.js'] }, none: { match: ['tests/none.test.js'] } };
+  const result = check(fixture(t, { lane: { ...JOB_LANE, remoteExclude: ['tests/b.test.js'] }, def: jobDef({ packages }) }));
+  assert.deepEqual(result.problems, [
+    'package "bad": match must be a non-empty array of patterns',
+    'package "none": selects no file of the inventory',
+    'file tests/b.test.js: would not reach the runner (remoteExclude "tests/b.test.js" drops it)',
+  ]);
+});
+
+test('a symlink through a directory the snapshot does not hold is named', (t) => {
+  const link = (lane) => {
+    const root = fixture(t, { lane });
+    fs.mkdirSync(path.join(root, 'fixtures/cache'), { recursive: true });
+    fs.writeFileSync(path.join(root, 'fixtures/a.js'), '\n');
+    fs.writeFileSync(path.join(root, 'fixtures/cache/x'), '\n');
+    fs.symlinkSync('../fixtures/cache/../a.js', path.join(root, 'tests/link.test.js'));
+    gitFixture(['add', '-A'], root);
+    gitFixture(['commit', '-q', '-m', 'link'], root);
+    return root;
+  };
+  assert.deepEqual(check(link(JOB_LANE)).problems, []);
+  assert.deepEqual(check(link({ ...JOB_LANE, remoteExclude: ['fixtures/cache/x'] })).problems, [
+    'file tests/link.test.js: would not reach the runner (its symlink passes through fixtures/cache, which the snapshot does not hold)',
+  ]);
+});
+
+test('a tracked list that changes during the check is a problem', (t) => {
+  const root = fixture(t);
+  const stagesAFileMidCheck = {
+    get defaultMemoryBytesPerWeight() {
+      fs.writeFileSync(path.join(root, 'tests/late.test.js'), '\n');
+      gitFixture(['add', 'tests/late.test.js'], root);
+      return GIB;
+    },
+  };
+  assert.deepEqual(check(root, { globalCfg: stagesAFileMidCheck }).problems, ['the tracked file list changed during the check; run it again']);
 });
 
 test('neither module reaches the queue', () => {

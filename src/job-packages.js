@@ -7,6 +7,7 @@ import { excludingPattern } from './remote-exclude.js';
 import { resolveTicketResources } from './resources.js';
 import { isValidGroupId } from './priority.js';
 import { isDispatchKey } from './dispatch-key.js';
+import { oversizedWeight, oversizedWeightMessage } from './exclusive.js';
 import { ADHOC_REPO, originUrlOf, repoName } from './repo-name.js';
 
 /**
@@ -25,7 +26,7 @@ const LONGEST_TREE_ID = 'f'.repeat(64);
 const FILES_ARG = '{files}';
 const NAME_RE = /^[A-Za-z0-9._-]+$/;
 const TOP_KEYS = ['version', 'inventory', 'jobs'];
-const JOB_KEYS = ['lane', 'limitMinutes', 'slow', 'wide', 'command', 'packages'];
+const JOB_KEYS = ['lane', 'inventory', 'limitMinutes', 'slow', 'wide', 'command', 'packages'];
 const PACKAGE_KEYS = ['match', 'limitMinutes', 'slow'];
 
 /** A refusal that is the caller's usage, not the file's content: exit 64. */
@@ -130,6 +131,7 @@ function jobProblems(job, def) {
   const where = `job "${job}"`;
   const problems = [];
   if (typeof def.lane !== 'string' || def.lane === '') problems.push(`${where}: lane must be a lane name`);
+  if (def.inventory !== undefined && !isPatternList(def.inventory)) problems.push(`${where}: inventory must be a non-empty array of patterns`);
   problems.push(...limitProblems(where, def.limitMinutes, def.slow), ...commandProblems(where, def.command));
   for (const key of ['slow', 'wide']) if (def[key] !== undefined && !isReason(def[key])) problems.push(`${where}: ${key} must be a non-empty reason`);
   if (!isObject(def.packages) || Object.keys(def.packages).length === 0) return [...problems, `${where}: packages must be a non-empty object`];
@@ -155,7 +157,7 @@ function nameProblems(repo, job, packageNames) {
 }
 
 /** Which inventory file each package selects, and the problems of the split. */
-function splitFiles(listed, inventory, packages) {
+function splitFiles(listed, inventory, packages, complete) {
   const inInventory = listed.filter(matcher(inventory));
   const inventorySet = new Set(inInventory);
   const owners = new Map(inInventory.map((file) => [file, []]));
@@ -169,7 +171,7 @@ function splitFiles(listed, inventory, packages) {
     for (const file of files[name]) owners.get(file).push(name);
   }
   for (const [file, names] of owners) {
-    if (names.length === 0) problems.push(`file ${file}: is in no package`);
+    if (names.length === 0 && complete) problems.push(`file ${file}: is in no package`);
     if (names.length > 1) problems.push(`file ${file}: is in ${names.length} packages (${names.join(', ')})`);
   }
   return { files, problems };
@@ -201,6 +203,8 @@ function laneFacts(root, def, globalCfg) {
   };
   const problems = [];
   if (!resolved.remote) problems.push(`lane "${lane.name}": is not remote; a job's packages run on runners`);
+  if (resolved.exclusive) problems.push(`lane "${lane.name}": is exclusive; an exclusive lane runs locally only`);
+  if (oversizedWeight(resolved.weight, globalCfg?.maxLaneWeight, resolved.exclusive)) problems.push(`lane "${lane.name}": ${oversizedWeightMessage(resolved.weight, globalCfg.maxLaneWeight)}`);
   if (resolved.remoteArtifacts !== null) problems.push(`lane "${lane.name}": declares remoteArtifacts; a job's packages return none`);
   if (lane.smallestGrantCores > NARROW_GRANT_CORES && !isReason(def.wide)) {
     problems.push(`lane "${lane.name}": its smallest grant is ${lane.smallestGrantCores} cores, above ${NARROW_GRANT_CORES}; give the job a "wide" reason`);
@@ -225,6 +229,9 @@ function unsentProblems(root, lane, selected) {
     if (entry?.type === 'symlink') {
       // the runner recreates the link itself, so its target has to travel too
       const target = path.posix.join(path.posix.dirname(file), entry.target);
+      const steps = `${path.posix.dirname(file)}/${entry.target}`.split('/').filter(Boolean).slice(0, -1);
+      const gap = steps.map((_, i) => path.posix.join(...steps.slice(0, i + 1))).find((dir) => dir !== '.' && !manifest.entries.some((e) => e.path.startsWith(`${dir}/`)));
+      if (gap !== undefined) problems.push(`file ${file}: would not reach the runner (its symlink passes through ${gap}, which the snapshot does not hold)`);
       if (sent.get(target)?.type !== 'file') problems.push(`file ${file}: would not reach the runner (it is a symlink to ${target}, which the snapshot does not hold as a file)`);
     }
     if (entry) continue;
@@ -266,9 +273,12 @@ export function loadJob({ root, job, globalCfg }) {
   const names = entries.map(([name]) => name);
   if (NAME_RE.test(job)) problems.push(...nameProblems(repo, job, names.filter((name) => NAME_RE.test(name))));
   let split = null;
-  if (isPatternList(doc.inventory) && entries.length > 0 && entries.every(([, pkg]) => isObject(pkg) && isPatternList(pkg.match))) {
-    const listed = git(root, ['ls-files', '-z']).split('\0').filter(Boolean);
-    split = splitFiles(listed, doc.inventory, def.packages);
+  let listing = null;
+  const inventory = def.inventory ?? doc.inventory;
+  const usable = entries.filter(([, pkg]) => isObject(pkg) && isPatternList(pkg.match));
+  if (isPatternList(inventory) && usable.length > 0) {
+    listing = git(root, ['ls-files', '-z']);
+    split = splitFiles(listing.split('\0').filter(Boolean), inventory, Object.fromEntries(usable), usable.length === entries.length);
     problems.push(...split.problems);
   }
   let facts = null;
@@ -276,7 +286,10 @@ export function loadJob({ root, job, globalCfg }) {
     facts = laneFacts(root, def, globalCfg);
     problems.push(...facts.problems);
   }
-  if (split !== null && facts !== null && facts.lane !== null) problems.push(...unsentProblems(root, facts.lane, [...new Set(Object.values(split.files).flat())].sort()));
+  if (split !== null && facts !== null && facts.lane !== null) {
+    problems.push(...unsentProblems(root, facts.lane, [...new Set(Object.values(split.files).flat())].sort()));
+    if (git(root, ['ls-files', '-z']) !== listing) problems.push('the tracked file list changed during the check; run it again');
+  }
   if (problems.length > 0) return { problems };
 
   const packages = names.map((name) => {

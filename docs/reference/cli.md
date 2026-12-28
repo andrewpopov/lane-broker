@@ -175,12 +175,12 @@ PKG-713. A repo names the packages of one long test job in `.test-packages.json`
   "packages":{"queue":{"match":["tests/queue-*.test.js"]}}}}}
 ```
 
-- Files come from `git ls-files`. In a pattern `*` matches inside one path segment and `**/` any number of directories; no other character is special. Every inventory file must be in exactly one package. A package may not match a file outside the inventory, and must select at least one.
+- Files come from `git ls-files`. In a pattern `*` matches inside one path segment and `**/` any number of directories; no other character is special. A job's inventory is its own `inventory`, else the top-level one. Every file of it must be in exactly one package of the job. A package may not match a file outside it, and must select at least one. `check` reads one job: it does not say whether jobs with their own inventories together cover the top-level one.
 - `{files}` is one whole argument of `command`, exactly once. It becomes one argument per file, sorted.
 - A job has at most 8 packages. Job and package names are `[A-Za-z0-9._-]+`. An unknown key anywhere is a problem.
 - `limitMinutes` is a whole number from 1 to 55; a package may set its own. Over 15 needs a non-empty `slow` reason (on the package or the job).
 - The group is `job:<repo>:<job>` (at most 128 characters) and each package's dispatch key is `job:<repo>:<job>:<tree>:<package>:<attempt>`, checked at its longest: a 64-character tree id and attempt 5, at most 200 characters. `<repo>` is the origin's `owner/name`, as `lane run` stamps it, so two clones of one origin give the same names. A checkout with no such origin exits `64`.
-- The lane is read from the checkout's own `.lane-broker.json`, not the default branch's. It must be `remote` and declare no `remoteArtifacts`. A lane whose smallest grant is above 2 cores needs a non-empty `wide` reason on the job. The smallest grant is `cpuCores`, or for an elastic lane `min(ceil(minCpuCores), cpuCores)`.
+- The lane is read from the checkout's own `.lane-broker.json`, not the default branch's. It must be `remote`, not `exclusive`, weigh at most the global `maxLaneWeight`, and declare no `remoteArtifacts`. A lane whose smallest grant is above 2 cores needs a non-empty `wide` reason on the job. The smallest grant is `cpuCores`, or for an elastic lane `min(ceil(minCpuCores), cpuCores)`.
 - Every selected file must reach the runner: a file `remoteExclude` drops, a symlink the snapshot leaves out (`remoteOmitEscapingSymlinks`), a symlink whose target the snapshot does not hold as a file, or a file missing from the working tree is named.
 - `plan` starts with one line for the lane: its smallest grant, its memory (its `memoryBytes`, else the global `defaultMemoryBytesPerWeight` times its weight, as `lane run` reserves) and how many of its tests one machine runs at a time (`maxConcurrent`, else 1). `--json` prints the same as one object.
 
@@ -189,7 +189,7 @@ Which jobs packages are for, and what to expect:
 - **Only the few longest jobs**, such as Durvivors `deep` (median 260 minutes) and TowerPower `sweep`, not ordinary PR and train tests. Packages do not shorten the queue by themselves: the work stays the same and the number of tests rises. The gain is that one failed part runs again, not hours.
 - **Two processors per package where the tests allow it**, so a package fits on a smaller runner.
 - **Setup is paid once per package.** Measured per test: 5 seconds in the median, 35 at the 90th percentile. Setup inside the test command itself is not measured; measure it per repo before you choose the package size.
-- **One test per machine per lane** unless the lane sets `maxConcurrent`. A job has at most 8 packages because each waiting package holds one of the 24 queue connections a login has, so a longer run becomes several jobs. For example `deep`, about 260 minutes, is three jobs of 6 to 8 packages of about 12 minutes, started one after another. A higher `maxConcurrent` is a change to that repo's protected `.lane-broker.json`, in its own PR.
+- **One test per machine per lane** unless the lane sets `maxConcurrent`. A job has at most 8 packages because each waiting package holds one of the 24 queue connections a login has, so a longer run becomes several jobs, each with its own `inventory` naming its share of the files. For example `deep`, about 260 minutes, is three jobs of 6 to 8 packages of about 12 minutes, started one after another. A higher `maxConcurrent` is a change to that repo's protected `.lane-broker.json`, in its own PR.
 
 ### `lane capabilities --json`
 
