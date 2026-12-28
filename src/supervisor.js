@@ -46,7 +46,7 @@ import { starvedStaleMs } from './external-cpu.js';
 import { effectiveNow } from './priority-clock.js';
 import { isPriorityTier, priorityAuditOf, priorityOf, pullQueuePriority, resolveLaneNice, waitedMs } from './priority.js';
 import { CLASS_ENFORCEMENT_ENV, CLASSES_CAPABILITY, isEnforcementRequired, classTransport, resolveClasses } from './classes.js';
-import { effectiveWeightCapacity, detectResourceCapacity, checkResourceBudget, localSimRefusal, noRunnerRefusal, noRunnerLocallyIneligibleRefusal, dispatchOnlyRefusal, LOCAL_REFUSED_EXIT_CODE, NO_RUNNER_EXIT_CODE, locallyRefusedNow, localWindowAllowing, leaseCpuCores, terminalRowDefaults } from './resources.js';
+import { effectiveWeightCapacity, detectResourceCapacity, checkResourceBudget, localSimRefusal, noRunnerRefusal, noRunnerLocallyIneligibleRefusal, dispatchOnlyRefusal, LOCAL_REFUSED_EXIT_CODE, NO_RUNNER_EXIT_CODE, locallyRefusedNow, localWindowAllowing, leaseCpuCores, terminalRowDefaults, sampleAtCapacity } from './resources.js';
 import { downRunnerReasons, heartbeatUpRunners, recordReadiness, recordEnforcement } from './runner-unreachable.js';
 import { readinessNeeds, hasNeed, isPinnedToHost } from './runner-readiness.js';
 import { reconcileRemoteAttempt } from './remote-reconcile.js';
@@ -709,7 +709,7 @@ function speedInputs(root, enriched) {
  */
 function externalCpuSlotsFor(root, enriched, globalCfg) {
   const sample = readJsonSafe(paths(root).cpuSample)?.lastValid;
-  const fresh = Number.isFinite(sample?.at) && Date.now() - sample.at <= starvedStaleMs(globalCfg) && Number.isFinite(sample.hostBusyCores) && sample.cores === detectResourceCapacity().cpuCores;
+  const fresh = Number.isFinite(sample?.at) && Date.now() - sample.at <= starvedStaleMs(globalCfg) && Number.isFinite(sample.hostBusyCores) && sampleAtCapacity(sample, detectResourceCapacity());
   if (!fresh) return null;
   const held = listLeases(root).filter((l) => HELD_STATES.has(l.state));
   const { externalBusy, budget } = hostCpuLoad(sample, held, globalCfg);
@@ -726,7 +726,7 @@ function speedChoice(root, enriched, globalCfg, { rows, estimateMs }, runner, pr
   const queue = listQueue(root).filter(Boolean);
   const own = queue.findIndex((t) => t.id === enriched.id);
   const ahead = own === -1 ? queue : queue.slice(0, own);
-  const slots = Math.floor(effectiveWeightCapacity(globalCfg, detectResourceCapacity().cpuCores) / Math.max(1, enriched.weight));
+  const slots = Math.floor(effectiveWeightCapacity(globalCfg, detectResourceCapacity()) / Math.max(1, enriched.weight));
   const evidence = speedRatio(rows, runner, { job: { command: enriched.command, repo: enriched.repoId, lane: enriched.lane, estimateMs } });
   const ratio = evidence.ratio;
   // BRAIN-899: a score already carries this runner's wait and the overhead, so the queue term survives only as the unscored fallback

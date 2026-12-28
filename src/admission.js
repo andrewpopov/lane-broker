@@ -256,7 +256,11 @@ export function nonPreemptibleBusy(cpuSample, cfg) {
 /** What admission sees of the host before any candidate: CPU burned outside every lease (preemptible-discounted, minus what the leases observably use) and the budget. */
 export function hostCpuLoad(cpuSample, heldLeases, cfg, now = Date.now()) {
   const brokerObserved = heldLeases.reduce((sum, l) => sum + (freshObservedCores(l, now) ?? 0), 0);
-  return { externalBusy: Math.max(0, nonPreemptibleBusy(cpuSample, cfg) - brokerObserved), budget: cpuBudget(cpuSample, cfg) };
+  const budget = cpuBudget(cpuSample, cfg);
+  // Under a CPU quota the budget can exceed our own cap: the difference is never ours, so it counts as taken by others.
+  const externalFloor = Math.max(0, budget - (cpuSample.capCores ?? cpuSample.cores));
+  const measuredExternal = Math.max(0, nonPreemptibleBusy(cpuSample, cfg) - brokerObserved);
+  return { externalBusy: Math.max(externalFloor, measuredExternal), measuredExternal, externalFloor, budget };
 }
 
 /**
@@ -267,14 +271,14 @@ export function hostCpuLoad(cpuSample, heldLeases, cfg, now = Date.now()) {
  */
 export function headClearWithoutBypass(headFloorCores, heldLeases, cpuSample, gateClosed, cfg, now = Date.now()) {
   const bypass = heldLeases.filter((l) => l.queueBypass);
-  const { externalBusy, budget } = hostCpuLoad(cpuSample, heldLeases, cfg, now);
+  const { externalBusy, externalFloor, budget } = hostCpuLoad(cpuSample, heldLeases, cfg, now);
   const attributed = bypass.reduce((sum, l) => sum + (freshObservedCores(l, now) ?? leaseDemand(l, now, cfg, budget)), 0);
   const drainedBusy = Math.max(0, nonPreemptibleBusy(cpuSample, cfg) - attributed);
   const gateClear = (drainedBusy / cpuSample.cores) * 100 < (gateClosed ? cfg.cpuOpenPercent : cfg.cpuClosePercent);
   const rest = heldLeases.filter((l) => !l.queueBypass);
   // an unobserved bypass lease's CPU sits in externalBusy, since hostCpuLoad subtracts only fresh observations
   const unobserved = bypass.reduce((sum, l) => sum + (freshObservedCores(l, now) === null ? leaseDemand(l, now, cfg, budget) : 0), 0);
-  return gateClear && !cooldownActive(rest, cfg, now) && projectBusy(Math.max(0, externalBusy - unobserved), rest, headFloorCores, now, cfg, budget) <= budget;
+  return gateClear && !cooldownActive(rest, cfg, now) && projectBusy(Math.max(externalFloor, externalBusy - unobserved), rest, headFloorCores, now, cfg, budget) <= budget;
 }
 
 /** BRAIN-506: the cores a zero-claim candidate would still fit, by admission's own projection (the runner's headroom probe reports this). */
@@ -312,7 +316,7 @@ function candidatePriorityOf(ref) {
   return Number.isInteger(ref?.nice) && isPriorityTier(ref.priorityAdmitted) ? { nice: ref.nice, tier: ref.priorityAdmitted } : null;
 }
 
-/** The CPU-core budget for one sample: the smaller of the percent budget and all-cores-minus-reserve. */
+/** The CPU-core budget for ALL work on the host: the smaller of the percent budget and all-cores-minus-reserve. */
 export function cpuBudget(cpuSample, cfg) {
   const percentBudget = (cfg.cpuAdmissionPercent / 100) * cpuSample.cores;
   const reserveBudget = Math.max(0, cpuSample.cores - (cfg.cpuReserveCores ?? 0));
@@ -357,7 +361,7 @@ export function evaluateCpuAdmission({ cpuSample, heldLeases, candidateWeight, c
     return { admit: false, reason: 'sample-unavailable-held', externalBusy: null, projectedBusy: null, budget: null };
   }
 
-  const { externalBusy, budget } = hostCpuLoad(cpuSample, heldLeases, cfg, now);
+  const { externalBusy, measuredExternal, budget } = hostCpuLoad(cpuSample, heldLeases, cfg, now);
   const { cores: candidateEstimate, source: candidateEstimateSource } = cpuEstimateBasis(candidateRef, candidateResources?.cpuCores ?? candidateWeight, cfg, now, heldLeases.length > 0 ? budget : undefined);
   const candidatePriority = candidatePriorityOf(candidateRef);
   const projectedBusy = projectBusy(externalBusy, heldLeases, candidateEstimate, now, cfg, budget, candidatePriority);
@@ -373,7 +377,7 @@ export function evaluateCpuAdmission({ cpuSample, heldLeases, candidateWeight, c
     return { admit: false, reason: 'cooldown', externalBusy, projectedBusy, budget, leaseDemands, leaseCharges, preemptibleLeaseCores, candidateEstimate, candidateEstimateSource };
   }
   if (projectedBusy > budget) {
-    return { admit: false, reason: 'projected-over-budget', externalBusy, projectedBusy, budget, leaseDemands, leaseCharges, preemptibleLeaseCores, candidateEstimate, candidateEstimateSource };
+    return { admit: false, reason: 'projected-over-budget', externalBusy, measuredExternal, projectedBusy, budget, leaseDemands, leaseCharges, preemptibleLeaseCores, candidateEstimate, candidateEstimateSource };
   }
   return { admit: true, reason: 'ok', externalBusy, projectedBusy, budget, leaseDemands, leaseCharges, preemptibleLeaseCores, candidateEstimate, candidateEstimateSource };
 }
@@ -467,6 +471,7 @@ export function decideAdmission(cfg, ticket, heldLeases, cpuSample, memoryInfo, 
     hostBusyCores: cpuSample ? cpuSample.hostBusyCores : null,
     preemptibleBusyCores: cpuSample ? cpuSample.preemptibleBusyCores ?? 0 : null,
     cores: cpuSample ? cpuSample.cores : null,
+    capCores: cpuSample ? cpuSample.capCores : null,
     sampleStale: cpuSample ? cpuSample.stale : true,
     cpuGateClosed: cpuGateState.closed,
     cooldownBlocked: blocked,
@@ -542,6 +547,7 @@ export function formatAdmissionLog(f) {
     `sample=${f.sampleStale ? 'stale' : 'ok'}`,
     `hostBusyCores=${fmt(f.hostBusyCores)}`,
     `cores=${f.cores ?? 'n/a'}`,
+    ...(f.capCores != null && f.capCores !== f.cores ? [`capCores=${f.capCores}`] : []),
     `externalBusy=${fmt(f.externalBusy)}`,
     // only when the feature contributes, so the line is byte-identical to before wherever it does not
     ...(f.preemptibleBusyCores > 0 ? [`preemptibleBusy=${fmt(f.preemptibleBusyCores)}`] : []),

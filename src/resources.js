@@ -108,6 +108,7 @@ export function detectResourceCapacity({
   // availableParallelism already applies this process's own quota, which says nothing about another cgroup
   const machineCores = cgroup === null && typeof os.availableParallelism === 'function' ? os.availableParallelism() : os.cpus().length;
   let cpuCores = Math.max(1, Number(parallelism ?? testHostCores ?? machineCores) || 1);
+  const hostCpuCores = Math.max(cpuCores, Number(parallelism ?? testHostCores ?? os.cpus().length) || 1);
   let memoryBytes = Math.max(1, Number(testHostMemory?.totalBytes ?? totalMemory) || 1);
   let availableMemoryBytes = Math.max(0, Number(testHostMemory?.availableBytes ?? freeMemory) || 0);
   const sources = [testHostMemory ? 'test-memory' : 'os'];
@@ -179,7 +180,7 @@ export function detectResourceCapacity({
     if (foundMemory) sources.push('cgroup-memory');
   }
 
-  return { cpuCores, memoryBytes, availableMemoryBytes, source: sources.join('+') };
+  return { cpuCores, hostCpuCores, memoryBytes, availableMemoryBytes, source: sources.join('+') };
 }
 
 /**
@@ -290,24 +291,29 @@ export function leaseResources(lease, cfg) {
   });
 }
 
-export function effectiveWeightCapacity(cfg, cpuCores) {
+/** A host sample is reusable only at the host and own capacity it was taken at; one without `capCores` predates the split. */
+export function sampleAtCapacity(sample, { cpuCores, hostCpuCores = cpuCores }) {
+  return sample.cores === hostCpuCores && sample.capCores === cpuCores;
+}
+
+/** The reserve comes off the machine; our own work also stays within its own cap. */
+const unreservedCores = ({ cpuCores, hostCpuCores = cpuCores }, cfg) => Math.min(cpuCores, hostCpuCores - (cfg.cpuReserveCores ?? 0));
+
+export function effectiveWeightCapacity(cfg, host) {
   if (cfg.capacity !== 'auto') return cfg.capacity;
-  const budget = Math.max(0, cpuCores - (cfg.cpuReserveCores ?? 0));
-  return Math.max(1, Math.floor(budget));
+  return Math.max(1, Math.floor(unreservedCores(host, cfg)));
 }
 
 /**
- * The CPU core budget for admission on `host` under `globalCfg`: the smaller
- * of "all cores minus the reserve" and "cpuAdmissionPercent of all cores".
+ * The static CPU core budget for our own work on `host` under `globalCfg`: the smallest of its own cap,
+ * "all host cores minus the reserve" and "cpuAdmissionPercent of all host cores".
  * Extracted so every caller that needs a runner's/host's static CPU budget
  * (`checkResourceBudget` below, and BRAIN-320 S1a's `remote-probe` capacity
  * report) shares this one formula instead of each re-deriving it.
  */
 export function cpuBudgetCores(host, globalCfg) {
-  return Math.max(
-    0,
-    Math.min(host.cpuCores - globalCfg.cpuReserveCores, (globalCfg.cpuAdmissionPercent / 100) * host.cpuCores),
-  );
+  const percent = (globalCfg.cpuAdmissionPercent / 100) * (host.hostCpuCores ?? host.cpuCores);
+  return Math.max(0, Math.min(unreservedCores(host, globalCfg), percent));
 }
 
 /**

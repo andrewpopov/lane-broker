@@ -233,10 +233,10 @@ test('an offer is measured at the given host capacity and capped at its budget (
   };
   const offer = async (measure, agentCores) => {
     process.env.LANE_BROKER_TEST_HOST_CORES = String(agentCores);
-    return (await claimFigures({ cfg, host: { cpuCores: 8, memoryBytes: 64 * GIB }, measure, memoryReader: () => ({ availableBytes: 32 * GIB, totalBytes: 64 * GIB }) })).freeCpu;
+    return (await claimFigures({ cfg, host: { cpuCores: 8, hostCpuCores: 18, memoryBytes: 64 * GIB }, measure, memoryReader: () => ({ availableBytes: 32 * GIB, totalBytes: 64 * GIB }) })).freeCpu;
   };
-  assert.equal(await offer(sampled(4), 18), 2, 'busy cores come off the 8-core budget, not the 18 the agent sees');
-  assert.equal(await offer(sampled(5), 2), 1, 'nor are they cut to the 2 cores the agent sees');
+  assert.equal(await offer(sampled(8), 18), 5.5, 'busy cores come off the 13.5-core all-work budget of the 18-core machine');
+  assert.equal(await offer(sampled(9), 2), 4.5, 'nor are they cut to the 2 cores the agent sees');
   t.mock.method(os, 'loadavg', () => [4, 0, 0]);
-  assert.equal(await offer(async () => null, 18), 2, 'the unmeasured fallback takes the load off the local budget');
+  assert.equal(await offer(async () => null, 18), 4, 'the unmeasured fallback takes the load off the 8-core own budget');
 });

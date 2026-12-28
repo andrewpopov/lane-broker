@@ -638,7 +638,7 @@ export async function couldBypassNow(root, cfg, ticket, memoryReader = readMemor
     const gates = localGates(root, cfg, ticket, held, memoryReader, { cooldown: false });
     if (!gates.admit) return gates;
     const queueAhead = listQueue(root);
-    const weightCapacity = effectiveWeightCapacity(cfg, detectResourceCapacity().cpuCores);
+    const weightCapacity = effectiveWeightCapacity(cfg, detectResourceCapacity());
     return bypassTrialVerdict(root, cfg, ticket, { held, queueAhead, weightCapacity, now: Date.now() }).refused === undefined ? { admit: true, reason: 'queue-bypass' } : { admit: false, reason: 'no-bypass' };
   });
 }
@@ -648,7 +648,7 @@ function localGates(root, cfg, ticket, held, memoryReader, { cooldown }) {
   if (held.some(isExclusive)) return { admit: false, reason: 'exclusive-held' };
   if (blockedBy(held, ticket)) return { admit: false, reason: 'conflict' };
   const runningWeight = held.reduce((sum, l) => sum + (l.weight || 0), 0);
-  if (runningWeight + ticket.weight > effectiveWeightCapacity(cfg, detectResourceCapacity().cpuCores)) {
+  if (runningWeight + ticket.weight > effectiveWeightCapacity(cfg, detectResourceCapacity())) {
     return { admit: false, reason: 'capacity' };
   }
   if (cfg.admissionLoadGate && held.length > 0 && readGateState(root).closed) return { admit: false, reason: 'load-gate-closed' };
@@ -1209,7 +1209,7 @@ export function floorWinner(cfg, queue, held, cpuSample, memInfo, gateClosed, lo
   const decide = (t, closed) => decideAdmission(cfg, t, held, cpuSample, memInfo, { closed }, cooldown);
   const runnable = (t) => !blockedBy(held, t) && runningWeight + t.weight <= weightCapacity && !elasticBelowFloor(t, cfg);
   const withinOvershoot = (d) => d.memoryReason === 'ok' && d.cpuReason !== 'cooldown' && (d.admit || (Number.isFinite(d.projectedBusy) && d.projectedBusy - d.budget <= cfg.floorOvershootCores));
-  const laneOvershoot = (d) => d.projectedBusy - d.externalBusy - d.budget;
+  const laneOvershoot = (d) => d.projectedBusy - d.externalBusy - Math.min(d.budget, cpuSample?.capCores ?? d.budget);
   const floorFits = (d) => d.memoryReason === 'ok' && d.cpuReason !== 'cooldown' && (d.admit || (Number.isFinite(d.projectedBusy) && Number.isFinite(d.externalBusy) && laneOvershoot(d) <= cfg.floorOvershootCores));
   const head = queue[0];
   const headDecision = decide(head, gateClosed);
@@ -1297,8 +1297,8 @@ export async function tryStart(root, submitted, globalCfg, loadSampler, cpuSampl
   const decideTicket = () => {
     const cfg = reloadCfg() || globalCfg;
     // BRAIN-362: every evaluation below sees the claim capped to this host's budget; the submitted ticket keeps the declaration.
-    const cpuCores = detectResourceCapacity().cpuCores;
-    const weightCapacity = effectiveWeightCapacity(cfg, cpuCores);
+    const host = detectResourceCapacity(), { cpuCores } = host;
+    const weightCapacity = effectiveWeightCapacity(cfg, host);
     // BRAIN-452: a ticket an older config enqueued with a near-capacity weight is admitted at half the capacity instead.
     const budgetCapped = clampQueuedWeight(capElasticClaim(submitted, cfg), cfg, weightCapacity);
     const now = Date.now();

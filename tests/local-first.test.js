@@ -108,11 +108,11 @@ test('local-first under localFirstWaitMs does not rebind yet, then runs locally 
   const ctx = localFirstSetup({ lane: { remotePolicy: 'local-first', localFirstWaitMs: 60_000 } });
   holdLocalQueue(ctx);
   // an idle host, pinned: a loaded dev machine leaves no CPU slot, and a blocked ticket rightly skips the local-first wait (BRAIN-727)
-  const { cpuCores } = detectResourceCapacity();
+  const { cpuCores, hostCpuCores } = detectResourceCapacity();
   const busyFile = path.join(tmpDir('lf-busy'), 'busy');
-  fs.writeFileSync(busyFile, `0,${cpuCores}\n`);
+  fs.writeFileSync(busyFile, `0,${hostCpuCores},0,${cpuCores}\n`);
   ctx.env.LANE_BROKER_CPU_BUSY_FILE = busyFile;
-  fs.writeFileSync(paths(ctx.state).cpuSample, JSON.stringify({ lastValid: { at: Date.now(), hostBusyCores: 0, cores: cpuCores } }));
+  fs.writeFileSync(paths(ctx.state).cpuSample, JSON.stringify({ lastValid: { at: Date.now(), hostBusyCores: 0, cores: hostCpuCores, capCores: cpuCores } }));
   const marker = path.join(tmpDir('lf-marker'), 'm');
   let id;
   try {

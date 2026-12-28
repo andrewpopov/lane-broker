@@ -2,7 +2,7 @@ import test from 'node:test';
 import fs from 'node:fs';
 import assert from 'node:assert/strict';
 import { freshEnv, writeGlobalConfig } from './helpers.js';
-import { topExternalCpu, readCommands, windowExternalCores } from '../src/external-cpu.js';
+import { topExternalCpu, readCommands, windowExternalCores, recordExternalDenial } from '../src/external-cpu.js';
 import { sampleHostCpu } from '../src/cpu.js';
 import { enqueue, tryStart } from '../src/scheduler.js';
 import { collectStatus, renderStatusText } from '../src/status.js';
@@ -114,6 +114,15 @@ test('starved-since is set by a high-external projected-over-budget denial, pers
   assert.equal(admitted.started, true);
   await withEnv(home, state, async () => assert.equal((await collectStatus()).externalCpu.starvedSinceMs, null));
   removeLease(state, head.id);
+});
+
+test('a denial by our own CPU cap (PKG-697) is judged by the measured outside load', () => {
+  const { state } = freshEnv();
+  const denial = { externalBusy: 4, budget: 16 };
+  recordExternalDenial(state, DEFAULT_GLOBAL_CONFIG, { ...denial, measuredExternal: 0 }, Date.now());
+  assert.equal(fs.existsSync(starvedFile(state)), false);
+  recordExternalDenial(state, DEFAULT_GLOBAL_CONFIG, { ...denial, measuredExternal: 4 }, Date.now());
+  assert.equal(fs.existsSync(starvedFile(state)), true);
 });
 
 test('a denial caused by the lanes themselves (low external busy) does not start, and ends, the starved state', async () => {

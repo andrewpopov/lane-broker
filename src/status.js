@@ -350,7 +350,7 @@ export async function collectStatus({ lockTimeoutMs = 5000, scanExternal = false
       ...(t.exclusive !== true && cfg.expressMaxMs > 0 && expressVerdict(expressTable, t, cfg) ? { express: true } : {}),
       ...(tierName(rank) !== tier && tier !== 'urgent' ? { effectiveRank: tierName(rank) } : {}),
       resources: leaseResources(t, cfg),
-      cpuEstimate: ticketCpuEstimateBasis(t, cfg, now, held.length > 0 ? cpuBudget({ cores: resourceCapacity.cpuCores }, cfg) : undefined),
+      cpuEstimate: ticketCpuEstimateBasis(t, cfg, now, held.length > 0 ? cpuBudget({ cores: resourceCapacity.hostCpuCores }, cfg) : undefined),
       remoteOwner: remoteOwners.get(t.id) ?? null,
     };
   });
@@ -390,20 +390,14 @@ export async function collectStatus({ lockTimeoutMs = 5000, scanExternal = false
   const claimHold = readClaimHold(remoteRoot);
   const resourceBlock = computeResourceBlock(root, store, cfg, headReadable ? queue[0] : undefined, held, now);
   return {
-    capacity: effectiveWeightCapacity(cfg, resourceCapacity.cpuCores),
+    capacity: effectiveWeightCapacity(cfg, resourceCapacity),
     used: runningWeight,
     unreadableQueue,
     quarantinedQueue: countJsonFiles(paths(root).queueQuarantine),
     resources: {
       source: resourceCapacity.source,
       cpuCores: resourceCapacity.cpuCores,
-      cpuBudgetCores: Math.max(
-        0,
-        Math.min(
-          resourceCapacity.cpuCores - cfg.cpuReserveCores,
-          (cfg.cpuAdmissionPercent / 100) * resourceCapacity.cpuCores,
-        ),
-      ),
+      cpuBudgetCores: cpuBudgetCores(resourceCapacity, cfg),
       reservedCpuCores,
       // BRAIN-428: the last valid host sample, read from the sidecar (status never samples: that would perturb the baseline)
       hostBusyCores: lastCpuSample?.hostBusyCores ?? null,
@@ -437,13 +431,13 @@ export async function collectStatus({ lockTimeoutMs = 5000, scanExternal = false
     exclusiveHold: exclusiveHoldView(queue, held),
     priority: sched.v2 ? { active: true, mode: 'v2', nowEff, reservationOwner: reservationOwnerId } : { active: false, mode: 'legacy', nowEff },
     classes: computeClasses(cfg, root, held, resourceCapacity),
-    ...(cfg.allocationShadow ? { allocation: computeAllocation(root, cfg, queue.filter(Boolean), held, resourceCapacity.cpuCores, now) } : {}),
+    ...(cfg.allocationShadow ? { allocation: computeAllocation(root, cfg, queue.filter(Boolean), held, resourceCapacity, now) } : {}),
     // BRAIN-249: null unless the queue is genuinely stalled (a conflict-
     // blocked head whose skip allowance is exhausted) — see computeHeadBlock.
-    headBlock: computeHeadBlock(root, store, cfg, headReadable ? queue : [], leases, now, effectiveWeightCapacity(cfg, resourceCapacity.cpuCores)),
+    headBlock: computeHeadBlock(root, store, cfg, headReadable ? queue : [], leases, now, effectiveWeightCapacity(cfg, resourceCapacity)),
     // BRAIN-346: the projected-over-budget head's backfill allowance / reservation, if any.
     resourceBlock,
-    ...(cfg.idleCreditMode === 'off' ? {} : { idleCredit: computeIdleCredit(cfg, held, queue[0], lastCpuSample, resourceCapacity.cpuCores, now) }),
+    ...(cfg.idleCreditMode === 'off' ? {} : { idleCredit: computeIdleCredit(cfg, held, queue[0], lastCpuSample, resourceCapacity, now) }),
     ...(configError ? { configError } : {}),
     configWarning: configWarning ? { message: configWarning.message, firstAt: configWarning.firstAt, lastAt: configWarning.lastAt } : null,
     loadGate: {
@@ -489,8 +483,8 @@ const STALE_SAMPLE_MS = 5 * 60 * 1000;
  * BRAIN-532 step 2: the idle credit admission would grant (shadow: reported, never applied) and whether the queue head,
  * denied by the CPU projection as of the last valid host sample, would admit with it. Same maths as admission (hostCpuLoad, projectBusy).
  */
-function computeIdleCredit(cfg, held, head, lastCpuSample, hostCores, now) {
-  const sample = lastCpuSample ?? { cores: hostCores };
+function computeIdleCredit(cfg, held, head, lastCpuSample, capacity, now) {
+  const sample = lastCpuSample ?? { cores: capacity.hostCpuCores, capCores: capacity.cpuCores };
   const credit = idleCreditCores(held, sample, cfg, now);
   let headWouldAdmit = false;
   if (head && lastCpuSample && credit.total > 0) {
@@ -502,8 +496,8 @@ function computeIdleCredit(cfg, held, head, lastCpuSample, hostCores, now) {
 }
 
 /** BRAIN-379 (shadow): per-class CPU used, soft-lock target and queued claim. Report-only; read-only like the rest of status. */
-function computeAllocation(root, cfg, queue, held, cpuCores, now) {
-  const B = cpuBudget({ cores: cpuCores }, cfg);
+function computeAllocation(root, cfg, queue, held, capacity, now) {
+  const B = cpuBudgetCores(capacity, cfg);
   const used = usedByClass(held, now, cfg);
   const queued = queuedClaimsByClass(queue, cfg);
   const lastSimDemandAt = readLastSimDemandAt(root);

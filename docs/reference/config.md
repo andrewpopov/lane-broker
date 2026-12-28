@@ -313,7 +313,13 @@ that runner is skipped, and when every runner is never-fits the existing
 point-in-time reading, so a transient outside-memory spike can read as never-fits.
 
 `cpuAdmissionPercent` and `cpuReserveCores` retain CPU headroom for interactive
-work. `memoryReserveBytes` is held back from worker reservations and current
+work. Both are measured against the whole machine's processors, not this account's
+CPU quota or cpuset. The budget for ALL work on the machine, other users' included,
+is the smaller of host cores minus `cpuReserveCores` and `cpuAdmissionPercent` of
+host cores. The broker's own leases are also held to its own cap (the quota or
+cpuset), so its static budget is the smallest of the three. Without a quota the two
+core counts are equal. The admission log's `cores=` is the host count; `capCores=`
+follows when the own cap differs. `memoryReserveBytes` is held back from worker reservations and current
 available memory. Legacy lanes without explicit resource values reserve one
 CPU core per weight unit and `defaultMemoryBytesPerWeight` bytes per weight
 unit. Set `schedulerMode` to `"shadow"` to log resource decisions without
@@ -340,7 +346,7 @@ load still counts and a truly saturated host is never read as empty.
 `lane status` shows `host CPU: <busy> busy cores, <n> preemptible` from the
 last sample, and the admission log line carries `preemptibleBusy=` beside
 `hostBusyCores=` and `externalBusy=` whenever it is non-zero. `LANE_BROKER_CPU_BUSY_FILE` accepts an
-optional third field, `hostBusy,cores,preemptibleBusy`.
+optional third and fourth field, `hostBusy,cores,preemptibleBusy,capCores`.
 
 **Reading status: external CPU (BRAIN-463).** When `host CPU` is high but few slots
 are used, `lane status` names the culprit instead of leaving you to trace `ps`:

@@ -212,11 +212,11 @@ test('speed-aware: a 3x runner while this machine is only briefly blocked -> wai
   const ctx = await speedSetup({ speedRatioCfg: 3, localMs: 10_000 });
   holdLocal(ctx);
   // an idle host, pinned: a loaded dev machine would otherwise leave no CPU slot and rightly send the ticket to the runner (BRAIN-727)
-  const { cpuCores } = detectResourceCapacity();
+  const { cpuCores, hostCpuCores } = detectResourceCapacity();
   const busyFile = path.join(tmpDir('sp-busy'), 'busy');
-  fs.writeFileSync(busyFile, `0,${cpuCores}\n`);
+  fs.writeFileSync(busyFile, `0,${hostCpuCores},0,${cpuCores}\n`);
   ctx.env.LANE_BROKER_CPU_BUSY_FILE = busyFile;
-  fs.writeFileSync(paths(ctx.state).cpuSample, JSON.stringify({ lastValid: { at: Date.now(), hostBusyCores: 0, cores: cpuCores } }));
+  fs.writeFileSync(paths(ctx.state).cpuSample, JSON.stringify({ lastValid: { at: Date.now(), hostBusyCores: 0, cores: hostCpuCores, capCores: cpuCores } }));
   releaseHeldAfterPlacement(ctx);
   const { result } = await runDefault(ctx);
   assert.notEqual(result.executor, 'remote');
@@ -226,8 +226,8 @@ test('speed-aware: a 3x runner while this machine is only briefly blocked -> wai
 test('speed-aware: host CPU gate closed by load outside any lease -> goes remote even though the 3x runner loses on a brief block', TIMEOUT, async () => {
   const ctx = await speedSetup({ speedRatioCfg: 3, localMs: 10_000 });
   holdLocal(ctx);
-  const { cpuCores } = detectResourceCapacity();
-  fs.writeFileSync(paths(ctx.state).cpuSample, JSON.stringify({ lastValid: { at: Date.now(), hostBusyCores: cpuCores, cores: cpuCores } }));
+  const { cpuCores, hostCpuCores } = detectResourceCapacity();
+  fs.writeFileSync(paths(ctx.state).cpuSample, JSON.stringify({ lastValid: { at: Date.now(), hostBusyCores: hostCpuCores, cores: hostCpuCores, capCores: cpuCores } }));
   fs.writeFileSync(paths(ctx.state).cpuGate, JSON.stringify({ closed: true, consecutiveUnder: 0 }));
   releaseHeldAfterPlacement(ctx);
   const { result } = await runDefault(ctx);
@@ -374,11 +374,11 @@ test('speed-aware (BRAIN-839): a same-key holder blocks local admission -> goes 
 test('speed-aware (BRAIN-839): an unrelated-key holder is not same-key evidence -> a brief block still waits and runs locally', TIMEOUT, async () => {
   const ctx = await speedSetup({ speedRatioCfg: 3, localMs: 10_000 });
   holdLocal(ctx);
-  const { cpuCores } = detectResourceCapacity();
+  const { cpuCores, hostCpuCores } = detectResourceCapacity();
   const busyFile = path.join(tmpDir('sp-busy'), 'busy');
-  fs.writeFileSync(busyFile, `0,${cpuCores}\n`);
+  fs.writeFileSync(busyFile, `0,${hostCpuCores},0,${cpuCores}\n`);
   ctx.env.LANE_BROKER_CPU_BUSY_FILE = busyFile;
-  fs.writeFileSync(paths(ctx.state).cpuSample, JSON.stringify({ lastValid: { at: Date.now(), hostBusyCores: 0, cores: cpuCores } }));
+  fs.writeFileSync(paths(ctx.state).cpuSample, JSON.stringify({ lastValid: { at: Date.now(), hostBusyCores: 0, cores: hostCpuCores, capCores: cpuCores } }));
   releaseHeldAfterPlacement(ctx);
   const { result } = await runDefault(ctx);
   assert.notEqual(result.executor, 'remote');
