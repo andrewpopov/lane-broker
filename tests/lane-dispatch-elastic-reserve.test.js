@@ -92,13 +92,14 @@ const GUARDS = {
     const running = await claim(await w.as(logins.a1), { cpu: 12, capacity: 12 });
     await enqueue(await w.as(logins.s1), tid(1), { cpu: 8 });
     await enqueue(await w.as(logins.s1), tid(2), { cpu: 4 });
-    await setNow(w, at(30 * MINUTE));
+    // PKG-745: the 4-core claim is 26 minutes old at 61 minutes, so its room could come free soon and only the head query keeps the 8-core head out
+    await setNow(w, at(35 * MINUTE));
     assert.equal((await claim(await w.as(logins.a1), { cpu: 6, capacity: 12 })).id, tid(2), 'a head younger than age_horizon_s holds nothing');
     await finish(await w.as(logins.a1), running);
     await enqueue(await w.as(logins.s1), tid(3), { cpu: 1 });
     await enqueue(await w.as(logins.s1), tid(4), { cpu: 4 });
     await enqueue(await w.as(logins.s1), tid(5), { cpu: 4 });
-    await setNow(w, at(2 * HOUR));
+    await setNow(w, at(61 * MINUTE));
     const small = await claim(await w.as(logins.a1), { cpu: 6, capacity: 6 });
     assert.equal(small.id, tid(3), 'a runner whose budget can never fit the head backfills');
     await finish(await w.as(logins.a1), small);
@@ -106,11 +107,13 @@ const GUARDS = {
   },
 
   'a head this runner could never fit on memory holds nothing, so the runner backfills': async (w) => {
+    // PKG-745: the claim holds 2e10 bytes and is 25 minutes old at 2 hours, so its room could come free soon and only the head query keeps the head out
     await setNow(w, at(0));
-    await enqueue(await w.as(logins.s1), tid(9), { cpu: 1 });
-    await claim(await w.as(logins.a1), { cpu: 12, capacity: 12 });
+    await enqueue(await w.as(logins.s1), tid(9), { cpu: 1, mem: 2e10 });
     await enqueue(await w.as(logins.s1), tid(1), { cpu: 8, mem: 2e10 });
     await enqueue(await w.as(logins.s1), tid(2), { cpu: 4 });
+    await setNow(w, at(95 * MINUTE));
+    assert.equal((await claim(await w.as(logins.a1), { cpu: 1, mem: 2e10 })).id, tid(9));
     await setNow(w, at(2 * HOUR));
     assert.equal((await claim(await w.as(logins.a1), { cpu: 6, capacity: 12, capacityMem: 1e10 })).id, tid(2));
   },
