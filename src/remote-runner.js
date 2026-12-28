@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url';
 import { pipeline } from 'node:stream/promises';
 import { atomicWriteFile, atomicWriteJson, ensureStateDirs, paths, processStartTime, readJsonSafe, readRemoteDrain, stateHome, writeCancelMarkerFile, writeWithdrawMarkerFile, syncWithdrawMarkers, isWithdrawn, isCancelled, assertNotMigrating, drainBlocksIntake, testDrainAt, testHoldAt, withLock, MigrationInProgressError, LockTimeoutError, isUuid, isExecutionId, readIfExists, executionIdOf, parseExecutionId, tombstonePath, RUNNER_SHUTDOWN_REASON, RUNNER_SHUTDOWN_UNPROVEN_REASON, DEAD_QUEUED_SUPERVISOR_REASON, kernelBootId } from './state.js';
 import { checkRemoteDepsDirsOnDisk, manifestHashOf, scrubbedGitEnv, validateRemoteDeps, verifyManifestNoGit } from './remote-manifest.js';
-import { isValidDepsKeyFilesShape, isValidRemoteDepsShape, isValidRemoteSetupShape, isValidRemoteArtifactsShape, REMOTE_ARTIFACTS_ON, RUNNER_NAME_RE, loadGlobalConfig, loadGlobalConfigOrError } from './config.js';
+import { isValidDepsKeyFilesShape, isValidRemoteDepsShape, isValidRemoteSetupShape, isValidRemoteArtifactsShape, REMOTE_ARTIFACTS_ON, RUNNER_NAME_RE, DEADLINE_SOURCES, deadlineProblem, loadGlobalConfig, loadGlobalConfigOrError } from './config.js';
 import { advertisedCapabilities } from './capabilities.js';
 import { enforcementOf, infraEvidence } from './cpu-limit.js';
 import { createStrictGunzip, TRANSFER_GZIP, REMOTE_EXEC_NO_TICKET_EXIT } from './remote-gzip.js';
@@ -221,6 +221,9 @@ function validateHeaderFields(header) {
   if (header.silenceTimeoutMs !== undefined && !(Number.isInteger(header.silenceTimeoutMs) && header.silenceTimeoutMs >= 0)) {
     return { ok: false, reason: 'invalid silenceTimeoutMs' };
   }
+  // BRAIN-940: additive, same shape
+  if (header.deadlineMs !== undefined && deadlineProblem(header.deadlineMs) !== null) return { ok: false, reason: 'invalid deadlineMs' };
+  if (header.deadlineSource !== undefined && !DEADLINE_SOURCES.includes(header.deadlineSource)) return { ok: false, reason: 'invalid deadlineSource' };
   // BRAIN-398: additive on both protocols (an older runner ignores them; the submitter checks the probe capability first).
   if (header.remoteArtifacts !== undefined && !isValidRemoteArtifactsShape(header.remoteArtifacts)) {
     return { ok: false, reason: 'invalid remoteArtifacts' };
@@ -528,11 +531,10 @@ export async function remoteExecCommand({ root = defaultRemoteRoot(), stdin = pr
   else delete process.env.LANE_BROKER_RUNNER;
   if (header.runnerSpeedFactor !== undefined) process.env.LANE_BROKER_RUNNER_SPEED_FACTOR = String(header.runnerSpeedFactor);
   else delete process.env.LANE_BROKER_RUNNER_SPEED_FACTOR;
+  // PKG-705: the jobs of one runner user share a browser folder, and an install deletes every version whose install folder is gone.
+  process.env.PLAYWRIGHT_SKIP_BROWSER_GC ??= '1';
 
   const workDir = path.join(ticketDir, 'work');
-  // Every phase env is derived from this process's env (buildDepsEnv, the
-  // pipeline's setup/command children, and a protocol-1 argv via runCommand),
-  // so setting it once here covers them all.
   const tmpDir = createOwnedTmpDir(execId);
   atomicWriteFile(path.join(ticketDir, 'tmp-dir'), tmpDir);
   Object.assign(process.env, tmpEnv(tmpDir));
@@ -678,6 +680,7 @@ export async function remoteExecCommand({ root = defaultRemoteRoot(), stdin = pr
     // An older submitter sends no timeout: the kill is opt-in, so absent means disabled, never this runner's own default.
     noProgressTimeoutOverride: Number.isFinite(header.noProgressTimeoutMs) ? header.noProgressTimeoutMs : 0,
     silenceTimeoutOverride: Number.isFinite(header.silenceTimeoutMs) ? header.silenceTimeoutMs : 0,
+    submittedDeadline: header.deadlineMs === undefined ? null : { deadlineMs: header.deadlineMs, deadlineSource: header.deadlineSource ?? 'global' },
     // Unchanged by protocol: `.lane-broker.json` resolution (via
     // `configRoot` below) walks from this same cwd, and a protocol-2
     // pipeline resolves its own phase cwds from `pipeline.json`'s absolute
@@ -1220,10 +1223,10 @@ export async function remoteArtifactsReleaseCommand(execId, { root = defaultRemo
  * broker ticket id has already been recorded, cancel it via the existing
  * `lane cancel` machinery. Idempotent: calling it twice, or before/after
  * `remote-id` exists, is always safe (BRAIN-319 C5's ordering guarantee).
- * `unlessLeased` (PKG-601) reads the broker ticket's lease under the same lock as the marker write and, when it is leased, cancels nothing and answers `leased: true`.
+ * `onlyQueued` (PKG-601/697) reads the broker ticket's place under the same lock as the marker write and, unless it is still queued, cancels nothing and answers `notQueued: true`: no lease alone is no proof, a finished lane has none before its result is published.
  * Returns what `lane remote-cancel` prints, plus `confirmedBy` (what made `cancelConfirmed` true, else null) and `remoteLaneId`.
  */
-export async function cancelRemoteExecution(execId, { root = defaultRemoteRoot(), unlessLeased = false } = {}) {
+export async function cancelRemoteExecution(execId, { root = defaultRemoteRoot(), onlyQueued = false } = {}) {
   root = path.resolve(root);
   const ticketDir = path.join(root, 'tickets', execId);
   if (!fs.existsSync(ticketDir)) {
@@ -1251,12 +1254,13 @@ export async function cancelRemoteExecution(execId, { root = defaultRemoteRoot()
   let remoteLaneId = null;
   // Only a genuine absence (ENOENT) is a proof of "no remote-id" / "not registered". A read that FAILS is an unknown, never a
   // confirmation: the ticket may exist and may run, so it stays unconfirmed (and registered-or-unknown goes through cancelCommand).
-  let leased = false;
+  let notQueued = false;
   await withLock(stateHome(), () => {
-    if (unlessLeased) {
+    if (onlyQueued) {
       const held = readIfExists(path.join(ticketDir, 'remote-id'))?.trim();
-      leased = isUuid(held) && readLease(ensureStateDirs().root, held) !== null;
-      if (leased) return;
+      const brokerRoot = ensureStateDirs().root;
+      notQueued = !isUuid(held) || readLease(brokerRoot, held) !== null || !listQueue(brokerRoot).some((t) => t?.id === held);
+      if (notQueued) return;
     }
     atomicWriteFile(path.join(ticketDir, 'cancelled'), String(Date.now()));
     let recorded;
@@ -1285,7 +1289,7 @@ export async function cancelRemoteExecution(execId, { root = defaultRemoteRoot()
       confirmedBy = 'not-registered';
     }
   });
-  if (leased) return { ticketId: execId, markedCancelled: false, cancelRequested: false, cancelConfirmed: false, registered: true, confirmedBy: null, remoteLaneId: null, leased: true };
+  if (notQueued) return { ticketId: execId, markedCancelled: false, cancelRequested: false, cancelConfirmed: false, registered: true, confirmedBy: null, remoteLaneId: null, notQueued: true };
   if (registered) {
     cancelConfirmed = (await cancelCommand(remoteLaneId)).exitCode === 0;
     if (cancelConfirmed) confirmedBy = 'broker-cancel';
@@ -1337,7 +1341,7 @@ export function shutdownStopReason({ cancelled, shutdownMarked, refusedAtStart, 
   if (refusedAtStart) return { reason: RUNNER_SHUTDOWN_REASON, proof: 'refused-at-start' };
   if (unstarted) return { reason: RUNNER_SHUTDOWN_REASON, proof: 'dequeued' };
   if (neverStarted) return { reason: RUNNER_SHUTDOWN_REASON, proof: 'never-started' };
-  if (structured?.stopProven === true) return { reason: RUNNER_SHUTDOWN_REASON, proof: 'stop-proven' };
+  if (structured?.stopProven === true && structured.cancelled === true) return { reason: RUNNER_SHUTDOWN_REASON, proof: 'stop-proven' };
   if (!structured || structured.cancelled === true) return { reason: RUNNER_SHUTDOWN_UNPROVEN_REASON, proof: null };
   return null;
 }

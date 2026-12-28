@@ -70,8 +70,8 @@ function cgroupInactiveFileBytes(dir, readFile) {
   return match ? Number(match[1]) : 0;
 }
 
-function cgroupV2Dirs(readFile) {
-  const membership = readText('/proc/self/cgroup', readFile);
+function cgroupV2Dirs(readFile, cgroup) {
+  const membership = cgroup === null ? readText('/proc/self/cgroup', readFile) : `0::/${cgroup}`;
   const line = membership?.split(/\r?\n/).find((entry) => entry.startsWith('0::'));
   const relative = line ? line.slice(3).replace(/^\/+/, '') : '';
   const parts = relative.split('/').filter(Boolean);
@@ -99,12 +99,14 @@ export function detectResourceCapacity({
   totalMemory = os.totalmem(),
   freeMemory = os.freemem(),
   readFile = fs.readFileSync,
+  cgroup = null,
   vmStatText = null,
   exec = execFileSync,
   testHostCores = Number(process.env.LANE_BROKER_TEST_HOST_CORES) || null,
   testHostMemory = parseTestHostMemory(process.env.LANE_BROKER_TEST_HOST_MEMORY),
 } = {}) {
-  const machineCores = typeof os.availableParallelism === 'function' ? os.availableParallelism() : os.cpus().length;
+  // availableParallelism already applies this process's own quota, which says nothing about another cgroup
+  const machineCores = cgroup === null && typeof os.availableParallelism === 'function' ? os.availableParallelism() : os.cpus().length;
   let cpuCores = Math.max(1, Number(parallelism ?? testHostCores ?? machineCores) || 1);
   let memoryBytes = Math.max(1, Number(testHostMemory?.totalBytes ?? totalMemory) || 1);
   let availableMemoryBytes = Math.max(0, Number(testHostMemory?.availableBytes ?? freeMemory) || 0);
@@ -151,7 +153,7 @@ export function detectResourceCapacity({
     let foundCpu = false;
     let foundCpuSet = false;
     let foundMemory = false;
-    for (const dir of cgroupV2Dirs(readFile)) {
+    for (const dir of cgroupV2Dirs(readFile, cgroup)) {
       const cpuQuota = parseCpuMax(readText(`${dir}/cpu.max`, readFile));
       const cpuSet = parseCpuSet(readText(`${dir}/cpuset.cpus.effective`, readFile));
       if (cpuQuota !== null && testHostCores === null) {

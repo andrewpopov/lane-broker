@@ -13,11 +13,12 @@ import { publishBlob } from '../remote-blobs.js';
 import { BlobLease, VerdictError, bindingProblem, downloadVerified, hashFile, prefetchBlobs, readSnapshotHeader } from './fetch.js';
 import { artifactsDirOf, uploadOutputs } from './upload.js';
 import { stopEvidence } from './stop-proof.js';
-import { DenialStreak, memoryDeniedNow } from './admission-stall.js';
+import { detectResourceCapacity } from '../resources.js';
+import { DenialStreak, resourceDeniedNow } from './admission-stall.js';
 import { isDraining, readLaneId, toolsOnPath } from './claims.js';
 import { isBareRequirement } from './facts.js';
 import { Waker } from './waker.js';
-import { RunGuard, WorkloadTree, guardKillSettlement, windowOf } from './run-guard.js';
+import { RunGuard, deadlineBackstopMs, WorkloadTree, guardKillSettlement, windowOf } from './run-guard.js';
 import { forceStopRun } from './guard-stop.js';
 import { readProcessTable } from '../descendants.js';
 
@@ -63,8 +64,8 @@ export class ExecutionDriver {
 
   constructor({ core, remoteRoot, config, s3, timing = {}, waker = new Waker(), log = () => {}, spawnEnv = process.env, laneBin = laneBinPath, draining = isDraining,
     cancelExecution = cancelRemoteExecution, readResult = readRemoteResultRecord, now = Date.now, publish = publishBlob, makeLease = (root, hashes) => new BlobLease(root, hashes),
-    probeScope = probeLifetimeScope, memoryDenied = memoryDeniedNow, denials = new DenialStreak(), readRows = readProcCpuRows, readTable = readProcessTable, forceStop = forceStopRun, spawnProcess = spawn, scopeRequired = process.platform === 'linux', scopeRetryMs = 60_000, onScopeChange = () => {} }) {
-    Object.assign(this, { core, remoteRoot: path.resolve(remoteRoot), config, s3, waker, log, spawnEnv, laneBin, draining, cancelExecution, readResult, now, publish, makeLease, probeScope, memoryDenied, denials, readRows, readTable, forceStop, spawnProcess, scopeRequired, scopeRetryMs, onScopeChange });
+    probeScope = probeLifetimeScope, resourceDenied = resourceDeniedNow, denials = new DenialStreak(), readRows = readProcCpuRows, readTable = readProcessTable, forceStop = forceStopRun, spawnProcess = spawn, scopeRequired = process.platform === 'linux', scopeRetryMs = 60_000, onScopeChange = () => {} }) {
+    Object.assign(this, { core, remoteRoot: path.resolve(remoteRoot), config, s3, waker, log, spawnEnv, laneBin, draining, cancelExecution, readResult, now, publish, makeLease, probeScope, resourceDenied, denials, readRows, readTable, forceStop, spawnProcess, scopeRequired, scopeRetryMs, onScopeChange });
     this.timing = { ...DEFAULT_TIMING, ...timing };
     this.ld = core.ld;
     this.table = core.table;
@@ -93,6 +94,13 @@ export class ExecutionDriver {
 
   get scopeAvailable() {
     return this.#scope.available;
+  }
+
+  /** PKG-697: the capacity this agent's supervisors, which run local admission, read now: from the user manager's cgroups once they start in a user scope, not from the agent's own. */
+  supervisorHost(options = {}) {
+    const uid = process.getuid?.();
+    const cgroup = this.#scope.available ? `user.slice/user-${uid}.slice/user@${uid}.service/app.slice` : null;
+    return detectResourceCapacity({ ...options, cgroup });
   }
 
   /** Why this runner may not claim for its supervisors' sake, or null: on Linux a supervisor outside its own user scope dies with the agent's cgroup, so no scope means no claims. */
@@ -392,18 +400,21 @@ export class ExecutionDriver {
   }
 
   /**
-   * PKG-601: a claim local admission keeps refusing for memory goes back to the shared queue. Only a ticket that never leased in the local broker is returned,
-   * through the finish the queue requeues without counting a failure and after a cooldown; the lease is read under the lock that writes the cancel marker, so a ticket admitted meanwhile is left alone; anything else keeps running or settles as before.
+   * PKG-601/697: a claim local admission keeps refusing for memory or CPU goes back to the shared queue. Only a ticket still queued in the local broker is returned,
+   * through the finish the queue requeues without counting a failure and after a cooldown; its place is read under the lock that writes the cancel marker, so a ticket admitted meanwhile is left alone; anything else keeps running or settles as before.
    */
   async #releaseStalled(record) {
     const { execId } = record;
     const laneId = readLaneId(this.remoteRoot, execId);
-    if (laneId === null || !this.denials.observe(execId, this.memoryDenied(laneId, { now: this.now() }), this.now())) return false;
+    if (laneId === null) return false;
+    const stalledOn = this.resourceDenied(laneId, { now: this.now() });
+    if (!this.denials.observe(execId, stalledOn !== null, this.now())) return false;
     this.denials.forget(execId);
-    const cancel = await this.cancelExecution(execId, { root: this.remoteRoot, unlessLeased: true });
-    if (cancel.leased || !cancel.cancelConfirmed || this.#resultExists(execId)) return false;
-    this.log(`${execId}: local admission refused it for memory for ${Math.round(this.denials.releaseMs / 60_000)} min; returning it to the queue`);
-    const result = buildResult(headerOf(record), this.#ticketDir(execId), { kind: 'unfinished', reason: MEMORY_STALLED_REASON, remoteLaneId: laneId, neverStarted: true });
+    const cancel = await this.cancelExecution(execId, { root: this.remoteRoot, onlyQueued: true });
+    if (cancel.notQueued || !cancel.cancelConfirmed || this.#resultExists(execId)) return false;
+    this.log(`${execId}: local admission refused it for ${stalledOn} for ${Math.round(this.denials.releaseMs / 60_000)} min; returning it to the queue`);
+    // The queue requeues uncounted only on this reason, so a CPU stall sends it too.
+    const result = buildResult(headerOf(record), this.#ticketDir(execId), { kind: 'unfinished', reason: MEMORY_STALLED_REASON, settlement: { stalledOn }, remoteLaneId: laneId, neverStarted: true });
     return this.#finishing(record, ['RUNNING'], result) !== null;
   }
 
@@ -450,6 +461,7 @@ export class ExecutionDriver {
       startedAt, now: this.now, logFile: logPath(this.remoteRoot, record.execId), maxRunMs: this.config.maxRunMs,
       noProgressTimeoutMs: windowOf(header.noProgressTimeoutMs, this.config.noProgressTimeoutMs), silenceTimeoutMs: windowOf(header.silenceTimeoutMs, this.config.silenceTimeoutMs),
       spawnDeadlineMs: this.config.spawnDeadlineMs,
+      backstopMs: deadlineBackstopMs(header, this.config),
       tree: new WorkloadTree({ root: ensureStateDirs().root, readLeaseId: () => readLaneId(this.remoteRoot, record.execId) }),
     });
     return context.guard;

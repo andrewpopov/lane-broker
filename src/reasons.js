@@ -17,7 +17,7 @@ export const SETTLEMENT_REASONS = Object.freeze(Object.keys(WINDOW_FIELD));
 
 /**
  * The settlement fields every relay of a command's terminal record forwards, so a kill's reason survives each hop instead of reading as a bare exit.
- * Only a completed record relays: a cancel recorded before publication wins, so its result never keeps a kill reason. A reason is relayed only with its finite window; `deadlineMs`, `deadline`, `guard` and `stopProven` ride with it. Empty for any other record.
+ * Only a completed record relays: a cancel recorded before publication wins, so its result never keeps a kill reason. A reason is relayed only with its finite window; `deadlineMs`, `deadlineSource`, `lastOutput`, `deadline`, `guard` and `stopProven` ride with it. Empty for any other record.
  */
 export function relayedSettlement(record) {
   const windowField = WINDOW_FIELD[record?.reason];
@@ -26,6 +26,8 @@ export function relayedSettlement(record) {
     reason: record.reason,
     [windowField]: record[windowField],
     ...(Number.isFinite(record.deadlineMs) ? { deadlineMs: record.deadlineMs } : {}),
+    ...(typeof record.deadlineSource === 'string' ? { deadlineSource: record.deadlineSource } : {}),
+    ...(typeof record.lastOutput === 'string' ? { lastOutput: record.lastOutput } : {}),
     ...(record.deadline && typeof record.deadline === 'object' ? { deadline: record.deadline } : {}),
     ...(typeof record.guard === 'string' ? { guard: record.guard } : {}),
     ...(typeof record.stopProven === 'boolean' ? { stopProven: record.stopProven } : {}),

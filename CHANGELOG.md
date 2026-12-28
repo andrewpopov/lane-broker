@@ -8,6 +8,17 @@ reference restates it as of the installed 0.34.0.** Its release commits
 (`lane-broker <version> (...)`) are the other release-by-release source; this
 changelog keeps the fleet-specific incidents and install notes that are not there.
 
+## 0.149.0
+
+- A pull runner now claims a waiting test of a focus repo before other repos' tests, and holds its cores free for one that does not fit yet; priority 9 still goes first and reserves at once too. New `--priority urgent` (queue priority 9). The list is empty until an admin sets it with `ld_set_focus`. Needs queue migration 021. (#422)
+- Every run is now stopped after 1 hour by default (`deadlineEnforcement: enforce`): exit 124, reason `deadline_exceeded`, with the last output line. The most any run may ask for is 2 hours; a longer `deadlineMs` in a host or repo config, or `--deadline`, is refused. A host names slow lanes in `laneDeadlines`. An exclusive run keeps the deadline it names. (#423)
+- A runner's `deny` list takes the full repo name (`repo:<owner>/<name>`, `lane:<owner>/<name>/<lane>`), the name the queue compares. The short form was accepted but never held a ticket back, and is now refused. A runner whose config still holds a short `repo:` or `lane:` entry does not start until the entry is changed or removed; going back to an older version needs the full-name entries removed first. (#426)
+
+## 0.148.1
+
+- A job on a runner no longer deletes other projects' Playwright browsers when it installs its own (PKG-705). The runner sets `PLAYWRIGHT_SKIP_BROWSER_GC=1` unless its environment already sets it. (#421)
+- A pull runner returns a claim its local admission has refused for CPU (`projected-over-budget`) for 5 minutes, as it already did for memory, and the result names what it stalled on (`stalledOn`). On Linux the CPU it offers is now measured from the user manager's cgroups, where its supervisors run local admission, instead of the agent's own. (#420)
+
 ## 0.148.0
 
 - `lane runner block-tests <host> --reason "<why>" [--for <duration>]` stops a pull runner taking new tests until lifted or for a duration, `lane runner allow-tests <host>` lifts it, and `lane runner status` shows who blocked which machine and why. Needs queue migration 020. (#417)

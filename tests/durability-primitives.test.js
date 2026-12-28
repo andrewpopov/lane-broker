@@ -251,7 +251,7 @@ test('CappedLogWriter: bytes stays equal to the file size across the cap and its
   const logPath = path.join(dir, 'out.log');
   const writer = new CappedLogWriter(logPath, { capBytes: 100 });
   writer.write(Buffer.alloc(60, 'a'));
-  writer.write(Buffer.alloc(60, 'b'));
+  writer.write('b'.repeat(60)); // the broker's own messages are strings
   writer.write(Buffer.alloc(60, 'c'));
   await writer.durable();
   const text = fs.readFileSync(logPath, 'utf8');

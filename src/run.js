@@ -32,6 +32,7 @@ import { readHistoryRows } from './suggest.js';
 import { rightSizedCpuCores } from './right-size.js';
 import { scrubbedGitEnv } from './remote-manifest.js';
 import { repoName, originUrlOf } from './repo-name.js';
+import { hostLaneDeadline } from './run-deadline.js';
 import { isExclusive, oversizedWeight, oversizedWeightMessage, EXCLUSIVE_PURPOSES, exclusiveDeadlineProblem } from './exclusive.js';
 import { parseScrubCommandEnv, scrubCommandEnv, SCRUB_COMMAND_ENV_VAR } from './scrub-command-env.js';
 import { checkRunnable, effectiveRequiresTags } from './run-tags.js';
@@ -315,6 +316,8 @@ export async function runCommand({
   silenceTimeoutOverride,
   // BRAIN-940: `--deadline` (raw text, validated here); the lane's `deadlineMs` and the global are the other ways in
   deadline: deadlineOverride,
+  // BRAIN-940: set only by a runner: the submitter's header deadline, null when it sent none
+  submittedDeadline,
   // BRAIN-403: `--exclusive`; the lane config's `exclusive` is the other way in
   exclusive: exclusiveOverride,
   // BRAIN-695: `--exclusive-purpose` / `--exclusive-deadline` (raw text, validated here); the lane config's keys are the other way in
@@ -970,7 +973,13 @@ export async function runCommand({
     // BRAIN-431: a remote runner's value is the submitter's own resolved one, never this host's config
     noProgressTimeoutMs: noProgressTimeoutOverride ?? resolved.noProgressTimeoutMs ?? globalCfg.noProgressTimeoutMs,
     silenceTimeoutMs: silenceTimeoutOverride ?? resolved.silenceTimeoutMs ?? globalCfg.silenceTimeoutMs,
-    ...resolveDeadline({ cli: cliDeadlineMs, lane: resolved.deadlineMs, global: globalCfg.deadlineMs }),
+    ...resolveDeadline({
+      cli: cliDeadlineMs,
+      submitted: submittedDeadline,
+      host: hostLaneDeadline(globalCfg.laneDeadlines, resolved.lane, () => remoteWorktreeRoot ?? resolveWorktreeRoot(cwd) ?? cwd),
+      lane: resolved.deadlineMs,
+      global: globalCfg.deadlineMs,
+    }),
     maxConcurrent: resolved.maxConcurrent,
     class: resolved.class,
     aging: resolved.aging,
