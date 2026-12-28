@@ -32,6 +32,7 @@ summary: "Every lane and lane-store command with its flags, the lane run flag ta
 | `lane config effective [--json]` | Prints the effective global config (`config.json` plus `config.d` overlays) with the source of each key, the config files read and warnings. | [overlays](config-overlays-and-bosun.md) |
 | `lane pull check [--json]` | Checks whether pull dispatch may be enabled against this storage. | [pull transport](pull-transport.md) |
 | `lane pull gc --queue-url <url> [--password-file <file>] [--ca-file <file>] [--rows-after <dur>] [--budget <dur>]` | Collects expired ledgers, objects and queue rows. `--password-file` and `--ca-file` are required with a TCP URL and refused with a Unix-socket URL. | [pull transport](pull-transport.md) |
+| `lane job check\|plan --job <name> [--json]` | PKG-713: checks a test job made of packages (`.test-packages.json`), or prints its plan. Submits nothing. Exits `0`, `1` with one line per problem, or `64` for a missing package file, an unknown job or a checkout with no origin. | [below](#lane-job-check-and-lane-job-plan) |
 | `lane doctor --dispatch-only [--node <runner>] [--repo <owner/name>]` | Checks that this home is a dispatch-only submitter: prints `PASS` or `FAIL` per check and exits `1` if any failed. `--node` defaults to `BOSUN_NODE`. | [resources](runner-resources.md#dispatch-only-node) |
 | `lane agent [--check \| --claimable] [--root <remoteRoot>] [--config <dir>]` | Runs the pull agent daemon until SIGTERM or SIGINT. `--check` probes the queue and the object store once; `--claimable` prints the queue's claimable count. The two exclude each other. `--config` defaults to `~/.config/lane-agent`. | [pull transport](pull-transport.md#pull-agent-client-core) |
 | `lane drain-hook --apply\|--lift\|--status [--root <remoteRoot>] [--config <dir>]` | The verbs bosun runs for a module whose drain is `kind: exec`. Exactly one verb. `--status` exits `75` while the drain is not finished. | [overlays](config-overlays-and-bosun.md) |
@@ -162,6 +163,33 @@ logging normally; nothing is lost except the live view. `lane wait` and a
 `--detach` run do *not* stream — a `--detach` caller returns before the
 child even starts, and `lane wait` reattaches to a run whose supervisor was
 never told to forward to it — both still get the `--log` file.
+
+### `lane job check` and `lane job plan`
+
+PKG-713. A repo names the packages of one long test job in `.test-packages.json` at its root. Each package is a set of test files that runs, fails and is rerun alone. `lane job check --job <name>` says whether the file is sound. `lane job plan --job <name>` runs the same checks, then prints the lane and each package with its files, limit and exact command. Neither submits anything or reaches the queue. Running a job (`lane job run`, `status`, `rerun`) is PKG-710. To run one package or one file by hand, take its command from `plan` into an ordinary `lane run --detach`.
+
+```json
+{"version":1,"inventory":["tests/**/*.test.js"],
+ "jobs":{"deep":{"lane":"job-deep","limitMinutes":15,
+  "command":["node","--test","{files}"],
+  "packages":{"queue":{"match":["tests/queue-*.test.js"]}}}}}
+```
+
+- Files come from `git ls-files`. In a pattern `*` matches inside one path segment and `**/` any number of directories; no other character is special. Every inventory file must be in exactly one package. A package may not match a file outside the inventory, and must select at least one.
+- `{files}` is one whole argument of `command`, exactly once. It becomes one argument per file, sorted.
+- A job has at most 8 packages. Job and package names are `[A-Za-z0-9._-]+`. An unknown key anywhere is a problem.
+- `limitMinutes` is a whole number from 1 to 55; a package may set its own. Over 15 needs a non-empty `slow` reason (on the package or the job).
+- The group is `job:<repo>:<job>` (at most 128 characters) and each package's dispatch key is `job:<repo>:<job>:<tree>:<package>:<attempt>`, checked at its longest: a 64-character tree id and attempt 5, at most 200 characters. `<repo>` is the origin's `owner/name`, as `lane run` stamps it, so two clones of one origin give the same names. A checkout with no such origin exits `64`.
+- The lane is read from the checkout's own `.lane-broker.json`, not the default branch's. It must be `remote` and declare no `remoteArtifacts`. A lane whose smallest grant is above 2 cores needs a non-empty `wide` reason on the job. The smallest grant is `cpuCores`, or for an elastic lane `min(ceil(minCpuCores), cpuCores)`.
+- Every selected file must reach the runner: a file `remoteExclude` drops, a symlink the snapshot leaves out (`remoteOmitEscapingSymlinks`) or a file missing from the working tree is named.
+- `plan` starts with one line for the lane: its smallest grant, its memory (its `memoryBytes`, else the global `defaultMemoryBytesPerWeight` times its weight, as `lane run` reserves) and how many of its tests one machine runs at a time (`maxConcurrent`, else 1). `--json` prints the same as one object.
+
+Which jobs packages are for, and what to expect:
+
+- **Only the few longest jobs**, such as Durvivors `deep` (median 260 minutes) and TowerPower `sweep`, not ordinary PR and train tests. Packages do not shorten the queue by themselves: the work stays the same and the number of tests rises. The gain is that one failed part runs again, not hours.
+- **Two processors per package where the tests allow it**, so a package fits on a smaller runner.
+- **Setup is paid once per package.** Measured per test: 5 seconds in the median, 35 at the 90th percentile. Setup inside the test command itself is not measured; measure it per repo before you choose the package size.
+- **One test per machine per lane** unless the lane sets `maxConcurrent`. Example: `deep` as 8 packages of about 33 minutes on the two machines that can run it takes about 4 x 33 = 132 minutes, plus queue and setup. A higher `maxConcurrent` is a change to that repo's protected `.lane-broker.json`, in its own PR.
 
 ### `lane capabilities --json`
 

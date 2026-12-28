@@ -34,5 +34,6 @@ summary: The exit codes lane run and the other lane and lane-store commands retu
 
 - `lane-store compare` exits `2` on divergence or a lost object; any other `lane-store` error exits `1`.
 - `lane doctor --dispatch-only` exits `1` when any check failed; `lane lease-check` exits `1` when the id is not a live lease on this host.
+- `lane job check` and `lane job plan` exit `0` when the job is sound, `1` with one line per problem, and `64` for a missing or unreadable `.test-packages.json`, an unknown job, a checkout with no origin, a missing `--job` or another subcommand (PKG-713).
 - `lane drain-hook --status` exits `75` while the drain is not finished, `1` on an error, `2` on usage.
 - Every other command exits `0` on success, `1` on a runtime error and `2` on a usage error. See [the command index](cli.md#command-index).
