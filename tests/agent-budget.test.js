@@ -6,7 +6,7 @@ import test from 'node:test';
 import { MAX_USAGE_ROOTS, requestSocket } from '@andrewpopov/bosun/module';
 import { createFakeBudget } from '@andrewpopov/bosun/testing/budget';
 import { capByGrant, openBudgetShadow, rootsReader, standaloneBudget, USAGE_HEARTBEAT_MS } from '../src/agent/budget.js';
-import { claimFigures } from '../src/agent/claims.js';
+import { claimCapacity, claimFigures } from '../src/agent/claims.js';
 import { renderAgentMetrics } from '../src/agent/metrics.js';
 import { ConfigError, DEFAULT_GLOBAL_CONFIG, loadGlobalConfig } from '../src/config.js';
 import { waitFor } from './helpers.js';
@@ -175,16 +175,16 @@ const OFFERED = { freeCpu: 5, freeMem: 10 * GIB, budgetCpu: 7, freeWeight: 4, we
 
 async function enforcementScenario(load) {
   const { capByGrant: cap } = await load('agent/budget.js');
-  assert.deepEqual(cap(OFFERED, { source: 'bosun', ...GRANT }), { ...OFFERED, freeCpu: 3.5, freeMem: 8 * GIB, budgetCpu: 6.5 }, 'a grant below admission caps every figure');
+  assert.deepEqual(cap(OFFERED, { source: 'bosun', ...GRANT }), { ...OFFERED, freeCpu: 3.5, freeMem: 8 * GIB, budgetCpu: 6.5, budgetMem: 12 * GIB }, 'a grant below admission caps every figure');
   const roomy = { source: 'bosun', cpu: { free: 9, ceiling: 9 }, mem: { free: 20 * GIB, ceiling: 20 * GIB } };
-  assert.deepEqual(cap(OFFERED, roomy), OFFERED, 'a grant above admission changes nothing');
-  assert.deepEqual(cap(OFFERED, { source: 'bosun', cpu: { free: -1, ceiling: 2 }, mem: { free: -GIB, ceiling: GIB } }), { ...OFFERED, freeCpu: 0, freeMem: 0, budgetCpu: 2 }, 'an overdrawn grant offers nothing, never a negative');
+  assert.deepEqual(cap(OFFERED, roomy), { ...OFFERED, budgetMem: 20 * GIB }, 'a grant above admission changes nothing');
+  assert.deepEqual(cap(OFFERED, { source: 'bosun', cpu: { free: -1, ceiling: 2 }, mem: { free: -GIB, ceiling: GIB } }), { ...OFFERED, freeCpu: 0, freeMem: 0, budgetCpu: 2, budgetMem: GIB }, 'an overdrawn grant offers nothing, never a negative');
   assert.deepEqual(cap(OFFERED, { source: 'standalone', ...GRANT }), OFFERED, 'a standalone budget never caps');
-  assert.deepEqual(cap(OFFERED, { source: 'fallback', ...GRANT }), { ...OFFERED, freeCpu: 3.5, freeMem: 8 * GIB, budgetCpu: 6.5 }, 'a fallback caps as a grant does');
+  assert.deepEqual(cap(OFFERED, { source: 'fallback', ...GRANT }), { ...OFFERED, freeCpu: 3.5, freeMem: 8 * GIB, budgetCpu: 6.5, budgetMem: 12 * GIB }, 'a fallback caps as a grant does');
   assert.equal(cap(null, { source: 'bosun', ...GRANT }), null, 'an unmeasurable claim stays unmeasurable');
   const fullGrant = { source: 'bosun', cpu: { free: 2, ceiling: 2 }, mem: { free: 4 * GIB, ceiling: 4 * GIB } };
   const holding = [{ subphase: 'FETCHING', claim: { cpuCores: 2, header: { memoryBytes: 4 * GIB } } }, { subphase: 'DONE', claim: { cpuCores: 2, header: { memoryBytes: 4 * GIB } } }];
-  assert.deepEqual(cap(OFFERED, fullGrant, holding), { ...OFFERED, freeCpu: 0, freeMem: 0, budgetCpu: 2 }, 'a claim made since the last heartbeat is charged against the grant at once; a DONE one is not');
+  assert.deepEqual(cap(OFFERED, fullGrant, holding), { ...OFFERED, freeCpu: 0, freeMem: 0, budgetCpu: 2, budgetMem: 4 * GIB }, 'a claim made since the last heartbeat is charged against the grant at once; a DONE one is not');
 }
 
 test('an enforced bosun grant caps what a claim offers, and a standalone budget leaves it alone', () => enforcementScenario(realSrc));
@@ -221,14 +221,16 @@ const UNREACHABLE_BOSUN = { BOSUN_SOCKET: '/nonexistent/bosun.sock', BOSUN_MODUL
 
 /** As in the expiry test above: once bosun's last grant is in after its close, moving the clock past its end leaves no grant. */
 async function endGrant({ fake, clock, logs }) {
+  // Closing answers only a waiting long poll; without one the second grant line never comes.
+  await waitFor(() => fake.waiters() === 1);
   await fake.close();
   await waitFor(() => logs.filter((line) => line.startsWith('budget: bosun grants')).length >= 2);
   clock.advance(61_000);
 }
 
-function shadowWithoutGrant(t, env) {
+function shadowWithoutGrant(t, env, records = () => []) {
   const logs = [];
-  const shadow = openBudgetShadow({ readConfig: () => CFG, host: () => HOST, records: () => [], log: (line) => logs.push(line), now: scheduler().now, env, call: async () => ({ status: 204 }), rootOptions: ROOTS });
+  const shadow = openBudgetShadow({ readConfig: () => CFG, host: () => HOST, records, log: (line) => logs.push(line), now: scheduler().now, env, call: async () => ({ status: 204 }), rootOptions: ROOTS });
   t.after(() => shadow.close());
   return { shadow, logs };
 }
@@ -237,12 +239,12 @@ test('PKG-714: under bosun, an expired grant caps the offer at the configured fa
   const { shadow, clock, fake, logs } = await harness(t);
   const cfg = withFallback(ENFORCE, FALLBACK);
   await waitFor(() => shadow.shadow().source === 'bosun');
-  assert.deepEqual(shadow.cap(OFFERED, cfg), { ...OFFERED, freeCpu: 3.5, freeMem: 8 * GIB, budgetCpu: 6.5 });
+  assert.deepEqual(shadow.cap(OFFERED, cfg), { ...OFFERED, freeCpu: 3.5, freeMem: 8 * GIB, budgetCpu: 6.5, budgetMem: 12 * GIB });
   assert.equal(shadow.overtaken(cfg), false, 'the grant still stands');
   await endGrant({ fake, clock, logs });
   assert.equal(shadow.overtaken(cfg), true, 'the offer asks for more than the fallback');
   assert.deepEqual(shadow.enforced(cfg), { source: 'fallback', cpu: { free: 2, ceiling: 2 }, mem: { free: 3 * GIB, ceiling: 3 * GIB }, gates: [] });
-  assert.deepEqual(shadow.cap(OFFERED, cfg), { ...OFFERED, freeCpu: 2, freeMem: 3 * GIB, budgetCpu: 2 });
+  assert.deepEqual(shadow.cap(OFFERED, cfg), { ...OFFERED, freeCpu: 2, freeMem: 3 * GIB, budgetCpu: 2, budgetMem: 3 * GIB });
   assert.equal(shadow.overtaken(cfg), false, 'a new offer is made within the fallback');
   assert.deepEqual(logs.filter((line) => /fallback/.test(line)), [`budget: no bosun grant, claims capped at the fallback of 2 cores and ${3 * GIB} bytes`]);
 });
@@ -251,7 +253,7 @@ test('PKG-714: under bosun with no grant yet and no budgetFallback, the fallback
   const { shadow, logs } = shadowWithoutGrant(t, UNREACHABLE_BOSUN);
   const half = { cpu: STANDALONE.cpu.ceiling / 2, mem: Math.floor(STANDALONE.mem.ceiling / 2) };
   assert.deepEqual(shadow.enforced(ENFORCE), { source: 'fallback', cpu: { free: half.cpu, ceiling: half.cpu }, mem: { free: half.mem, ceiling: half.mem }, gates: [] });
-  assert.deepEqual(shadow.cap(OFFERED, ENFORCE), { ...OFFERED, freeCpu: Math.min(OFFERED.freeCpu, half.cpu), freeMem: Math.min(OFFERED.freeMem, half.mem), budgetCpu: Math.min(OFFERED.budgetCpu, half.cpu) });
+  assert.deepEqual(shadow.cap(OFFERED, ENFORCE), { ...OFFERED, freeCpu: Math.min(OFFERED.freeCpu, half.cpu), freeMem: Math.min(OFFERED.freeMem, half.mem), budgetCpu: Math.min(OFFERED.budgetCpu, half.cpu), budgetMem: half.mem });
   assert.ok(logs.some((line) => /claims capped at the fallback .*default: half/.test(line)), logs.join('\n'));
   const memOnly = shadow.enforced(withFallback(ENFORCE, { memoryBytes: GIB }));
   assert.deepEqual([memOnly.cpu.ceiling, memOnly.mem.ceiling], [half.cpu, GIB], 'a figure left out is halved on its own');
@@ -288,6 +290,50 @@ test('PKG-714: with budgetEnforce off, a runner under bosun with no grant is not
   assert.equal(shadow.overtaken(cfg), false);
 });
 
+test('PKG-714: a limit that tightens after the offer overtakes it, though the fallback still allows the old figures', (t) => {
+  const { shadow } = shadowWithoutGrant(t, UNREACHABLE_BOSUN);
+  const admitted = { ...withFallback(ENFORCE, { cpuCores: 4, memoryBytes: 8 * GIB }), capacity: 6, cpuAdmissionPercent: 75, cpuReserveCores: 1, memoryReserveBytes: GIB };
+  shadow.cap(OFFERED, admitted);
+  assert.equal(shadow.overtaken({ ...admitted }), false, 'the same limits');
+  assert.equal(shadow.overtaken({ ...admitted, capacity: 8, cpuAdmissionPercent: 90, memoryReserveBytes: 0 }), false, 'looser limits');
+  for (const tighter of [{ cpuAdmissionPercent: 25 }, { cpuReserveCores: 6 }, { memoryReserveBytes: 2 * GIB }, { capacity: 2 }]) {
+    assert.equal(shadow.overtaken({ ...admitted, ...tighter }), true, JSON.stringify(tighter));
+  }
+});
+
+test('PKG-714: with no bosun, a limit that tightens after the offer leaves the send as before', (t) => {
+  const { shadow } = shadowWithoutGrant(t, {});
+  shadow.cap(OFFERED, ENFORCE);
+  assert.equal(shadow.overtaken({ ...ENFORCE, cpuAdmissionPercent: 25 }), false);
+});
+
+test('PKG-714: the capacity a runner advertises stays within the fallback memory while its claims hold more', (t) => {
+  const live = [record('a', { claim: { cpuCores: 2, header: { memoryBytes: 8 * GIB } } })];
+  const { shadow } = shadowWithoutGrant(t, UNREACHABLE_BOSUN, () => live);
+  const offered = shadow.cap(OFFERED, withFallback(ENFORCE, { cpuCores: 4, memoryBytes: 4 * GIB }));
+  assert.equal(offered.freeMem, 0);
+  assert.equal(claimCapacity(offered, live, { head_reserve: true }).mem, 4 * GIB);
+});
+
+test('PKG-714: a memory ceiling that falls under an offer with no free memory overtakes it', async (t) => {
+  const live = [record('a', { claim: { cpuCores: 0, header: { memoryBytes: 12 * GIB } } })];
+  const { shadow, clock, fake, logs } = await harness(t, { records: () => live });
+  const cfg = withFallback(ENFORCE, { cpuCores: 4, memoryBytes: 4 * GIB });
+  await waitFor(() => shadow.shadow().source === 'bosun');
+  assert.equal(shadow.cap({ ...OFFERED, freeCpu: 1, budgetCpu: 2 }, cfg).freeMem, 0);
+  await endGrant({ fake, clock, logs });
+  assert.equal(shadow.overtaken(cfg), true);
+});
+
+test('PKG-714: the return of a grant after the fallback is logged once', async (t) => {
+  const { shadow, logs } = await harness(t);
+  assert.equal(shadow.enforced(ENFORCE).source, 'fallback', 'no grant has arrived yet');
+  await waitFor(() => shadow.shadow().source === 'bosun');
+  shadow.enforced(ENFORCE);
+  shadow.enforced(ENFORCE);
+  assert.deepEqual(logs.filter((line) => /grant is back/.test(line)), ['budget: bosun grant is back, claims capped by it again']);
+});
+
 // The agent: a grant that ends between the offer and a send of ld_claim. No database: the queue is a stub.
 
 const TICKET = { status: 'claimed', id: '11111111-1111-4111-8111-111111111111', epoch: 1, token: '22222222-2222-4222-8222-222222222222', repo_key: 'r', lane: 'verify', lane_key: 'r/verify', binding: {}, header: {}, snapshot: {}, requires: [] };
@@ -297,7 +343,7 @@ const AGENT_FALLBACK = { cpuCores: 2.5, memoryBytes: 4 * GIB };
  * Runs an agent under the fake bosun with `budgetEnforce` and `AGENT_FALLBACK` in a real config.json. The injected figures wait for the first grant
  * and offer OFFERED; `onTools(round, end)` and `onClaim(call, end)` may end the grant. Returns once `until(sent ld_claim args)` holds.
  */
-async function agentUnderBosun(load, { onTools = async () => {}, onClaim = () => ({ status: 'none' }), until }) {
+async function agentUnderBosun(load, { onTools = async () => {}, onClaim = () => ({ status: 'none' }), until, firstWork, now, budgetNow }) {
   const { startAgent } = await load('agent/run.js');
   const tmp = makeTmpDir('lb-budget-agent-');
   const home = join(tmp, 'home');
@@ -316,13 +362,13 @@ async function agentUnderBosun(load, { onTools = async () => {}, onClaim = () =>
   let rounds = 0;
   const saved = [process.env.LANE_BROKER_HOME, process.env.LANE_BROKER_STATE];
   const agent = await startAgent({
-    remoteRoot: join(tmp, 'remote'), version: 't', s3: {}, Driver, log, draining: () => false,
+    remoteRoot: join(tmp, 'remote'), version: 't', s3: {}, Driver, log, draining: () => false, ...(now ? { now } : {}),
     figures: async () => { await waitFor(() => logs.some((line) => line.startsWith('budget: bosun grants'))); return { ...OFFERED }; },
     tools: async () => { await onTools((rounds += 1), end); return null; },
     deviceSampler: async () => ({ thermal: {}, power: {}, memory: {}, load: {} }),
-    config: { runnerName: 'a1', pollMs: 50, schedule: null, stopClaimingBeforeCloseMs: 0, brokerHome: home, stateDir: join(tmp, 'state'), pg: {} },
+    config: { runnerName: 'a1', pollMs: 50, schedule: null, stopClaimingBeforeCloseMs: 0, brokerHome: home, stateDir: join(tmp, 'state'), pg: {}, firstWork },
     coreOptions: { connect: stub.connect, backoff: { minMs: 5, maxMs: 20 } },
-    budgetOptions: { env: { BOSUN_SOCKET: socketPath, BOSUN_MODULE: 'lane', BOSUN_TOKEN: 'tok', BOSUN_INCARNATION: '7' }, call: (socket, options) => (options.method === 'PUT' ? Promise.resolve({ status: 204 }) : requestSocket(socket, options)), now: clock.now, host: () => HOST, rootOptions: ROOTS },
+    budgetOptions: { env: { BOSUN_SOCKET: socketPath, BOSUN_MODULE: 'lane', BOSUN_TOKEN: 'tok', BOSUN_INCARNATION: '7' }, call: (socket, options) => (options.method === 'PUT' ? Promise.resolve({ status: 204 }) : requestSocket(socket, options)), now: () => { budgetNow?.(); return clock.now(); }, host: () => HOST, rootOptions: ROOTS },
   });
   const sent = () => stub.sqlLog.filter((call) => call.name === 'ld_claim').map((call) => call.args);
   try {
@@ -352,7 +398,7 @@ async function grantEndsDuringTools(load) {
 test('PKG-714 agent: the grant ends while the tools check runs, so the send replays only and the next offer is within the fallback', () => grantEndsDuringTools(realSrc));
 
 test('canary: with overtaken left out of replayOnly, a send asks for more than the fallback', () => assertCanaryFails('agent/run.js',
-  ['const replayOnly = () => firstWorkHold(config.firstWork, now()) !== null || budget.overtaken(readBrokerConfig());', 'const replayOnly = () => firstWorkHold(config.firstWork, now()) !== null;'], grantEndsDuringTools));
+  ['const replayOnly = () => budget.overtaken(readBrokerConfig()) || firstWorkHold(config.firstWork, now()) !== null;', 'const replayOnly = () => firstWorkHold(config.firstWork, now()) !== null;'], grantEndsDuringTools));
 
 test('PKG-714 agent: the grant ends before a retry of ld_claim, so the retry keeps its req, asks for nothing new, and a claim it returns is recorded', async () => {
   const onClaim = async (call, end) => {
@@ -379,4 +425,24 @@ test('PKG-714 agent: while the grant stands, a retry of ld_claim repeats the fir
   const { sent } = await agentUnderBosun(realSrc, { onClaim, until: (claims) => claims.length >= 2 });
   assert.deepEqual(sent[0].slice(1), UNDER_GRANT);
   assert.deepEqual(sent[1], sent[0]);
+});
+
+test('PKG-714 agent: a firstWork hold that begins while a retry reads the budget still makes it replay only', async () => {
+  // Monday 11:00 UTC, an hour before the window; the budget check of the retry moves the agent's clock into it.
+  let skew = Date.UTC(2026, 0, 5, 11) - Date.now();
+  let retrying = false;
+  const firstWork = [{ name: 'pla', leadMinutes: 15, schedule: { timezone: 'UTC', available: [{ days: ['mon'], from: '12:00', to: '13:00' }] } }];
+  const onClaim = (call) => {
+    if (call > 1) return { status: 'none' };
+    retrying = true;
+    throw sqlError('57P01');
+  };
+  const budgetNow = () => {
+    if (!retrying) return;
+    retrying = false;
+    skew += 3_600_000;
+  };
+  const { sent } = await agentUnderBosun(realSrc, { onClaim, firstWork, now: () => Date.now() + skew, budgetNow, until: (claims) => claims.length >= 2 });
+  assert.deepEqual(sent[0].slice(1), UNDER_GRANT);
+  assert.deepEqual(sent[1], [sent[0][0], ...REPLAY_ONLY]);
 });

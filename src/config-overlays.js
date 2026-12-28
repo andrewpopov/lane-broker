@@ -15,6 +15,9 @@ const NO_END_KEYS = Object.freeze(['capacity', 'cpuAdmissionPercent']);
 // ISO 8601 with a date, a time and a zone (Z or an offset), so the same text names the same instant on every machine.
 const EXPIRES_AT_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:\d{2})$/;
 
+// Date.parse rolls a day the month does not have (February 29, 2027) into the next month.
+const isCalendarDate = (text) => new Date(Date.parse(`${text.slice(0, 10)}T00:00:00Z`)).toISOString().startsWith(text.slice(0, 10));
+
 const withoutUnderscoreKeys = (obj) => (isPlainObject(obj) ? Object.fromEntries(Object.entries(obj).filter(([key]) => !key.startsWith('_'))) : obj);
 
 export function parseConfigFile(file, text) {
@@ -45,7 +48,7 @@ function readOverlay(home, name) {
   const whole = parseConfigFile(file, text);
   if (!isPlainObject(whole)) throw new ConfigError(`${file}: overlay must be a JSON object`);
   const { expiresAt, ...parsed } = whole;
-  if (expiresAt !== undefined && !(typeof expiresAt === 'string' && EXPIRES_AT_RE.test(expiresAt) && Number.isFinite(Date.parse(expiresAt)))) {
+  if (expiresAt !== undefined && !(typeof expiresAt === 'string' && EXPIRES_AT_RE.test(expiresAt) && Number.isFinite(Date.parse(expiresAt)) && isCalendarDate(expiresAt))) {
     throw new ConfigError(`${file}: "expiresAt" must be an ISO 8601 time with Z or an offset, such as 2026-12-31T18:00:00Z (got ${JSON.stringify(expiresAt)})`);
   }
   const outside = Object.keys(parsed).find((key) => !LIVE_RELOAD_KEYS.includes(key));

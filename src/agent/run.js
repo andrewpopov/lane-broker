@@ -82,7 +82,7 @@ export async function startAgent({ remoteRoot, config, version, log = (line) => 
   const block = () => stopped ? 'stopping' : driver.scopeBlock() ?? claimBlock({ schedule: config.schedule, stopClaimingBeforeCloseMs: config.stopClaimingBeforeCloseMs, now: now(), draining: isDrainingNow, owners: () => drainOwners(config.stateDir), deviceGates, firstWork: config.firstWork, idle: !core.table.all().some((r) => r.subphase !== 'DONE') });
 
   // A send whose offer the budget has since overtaken (PKG-714) asks for nothing new: it gets back only what its request already committed.
-  const replayOnly = () => firstWorkHold(config.firstWork, now()) !== null || budget.overtaken(readBrokerConfig());
+  const replayOnly = () => budget.overtaken(readBrokerConfig()) || firstWorkHold(config.firstWork, now()) !== null;
 
   const reloadDeviceGatesConfig = () => { deviceGatesConfig = readBrokerConfig().deviceGates ?? null; };
 

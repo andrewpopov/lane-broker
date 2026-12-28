@@ -221,7 +221,7 @@ test('PKG-714: "expiresAt" is not a key an overlay is refused for, and a bad one
   writeOverlay(env.home, '50-bosun.json', { laneNice: 12, expiresAt: isoIn(3_600_000) });
   const good = loadGlobalConfig({ home: env.home });
   assert.deepEqual([good.laneNice, good.overlayWarnings, good.expiresAt], [12, undefined, undefined]);
-  for (const expiresAt of ['tonight', '2026-12-31T18:00:00', '2026-12-31', 1798740000000]) {
+  for (const expiresAt of ['tonight', '2026-12-31T18:00:00', '2026-12-31', 1798740000000, '2027-02-29T12:00:00Z', '2027-04-31T12:00:00+02:00']) {
     writeOverlay(env.home, '50-bosun.json', { laneNice: 12, expiresAt });
     const cfg = loadGlobalConfig({ home: env.home });
     assert.equal(cfg.laneNice, DEFAULT_GLOBAL_CONFIG.laneNice, `${expiresAt}: the whole overlay is set aside`);

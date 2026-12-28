@@ -1,7 +1,7 @@
 import { budgetClient, ENV, PS_TIMEOUT_MS, requestSocket, usageRootReader } from '@andrewpopov/bosun/module';
 import { clampMem } from './claims.js';
 import { isPidAlive, processStartTimes } from '../process-liveness.js';
-import { cpuBudgetCores, detectResourceCapacity } from '../resources.js';
+import { cpuBudgetCores, detectResourceCapacity, effectiveWeightCapacity } from '../resources.js';
 
 export const USAGE_HEARTBEAT_MS = 20_000;
 
@@ -53,6 +53,7 @@ export function capByGrant(offered, budget, records = []) {
     freeCpu: Math.max(0, Math.min(offered.freeCpu, budget.cpu.free, budget.cpu.ceiling - held.cpu)),
     freeMem: Math.min(offered.freeMem, clampMem(budget.mem.free), clampMem(budget.mem.ceiling - held.mem)),
     budgetCpu: Math.min(offered.budgetCpu, budget.cpu.ceiling),
+    budgetMem: Math.min(offered.budgetMem ?? Infinity, clampMem(budget.mem.ceiling)),
   };
 }
 
@@ -135,6 +136,7 @@ export function openBudgetShadow({ readConfig, records, log, now = Date.now, env
       report(`budget unreadable: ${err.message}`);
     }
     if (!supervised || budget?.source === 'bosun') {
+      if (lastEnforcedSource === 'fallback') log('budget: bosun grant is back, claims capped by it again');
       lastEnforcedSource = budget?.source ?? null;
       return budget;
     }
@@ -143,17 +145,25 @@ export function openBudgetShadow({ readConfig, records, log, now = Date.now, env
     lastEnforcedSource = 'fallback';
     return fallback;
   };
-  // PKG-714: the last offer and what it was capped to, so a send can tell that the budget has since fallen below it.
+  // PKG-714: the last offer what it was capped to and the config it was admitted under, so a send can tell that the budget or a limit has since fallen below it.
   let lastOffer = null;
+  const limitsOf = (cfg) => {
+    const machine = capacity ??= host();
+    return [cpuBudgetCores(machine, cfg), effectiveWeightCapacity(cfg, machine.cpuCores), -cfg.memoryReserveBytes];
+  };
   const cap = (offered, cfg) => {
     const capped = capByGrant(offered, enforced(cfg), records());
-    lastOffer = offered ? { offered, capped } : null;
+    lastOffer = offered ? { offered, capped, cfg } : null;
     return capped;
   };
   const overtaken = (cfg) => {
     if (!lastOffer) return false;
-    const now = capByGrant(lastOffer.offered, enforced(cfg), records());
-    return ['freeCpu', 'freeMem', 'budgetCpu'].some((figure) => now[figure] < lastOffer.capped[figure]);
+    const budget = enforced(cfg);
+    if (!CAPPING_SOURCES.has(budget?.source)) return false;
+    const admitted = limitsOf(lastOffer.cfg);
+    if (limitsOf(cfg).some((limit, i) => limit < admitted[i])) return true;
+    const now = capByGrant(lastOffer.offered, budget, records());
+    return ['freeCpu', 'freeMem', 'budgetCpu', 'budgetMem'].some((figure) => now[figure] < lastOffer.capped[figure]);
   };
   return {
     shadow,

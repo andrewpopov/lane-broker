@@ -134,7 +134,7 @@ export function claimCapacity(offered, records, registered) {
   const heldCpu = live.reduce((sum, r) => sum + (r.claim.cpuCores ?? r.claim.header?.cpuCores ?? 0), 0);
   const heldMem = live.reduce((sum, r) => sum + (r.claim.header?.memoryBytes ?? 0), 0);
   const weight = registered.claim_weight === true && Number.isFinite(offered.freeWeight) ? { freeWeight: offered.freeWeight, weightLimit: offered.weightLimit } : {};
-  return { cpu: Math.min(offered.budgetCpu, offered.freeCpu + heldCpu), mem: clampMem(offered.freeMem + heldMem), ...weight };
+  return { cpu: Math.min(offered.budgetCpu, offered.freeCpu + heldCpu), mem: clampMem(Math.min(offered.budgetMem ?? Infinity, offered.freeMem + heldMem)), ...weight };
 }
 
 /** PKG-529: the lane keys this runner's live claims have filled to their ceiling (the header's `maxConcurrent`, else 1), the keys `ld_claim` must not offer again. */
