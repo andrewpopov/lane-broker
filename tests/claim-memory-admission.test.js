@@ -1,6 +1,9 @@
 // PKG-470: the memory a pull runner offers when it claims must be what its own admission would accept, or it claims tickets it then refuses.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { makeTmpDir } from './helpers/tmp.js';
 import { freshEnv, writeGlobalConfig } from './helpers.js';
 import { realSrc, assertCanaryFails } from './helpers/mutant-module.js';
 import { loadGlobalConfig } from '../src/config.js';
@@ -193,3 +196,62 @@ test('an execution without cpuCores gives a finite offer (PKG-697)', async () =>
 });
 
 test('the offered CPU counts live claims at their grant and the reservation adds them back (PKG-697)', () => recordScenario(realSrc));
+
+const RESERVING = { head_reserve: true };
+const simRecord = (execId, cpuCores, subphase = 'FETCHING') => ({ subphase, execId, claim: { header: { cpuCores, memoryBytes: GIB, laneClass: 'sim' } } });
+const testRecord = (execId, cpuCores) => ({ subphase: 'FETCHING', execId, claim: { header: { cpuCores, memoryBytes: GIB } } });
+
+/** A claim root whose record `execId` has started the lane `held<i>`, the id `figuresFor` gives its i-th lease. */
+function remoteRootWith(laneIds = {}) {
+  const root = makeTmpDir('claim-sim-');
+  for (const [execId, laneId] of Object.entries(laneIds)) {
+    fs.mkdirSync(path.join(root, 'tickets', execId), { recursive: true });
+    fs.writeFileSync(path.join(root, 'tickets', execId, 'remote-id'), `${laneId}\n`);
+  }
+  return root;
+}
+
+// 9 cores less the reserve is a budget of 8; leases the runner does not own keep the capacity below that cap.
+const busy = (...cpuCores) => ({ ...ONE_TEST, cores: 9, leases: cpuCores.map((n) => ({ requested: GIB, observed: GIB, cpuCores: n })) });
+
+async function capacityFor(load, host, records, root = remoteRootWith()) {
+  const { claimCapacity, liveExecutions } = await load(CLAIMS);
+  const { offered } = await figuresFor(load, host, () => liveExecutions(records, root));
+  return { freeCpu: offered.freeCpu, cpu: claimCapacity(offered, records, RESERVING, root).cpu };
+}
+
+test('capacity leaves out the cores of a simulation with no lease (PKG-697)', async () => {
+  assert.deepEqual(await capacityFor(realSrc, busy(4), [simRecord('s', 3)]), { freeCpu: 4, cpu: 4 });
+  assert.deepEqual(await capacityFor(realSrc, busy(4), [simRecord('s', 3, 'OUTBOX')]), { freeCpu: 4, cpu: 4 }, 'in any subphase');
+});
+
+test('capacity adds back a leased simulation and not the unleased one beside it (PKG-697)', async () => {
+  const root = remoteRootWith({ leased: 'held1', waiting: 'not-yet-leased' });
+  assert.deepEqual(await capacityFor(realSrc, busy(2, 3), [simRecord('leased', 3), simRecord('waiting', 2)], root), { freeCpu: 3, cpu: 6 });
+});
+
+test('capacity still adds back an unleased test, beside an unleased simulation (PKG-697)', async () => {
+  assert.deepEqual(await capacityFor(realSrc, busy(4), [testRecord('t', 3), simRecord('s', 2)]), { freeCpu: 1, cpu: 4 });
+});
+
+test('a simulation leased while the figures are read is not added back (PKG-697)', async () => {
+  const { claimCapacity, liveExecutions } = await realSrc(CLAIMS);
+  const records = [simRecord('s', 3)];
+  const root = remoteRootWith({ s: 'late' });
+  const { offered } = await figuresFor(realSrc, busy(4), () => {
+    writeLease(process.env.LANE_BROKER_STATE, lease('late', { requested: GIB, observed: GIB, cpuCores: 3 }));
+    return liveExecutions(records, root);
+  });
+  assert.equal(claimCapacity(offered, records, RESERVING, root).cpu, 4);
+});
+
+test('the capacity claimOnce hands to ld.claim leaves out an unleased simulation (PKG-697)', async () => {
+  const { claimOnce } = await realSrc(CLAIMS);
+  const records = [testRecord('t', 3), simRecord('s', 2)];
+  const sent = [];
+  const core = { table: { all: () => records, get: () => null, put() {} }, ld: { registered: RESERVING, claim: async (...args) => { sent.push(args); return { status: 'none' }; } } };
+  const figures = async ({ executions }) => (await figuresFor(realSrc, busy(4), executions)).offered;
+  await claimOnce({ core, remoteRoot: remoteRootWith(), figures, block: () => null, tools: () => [] });
+  assert.equal(sent[0][1], 1, 'free CPU');
+  assert.equal(sent[0][6].cpu, 4, 'capacity');
+});
