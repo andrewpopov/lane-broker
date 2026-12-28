@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import { execFile, spawnSync } from 'node:child_process';
+import { MEMORY_KILLED_REASON } from './reasons.js';
 
 /** BRAIN-651 L1: advertised only when `cpuLimit` is not "off" and this host's probe passed. */
 export const CPU_LIMIT_CAPABILITY = 'cpu-limit/1';
@@ -74,8 +75,9 @@ export const probeCpuLimit = (deps = {}) => {
  * PKG-562: the `infraError` a runner can vouch for. `systemd-run` can exit non-zero before it reaches the command, so a red that ran in a scope,
  * or one from a supervisor that does not say (`cpuScoped` absent), proves neither value and carries none. Exits 126 and 127 are also what `nice` returns for a command it could not start.
  */
-export function infraEvidence({ error, startedAt, exit, signal, cpuScoped }) {
-  if (error !== undefined || !Number.isFinite(startedAt)) return { infraError: true };
+export function infraEvidence({ error, startedAt, exit, signal, cpuScoped, reason }) {
+  // PKG-715: a submitter too old to relay `memory-killed` still relays this, so it never refuses a memory kill as known red
+  if (error !== undefined || !Number.isFinite(startedAt) || reason === MEMORY_KILLED_REASON) return { infraError: true };
   const wrapperMayHaveFailed = cpuScoped !== false || exit === 126 || exit === 127;
   return (exit === 0 && !signal) || !wrapperMayHaveFailed ? { infraError: false } : {};
 }

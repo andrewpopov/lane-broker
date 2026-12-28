@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { settleMemoryKill, withObservedMemory } from '../src/memory-kill.js';
+import { infraEvidence } from '../src/cpu-limit.js';
+import { isQualifyingRed } from '../src/result-cache.js';
 import { relayedSettlement, WINDOW_FIELD, MEMORY_KILLED_REASON } from '../src/reasons.js';
 
 /** PKG-715: a run that failed after the kernel killed one of its processes for memory settles as `memory-killed` with its peak. */
@@ -91,4 +93,12 @@ test('relayedSettlement forwards the reason and peak of a completed record, and 
 test('memoryPeakBytes is not in WINDOW_FIELD, and memory-killed is not a window reason', () => {
   assert.equal(Object.values(WINDOW_FIELD).includes('memoryPeakBytes'), false);
   assert.equal(MEMORY_KILLED_REASON in WINDOW_FIELD, false);
+});
+
+test('a runner marks a memory kill infraError, so a submitter that drops the reason still does not refuse it as known red', () => {
+  const evidence = infraEvidence({ startedAt: 1, exit: 1, signal: null, cpuScoped: true, reason: MEMORY_KILLED_REASON });
+  assert.deepEqual(evidence, { infraError: true });
+  const oldSubmitterRow = { contentKeyVerified: true, exit: 1, executor: 'remote', remoteKind: 'completed', remotePhase: 'command' };
+  assert.equal(isQualifyingRed(oldSubmitterRow), true, 'the row would be a known red without the evidence');
+  assert.equal(isQualifyingRed({ ...oldSubmitterRow, ...evidence }), false);
 });

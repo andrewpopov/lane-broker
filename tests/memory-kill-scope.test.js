@@ -2,9 +2,10 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { freshEnv, writeGlobalConfig, writeRepoConfig, laneRun, laneSpawn, waitFor } from './helpers.js';
+import { freshEnv, writeGlobalConfig, writeRepoConfig, laneRun, laneSpawn, waitFor, releaseAndReap } from './helpers.js';
 import { makeTmpDir } from './helpers/tmp.js';
 import { resolveCpuLimit } from '../src/cpu-limit.js';
+import { readLease } from '../src/lease.js';
 import { paths } from '../src/state.js';
 
 /**
@@ -19,23 +20,27 @@ const SKIP_REAL = !probe.available ? `no CPUQuota scope here: ${probe.reason}`
 
 const MEMORY_LINE = /killed for lack of memory \(peak \d+ MiB, reserved [^)]+\)\n/g;
 
-// Exit 3 unless it runs in a lane scope, so it can never limit another cgroup. argv[2], when given, is a file written once the child
-// was killed, after which it waits for a cancel instead of exiting 1.
+// Exit 3 unless it runs in the scope of its own lease (helpers/own-scope.js), so it can never limit another cgroup. argv: the test's lease
+// dir, then optionally a marker written once the child was killed and a release file it then waits for (bounded) before exiting 1.
 const COMMAND = `
 const fs = require('fs');
 const { spawnSync } = require('child_process');
-const rel = fs.readFileSync('/proc/self/cgroup', 'utf8').trim().split('\\n').pop().split(':').pop();
-if (!/\\/lane-[^/]+\\.scope$/.test(rel)) { console.error('memory-kill command: not in a lane scope: ' + rel); process.exit(3); }
-const dir = '/sys/fs/cgroup' + rel;
-try {
-  fs.writeFileSync(dir + '/memory.max', String(128 * 2 ** 20));
-  if (fs.existsSync(dir + '/memory.swap.max')) fs.writeFileSync(dir + '/memory.swap.max', '0');
-} catch (err) { console.error('memory-kill command: cannot limit its own scope: ' + err.message); process.exit(3); }
-const filler = 'const a = []; for (let i = 0; i < 25; i++) a.push(Buffer.alloc(16 * 2 ** 20, 1)); process.exit(0);';
-const child = spawnSync(process.execPath, ['-e', filler], { stdio: 'inherit' });
-if (child.signal !== 'SIGKILL') { console.error('memory-kill command: the child was not killed: ' + JSON.stringify({ status: child.status, signal: child.signal })); process.exit(4); }
-if (process.argv[2]) { fs.writeFileSync(process.argv[2], 'killed'); setInterval(() => {}, 1000); }
-else setTimeout(() => process.exit(1), 1000);
+const [leasesDir, marker, release] = process.argv.slice(2);
+(async () => {
+  let dir;
+  try {
+    const { limitOwnScope } = await import(${JSON.stringify(new URL('./helpers/own-scope.js', import.meta.url).href)});
+    dir = limitOwnScope({ fs, leaseId: process.env.LANE_BROKER_LEASE, leasesDir, bytes: 128 * 2 ** 20 });
+  } catch (err) { console.error('memory-kill command: cannot limit its own scope: ' + err.message); process.exit(3); }
+  const filler = 'const a = []; for (let i = 0; i < 25; i++) a.push(Buffer.alloc(16 * 2 ** 20, 1)); process.exit(0);';
+  const child = spawnSync(process.execPath, ['-e', filler], { stdio: 'inherit' });
+  if (child.signal !== 'SIGKILL') { console.error('memory-kill command: the child was not killed: ' + JSON.stringify({ status: child.status, signal: child.signal })); process.exit(4); }
+  if (!marker) return setTimeout(() => process.exit(1), 1000);
+  fs.writeFileSync(marker + '.tmp', dir);
+  fs.renameSync(marker + '.tmp', marker);
+  setInterval(() => { if (fs.existsSync(release)) process.exit(1); }, 100);
+  setTimeout(() => process.exit(5), 120000);
+})();
 `;
 
 function setupLane(t) {
@@ -53,7 +58,7 @@ const historyRows = (state) => fs.readFileSync(paths(state).history, 'utf8').spl
 
 test('a run whose helper the kernel killed for memory, and which then exits 1, records memory-killed with its peak', { skip: SKIP_REAL }, async (t) => {
   const { state, env, repoDir, script } = setupLane(t);
-  const res = await laneRun(['run', '--repo', 'r', '--lane', 'default', '--', process.execPath, script], { env, cwd: repoDir });
+  const res = await laneRun(['run', '--repo', 'r', '--lane', 'default', '--', process.execPath, script, paths(state).leases], { env, cwd: repoDir });
   assert.notEqual(res.code, 3, `the command could not limit its own scope: ${res.stderr}`);
   assert.equal(res.code, 1, res.stderr);
   const [row] = historyRows(state);
@@ -70,15 +75,23 @@ test('a run whose helper the kernel killed for memory, and which then exits 1, r
 test('a cancel while the command waits after the kill ends as cancelled, exit 130, with no reason and no memory line', { skip: SKIP_REAL }, async (t) => {
   const { state, env, repoDir, dir, script } = setupLane(t);
   const marker = path.join(dir, 'killed');
-  const child = laneSpawn(['run', '--repo', 'r', '--lane', 'default', '--', process.execPath, script, marker], { env, cwd: repoDir });
+  const release = path.join(path.dirname(state), 'release');
+  const child = laneSpawn(['run', '--repo', 'r', '--lane', 'default', '--', process.execPath, script, paths(state).leases, marker, release], { env, cwd: repoDir });
+  t.after(() => releaseAndReap(child, release, { state }));
   let stderr = '';
   child.stderr.on('data', (d) => { stderr += d; });
-  const exited = new Promise((resolve) => child.on('close', resolve));
+  let code = null;
+  child.on('close', (c) => { code = c; });
   await waitFor(() => fs.existsSync(marker), { timeoutMs: 60_000, intervalMs: 100 });
   const id = fs.readdirSync(paths(state).leases).find((f) => f.endsWith('.json')).slice(0, -'.json'.length);
+  assert.match(fs.readFileSync(`${fs.readFileSync(marker, 'utf8')}/memory.events`, 'utf8'), /^oom_kill [1-9]/m, 'the kill is observable');
+  // a heartbeat after the kill has sampled it, so only the settlement order keeps the reason off a cancel
+  const killSeenAt = Date.now();
+  await waitFor(() => readLease(state, id)?.heartbeatAt > killSeenAt, { timeoutMs: 30_000 });
   const cancelled = await laneRun(['cancel', id], { env });
   assert.equal(cancelled.code, 0, `cancel stderr: ${cancelled.stderr}`);
-  assert.equal(await exited, 130, stderr);
+  await waitFor(() => code !== null, { timeoutMs: 60_000 });
+  assert.equal(code, 130, stderr);
   const result = JSON.parse((await laneRun(['result', id, '--json'], { env })).stdout);
   assert.equal(result.exit, 130);
   assert.equal(result.cancelled, true);
