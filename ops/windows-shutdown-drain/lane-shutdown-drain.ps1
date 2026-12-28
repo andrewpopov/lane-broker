@@ -7,9 +7,11 @@
 # The drain stops this runner's in-flight jobs with a `runner-shutdown` record, so their submitters hear at once instead of waiting
 # for the queue to give up on a silent runner.
 #
+# -Account is the WSL account the runner runs as.
 # -Check starts the WSL side, prints which agents a shutdown would drain, and exits. It drains nothing.
 param(
   [string]$Distro = 'Ubuntu',
+  [string]$Account = '_lanerunner',
   [string]$DrainScript = '/usr/local/lib/lane-broker/lane-shutdown-drain.sh',
   [int]$TimeoutSeconds = 60,
   [string]$LogPath = "$env:LOCALAPPDATA\lane-shutdown-drain.log",
@@ -17,11 +19,6 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-
-if ($Check) {
-  'check' | & wsl.exe -d $Distro -u root -- $DrainScript
-  exit $LASTEXITCODE
-}
 
 Add-Type -ReferencedAssemblies System.Windows.Forms -TypeDefinition @'
 using System;
@@ -33,21 +30,22 @@ using System.Windows.Forms;
 
 public class LaneShutdownDrainForm : Form {
   const int WM_QUERYENDSESSION = 0x0011, WM_ENDSESSION = 0x0016;
-  const int RetryMs = 60000, ListTimeoutMs = 15000;
+  const int RetryMs = 60000, ListTimeoutMs = 15000, AttachWaitMs = 10000;
   [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern bool ShutdownBlockReasonCreate(IntPtr hWnd, string reason);
   [DllImport("user32.dll")] static extern bool ShutdownBlockReasonDestroy(IntPtr hWnd);
   [DllImport("kernel32.dll", SetLastError = true)] static extern bool SetProcessShutdownParameters(uint level, uint flags);
 
-  readonly string distro, drainScript, logPath;
+  readonly string distro, drainCommand, logPath;
   readonly int timeoutMs;
   readonly object logLock = new object();
   readonly System.Windows.Forms.Timer retry = new System.Windows.Forms.Timer();
+  readonly ManualResetEvent outputDone = new ManualResetEvent(false);
   volatile Process held;
   int attaching;
   bool drained;
 
-  public LaneShutdownDrainForm(string distro, string drainScript, int timeoutSeconds, string logPath) {
-    this.distro = distro; this.drainScript = drainScript; this.timeoutMs = timeoutSeconds * 1000; this.logPath = logPath;
+  public LaneShutdownDrainForm(string distro, string drainCommand, int timeoutSeconds, string logPath) {
+    this.distro = distro; this.drainCommand = drainCommand; this.timeoutMs = timeoutSeconds * 1000; this.logPath = logPath;
     ShowInTaskbar = false; WindowState = FormWindowState.Minimized; FormBorderStyle = FormBorderStyle.FixedToolWindow; Opacity = 0;
     // Windows asks higher levels first (default 0x280): the held wsl.exe must still be alive when this window is asked.
     if (!SetProcessShutdownParameters(0x3FF, 0)) Log("SetProcessShutdownParameters failed: " + Marshal.GetLastWin32Error());
@@ -68,8 +66,9 @@ public class LaneShutdownDrainForm : Form {
     var psi = new ProcessStartInfo("wsl.exe", "--list --running --quiet") { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true };
     psi.EnvironmentVariables["WSL_UTF8"] = "1";
     using (var p = Process.Start(psi)) {
+      var output = p.StandardOutput.ReadToEndAsync();
       if (!p.WaitForExit(ListTimeoutMs)) { p.Kill(); throw new TimeoutException("wsl --list did not answer"); }
-      var names = p.StandardOutput.ReadToEnd().Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
+      var names = output.Result.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
       return Array.Exists(names, n => string.Equals(n.Trim(), distro, StringComparison.OrdinalIgnoreCase));
     }
   }
@@ -81,10 +80,14 @@ public class LaneShutdownDrainForm : Form {
     ThreadPool.QueueUserWorkItem(delegate {
       try {
         if (!DistroRunning()) return;
-        var p = Process.Start(new ProcessStartInfo("wsl.exe", "-d " + distro + " -u root -- " + drainScript) {
+        var p = Process.Start(new ProcessStartInfo("wsl.exe", "-d \"" + distro + "\" -u root -- " + drainCommand) {
           UseShellExecute = false, CreateNoWindow = true, RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true,
         });
-        p.OutputDataReceived += delegate(object s, DataReceivedEventArgs e) { if (!string.IsNullOrEmpty(e.Data)) Log("wsl: " + e.Data); };
+        outputDone.Reset();
+        p.OutputDataReceived += delegate(object s, DataReceivedEventArgs e) {
+          if (e.Data == null) outputDone.Set();
+          else if (e.Data != "") Log("wsl: " + e.Data);
+        };
         p.ErrorDataReceived += delegate(object s, DataReceivedEventArgs e) { if (!string.IsNullOrEmpty(e.Data)) Log("wsl: " + e.Data); };
         p.BeginOutputReadLine();
         p.BeginErrorReadLine();
@@ -98,12 +101,13 @@ public class LaneShutdownDrainForm : Form {
   }
 
   void Drain() {
+    for (int waited = 0; Thread.VolatileRead(ref attaching) == 1 && waited < AttachWaitMs; waited += 100) Thread.Sleep(100);
     var p = held;
     if (!Alive()) { Log("nothing drained: WSL is not running, or its held process is gone"); return; }
     p.StandardInput.Write("drain\n");
     p.StandardInput.Flush();
     if (!p.WaitForExit(timeoutMs)) { Log("the drain did not finish in " + timeoutMs + " ms; continuing shutdown"); return; }
-    p.WaitForExit(); // the last output lines reach the log
+    outputDone.WaitOne(2000); // the last output lines reach the log
     Log("exit " + p.ExitCode);
   }
 
@@ -116,12 +120,17 @@ public class LaneShutdownDrainForm : Form {
       finally { ShutdownBlockReasonDestroy(Handle); }
     } else if (m.Msg == WM_ENDSESSION && m.WParam == IntPtr.Zero && drained) {
       drained = false;
-      Log("the shutdown was cancelled; attaching again, which lifts this script's drain");
-      Attach();
+      Log("the shutdown was cancelled; a drained runner takes no work until `lane undrain` or the next WSL start (README.md)");
+      if (!Alive()) Attach();
     }
     base.WndProc(ref m);
   }
 }
 '@
 
-[System.Windows.Forms.Application]::Run((New-Object LaneShutdownDrainForm($Distro, $DrainScript, $TimeoutSeconds, $LogPath)))
+if ($Check) {
+  'check' | & wsl.exe -d $Distro -u root -- $DrainScript $Account
+  exit $LASTEXITCODE
+}
+
+[System.Windows.Forms.Application]::Run((New-Object LaneShutdownDrainForm($Distro, "$DrainScript $Account", $TimeoutSeconds, $LogPath)))

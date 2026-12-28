@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { probeLifetimeScope, supervisorLaunch } from '../cpu-limit.js';
-import { MEMORY_STALLED_REASON, RUNNER_SHUTDOWN_REASON, ensureStateDirs, kernelBootId, processStartTime, readJsonSafe } from '../state.js';
+import { MEMORY_STALLED_REASON, RUNNER_SHUTDOWN_REASON, RUNNER_SHUTDOWN_UNPROVEN_REASON, ensureStateDirs, kernelBootId, processStartTime, readJsonSafe } from '../state.js';
 import { readProcCpuRows } from '../preemptible.js';
 import { isProcessAlive } from '../process-liveness.js';
 import { childExitSafeFlags } from '../node-exit-safe.js';
@@ -542,7 +542,7 @@ export class ExecutionDriver {
       const since = record.uploadSince ?? this.now();
       if (record.uploadSince === undefined) this.#cas(execId, ['SETTLING'], { uploadSince: since });
         // The host is going down: telling the queue the job stopped matters more than its log.
-      const budgetMs = result.reason === RUNNER_SHUTDOWN_REASON ? this.timing.shutdownUploadMs : this.timing.uploadRetryMs;
+      const budgetMs = [RUNNER_SHUTDOWN_REASON, RUNNER_SHUTDOWN_UNPROVEN_REASON].includes(result.reason) ? this.timing.shutdownUploadMs : this.timing.uploadRetryMs;
       const remainingMs = () => since + budgetMs - this.now();
       let outputs;
       let uploadError;

@@ -116,7 +116,7 @@ const canaries = [
   ['a pulled ticket runs end to end, and its outputs are PUT under the host prefix the queue and the runner both derive', UPLOAD, ['`${host}/${ticketId}/e${epoch}/${name}`', '`${ticketId}/e${epoch}/${name}`']],
   ['stored artifacts are spooled to a temp file and PUT under the same prefix, with their hash and size in the finish', UPLOAD, ['await put(\'artifacts\', artifactsFile)', 'await put(\'artifacts\', artifactsFile.replace(/spool$/, "none"))'], /ENOENT/],
   ['a log PUT that keeps failing finishes with uploadError once uploadRetryMs has passed, and still finishes the ticket', 'agent/execution.js', ['if (remainingMs() <= 0) uploadError = err.message;', 'if (false) uploadError = err.message;']],
-  ['a job stopped by a host shutdown is finished within shutdownUploadMs when its upload never answers', 'agent/execution.js', ['result.reason === RUNNER_SHUTDOWN_REASON ? this.timing.shutdownUploadMs : this.timing.uploadRetryMs', 'this.timing.uploadRetryMs']],
+  ['a job stopped by a host shutdown is finished within shutdownUploadMs when its upload never answers', 'agent/execution.js', ['[RUNNER_SHUTDOWN_REASON, RUNNER_SHUTDOWN_UNPROVEN_REASON].includes(result.reason) ? this.timing.shutdownUploadMs : this.timing.uploadRetryMs', 'this.timing.uploadRetryMs']],
 ];
 
 scenarioSuite('agent outputs and uploads on a disposable Postgres', { scenarios, canaries });

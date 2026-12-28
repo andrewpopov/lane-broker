@@ -1,6 +1,7 @@
 import test, { afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
@@ -40,8 +41,8 @@ function agentOf(ctx) {
 const record = (ctx, name, subphase) => fs.writeFileSync(path.join(ctx.root, 'agent', 'executions', `${name}.json`), `${JSON.stringify({ subphase }, null, 2)}\n`);
 const drainMarker = (ctx) => path.join(ctx.env.LANE_BROKER_STATE, 'remote-drain.json');
 
-function run(proc, input, env = {}) {
-  const child = spawn('bash', [SCRIPT], { env: { PATH: process.env.PATH, LANE_BROKER_TEST_PROC_DIR: proc, LANE_SHUTDOWN_DRAIN_WAIT_MS: '15000', LANE_SHUTDOWN_SETTLE_SECONDS: '1', ...env } });
+function run(proc, input, env = {}, account = os.userInfo().username) {
+  const child = spawn('bash', [SCRIPT, account], { env: { PATH: process.env.PATH, LANE_BROKER_TEST_PROC_DIR: proc, LANE_SHUTDOWN_DRAIN_WAIT_MS: '15000', LANE_SHUTDOWN_SETTLE_SECONDS: '1', ...env } });
   let out = '';
   child.stdout.on('data', (d) => { out += d; });
   child.stderr.on('data', (d) => { out += d; });
@@ -85,34 +86,38 @@ test('a missing executions directory fails the drain instead of counting as none
   assert.match(out, /cannot read/);
 });
 
-test('starting again lifts a shutdown drain left from this boot, and leaves a person\'s drain alone', opts, async () => {
+test('a record that cannot be parsed, or is not a file, fails the drain instead of counting as settled', opts, async () => {
   const ctx = setupRunner();
   const proc = fakeProc({ 41: agentOf(ctx) });
-  await run(proc, 'drain\n');
-  assert.equal(JSON.parse(fs.readFileSync(drainMarker(ctx), 'utf8')).shutdown, true);
-  assert.match((await run(proc, '')).out, /lifting the drain/);
-  assert.equal(fs.existsSync(drainMarker(ctx)), false);
-  spawnSync(process.execPath, [BIN, 'drain', 'by hand'], { env: ctx.env });
-  assert.equal(fs.existsSync(drainMarker(ctx)), true);
-  assert.deepEqual(await run(proc, ''), { code: 0, out: 'ready\n' });
-  assert.equal(fs.existsSync(drainMarker(ctx)), true);
+  const bad = path.join(ctx.root, 'agent', 'executions', 'x.json');
+  fs.writeFileSync(bad, '{');
+  assert.equal((await run(proc, 'drain\n')).code, 1);
+  fs.rmSync(bad);
+  assert.equal(spawnSync('mkfifo', [bad]).status, 0);
+  const { code, out } = await run(proc, 'drain\n');
+  assert.equal(code, 1);
+  assert.match(out, /x\.json is not a file/);
 });
 
-test('EOF and check drain nothing, and only a running agent of one plain account counts', opts, async () => {
+test('an unknown account is refused', opts, async () => {
+  assert.deepEqual(await run(fakeProc({}), 'drain\n', {}, 'no-such-account'), { code: 2, out: "no such account: 'no-such-account'\n" });
+});
+
+test('EOF and check drain nothing, and only a running agent of the runner\'s account counts', opts, async () => {
   const ctx = setupRunner();
   const me = process.getuid();
   const agent = agentOf(ctx);
   const proc = fakeProc({
     41: agent, 42: { argv: ['node', BIN, 'agent', '--check'] }, 43: { argv: ['node', BIN, 'run', 'agent'] }, 44: { argv: ['bash'] },
-    45: { ...agent, uids: [me + 1000, me, me, me] }, 46: { ...agent, argv: ['sudo', 'x/bin/lane.js', 'agent'] },
+    45: { ...agent, uids: [me + 1000, me, me, me] }, 47: { ...agent, uids: Array(4).fill(me + 1000) }, 46: { ...agent, argv: ['sudo', 'x/bin/lane.js', 'agent'] },
   });
   assert.deepEqual(await run(proc, ''), { code: 0, out: 'ready\n' });
   const { code, out } = await run(proc, 'check\n');
   assert.equal(code, 0);
-  assert.equal(out, `ready\nwould drain agent 41 (uid ${me}, state ${ctx.env.LANE_BROKER_STATE})\n`);
+  assert.equal(out, `ready\nwould drain agent 41 (${os.userInfo().username}, state ${ctx.env.LANE_BROKER_STATE})\n`);
   assert.equal(fs.existsSync(drainMarker(ctx)), false);
 });
 
 test('drain with no agent says so and exits 3', opts, async () => {
-  assert.deepEqual(await run(fakeProc({ 44: { argv: ['bash'] } }), 'drain\n'), { code: 3, out: 'ready\nno lane agent is running\n' });
+  assert.deepEqual(await run(fakeProc({ 44: { argv: ['bash'] } }), 'drain\n'), { code: 3, out: 'ready\nno lane agent is running as ' + os.userInfo().username + '\n' });
 });
