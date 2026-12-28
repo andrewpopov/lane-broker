@@ -3,13 +3,13 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import zlib from 'node:zlib';
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
 import { afterEach } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { freshEnv, writeGlobalConfig, writeRepoConfig, gitFixture, laneRun, laneSpawn, waitFor, scaledMs, timeScale, GENEROUS_PROBE_DEADLINE_MS, BIN } from './helpers.js';
 import { paths, readJsonSafe } from '../src/state.js';
 import { makeTmpDir, reapProcessesInheriting } from './helpers/tmp.js';
 import { CAPABILITIES } from '../src/capabilities.js';
+import { repoTemplate } from './git-template.js';
 
 /**
  * The fake-ssh transport harness shared by tests/remote-client.test.js
@@ -423,18 +423,14 @@ export function clientEnv(binDir, extra) {
 /** Build a fresh git-tracked worktree source dir; buildManifest requires `git ls-files`. */
 export function makeGitWorktree(files) {
   const dir = tmpDir('remote-client-src');
-  execFileSync('git', ['-c', 'init.defaultBranch=main', 'init', '-q'], { cwd: dir });
+  repoTemplate.copyInto(dir, gitFixture);
   for (const [rel, content] of Object.entries(files)) {
     const abs = path.join(dir, rel);
     fs.mkdirSync(path.dirname(abs), { recursive: true });
     fs.writeFileSync(abs, content);
   }
-  execFileSync('git', ['add', '-A'], { cwd: dir });
-  execFileSync(
-    'git',
-    ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', '-c', 'commit.gpgsign=false', 'commit', '-q', '-m', 'x'],
-    { cwd: dir },
-  );
+  gitFixture(['add', '-A'], dir);
+  gitFixture(['commit', '-q', '-m', 'x'], dir);
   return dir;
 }
 
@@ -495,7 +491,7 @@ export function setup({ ssh = 'normal', cpuAdmissionPercent, weight = 1, cpuCore
   writeRepoConfig(repoDir, { version: 1, lanes: { default: { weight, ...(cpuCores !== undefined ? { cpuCores } : {}), remote: true, remotePolicy: 'remote-first' } } });
   // remote-first: this harness exercises remote mechanics; speed-aware placement (BRAIN-548) has its own tests
   // and would otherwise keep a ticket local once the lane has local history.
-  gitFixture(['init', '-q'], repoDir);
+  repoTemplate.copyInto(repoDir, gitFixture);
   return { env: { ...env, PATH: `${binDir}${path.delimiter}${env.PATH}` }, home, state, repoDir, runnerRoot, probeLogPath, runnerHome, runnerState, teePath, violationsPath, haveLogPath, execCmdsPath };
 }
 

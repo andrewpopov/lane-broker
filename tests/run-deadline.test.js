@@ -2,9 +2,9 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { freshEnv, writeGlobalConfig, writeRepoConfig, laneRun } from './helpers.js';
+import { freshEnv, writeGlobalConfig, writeRepoConfig, laneRun, waitFor } from './helpers.js';
 import { setup as remoteSetup } from './remote-harness.js';
-import { paths } from '../src/state.js';
+import { paths, isCancelled, readJsonSafe } from '../src/state.js';
 import { relayedSettlement } from '../src/reasons.js';
 import { RunDeadline } from '../src/run-deadline.js';
 
@@ -57,10 +57,30 @@ test('audit mode never kills', async () => {
 test('a cancel that lands while the deadline kill is under way does not rewrite it', async () => {
   const s = setup({ deadlineMs: 2000 });
   const term = path.join(s.repoDir, 'got-term');
-  const running = run(s, node(`process.on('SIGTERM', () => { require('fs').writeFileSync(${JSON.stringify(term)}, ''); setTimeout(() => process.exit(0), 2000); }); setInterval(() => {}, 1000);`));
-  while (!fs.existsSync(term)) await new Promise((resolve) => { setTimeout(resolve, 50); });
-  const [lease] = fs.readdirSync(paths(s.state).leases).filter((name) => name.endsWith('.json'));
-  await laneRun(['cancel', path.basename(lease, '.json')], { env: s.env, cwd: s.repoDir });
+  const release = path.join(s.repoDir, 'release');
+  // The child ends on `release` alone, polled from its start, so it never outlives the test even if SIGTERM never came.
+  const running = run(s, node(`const fs = require('fs'); process.on('SIGTERM', () => { fs.writeFileSync(${JSON.stringify(term)}, ''); }); setInterval(() => { if (fs.existsSync(${JSON.stringify(release)})) process.exit(0); }, 20);`));
+  let cancelling = null;
+  try {
+    await waitFor(() => fs.existsSync(term));
+    const [leaseName] = fs.readdirSync(paths(s.state).leases).filter((name) => name.endsWith('.json'));
+    const id = path.basename(leaseName, '.json');
+    // `lane cancel` returns only once the lease is gone, which needs the child released first: it is awaited after the finally.
+    let cancelReturned = false;
+    cancelling = laneRun(['cancel', id], { env: s.env, cwd: s.repoDir }).finally(() => { cancelReturned = true; });
+    const notReturned = () => {
+      if (cancelReturned) throw new Error('lane cancel returned before the child was released');
+    };
+    await waitFor(() => { notReturned(); return isCancelled(s.state, id); });
+    // The marker is written before the supervisor acts on it: a heartbeat after it has run the cancel check.
+    const leaseFile = path.join(paths(s.state).leases, leaseName);
+    const markedAt = readJsonSafe(leaseFile)?.heartbeatAt ?? 0;
+    await waitFor(() => { notReturned(); return (readJsonSafe(leaseFile)?.heartbeatAt ?? 0) > markedAt; });
+  } finally {
+    fs.writeFileSync(release, '');
+  }
+  const cancelled = await cancelling;
+  assert.equal(cancelled.code, 0, cancelled.stderr);
   assert.equal((await running).code, 124);
   const [row] = historyOf(s.state);
   assert.deepEqual([row.exit, row.reason, row.cancelled], [124, 'deadline_exceeded', undefined]);

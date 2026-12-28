@@ -85,12 +85,22 @@ test('any runner id the queue accepts can be blocked and allowed', async () => {
 });
 
 test('usage errors exit 2 and reach no queue', async () => {
-  const { env } = freshEnv();
+  const calls = [];
+  const exec = async (...args) => { calls.push(args); throw new Error('a usage error reached the queue'); };
   for (const args of [
     ['block-tests'], ['block-tests', 'a2'], ['block-tests', 'a2', '--reason', '  '], ['block-tests', 'a2', '--reason', 'x'.repeat(201)], ['block-tests', 'a2', '--reason', 'two\nlines'],
     ['block-tests', 'A2;', '--reason', 'why'], ['block-tests', 'a2', 'x', '--reason', 'why'], ['block-tests', 'a2', '--reason', 'why', '--for', 'soon'], ['block-tests', 'a2', '--reason', 'why', '--for', '0s'],
     ['block-tests', 'a2', '--reason', 'why', '--force'], ['allow-tests'], ['allow-tests', 'a2', '--reason', 'why'],
   ]) {
+    const [sub, ...rest] = args;
+    const out = await captured(() => runnerBlockCommand(sub, rest, { config: {}, exec }));
+    assert.ok(typeof out.result.usage === 'string' && out.result.usage.length > 0, `${args.join(' ')}: ${JSON.stringify(out.result)} ${out.stderr}`);
+    assert.equal(out.stdout, '', args.join(' '));
+  }
+  assert.deepEqual(calls, []);
+  // the program maps a usage result to exit 2 with nothing on stdout
+  const { env } = freshEnv();
+  for (const args of [['block-tests'], ['allow-tests']]) {
     const r = await laneRun(['runner', ...args], { env: { ...env, PATH: '/nonexistent' } });
     assert.deepEqual([r.code, r.stdout], [2, ''], `${args.join(' ')}: ${r.stderr}`);
   }
