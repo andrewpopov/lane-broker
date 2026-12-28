@@ -7,7 +7,7 @@ import { classifyPullTerminal } from './pull-ticket.js';
 import { needsProtocol2 } from './remote-client.js';
 import { RemoteIneligibleError, buildManifest as realBuildManifest, scrubbedGitEnv } from './remote-manifest.js';
 import { pullServices } from './pull-services.js';
-import { hidesEdits } from './result-cache.js';
+import { NON_VERDICT_EXITS, hidesEdits } from './result-cache.js';
 import { lookupTicketByKey } from './ticket-by-key.js';
 
 /**
@@ -21,7 +21,6 @@ const REPO_CONFIG = '.lane-broker.json';
 const REGULAR_MODES = new Set(['100644', '100755']);
 const LIVE = 'live';
 const TERMINAL_STATES = new Set(['finished', 'cancelled', 'lost', 'withdrawn']);
-const CUT_EXITS = new Set([124, 137]);
 
 const usage = (message) => ({ problems: [message], exitCode: USAGE_EXIT });
 
@@ -155,8 +154,13 @@ export function verdictOf(row, opened) {
     if (expected.protocol === 1 && result.infraError !== false) return verdict('lost', 'a protocol 1 exit 0 without infraError false is not a command result');
     return verdict('green');
   }
-  if (CUT_EXITS.has(decision.exit)) return verdict('cut', `exit ${decision.exit}`);
-  return verdict('red', `exit ${decision.exit}${decision.phase && decision.phase !== 'command' ? ` in ${decision.phase}` : ''}`);
+  // red is only the command's own failure, as `isQualifyingRed` (src/result-cache.js) has it
+  const end = `exit ${decision.exit}`;
+  if (result.signal) return verdict('cut', `signal ${result.signal}`);
+  if (decision.exit === 124 || decision.exit === 130 || decision.exit >= 128) return verdict('cut', end);
+  if (decision.phase && decision.phase !== 'command') return verdict('lost', `${end} in ${decision.phase}; the command never ran`);
+  if (NON_VERDICT_EXITS.has(decision.exit)) return verdict('lost', end);
+  return verdict('red', end);
 }
 
 /** 0 when every package's highest attempt is green, 1 when any is red, else 75. */

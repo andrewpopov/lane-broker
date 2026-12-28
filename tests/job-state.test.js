@@ -205,6 +205,42 @@ test('exits 124 and 137 and a cancelled ticket are cut; exit 1 is red; state los
   assert.equal(verdictOf(rowFor(t, job, { state: 'queued', result: null }), job).verdict, 'live');
 });
 
+test('a non-zero exit in deps or setup is lost and says the command never ran', (t) => {
+  const job = opened(fixture(t, { lane: SETUP_LANE }));
+  for (const phase of ['deps', 'setup']) {
+    assert.deepEqual(verdictOf(rowFor(t, job, { phase, exit: 1 }), job), { verdict: 'lost', reason: `exit 1 in ${phase}; the command never ran` });
+  }
+});
+
+test('a completed exit 130 is cut', (t) => {
+  const job = opened(fixture(t));
+  assert.deepEqual(verdictOf(rowFor(t, job, { exit: 130 }), job), { verdict: 'cut', reason: 'exit 130' });
+});
+
+test('a completed exit 143 is cut', (t) => {
+  const job = opened(fixture(t));
+  assert.deepEqual(verdictOf(rowFor(t, job, { exit: 143 }), job), { verdict: 'cut', reason: 'exit 143' });
+});
+
+test('SIGKILL with exit null is cut and names the signal', (t) => {
+  for (const lane of [JOB_LANE, SETUP_LANE]) {
+    const job = opened(fixture(t, { lane }));
+    assert.deepEqual(verdictOf(rowFor(t, job, { exit: null, signal: 'SIGKILL' }), job), { verdict: 'cut', reason: 'signal SIGKILL' });
+  }
+});
+
+test('exit 75 is lost, not red', (t) => {
+  const job = opened(fixture(t));
+  assert.deepEqual(verdictOf(rowFor(t, job, { exit: 75 }), job), { verdict: 'lost', reason: 'exit 75' });
+});
+
+test('exit 1 is red for protocol 1, which has no phase, and in phase command for protocol 2', (t) => {
+  for (const lane of [JOB_LANE, SETUP_LANE]) {
+    const job = opened(fixture(t, { lane }));
+    assert.deepEqual(verdictOf(rowFor(t, job, { exit: 1 }), job), { verdict: 'red', reason: 'exit 1' }, `protocol ${job.protocol}`);
+  }
+});
+
 // ---- openJob: everything belongs to one clean commit ----
 
 test('the hash of openJob is the one buildManifest gives with the lane remoteExclude, and with remoteOmitEscapingSymlinks', (t) => {
