@@ -117,10 +117,17 @@ async function sweepTickets(ctx, state, summary) {
 
 const isOldBlob = (lastModified, now) => Number.isFinite(lastModified) && now - lastModified > BLOB_MIN_AGE_MS;
 
-async function sweepBlobs(ctx, summary) {
+// one blobs/<ns>/ folder: a listing that fails is a failure of this folder only, the run goes on to the next
+async function sweepBlobFolder(ctx, summary, folder, listedAt) {
   const { snapBucket } = ctx.settings.rustfs;
-  const listedAt = ctx.now();
-  const candidates = (await ctx.s3.listObjects(snapBucket, { prefix: 'blobs/' }))
+  let listed;
+  try {
+    listed = await ctx.s3.listObjects(snapBucket, { prefix: folder });
+  } catch (err) {
+    summary.failures.push({ key: folder, error: err.message });
+    return;
+  }
+  const candidates = listed
     .filter((object) => isOldBlob(object.lastModified, listedAt))
     .map((object) => ({ object, match: BLOB_KEY.exec(object.key) }))
     .filter(({ match }) => match !== null)
@@ -143,6 +150,23 @@ async function sweepBlobs(ctx, summary) {
         summary.failures.push({ key, error: err.message });
       }
     }
+  }
+}
+
+// the store gives up on one listing of every blob (BRAIN-5843), so each blobs/<ns>/ folder is listed and swept on its own, starting at another folder each hour
+async function sweepBlobs(ctx, summary) {
+  const { snapBucket } = ctx.settings.rustfs;
+  const listedAt = ctx.now();
+  const folders = await ctx.s3.listCommonPrefixes(snapBucket, { prefix: 'blobs/' });
+  if (folders.length === 0) return;
+  const first = Math.floor(listedAt / HOUR_MS) % folders.length;
+  for (let i = 0; i < folders.length; i++) {
+    if (i > 0 && overBudget(ctx)) {
+      summary.budgetCut = true;
+      return;
+    }
+    await sweepBlobFolder(ctx, summary, folders[(first + i) % folders.length], listedAt);
+    if (summary.budgetCut) return;
   }
 }
 
