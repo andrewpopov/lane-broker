@@ -26,7 +26,12 @@ const LONGEST_TREE_ID = 'f'.repeat(64);
 const FILES_ARG = '{files}';
 const NAME_RE = /^[A-Za-z0-9._-]+$/;
 const TOP_KEYS = ['version', 'inventory', 'jobs'];
-const JOB_KEYS = ['lane', 'inventory', 'limitMinutes', 'slow', 'wide', 'command', 'packages'];
+const JOB_KEYS = ['lane', 'inventory', 'limitMinutes', 'slow', 'wide', 'command', 'packages', 'parts'];
+/** PKG-717: a `parts` job is the repo's gate cut as merge-train cuts it (`shardCommand`, src/gate.js), 2 to MAX_PACKAGES parts. */
+const MIN_PARTS = 2;
+export const PARTS_NOTE = "parts: the repo's own gate deals out the files; not checked here";
+export const partCommand = (command, i, n) => ['env', `TRAIN_SHARD=${i}/${n}`, `TRAIN_SHARDS=${n}`, ...command];
+const isPartCount = (value) => Number.isInteger(value) && value >= MIN_PARTS && value <= MAX_PACKAGES;
 const PACKAGE_KEYS = ['match', 'limitMinutes', 'slow'];
 
 /** A refusal that is the caller's usage, not the file's content: exit 64. */
@@ -93,19 +98,23 @@ function limitProblems(where, limit, slow) {
   return [];
 }
 
-function commandProblems(where, command) {
+function commandProblems(where, command, parts) {
   if (!Array.isArray(command) || command.length === 0 || !command.every((arg) => typeof arg === 'string' && arg !== '')) return [`${where}: command must be a non-empty array of non-empty strings`];
+  if (parts) return command.some((arg) => arg.includes(FILES_ARG)) ? [`${where}: a "parts" job's command has no "${FILES_ARG}"; the repo's gate deals out the files`] : [];
   const whole = command.filter((arg) => arg === FILES_ARG).length;
   if (whole !== 1 || command.some((arg) => arg !== FILES_ARG && arg.includes(FILES_ARG))) return [`${where}: command must have "${FILES_ARG}" exactly once, as a whole argument`];
   return [];
 }
+
+const INVENTORY_PROBLEM = `${PACKAGE_FILE}: inventory must be a non-empty array of patterns`;
 
 /** The shape problems of the file's top level; throws JobUsageError when `job` is not one of its jobs. */
 function shapeProblems(doc, job) {
   if (!isObject(doc)) return [`${PACKAGE_FILE}: must be a JSON object`];
   const problems = unknownKeys(doc, TOP_KEYS).map((key) => `${PACKAGE_FILE}: unknown key "${key}"`);
   if (doc.version !== 1) problems.push(`${PACKAGE_FILE}: version must be 1`);
-  if (!isPatternList(doc.inventory)) problems.push(`${PACKAGE_FILE}: inventory must be a non-empty array of patterns`);
+  // a missing inventory is a problem only for a `packages` job (loadJob), but a malformed one always is
+  if (doc.inventory !== undefined && !isPatternList(doc.inventory)) problems.push(INVENTORY_PROBLEM);
   if (!isObject(doc.jobs)) return [...problems, `${PACKAGE_FILE}: jobs must be an object`];
   if (!Object.hasOwn(doc.jobs, job)) throw new JobUsageError(`unknown job "${job}"; ${PACKAGE_FILE} has: ${Object.keys(doc.jobs).sort().join(', ') || 'none'}`);
   return problems;
@@ -132,8 +141,12 @@ function jobProblems(job, def) {
   const problems = [];
   if (typeof def.lane !== 'string' || def.lane === '') problems.push(`${where}: lane must be a lane name`);
   if (def.inventory !== undefined && !isPatternList(def.inventory)) problems.push(`${where}: inventory must be a non-empty array of patterns`);
-  problems.push(...limitProblems(where, def.limitMinutes, def.slow), ...commandProblems(where, def.command));
+  const parts = def.parts !== undefined;
+  problems.push(...limitProblems(where, def.limitMinutes, def.slow), ...commandProblems(where, def.command, parts));
   for (const key of ['slow', 'wide']) if (def[key] !== undefined && !isReason(def[key])) problems.push(`${where}: ${key} must be a non-empty reason`);
+  if (parts && def.packages !== undefined) return [...problems, `${where}: has both "parts" and "packages"; a job has one of them`];
+  if (parts) return isPartCount(def.parts) ? problems : [...problems, `${where}: parts must be a whole number from ${MIN_PARTS} to ${MAX_PACKAGES}`];
+  if (def.packages === undefined) return [...problems, `${where}: needs "packages" or "parts"`];
   if (!isObject(def.packages) || Object.keys(def.packages).length === 0) return [...problems, `${where}: packages must be a non-empty object`];
   if (Object.keys(def.packages).length > MAX_PACKAGES) problems.push(`${where}: has ${Object.keys(def.packages).length} packages; at most ${MAX_PACKAGES}`);
   for (const [name, pkg] of Object.entries(def.packages)) {
@@ -269,12 +282,15 @@ export function loadJob({ root, job, globalCfg }) {
 
   // each check below runs whenever its own inputs are sound, so one run names every problem
   const repo = jobRepoName(root);
-  const entries = isObject(def.packages) ? Object.entries(def.packages) : [];
-  const names = entries.map(([name]) => name);
+  // a `parts` job: part-1 to part-N, each the job's command behind merge-train's TRAIN_SHARD; no file selection
+  const parts = def.parts !== undefined && def.packages === undefined ? (isPartCount(def.parts) ? def.parts : 0) : null;
+  const entries = parts !== null ? [] : isObject(def.packages) ? Object.entries(def.packages) : [];
+  const names = parts !== null ? Array.from({ length: parts }, (_, i) => `part-${i + 1}`) : entries.map(([name]) => name);
   if (NAME_RE.test(job)) problems.push(...nameProblems(repo, job, names.filter((name) => NAME_RE.test(name))));
+  const inventory = def.inventory ?? doc.inventory;
+  if (parts === null && def.inventory === undefined && doc.inventory === undefined) problems.push(INVENTORY_PROBLEM);
   let split = null;
   let listing = null;
-  const inventory = def.inventory ?? doc.inventory;
   const usable = entries.filter(([, pkg]) => isObject(pkg) && isPatternList(pkg.match));
   if (isPatternList(inventory) && usable.length > 0) {
     listing = git(root, ['ls-files', '-z']);
@@ -290,13 +306,19 @@ export function loadJob({ root, job, globalCfg }) {
     problems.push(...unsentProblems(root, facts.lane, [...new Set(Object.values(split.files).flat())].sort()));
     if (git(root, ['ls-files', '-z']) !== listing) problems.push('the tracked file list changed during the check; run it again');
   }
+  // no file is selected, but a snapshot that cannot be built is still found here
+  if (parts !== null && facts !== null && facts.lane !== null) problems.push(...unsentProblems(root, facts.lane, []));
   if (problems.length > 0) return { problems };
 
+  const { remoteOmitEscapingSymlinks, remoteExclude, ...lane } = facts.lane;
+  if (parts !== null) {
+    const packages = names.map((name, i) => ({ name, files: [], limitMinutes: def.limitMinutes, command: partCommand(def.command, i + 1, parts) }));
+    return { problems: [], repo, job, group: jobGroup(repo, job), parts, lane, packages };
+  }
   const packages = names.map((name) => {
     const pkg = def.packages[name];
     const command = def.command.flatMap((arg) => (arg === FILES_ARG ? split.files[name] : [arg]));
     return { name, files: split.files[name], limitMinutes: pkg.limitMinutes ?? def.limitMinutes, command };
   });
-  const { remoteOmitEscapingSymlinks, remoteExclude, ...lane } = facts.lane;
   return { problems: [], repo, job, group: jobGroup(repo, job), lane, packages };
 }
