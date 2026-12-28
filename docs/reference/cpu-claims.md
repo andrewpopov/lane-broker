@@ -107,7 +107,21 @@ smaller is backfilled past it, and the freed cores go to the head. A head too bi
 for a runner on CPU or memory is passed over there, so a large head never wedges a
 small runner and the next aged ticket that runner could fit is reserved instead. A
 runner with nothing of its own running never holds (the head is futile there, as
-BRAIN-418 judges a head on a drained host), so no runner is idled indefinitely. An
+BRAIN-418 judges a head on a drained host), so no runner is idled indefinitely.
+The hold also needs room that can come free soon (PKG-745, queue migration 024). A
+claim of this runner's whose run began `reserve_run_s` (cluster, 1,800 s) ago or
+earlier, counted from `started_at` or else its claim, is old: it promises nothing.
+The head must fit, on processors and memory, the larger of free plus the young
+claims and capacity less the old claims (memory: the first alone when no memory
+capacity is sent, and a head short of free memory is then already passed over when
+the head is picked), and on weight the free weight plus the young claims' weight,
+compared at 4 decimals.
+Otherwise the runner takes the ticket that fits now, and the Postgres log gets
+`reserve-soon: runner <host> does not wait for head <id>: no room soon for <what>`.
+A head that has waited 12 times `reserve_run_s` (6 hours, from `created_at`) is
+held for whatever runs, so small tests cannot take turns past it for ever; the
+rule covers a focus-group hold too, and `reserve_run_s = 0` gives the old rule
+back. Its test is `tests/lane-dispatch-reserve-soon.test.js`. An
 agent at 0.105 or older sends no capacity and never holds back. `lane status` on the
 runner names the ticket it is holding for ([lane status](cli.md#lane-status)).
 
@@ -119,7 +133,8 @@ tickets and every execution whose lane has neither a lease nor a queue record ye
 (fetching, or preparing the snapshot, git and deps), each charged at the limit. `ld_claim`
 offers only a ticket whose `header.weight` (absent or not a number counts 0, capped at the
 limit) fits, so a claim is made only for work the broker can start now. The aged head must fit
-the weight now as well as cores and memory, or the answer is `reserved_for`; its age is the
+the weight now as well as cores and memory, or the answer is `reserved_for`, but only while
+the weight can come free soon by the same rule (free weight plus the young claims' weight); its age is the
 credited age (a ticket with `ages = false` never reserves) and it is picked in claim order,
 so a fresh priority-9 ticket outranks an aged low one. An agent on a queue below 010 claims
 without weights; `claimOnce` flags that as `fallback: true` and logs it once. A ticket whose

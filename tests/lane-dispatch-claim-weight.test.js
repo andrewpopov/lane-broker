@@ -17,15 +17,16 @@ const STALLED = { ...DEAD, reason: 'admission-memory-stalled' };
 
 /**
  * a1 holds ticket 1 (2 cores). Ticket 2 is the big one (7 cores), enqueued a second earlier so it is the oldest, and ticket 3 the small one (4 cores).
- * `big` and `small` override those tickets' options.
+ * `big` and `small` override those tickets' options. `holdWeight` is the hold ticket's weight and `holdAtMs` when a1 claims it (PKG-745: a young claim's weight can come free soon).
  */
-async function aged(w, { big = {}, small = {} } = {}) {
+async function aged(w, { big = {}, small = {}, holdWeight, holdAtMs = 0 } = {}) {
   await setNow(w, at(-1000));
   await enqueue(await w.as(logins.s1), tid(2), { cpu: 7, ...big });
   await setNow(w, at(0));
   const s1 = await w.as(logins.s1);
-  await enqueue(s1, tid(1), { cpu: 2, laneKey: 'lk-hold' });
+  await enqueue(s1, tid(1), { cpu: 2, laneKey: 'lk-hold', weight: holdWeight });
   await enqueue(s1, tid(3), { cpu: 4, ...small });
+  if (holdAtMs !== 0) await setNow(w, at(holdAtMs));
   assert.equal((await claim(await w.as(logins.a1), { cpu: 2 })).id, tid(1), 'a1 takes the hold ticket');
 }
 
@@ -38,7 +39,7 @@ const WEIGHTS = (freeWeight, weightLimit = 4) => ({ capacity: 12, freeWeight, we
 
 const GUARDS = {
   'a head whose weight does not fit now is reserved even though its cores and memory fit, and is claimed once the weight is free': async (w) => {
-    await aged(w, { big: { cpu: 3, weight: 3 }, small: { cpu: 1, weight: 1 } });
+    await aged(w, { big: { cpu: 3, weight: 3 }, small: { cpu: 1, weight: 1 }, holdWeight: 2, holdAtMs: 40 * MINUTE });
     const a1 = await a1At(w, AGED);
     assert.deepEqual(await claim(a1, { cpu: 8, ...WEIGHTS(2) }), { status: 'none', reserved_for: tid(2) });
     assert.equal((await claim(a1, { cpu: 8, ...WEIGHTS(3) })).id, tid(2));
@@ -96,7 +97,7 @@ const GUARDS = {
   },
 
   'an elastic head too heavy to fit now is reserved at its floor: the weight it needs is the clamped weight': async (w) => {
-    await aged(w, { big: { cpu: 8, minCpu: 4, weight: 20 }, small: { cpu: 1, weight: 1 } });
+    await aged(w, { big: { cpu: 8, minCpu: 4, weight: 20 }, small: { cpu: 1, weight: 1 }, holdWeight: 1, holdAtMs: 40 * MINUTE });
     const a1 = await a1At(w, AGED);
     assert.deepEqual(await claim(a1, { cpu: 6, ...WEIGHTS(3) }), { status: 'none', reserved_for: tid(2) });
     const got = await claim(a1, { cpu: 6, ...WEIGHTS(4) });
