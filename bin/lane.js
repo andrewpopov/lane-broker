@@ -84,6 +84,7 @@ function usage() {
   lane job check --job <name> [--json]
   lane job plan --job <name> [--json]
   lane job status --job <name> [--json]
+  lane job run --job <name>
   lane doctor --dispatch-only [--node <runner>] [--repo <owner/name>]
   lane agent [--check | --claimable] [--root <remoteRoot>] [--config <dir>]
   lane drain-hook --apply|--lift|--status [--root <remoteRoot>] [--config <dir>]

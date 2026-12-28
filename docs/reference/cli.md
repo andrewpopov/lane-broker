@@ -35,6 +35,7 @@ summary: "Every lane and lane-store command with its flags, the lane run flag ta
 | `lane pull gc --queue-url <url> [--password-file <file>] [--ca-file <file>] [--rows-after <dur>] [--budget <dur>]` | Collects expired ledgers, objects and queue rows. `--password-file` and `--ca-file` are required with a TCP URL and refused with a Unix-socket URL. | [pull transport](pull-transport.md) |
 | `lane job check\|plan --job <name> [--json]` | PKG-713: checks a test job made of packages (`.test-packages.json`), or prints its plan. Submits nothing. Exits `0`, `1` with one line per problem, or `64` for a missing package file, an unknown job or a checkout with no origin. | [below](#lane-job-check-and-lane-job-plan) |
 | `lane job status --job <name> [--json]` | PKG-717: says for each package of a job whether it passed on this commit. Reads the queue; submits nothing. Exits `0` all green, `1` any red, `75` otherwise or when the queue cannot answer, `64` for a checkout that is not clean or any problem of the job file. | [below](#lane-job-status) |
+| `lane job run --job <name>` | PKG-718: submits every package of a job that has no live and no green ticket on this commit, follows them and says which are red. The same command again runs only what did not pass. Exits as `status` does, or `64`, `75`, `130` or a refused submission's own code. | [below](#lane-job-run) |
 | `lane doctor --dispatch-only [--node <runner>] [--repo <owner/name>]` | Checks that this home is a dispatch-only submitter: prints `PASS` or `FAIL` per check and exits `1` if any failed. `--node` defaults to `BOSUN_NODE`. | [resources](runner-resources.md#dispatch-only-node) |
 | `lane agent [--check \| --claimable] [--root <remoteRoot>] [--config <dir>]` | Runs the pull agent daemon until SIGTERM or SIGINT. `--check` probes the queue and the object store once; `--claimable` prints the queue's claimable count. The two exclude each other. `--config` defaults to `~/.config/lane-agent`. | [pull transport](pull-transport.md#pull-agent-client-core) |
 | `lane drain-hook --apply\|--lift\|--status [--root <remoteRoot>] [--config <dir>]` | The verbs bosun runs for a module whose drain is `kind: exec`. Exactly one verb. `--status` exits `75` while the drain is not finished. | [overlays](config-overlays-and-bosun.md) |
@@ -169,7 +170,7 @@ never told to forward to it — both still get the `--log` file.
 
 ### `lane job check` and `lane job plan`
 
-PKG-713. A repo names the packages of one long test job in `.test-packages.json` at its root. Each package is a set of test files that runs, fails and is rerun alone. `lane job check --job <name>` says whether the file is sound. `lane job plan --job <name>` runs the same checks, then prints the lane and each package with its files, limit and exact command. Neither submits anything or reaches the queue. `lane job status` ([below](#lane-job-status)) says which packages passed; running a job (`lane job run`) is PKG-718. To run one package or one file by hand, take its command from `plan` into an ordinary `lane run --detach`.
+PKG-713. A repo names the packages of one long test job in `.test-packages.json` at its root. Each package is a set of test files that runs, fails and is rerun alone. `lane job check --job <name>` says whether the file is sound. `lane job plan --job <name>` runs the same checks, then prints the lane and each package with its files, limit and exact command. Neither submits anything or reaches the queue. `lane job status` ([below](#lane-job-status)) says which packages passed; `lane job run` ([below](#lane-job-run)) runs a job and, run again, only what did not pass. To run one package or one file by hand, take its command from `plan` into an ordinary `lane run --detach`.
 
 ```json
 {"version":1,"inventory":["tests/**/*.test.js"],
@@ -208,6 +209,31 @@ PKG-717. `lane job status --job <name> [--json]` says, for each package of the j
 - Exit `0` when every package is green, `1` when any is red, else `75`. A queue lookup that fails ends the whole read with `75` and says so; it is never read as "no ticket".
 - The queue deletes a finished ticket after a time (7 days by default, `lanePull.rowRetentionMs`); after that the package reads `not started`.
 - Two clones of one origin look up the same keys. Clones whose git writes files differently (line endings, LFS) have another snapshot hash, so each reads the other's result as `lost`; they cannot share a job.
+- A package that passed but left processes behind (`groupReaped: true`; the runner stopped them) is green: the command itself ended with 0, so `run` does not run it again. The result cache is stricter and never serves such a result.
+- A withdrawn ticket holds no key, so it is no attempt: the package reads `not started`, also when the ticket was withdrawn during the lookup.
+- A setup or dependency step that was killed is `lost`, not `cut`: the command never ran. The one exception is the package's own deadline (`deadline_exceeded`), which is `cut` in every phase.
+
+### `lane job run`
+
+PKG-718. `lane job run --job <name>` submits every package of the job that has no live and no green ticket for this commit, follows them all and ends with the lines of `lane job status`. **Run the same command again and only what did not pass runs again.** There is no second command for that.
+
+- It needs what `status` needs (a clean checkout, a sound job file), and two more things, checked before anything is submitted: the job's lane sets `"localRefused": true` (a keyed run on a machine with room for it would be refused with `76`), and no package's `limitMinutes` is above the lane's own limit (the host's `laneDeadlines`, the lane's `deadlineMs`, else the global one; `--deadline` can only shorten it). Otherwise `64`.
+- It reads attempts 1 to 5 of each package once, at its start. A package whose highest attempt is live or green is not submitted. Any other gets the highest attempt found plus one. After attempt 5 it gets none: change a file and commit it. An empty commit or a new message keeps the git tree, and so the used keys. A failed read ends with `75` and submits nothing.
+- Each package is a child `lane run --detach --lane <lane> --group <group> --deadline <limitMinutes>m --timeout 10m --dispatch-key <key> -- <command>`, started without a shell in the checkout with `LANE_BROKER_CONFIG_FROM=worktree`. A child that ends `75` or `76` is tried again with the same key, three times in all, 15 seconds apart. A key held by a ticket of this login that another machine submitted (`73`) is that ticket. Any other refusal stops the submissions; the child's own message is printed as it is and its code is the exit. A key held by another login is `64`, and the message says so.
+- Before each submission it checks that the checkout is still clean and on the same commit and tree. A new commit stops the submissions with `64`, also when it changes no file. Tickets already submitted go on.
+- It follows each ticket by its id every 15 seconds, never by its key. A withdrawn ticket is `lost`, and so is one gone from the queue. After 10 minutes without a good read of a ticket it ends with `75`.
+- Verdicts come from the same function as in `status`. A result for other files (an edit made during the run reached it) reads `lost`, never green, and the next `run` runs it again.
+- Ctrl-C ends this command only (`130`). It cancels no ticket; the same command picks the job up.
+
+What it promises, and what it does not:
+
+- **One command starts at most one test per package,** and a job has at most 8 packages. A ticket withdrawn before it ran may be replaced by a second one.
+- **A live ticket is shared.** Two commands at once, or a command killed and started again, never have two live tests for one package, as long as the files are the same byte for byte and the queue login is the same. The queue gives one ticket per key, and a package with a live ticket gets no new attempt.
+- **A finished red one is not shared, on purpose.** A command that starts after attempt 2 ended red submits attempt 3, also while the command that started attempt 2 still waits for other packages. Each command reports the attempts it chose or found at its start. Five attempts per package is the limit for all commands together.
+- **One exception, accepted on purpose.** The queue deletes finished tickets after 7 days. If that happens between the reads of two commands, they can choose different numbers, and one package can run twice at the same time. Both results are honest and the higher attempt decides. The cost is one extra run.
+- **It does not freeze the checkout.** A file edited while packages are being submitted reaches the later ones; their results read `lost`.
+- **Packages do not shorten the queue.** The work stays the same and the number of tests rises. It is for the few longest jobs started by hand, where losing a whole run is dear. The merge train already runs parts and reruns only the failed ones.
+- **No clock covers the whole job.** `--deadline` limits each attempt, and there are at most five.
 
 ### `lane capabilities --json`
 

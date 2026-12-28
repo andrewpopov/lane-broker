@@ -72,9 +72,9 @@ test('a missing package file, an unknown job, no origin and a bad subcommand exi
   const noOrigin = await run(fixture(t, { origin: null }), ['plan', '--job', 'deep']);
   assert.equal(noOrigin.code, 64);
   assert.match(noOrigin.stderr, /no origin/);
-  const bad = await run(root, ['run', '--job', 'deep']);
+  const bad = await run(root, ['start', '--job', 'deep']);
   assert.equal(bad.code, 64);
-  assert.match(bad.stderr, /use check, plan or status/);
+  assert.match(bad.stderr, /unknown subcommand "start"; use check, plan, status or run/);
   assert.equal((await run(root, ['check'])).code, 64);
   fs.rmSync(path.join(root, PACKAGE_FILE));
   const missing = await run(root, ['plan', '--job', 'deep']);

@@ -8,6 +8,8 @@ import { needsProtocol2 } from './remote-client.js';
 import { RemoteIneligibleError, buildManifest as realBuildManifest, scrubbedGitEnv } from './remote-manifest.js';
 import { pullServices } from './pull-services.js';
 import { NON_VERDICT_EXITS, hidesEdits } from './result-cache.js';
+import { DEADLINE_EXCEEDED_REASON } from './reasons.js';
+import { liveHolder } from './dispatch-key.js';
 import { lookupTicketByKey } from './ticket-by-key.js';
 
 /**
@@ -104,6 +106,7 @@ export function openJob({ root, job, globalCfg, buildManifest = realBuildManifes
     job: loaded,
     lane,
     repo: loaded.repo,
+    commit: before.commit,
     tree: before.tree,
     manifestHash,
     protocol,
@@ -119,13 +122,16 @@ export function queueLookup(cfg, { servicesFor = pullServices } = {}) {
   return (key) => lookupTicketByKey(cfg, undefined, key, { servicesFor: once });
 }
 
-/** For each package, the rows of attempts 1 to 5 that the queue still holds (old ones go one by one, so there can be gaps). A lookup that throws ends the read. */
+/**
+ * For each package, the rows of attempts 1 to 5 that the queue still holds (old ones go one by one, so there can be gaps). A lookup that throws ends the read.
+ * PKG-718: a withdrawn row holds no key (`liveHolder`), so it is no attempt, also when it was withdrawn during the lookup: two readers then choose the same number.
+ */
 export async function readAttempts({ lookup, opened }) {
   const out = [];
   for (const pkg of opened.job.packages) {
     const attempts = [];
     for (let attempt = 1; attempt <= MAX_ATTEMPT; attempt += 1) {
-      const row = await lookup(jobKey({ repo: opened.repo, job: opened.job.job, tree: opened.tree, pkg: pkg.name, attempt }));
+      const row = liveHolder(await lookup(jobKey({ repo: opened.repo, job: opened.job.job, tree: opened.tree, pkg: pkg.name, attempt })));
       if (row) attempts.push({ attempt, row });
     }
     out.push({ name: pkg.name, attempts });
@@ -156,10 +162,12 @@ export function verdictOf(row, opened) {
   }
   // red is only the command's own failure, as `isQualifyingRed` (src/result-cache.js) has it
   const end = `exit ${decision.exit}`;
+  // PKG-718: the package's own deadline is cut in any phase; any other end outside the command, killed or not, is lost: the command never ran
+  if (result.reason === DEADLINE_EXCEEDED_REASON) return verdict('cut', `${end}, deadline exceeded`);
+  if (decision.phase && decision.phase !== 'command') return verdict('lost', `${end}${result.signal ? ` (signal ${result.signal})` : ''} in ${decision.phase}; the command never ran`);
   if (result.signal) return verdict('cut', `signal ${result.signal}`);
   if (decision.exit === 124 || decision.exit === 130 || decision.exit >= 128) return verdict('cut', end);
-  if (decision.phase && decision.phase !== 'command') return verdict('lost', `${end} in ${decision.phase}; the command never ran`);
-  if (NON_VERDICT_EXITS.has(decision.exit)) return verdict('lost', end);
+  if (NON_VERDICT_EXITS.has(decision.exit) || !(decision.exit >= 1)) return verdict('lost', end);
   return verdict('red', end);
 }
 

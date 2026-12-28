@@ -1,14 +1,17 @@
 import { loadGlobalConfigOrError } from './config.js';
 import { JobUsageError, PACKAGE_FILE, PARTS_NOTE, checkoutRoot, loadJob } from './job-packages.js';
 import { UNKNOWN_EXIT, jobExit, openJob, queueLookup, readAttempts, verdictOf } from './job-state.js';
+import { childSubmitter, cleanCheck, laneLimitMs, runJob } from './job-run.js';
+import { pullServices } from './pull-services.js';
 
 /**
  * PKG-713: `lane job check` and `lane job plan` read the checkout and print; neither reaches the queue. PKG-717: `lane job status`
- * also reads the queue, and only reads it: it says which packages passed on this commit and submits nothing.
+ * also reads the queue, and only reads it: it says which packages passed on this commit and submits nothing. PKG-718: `lane job run`
+ * submits what did not pass and follows it (src/job-run.js).
  */
-export const JOB_SUBCOMMANDS = ['check', 'plan', 'status'];
+export const JOB_SUBCOMMANDS = ['check', 'plan', 'status', 'run'];
 export const JOB_USAGE_EXIT = 64;
-const USAGE = 'lane job check|plan|status --job <name> [--json]';
+const USAGE = 'lane job check|plan|status --job <name> [--json] | lane job run --job <name>';
 
 const GIB = 1024 ** 3;
 const MIB = 1024 ** 2;
@@ -55,7 +58,7 @@ const millis = (value) => (value == null ? NaN : Date.parse(value));
 const span = (from, to) => (Number.isFinite(millis(from)) && Number.isFinite(millis(to)) ? millis(to) - millis(from) : null);
 
 /** One package's report: its highest attempt decides, the earlier ones are listed so a pass on a second attempt shows. */
-function packageReport({ name, attempts }, opened) {
+export function packageReport({ name, attempts }, opened) {
   if (attempts.length === 0) return { name, verdict: 'not started', earlier: [] };
   const judged = attempts.map(({ attempt, row }) => ({ attempt, row, ...verdictOf(row, opened) }));
   const last = judged[judged.length - 1];
@@ -72,7 +75,7 @@ function packageReport({ name, attempts }, opened) {
   };
 }
 
-function statusLine(pkg) {
+export function statusLine(pkg) {
   if (pkg.verdict === 'not started') return `${pkg.name}: not started`;
   const parts = [`${pkg.name}: ${pkg.verdict}`, `attempt ${pkg.attempt}`, `ticket ${pkg.ticketId ?? '-'}`, `host ${pkg.host ?? '-'}`];
   parts.push(`waited ${pkg.waitMs === null ? '-' : formatDuration(pkg.waitMs)}`, `ran ${pkg.runMs === null ? '-' : formatDuration(pkg.runMs)}`);
@@ -109,12 +112,59 @@ async function statusCommand(opts, { root, cfg, out, err, servicesFor }) {
   return { exitCode };
 }
 
-export async function jobCommand(sub, args, { cwd = process.cwd(), out = process.stdout, err = process.stderr, globalCfg, servicesFor } = {}) {
+const abortableSleep = (signal) => (ms) => new Promise((resolve) => {
+  const timer = setTimeout(done, ms);
+  function done() {
+    clearTimeout(timer);
+    signal.removeEventListener('abort', done);
+    resolve();
+  }
+  signal.addEventListener('abort', done, { once: true });
+});
+
+/** `lane job run`: the real queue, the real child `lane`, and Ctrl-C that ends this command only. `submit`, `sleep` and `now` can be passed in, for the tests. */
+async function runCommand(opts, { root, cfg, out, err, servicesFor = pullServices, submit, sleep, now }) {
+  const opened = openJob({ root, job: opts.job, globalCfg: cfg });
+  if (opened.problems.length > 0) {
+    for (const problem of opened.problems) err.write(`lane job run: ${problem}\n`);
+    return { exitCode: opened.exitCode };
+  }
+  let services;
+  const once = (c, r) => (services ??= servicesFor(c, r));
+  const getById = async (id) => {
+    const { available, reason, queue } = once(cfg, undefined);
+    if (!available) throw new Error(`pull dispatch is not available here: ${reason}`);
+    return (await queue.get(id)) ?? null;
+  };
+  const controller = new AbortController();
+  const onInterrupt = () => controller.abort();
+  process.on('SIGINT', onInterrupt);
+  try {
+    return await runJob({
+      opened,
+      lookup: queueLookup(cfg, { servicesFor: once }),
+      getById,
+      submit: submit ?? childSubmitter({ root }),
+      isClean: cleanCheck(root, opened),
+      sleep: sleep ?? abortableSleep(controller.signal),
+      ...(now ? { now } : {}),
+      out,
+      err,
+      laneLimitMs: laneLimitMs({ opened, globalCfg: cfg, root }),
+      signal: controller.signal,
+    });
+  } finally {
+    process.off('SIGINT', onInterrupt);
+  }
+}
+
+export async function jobCommand(sub, args, { cwd = process.cwd(), out = process.stdout, err = process.stderr, globalCfg, servicesFor, submit, sleep, now } = {}) {
   if (!JOB_SUBCOMMANDS.includes(sub)) {
-    err.write(`lane job: ${sub === undefined ? 'missing subcommand' : `unknown subcommand "${sub}"`}; use check, plan or status\nusage: ${USAGE}\n`);
+    err.write(`lane job: ${sub === undefined ? 'missing subcommand' : `unknown subcommand "${sub}"`}; use check, plan, status or run\nusage: ${USAGE}\n`);
     return { exitCode: JOB_USAGE_EXIT };
   }
   const opts = parseArgs(args);
+  if (!opts.error && sub === 'run' && opts.json) opts.error = '--json is not supported by run';
   if (opts.error) {
     err.write(`lane job ${sub}: ${opts.error}\nusage: ${USAGE}\n`);
     return { exitCode: JOB_USAGE_EXIT };
@@ -124,6 +174,7 @@ export async function jobCommand(sub, args, { cwd = process.cwd(), out = process
     const cfg = globalCfg ?? loadGlobalConfigOrError().config;
     const root = checkoutRoot(cwd);
     if (sub === 'status') return await statusCommand(opts, { root, cfg, out, err, servicesFor });
+    if (sub === 'run') return await runCommand(opts, { root, cfg, out, err, ...(servicesFor ? { servicesFor } : {}), submit, sleep, now });
     result = loadJob({ root, job: opts.job, globalCfg: cfg });
   } catch (e) {
     if (!(e instanceof JobUsageError)) throw e;
