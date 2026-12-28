@@ -1,6 +1,7 @@
 import { classifyRow, percentile } from './estimates-history.js';
 import { WINDOW_RUNS, WINDOW_MS } from './cpu-estimates.js';
 import { admissibleMemoryBytes, resolveTicketResources } from './resources.js';
+import { MEMORY_KILLED_REASON } from './reasons.js';
 
 /**
  * BRAIN-550: reserve a lane's CPU from what its finished runs actually used (their time-weighted mean cores), not
@@ -57,12 +58,12 @@ export const memoryNeedKey = (repo, lane) => `${repo}\0${lane}`;
 
 const passed = (r) => r.exit === 0 && !r.signal && r.cancelled !== true;
 const cgroupPeakOf = (r) => (Number.isFinite(r.observedCgroupMemoryPeakBytes) && r.observedCgroupMemoryPeakBytes > 0 ? r.observedCgroupMemoryPeakBytes : null);
-const killedWithoutPeak = (r) => (r.signal === 'SIGKILL' || r.exit === 137 || r.reason === GROUP_REAPED_REASON) && cgroupPeakOf(r) === null;
+const killedWithoutPeak = (r) => (r.signal === 'SIGKILL' || r.exit === 137 || r.reason === GROUP_REAPED_REASON || r.reason === MEMORY_KILLED_REASON) && cgroupPeakOf(r) === null;
 
 /**
  * Pure: history rows -> Map<memoryNeedKey(repo, configLane ?? lane), { bytes, failedPeak }>. `bytes` is the learned figure, null below
  * RIGHT_SIZE_MIN_RUNS samples. `failedPeak` is the highest cgroup peak of a run in the window that did not pass and was not cancelled;
- * Infinity when such a run was killed (SIGKILL, exit 137 or its group reaped) and kept no peak (PKG-715); else 0.
+ * Infinity when such a run was killed (SIGKILL, exit 137, its group reaped or `memory-killed`) and kept no cgroup peak (PKG-715); else 0.
  */
 export function memoryNeeds(rows, { now = Date.now() } = {}) {
   const groups = new Map();

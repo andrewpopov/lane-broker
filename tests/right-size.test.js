@@ -252,7 +252,7 @@ async function killedScenario(load) {
 test('PKG-715: a run killed without a peak keeps the declared figure; an ordinary failure or a cancel does not', () => killedScenario(realSrc));
 test('canary: counting only runs with a peak fails the killed-run test', () => assertCanaryFails(RS, ['killedWithoutPeak(r) ? Infinity : cgroupPeakOf(r) ?? 0', 'cgroupPeakOf(r) ?? 0'], killedScenario));
 test('canary: marking every failed run without a peak fails the killed-run test', () => assertCanaryFails(RS,
-  ["(r.signal === 'SIGKILL' || r.exit === 137 || r.reason === GROUP_REAPED_REASON) && cgroupPeakOf(r) === null", 'cgroupPeakOf(r) === null'], killedScenario));
+  ["(r.signal === 'SIGKILL' || r.exit === 137 || r.reason === GROUP_REAPED_REASON || r.reason === MEMORY_KILLED_REASON) && cgroupPeakOf(r) === null", 'cgroupPeakOf(r) === null'], killedScenario));
 
 async function raiseScenario(load) {
   const { learnedMemoryBytes } = await load(RS);

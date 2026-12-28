@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import { paths, stateHome } from './state.js';
 import { readHistoryRows } from './suggest.js';
 import { sanitizeKey } from './config.js';
@@ -103,27 +104,31 @@ export const raiseEstimate = (p90, ceiling) => Math.min(ceiling, Math.max(MIN_ES
 
 const snapshots = new Map();
 
+// PKG-716: a run that just ended may have failed on memory, so memory figures hold only for the history they were read from
+const historyStamp = (file) => { try { const { size, mtimeMs } = fs.statSync(file); return `${size}:${mtimeMs}`; } catch { return ''; } };
+
 /**
  * history.jsonl folded into a snapshot that remembers the config it was built under, re-read at most once per REFRESH_MS
- * per state root. This does the file I/O, so callers run it BEFORE taking the global admission lock; admission only peeks.
+ * per state root; the memory figures also as soon as the file changes. This does the file I/O, so callers run it BEFORE taking the global admission lock; admission only peeks.
  */
 export function refreshCpuEstimates(cfg, now = Date.now(), root = stateHome()) {
   if (cfg?.historyDemandEnabled !== true) return;
   const minRuns = cfg.historyDemandMinRuns ?? 5;
   const hit = snapshots.get(root);
-  if (hit && hit.minRuns === minRuns && now >= hit.at && now - hit.at < REFRESH_MS) return;
-  let map;
-  let memory;
+  const fresh = hit && hit.minRuns === minRuns && now >= hit.at && now - hit.at < REFRESH_MS;
+  const stamp = historyStamp(paths(root).history);
+  if (fresh && hit.stamp === stamp) return;
+  let map = fresh ? hit.map : new Map();
+  let memory = new Map();
   try {
     const rows = readHistoryRows(paths(root).history);
-    map = computeCpuEstimates(rows, { now, minRuns });
+    if (!fresh) map = computeCpuEstimates(rows, { now, minRuns });
     // PKG-716: from the same read, what each lane's memory peaked at on this machine
     memory = memoryNeeds(rows, { now });
   } catch {
-    map = new Map();
-    memory = new Map();
+    // unreadable: memory stays empty (declared)
   }
-  snapshots.set(root, { at: now, minRuns, map, memory });
+  snapshots.set(root, { at: fresh ? hit.at : now, minRuns, map, memory, stamp });
 }
 
 const usableSnapshot = (cfg, now, root) => {
@@ -136,7 +141,8 @@ export function peekCpuEstimates(cfg, now = Date.now(), root = stateHome()) {
   return usableSnapshot(cfg, now, root)?.map ?? new Map();
 }
 
-/** PKG-716: the last snapshot's `memoryNeeds`, under the same rule as `peekCpuEstimates`; else empty (declared). Never reads the file. */
+/** PKG-716: the last snapshot's `memoryNeeds`, under the same rule as `peekCpuEstimates` and only while history is unchanged; else empty (declared). Never reads the file. */
 export function peekMemoryNeeds(cfg, now = Date.now(), root = stateHome()) {
+  if (snapshots.get(root)?.stamp !== historyStamp(paths(root).history)) return new Map();
   return usableSnapshot(cfg, now, root)?.memory ?? new Map();
 }

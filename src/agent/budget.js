@@ -65,7 +65,7 @@ export function capByGrant(offered, budget, records = []) {
 
 const CAPPING_SOURCES = new Set(['bosun', 'fallback']);
 const toQuarter = (x) => Math.floor(x * 4) / 4;
-const CAPPED_FIGURES = ['freeCpu', 'freeMem', 'budgetCpu', 'budgetMem'];
+const CAPPED_FIGURES = ['freeCpu', 'freeMem', 'budgetCpu', 'budgetMem', 'drainedMem'];
 
 /** PKG-723: the limit of a runner under bosun without a live grant: `lanePull.budgetFallback`, a figure not configured half the standalone one. */
 export function fallbackBudget(cfg, standalone) {

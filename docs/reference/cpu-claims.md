@@ -165,20 +165,21 @@ learns nothing. When the broker grants the run it writes the figure on the lease
 held lease's memory (`leaseResources`) then charges it. A smaller figure always applies. A larger one applies only up to the
 room left after every running ticket and every other ticket in this machine's queue (also those held back for now), each at
 its own memory, and never below the declared figure. A lane that, in the window, failed with a peak above its figure, or was
-killed (SIGKILL, exit 137 or its group reaped) without a peak, keeps at least the declared figure. The event `memory-learned`
+killed (SIGKILL, exit 137, its group reaped or `memory-killed`) without a cgroup peak, keeps at least the declared figure. The event `memory-learned`
 in the admission log shows `declared`, `learned` and `granted`. The history row, `lane status` and the command's
 `LANE_BROKER_MEMORY_BYTES` keep the declared figure, and a nested `lane run` is compared with the parent's declared memory.
 
 Not learned: a sim, an exclusive run, a memory that is not the lane's own declared one (`--memory`, or a larger retry; a
 `--memory` equal to the declaration counts as declared), a lane with `rightSize: false`, shadow mode, and every lane when
 `rightSizeFromHistory` is `false` (also when it is turned off while the ticket waits). It reads the same history snapshot as
-history-informed CPU, so it needs `historyDemandEnabled`. Turn it off on a machine with `rightSizeFromHistory: false`, which
+history-informed CPU, so it needs `historyDemandEnabled`, but re-reads its memory figures as soon as the history changes. Turn it off on a machine with `rightSizeFromHistory: false`, which
 also stops CPU right-sizing. Nothing kills a run at its reservation, so the over-budget shadow (`src/over-budget.js`) may
 note more runs above their reservation and still stops none.
 
 A runner's capacity report (`claimCapacity`) counts what the leases that stay hold, not the declared memory of its own
 claims, so a lowered or raised lease is offered right; with `lanePull.budgetEnforce` it is also capped at bosun's free
-memory plus the declared memory of those claims, and at bosun's ceiling.
+memory plus the declared memory of those claims, and at bosun's ceiling. A runner that cannot read that memory in time
+claims nothing that round.
 
 ### Unapproved CPU cap (`maxUnapprovedCpuCores`)
 

@@ -128,12 +128,14 @@ export async function claimFigures({ cfg = loadGlobalConfig(), host = detectReso
   const queuedMem = queued.filter(Boolean).reduce((sum, t) => sum + leaseResources(t, cfg).memoryBytes, 0);
   const unleasedCpu = unadmittedExecutions(own, new Set(leases.map((l) => l.id))).reduce((sum, e) => sum + (Number(e.cpuCores) || 0), 0);
   const pendingMem = pending.reduce((sum, e) => sum + e.memoryBytes, 0);
-  // PKG-716: one snapshot taken after the measurement, so a lease released or a ticket leased meanwhile is seen once; null without the lock in time
+  // PKG-716: one snapshot taken after the measurement, so a lease released or a ticket leased meanwhile is seen once
   const drainedMem = await withLock(brokerRoot, () => {
     const ownLaneIds = new Set(executions().map((e) => e.laneId).filter((id) => id !== null));
     const heldNow = listLeases(brokerRoot).filter((l) => HELD_STATES.has(l.state));
     return drainedMemoryBytes({ heldLeases: heldNow, queued: listQueue(brokerRoot), memoryInfo: readMemoryOrNull(memoryReader), ownLaneIds, cfg });
   }, { timeoutMs: PROBE_LOCK_WAIT_MS }).catch(() => null);
+  // No round without it: a claim with no capacity would also drop the weight figures
+  if (drainedMem === null) return null;
   return { freeCpu: Math.max(0, headroom.cpuCores - unleasedCpu), freeMem: clampMem(admissibleMem - queuedMem - pendingMem), budgetCpu, budgetMem, freeWeight, weightLimit, leasedLaneIds: new Set(heldLeases.map((l) => l.id)), drainedMem };
 }
 
@@ -156,10 +158,10 @@ export function drainedMemoryBytes({ heldLeases, queued, memoryInfo, ownLaneIds,
 /**
  * BRAIN-1099: what this runner could offer once its own claims end, its free figures plus what those claims hold (CPU and memory capped at their budgets). Outside
  * load stays counted, so the queue holds back only for a head this runner can really reach. Null unless the queue supports the reservation.
- * PKG-716: memory is `drainedMem` when active mode measured it (a lease may hold a learned figure, not its claim's declaration); null when it could not.
+ * PKG-716: memory is `drainedMem` when active mode measured it (a lease may hold a learned figure, not its claim's declaration).
  */
 export function claimCapacity(offered, records, registered, remoteRoot) {
-  if (registered?.head_reserve !== true || !Number.isFinite(offered.budgetCpu) || offered.drainedMem === null) return null;
+  if (registered?.head_reserve !== true || !Number.isFinite(offered.budgetCpu)) return null;
   const live = records.filter((r) => r.subphase !== 'DONE');
   // PKG-697: a sim's cores come back only if a lease charged them against freeCpu.
   const charged = live.filter((r) => r.claim.header?.laneClass !== 'sim' || offered.leasedLaneIds?.has(readLaneId(remoteRoot, r.execId)));

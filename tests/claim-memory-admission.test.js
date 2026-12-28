@@ -23,7 +23,7 @@ const lease = (id, { requested, observed, observedAgeMs = 0, cpuCores = 1 }) => 
   ...(observed === undefined ? {} : { observedMemoryBytes: observed, observedAt: Date.now() - observedAgeMs }),
 });
 
-async function figuresFor(load, { total, available, reserve, leases, queued = [], cores, during }, executions = () => []) {
+async function figuresFor(load, { total, available, reserve, leases, queued = [], cores, during, drainUnreadable }, executions = () => []) {
   const { claimFigures } = await load(CLAIMS);
   const { state, home } = freshEnv();
   const saved = [process.env.LANE_BROKER_HOME, process.env.LANE_BROKER_STATE];
@@ -40,7 +40,10 @@ async function figuresFor(load, { total, available, reserve, leases, queued = []
     // `cores` fixes the machine and leaves it idle, so the free CPU is exact: cores less the 1-core reserve and the leases.
     // `during` runs inside the CPU measurement, as a lease or queue change that lands while the figures are read (PKG-716).
     const cpu = cores === undefined ? {} : { host: { cpuCores: cores, memoryBytes: total }, measure: async () => { await during?.(); return { hostBusyCores: 0, cores }; } };
-    const offered = await claimFigures({ cfg, executions, memoryReader: () => ({ totalBytes: total, availableBytes: available, macPressure: null }), ...cpu });
+    let reads = 0;
+    const memoryReader = () => (drainUnreadable && ++reads > 1 ? null : { totalBytes: total, availableBytes: available, macPressure: null });
+    const offered = await claimFigures({ cfg, executions, memoryReader, ...cpu });
+    if (drainUnreadable) return { offered };
     assert.notEqual(offered, null, 'headroom could be measured');
     const admits = (candidateBytes) => evaluateMemoryAdmission({
       memoryInfo: { totalBytes: total, availableBytes: available }, heldLeases: held, candidateResources: { cpuCores: 1, memoryBytes: candidateBytes }, cfg,
@@ -324,3 +327,12 @@ async function midMeasureScenario(load) {
 test('drainedMem is read after the measurement: a lease released and a ticket leased meanwhile are each seen once', () => midMeasureScenario(realSrc));
 test('canary: drainedMem from the leases read before the measurement fails the mid-measure test', () => assertCanaryFails(CLAIMS,
   [['const heldNow = listLeases(brokerRoot).filter((l) => HELD_STATES.has(l.state));', 'const heldNow = heldLeases;'], ['queued: listQueue(brokerRoot), memoryInfo', 'queued, memoryInfo']], midMeasureScenario));
+
+async function unreadableDrainScenario(load) {
+  const { offered } = await figuresFor(load, { ...DRAIN_HOST, leases: [], drainUnreadable: true });
+  assert.equal(offered, null, 'no claim round, so none goes out without its weight figures');
+}
+
+test('a failed drained-memory reading skips the claim round', () => unreadableDrainScenario(realSrc));
+test('canary: offering without the drained reading fails the skipped-round test', () => assertCanaryFails(CLAIMS,
+  ['if (drainedMem === null) return null;', ''], unreadableDrainScenario));

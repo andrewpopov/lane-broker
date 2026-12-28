@@ -50,7 +50,6 @@ async function drainedScenario(load) {
   const offered = { freeCpu: 1, freeMem: 10 * GIB, budgetCpu: 12 };
   assert.equal(capacityOf({ ...offered, drainedMem: 11 * GIB }, records, reserving).mem, 11 * GIB, 'the measured figure, not free plus the declared claim');
   assert.equal(capacityOf(offered, records, reserving).mem, 14 * GIB, 'without it, free plus the declared claim, as before');
-  assert.equal(capacityOf({ ...offered, drainedMem: null }, records, reserving), null, 'a figure that could not be measured reports no capacity');
 }
 
 test('capacity offers drainedMem when active mode measured it, and today\'s sum without it', () => drainedScenario(realSrc));
@@ -62,10 +61,11 @@ async function bosunScenario(load) {
   const { capByGrant } = await load('agent/budget.js');
   const records = [1, 2, 3].map(() => record({ cpuCores: 1, header: { cpuCores: 1, memoryBytes: 4 * GIB } }, 'FETCHING'));
   const offered = { freeCpu: 4, freeMem: 2 * GIB, budgetCpu: 8, budgetMem: 64 * GIB, drainedMem: 20 * GIB };
-  const mem = (free) => {
-    const budget = { source: 'bosun', cpu: { free: 8, ceiling: 8 }, mem: { free: free * GIB, ceiling: 16 * GIB } };
-    return capacityOf(capByGrant(offered, budget, records), records, reserving).mem;
-  };
+  const grant = (free, source = 'bosun') => ({ source, cpu: { free: 8, ceiling: 8 }, mem: { free: free * GIB, ceiling: 16 * GIB } });
+  const mem = (free) => capacityOf(capByGrant(offered, grant(free), records), records, reserving).mem;
+  // claimCapacity caps at budgetMem again, so the ceiling on drainedMem itself shows only here
+  assert.equal(capByGrant(offered, grant(6), records).drainedMem, 16 * GIB, 'the grant caps drainedMem at its ceiling');
+  assert.equal(capByGrant(offered, grant(16, 'fallback'), records).drainedMem, 16 * GIB, 'so does the fallback');
   assert.equal(mem(6), 16 * GIB, "6 GiB free and three claims of 4 make 18; bosun's ceiling of 16 caps it");
   assert.equal(mem(4), 16 * GIB, '4 GiB free and the claims make 16');
   assert.equal(mem(2), 14 * GIB, '2 GiB free and the claims make 14');

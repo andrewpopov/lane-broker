@@ -8,6 +8,7 @@ import { realSrc, assertCanaryFails } from './helpers/mutant-module.js';
 import { DEFAULT_GLOBAL_CONFIG } from '../src/config.js';
 import { bootId, paths } from '../src/state.js';
 import { LEASE_STATE, readLease, writeLease } from '../src/lease.js';
+import { settleMemoryKill } from '../src/memory-kill.js';
 
 const GIB = 1024 ** 3;
 const MIB = 1024 ** 2;
@@ -226,6 +227,52 @@ async function simScenario(load) {
 test('a sim keeps its declared memory whatever its history says', () => simScenario(realSrc));
 test('canary: learning a sim fails the sim test', () => assertCanaryFails(SCHEDULER,
   ["cfg.rightSizeFromHistory && classOf(ticket) !== 'sim' && ", 'cfg.rightSizeFromHistory && '], simScenario));
+
+async function rssOnlyKillScenario(load) {
+  const failed = passing(undefined, 0, { exit: 1 });
+  const killed = settleMemoryKill(failed, { lease: { observedRssPeakBytes: 3 * GIB }, memoryPeak: { sample: () => null, oomKills: () => 1 }, write: () => {} });
+  await withHistory([...history(800 * MIB), killed], async ({ start, charged }) => {
+    assert.equal((await start(ticket('a'), baseCfg(), memory(64 * GIB))).started, true);
+    assert.equal(charged('a'), 4 * GIB, 'a memory kill with only an RSS peak keeps the declared figure');
+  }, load);
+}
+
+test('after a memory-killed run with no cgroup peak the lane keeps its declared memory', () => rssOnlyKillScenario(realSrc));
+test('canary: ignoring the memory-killed reason fails the RSS-only test', () => assertCanaryFails('right-size.js',
+  [' || r.reason === MEMORY_KILLED_REASON', ''], rssOnlyKillScenario));
+
+async function changedHistoryScenario(load) {
+  const { refreshCpuEstimates, peekMemoryNeeds } = await load('cpu-estimates.js');
+  await withHistory(history(800 * MIB), async ({ state }) => {
+    const at = Date.now();
+    refreshCpuEstimates(baseCfg(), at, state);
+    fs.appendFileSync(paths(state).history, `${JSON.stringify(passing(3 * GIB, 0, { exit: 1 }))}\n`);
+    assert.equal(peekMemoryNeeds(baseCfg(), at + 1000, state).size, 0, 'figures from before the append are not read');
+    refreshCpuEstimates(baseCfg(), at + 1000, state);
+    assert.equal([...peekMemoryNeeds(baseCfg(), at + 1000, state).values()][0]?.failedPeak, 3 * GIB, 'the next refresh reads the failure');
+  }, load);
+}
+
+test('a failure appended within REFRESH_MS is seen by the next memory read', () => changedHistoryScenario(realSrc));
+test('canary: a memory snapshot kept for REFRESH_MS fails the appended-failure test', () => assertCanaryFails('cpu-estimates.js',
+  ['if (fresh && hit.stamp === stamp) return;', 'if (fresh) return;'], changedHistoryScenario));
+test('canary: peeking past a changed history fails the appended-failure test', () => assertCanaryFails('cpu-estimates.js',
+  ['if (snapshots.get(root)?.stamp !== historyStamp(paths(root).history)) return new Map();', ''], changedHistoryScenario));
+
+async function waitingScenario(load) {
+  await withHistory(history(800 * MIB), async ({ state, start, poll, charged }) => {
+    const mem = memory(64 * GIB);
+    writeLease(state, heldLease('blk', 4 * GIB, { key: 'r:default' }));
+    const a = ticket('a');
+    assert.equal((await start(a, baseCfg(), mem)).started, false, 'waits behind a run of its own lane');
+    fs.appendFileSync(paths(state).history, `${JSON.stringify(passing(3 * GIB, 0, { exit: 1 }))}\n`);
+    writeLease(state, heldLease('blk', 4 * GIB, { key: 'r:default', state: LEASE_STATE.DONE }));
+    assert.equal((await poll(a, baseCfg(), mem)).started, true);
+    assert.equal(charged('a'), 4 * GIB, 'not the reduction cached before the failure');
+  }, load);
+}
+
+test('a supervisor that waited behind a run that failed on memory starts at its declared figure', () => waitingScenario(realSrc));
 
 // `lane run`: the declaration stays on the ticket, so the history row, the command's env and a nested run all see it.
 const PEAK = 800 * MIB;
