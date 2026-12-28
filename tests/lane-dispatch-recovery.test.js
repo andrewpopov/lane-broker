@@ -83,6 +83,8 @@ function entryCalls(t1) {
     ld_runner_drains: [logins.s1, []],
     ld_focus: [logins.s1, []],
     ld_set_focus: [logins.admin, [['acme/focus']]],
+    ld_set_focus_groups: [logins.admin, [JSON.stringify([['acme/focus']])]],
+    ld_focus_off: [logins.admin, [true]],
     ld_move_ticket: [logins.admin, [tid(2), 9, 'why', 'who@here']],
     ld_prune_candidates: [logins.admin, ['1 day', '7 days', null, null, 10]],
     ld_prune: [logins.admin, [[id], '7 days']],

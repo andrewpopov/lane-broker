@@ -184,7 +184,10 @@ test('the head query shares the claim query\'s eligibility and order, so the res
   const body = sql.slice(sql.indexOf('CREATE OR REPLACE FUNCTION lane_dispatch.ld_claim('), sql.indexOf('CREATE OR REPLACE FUNCTION lane_dispatch.ld_start('));
   const queries = [...body.matchAll(/FROM lane_dispatch\.tickets t\n([\s\S]*?)LIMIT 1/g)].map((m) => m[1].split('\n').filter((line) => !/<= p_(free|capacity)_cpu|ticket_weight/.test(line)).join('\n'));
   assert.equal(queries.length, 2);
-  assert.equal(queries[1], queries[0]);
+  // the one deliberate difference (PKG-702): under a low hold the head query leaves lows out, so none reserves
+  const noLowReserves = "     AND NOT (t.priority < 4 AND v_low_hold > interval '0')\n";
+  assert.ok(queries[1].includes(noLowReserves));
+  assert.equal(queries[1].replace(noLowReserves, ''), queries[0]);
 });
 
 describe('lane_dispatch elastic pull claims and the aged-head reservation (BRAIN-1099) on a disposable Postgres', { skip: pgSkipOption, timeout: 900000 }, () => {
