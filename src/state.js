@@ -639,20 +639,19 @@ const DRAIN_UNREADABLE = (owner) => ({ owner, reason: DRAIN_UNREADABLE_REASON, s
 const drainFileOf = (root, owner) => (owner === HUMAN_DRAIN_OWNER ? paths(root).remoteDrain : path.join(paths(root).drainOwners, `${owner}.json`));
 
 // A malformed marker FAILS CLOSED (draining, unreadable, unknown since); shape is checked here because readJsonSafe cannot tell a parse failure from JSON `null`.
-function loadDrainFile(file, owner) {
-  let text;
+const loadDrainFile = (file, owner) => parseDrain(readDrainJson(file), owner);
+
+/** What the file holds: undefined when there is none, null when it cannot be read or parsed. */
+function readDrainJson(file) {
   try {
-    text = fs.readFileSync(file, 'utf8');
+    return JSON.parse(fs.readFileSync(file, 'utf8'));
   } catch (err) {
-    if (err.code === 'ENOENT') return null;
-    return DRAIN_UNREADABLE(owner);
+    return err.code === 'ENOENT' ? undefined : null;
   }
-  let m;
-  try {
-    m = JSON.parse(text);
-  } catch {
-    m = undefined;
-  }
+}
+
+function parseDrain(m, owner) {
+  if (m === undefined) return null;
   const ok = m && typeof m === 'object' && !Array.isArray(m) && m.version === DRAIN_MARKER_VERSION && typeof m.reason === 'string' && Number.isFinite(m.since) && (m.expiresAt === undefined || Number.isFinite(m.expiresAt));
   if (!ok) return DRAIN_UNREADABLE(owner);
   const marker = {
@@ -662,11 +661,11 @@ function loadDrainFile(file, owner) {
     ...(typeof m.applied === 'string' ? { applied: m.applied } : {}),
     ...(DRAIN_MODES.includes(m.mode) ? { mode: m.mode } : {}),
   };
-  // BRAIN-350: a shutdown drain ends with the boot it was written in (the host is about to go down, so it comes back taking work).
+  // BRAIN-350: a shutdown drain ends with the boot it was written in (the host comes back taking work), unless it replaced a drain somebody set: that one, kept inside it, is in force again.
   if (m.shutdown === true) {
     // the kernel boot id survives a wall-clock correction that shifts `bootId`; an old marker (none stored) or a host without one keeps `bootId`
     const kernel = typeof m.kernelBootId === 'string' ? kernelBootId() : null;
-    if (kernel !== null ? m.kernelBootId !== kernel : m.bootId !== bootId()) return null;
+    if (kernel !== null ? m.kernelBootId !== kernel : m.bootId !== bootId()) return parseDrain(m.kept, owner);
     return { ...marker, shutdown: true };
   }
   return marker;
@@ -702,8 +701,7 @@ export function readRemoteDrain(root = stateHome()) {
 
 // Called under the state lock, so a re-drain cannot land between the read and the unlink.
 export function pruneExpiredDrains(root, now = Date.now()) {
-  for (const owner of drainOwnersOnDisk(root)) {
-    if (owner === null) continue;
+  for (const owner of drainOwnersOnDisk(root).filter((o) => o !== null)) {
     const file = drainFileOf(root, owner);
     const marker = loadDrainFile(file, owner);
     if (marker !== null && drainExpired(marker, now)) fs.rmSync(file, { force: true });
@@ -714,7 +712,9 @@ export async function writeRemoteDrain(root, reason, { shutdown = false, timeout
   return withLock(root, () => {
     pruneExpiredDrains(root);
     const file = drainFileOf(root, owner);
-    const prev = loadDrainFile(file, owner);
+    const raw = readDrainJson(file);
+    const prev = parseDrain(raw, owner); // null after a reboot when nothing was kept
+    const kept = raw?.shutdown === true && !prev?.unreadable ? raw.kept : raw;
     const marker = {
       version: DRAIN_MARKER_VERSION,
       reason: sanitizeDrainReason(reason) || DEFAULT_DRAIN_REASON,
@@ -725,7 +725,7 @@ export async function writeRemoteDrain(root, reason, { shutdown = false, timeout
       ...(drainId === undefined ? {} : { drainId }),
       ...(applied === undefined ? {} : { applied }),
       ...(mode === undefined ? {} : { mode }),
-      ...(shutdown ? { shutdown: true, bootId: bootId(), ...(kernelBootId() ? { kernelBootId: kernelBootId() } : {}) } : {}),
+      ...(shutdown ? { shutdown: true, bootId: bootId(), ...(kernelBootId() ? { kernelBootId: kernelBootId() } : {}), ...(kept === undefined ? {} : { kept }) } : {}),
     };
     fs.mkdirSync(path.dirname(file), { recursive: true });
     atomicWriteJson(file, marker, { fsync: true });
