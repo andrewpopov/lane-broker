@@ -22,8 +22,13 @@ const READBACK = 'cg="/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)"; cat "$cg/
 // carry `expandFlag: false` only in that case; absent means "pass the flag".
 const EXPAND_FLAG = '--expand-environment=no';
 const REJECTED_EXPAND_FLAG = /unrecognized option '--expand-environment/;
-const PROBE_ARGV = (expandFlag) => ['systemd-run', '--user', '--scope', ...(expandFlag ? [EXPAND_FLAG] : []), '-p', 'CPUQuota=100%', '-p', 'MemoryAccounting=yes', '--quiet', 'sh', '-c', READBACK];
+// PKG-715: without `continue`, a user manager whose OOMPolicy is `stop` ends the whole run when one helper is killed, so the kill goes unreported.
+const OOM_POLICY = 'OOMPolicy=continue';
+// An older systemd's refusal text is assumed, not observed, so only the property name is matched.
+const REJECTED_OOM_POLICY = /OOMPolicy/;
+const PROBE_ARGV = (expandFlag, oomPolicy) => ['systemd-run', '--user', '--scope', ...(expandFlag ? [EXPAND_FLAG] : []), '-p', 'CPUQuota=100%', '-p', 'MemoryAccounting=yes', ...(oomPolicy ? ['-p', OOM_POLICY] : []), '--quiet', 'sh', '-c', READBACK];
 const rejectsExpandFlag = (res) => res.status !== 0 && REJECTED_EXPAND_FLAG.test(String(res.stderr ?? ''));
+const rejectsOomPolicy = (res) => res.status !== 0 && REJECTED_OOM_POLICY.test(String(res.stderr ?? ''));
 /** Whether a probe result says to pass `--expand-environment=no`: yes unless the probe saw the host reject it. */
 export const expandFlagOf = (probe) => probe?.expandFlag !== false;
 
@@ -40,17 +45,24 @@ const defaultExec = (file, args) => spawnSync(file, args, { encoding: 'utf8', ti
 
 /**
  * Can the broker's own user create a transient systemd scope with CPUQuota, and does the cgroup show it applied? Independently, can that
- * scope's memory accounting be read? Returns `{cpu: {available, reason}, memory: {available, reason}}`, plus `expandFlag: false` when the host rejects `--expand-environment=no`.
+ * scope's memory accounting be read? Returns `{cpu: {available, reason}, memory: {available, reason}}`, plus `expandFlag: false` when the host rejects `--expand-environment=no`
+ * and `oomPolicy: false` when it rejects `OOMPolicy`.
  * The readback runs INSIDE the scope (it is gone once its process exits). `exec(file, args)` returns spawnSync's shape.
  */
 export function probeCgroupControllers({ platform = process.platform, exec = defaultExec } = {}) {
   const both = (reason) => ({ cpu: { available: false, reason }, memory: { available: false, reason } });
   if (platform !== 'linux') return both('unsupported-platform');
-  let [file, ...args] = PROBE_ARGV(true);
-  let res = exec(file, args);
-  const expandFlag = !rejectsExpandFlag(res);
-  if (!expandFlag) [file, ...args] = PROBE_ARGV(false), res = exec(file, args);
-  const flagged = expandFlag ? {} : { expandFlag: false };
+  let expandFlag = true;
+  let oomPolicy = true;
+  let res;
+  for (;;) {
+    const [file, ...args] = PROBE_ARGV(expandFlag, oomPolicy);
+    res = exec(file, args);
+    if (expandFlag && rejectsExpandFlag(res)) expandFlag = false;
+    else if (oomPolicy && rejectsOomPolicy(res)) oomPolicy = false;
+    else break;
+  }
+  const flagged = { ...(expandFlag ? {} : { expandFlag: false }), ...(oomPolicy ? {} : { oomPolicy: false }) };
   if (res.error) return both(res.error.code === 'ENOENT' ? 'systemd-run-missing' : `systemd-run-failed: ${res.error.message}`);
   if (res.status !== 0) {
     const detail = String(res.stderr ?? '').trim().split('\n')[0];
@@ -95,11 +107,11 @@ export function cpuQuotaPercent(cores) {
   return percent;
 }
 
-/** The argv that runs `argv` in its own scope capped at `grantCores` cores (named `unit` when given; `measureMemory` turns memory accounting on, with no cap). A `null` grant makes a scope for lifetime only, with no quota. `expandFlag: false` (a host that rejects the flag) omits `--expand-environment=no`. Spawns nothing. */
-export function cpuLimitArgv(grantCores, argv, { unit, measureMemory = false, expandFlag = true } = {}) {
+/** The argv that runs `argv` in its own scope capped at `grantCores` cores (named `unit` when given; `measureMemory` turns memory accounting on, with no cap). A `null` grant makes a scope for lifetime only, with no quota. `expandFlag: false` (a host that rejects the flag) omits `--expand-environment=no`. A measured scope also sets `OOMPolicy=continue` unless `oomPolicy: false`. Spawns nothing. */
+export function cpuLimitArgv(grantCores, argv, { unit, measureMemory = false, expandFlag = true, oomPolicy = true } = {}) {
   const uncapped = grantCores === null;
   if (!uncapped && (!Number.isFinite(grantCores) || grantCores <= 0)) throw new Error(`cpuLimitArgv: grantCores must be positive and finite, got ${grantCores}`);
-  return ['systemd-run', '--user', '--scope', ...(expandFlag ? [EXPAND_FLAG] : []), ...(unit ? [`--unit=${unit}`] : []), ...(uncapped ? [] : ['-p', `CPUQuota=${cpuQuotaPercent(grantCores)}%`]), ...(measureMemory ? ['-p', 'MemoryAccounting=yes'] : []), '--quiet', '--collect', '--', ...argv];
+  return ['systemd-run', '--user', '--scope', ...(expandFlag ? [EXPAND_FLAG] : []), ...(unit ? [`--unit=${unit}`] : []), ...(uncapped ? [] : ['-p', `CPUQuota=${cpuQuotaPercent(grantCores)}%`]), ...(measureMemory ? ['-p', 'MemoryAccounting=yes', ...(oomPolicy ? ['-p', OOM_POLICY] : [])] : []), '--quiet', '--collect', '--', ...argv];
 }
 
 /** A pull agent's `remote-exec` supervisor scope: deterministic per execution, and a name systemd accepts. */
@@ -165,7 +177,7 @@ export function spawnInCpuScope(spawnFn, { resolved, platform = process.platform
   if (grantTooSmall && resolved?.mode === 'require') throw unenforceable();
   if (!enforce) return { child: spawnFn(cmd, args, options), unit: null };
   const unit = cpuScopeUnit(leaseId);
-  const [file, ...wrapped] = cpuLimitArgv(grantCores, [cmd, ...args], { unit, measureMemory: resolved.memory?.available === true, expandFlag: expandFlagOf(resolved) });
+  const [file, ...wrapped] = cpuLimitArgv(grantCores, [cmd, ...args], { unit, measureMemory: resolved.memory?.available === true, expandFlag: expandFlagOf(resolved), oomPolicy: resolved.oomPolicy });
   return { child: spawnFn(file, wrapped, options), unit };
 }
 
@@ -177,8 +189,8 @@ export function resolveCpuLimit(cfg, deps = {}) {
   const mode = cfg.cpuLimit;
   const memoryMode = cfg.memoryLimit ?? 'off';
   if (mode === 'off') return { mode, available: false, reason: 'off', memory: { mode: memoryMode, available: false, reason: 'off' } };
-  const { cpu, memory, expandFlag } = probeCgroupControllers(deps);
-  return { mode, ...cpu, ...(expandFlag === false ? { expandFlag } : {}), memory: { mode: memoryMode, ...(memoryMode === 'off' ? { available: false, reason: 'off' } : memory) } };
+  const { cpu, memory, expandFlag, oomPolicy } = probeCgroupControllers(deps);
+  return { mode, ...cpu, ...(expandFlag === false ? { expandFlag } : {}), ...(oomPolicy === false ? { oomPolicy } : {}), memory: { mode: memoryMode, ...(memoryMode === 'off' ? { available: false, reason: 'off' } : memory) } };
 }
 
 /** BRAIN-695: what a lease on this host is held to: `{cpu: "enforced"|"unenforced", memory: "measured"|"off"|"unavailable", reason}`. */

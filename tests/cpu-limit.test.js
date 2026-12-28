@@ -44,7 +44,7 @@ test('probe: success runs systemd-run --user --scope with CPUQuota=100% and read
   assert.deepEqual(probeCpuLimit({ platform: 'linux', exec: okExec }), { available: true, reason: 'ok' });
   const [file, ...args] = calls[0];
   assert.equal(file, 'systemd-run');
-  assert.deepEqual(args.slice(0, 9), ['--user', '--scope', '--expand-environment=no', '-p', 'CPUQuota=100%', '-p', 'MemoryAccounting=yes', '--quiet', 'sh']);
+  assert.deepEqual(args.slice(0, 11), ['--user', '--scope', '--expand-environment=no', '-p', 'CPUQuota=100%', '-p', 'MemoryAccounting=yes', '-p', 'OOMPolicy=continue', '--quiet', 'sh']);
   assert.match(args.join(' '), /cpu\.max/);
   assert.match(args.join(' '), /memory\.peak/);
 });
@@ -87,6 +87,16 @@ test('cpuLimitArgv: CPUQuota is 100% per booked core, and the original argv foll
   for (const tiny of [0.001, 0.0099]) assert.throws(() => cpuLimitArgv(tiny, ['x']), /below the 0\.01-core minimum/);
   assert.ok(cpuLimitArgv(2, ['x'], { measureMemory: true }).includes('MemoryAccounting=yes'));
   for (const bad of [0, -1, Infinity, NaN, undefined, '2']) assert.throws(() => cpuLimitArgv(bad, ['x']), /positive and finite/);
+});
+
+test('cpuLimitArgv: OOMPolicy=continue goes with memory accounting only, and oomPolicy:false omits it', () => {
+  const POLICY = 'OOMPolicy=continue';
+  assert.ok(cpuLimitArgv(1, ['x'], { measureMemory: true }).includes(POLICY));
+  assert.ok(!cpuLimitArgv(1, ['x']).includes(POLICY));
+  assert.ok(!cpuLimitArgv(null, ['x']).includes(POLICY));
+  const refused = cpuLimitArgv(1, ['x'], { measureMemory: true, oomPolicy: false });
+  assert.ok(!refused.includes(POLICY));
+  assert.ok(refused.includes('MemoryAccounting=yes'));
 });
 
 test('resolveCpuLimit: mode off never probes', () => {
@@ -353,4 +363,29 @@ test('probe: a retry that also fails reports the second failure and unavailable'
   const probed = probeCgroupControllers({ platform: 'linux', exec });
   assert.equal(seen.length, 2);
   assert.equal(probed.cpu.reason, 'systemd-run-exit-1: Failed to connect to bus');
+});
+
+const POLICY = 'OOMPolicy=continue';
+// assumed refusal text: no systemd older than 253 was at hand
+const policyRejection = { status: 1, stdout: '', stderr: 'Failed to start transient scope unit: Cannot set property OOMPolicy, or unknown property.\n' };
+const measured = { status: 0, stdout: '100000 100000\n4096\n', stderr: '' };
+const BOTH_AVAILABLE = { cpu: { available: true, reason: 'ok' }, memory: { available: true, reason: 'ok' } };
+
+test('probe: a systemd that refuses OOMPolicy only is tried twice, keeps CPU, memory and the expand flag', () => {
+  const { seen, exec } = recordingExec((args) => (args.includes(POLICY) ? policyRejection : measured));
+  const probed = probeCgroupControllers({ platform: 'linux', exec });
+  assert.equal(seen.length, 2);
+  assert.ok(seen[1].includes(FLAG));
+  assert.ok(!seen[1].includes(POLICY));
+  assert.deepEqual(probed, { ...BOTH_AVAILABLE, oomPolicy: false });
+});
+
+test('probe: a systemd that refuses --expand-environment and then OOMPolicy is tried three times and keeps CPU and memory', () => {
+  const { seen, exec } = recordingExec((args) => {
+    if (args.includes(FLAG)) return flagRejection;
+    return args.includes(POLICY) ? policyRejection : measured;
+  });
+  const probed = probeCgroupControllers({ platform: 'linux', exec });
+  assert.equal(seen.length, 3);
+  assert.deepEqual(probed, { ...BOTH_AVAILABLE, expandFlag: false, oomPolicy: false });
 });
