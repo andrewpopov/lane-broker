@@ -158,7 +158,7 @@ const SCENARIOS = {
   },
 
   'the detached parent reads the ack, not the attempt: a ticket that already finished still tells its id, a winner this machine did not submit is exit 73, and silence ends at the deadline with 75 and nothing printed': async (load) => {
-    const { awaitKeyedEnqueue } = await load('run.js');
+    const { awaitKeyedEnqueue } = await load('keyed-enqueue.js');
     const { enqueueAckFile } = await load('pull-enqueue.js');
     const { atomicWriteJson } = await load('state.js');
     const { createAttempt } = await load('attempts.js');
@@ -239,8 +239,8 @@ const CANARIES = [
   ['a withdrawn view holds no key: liveHolder drops it and keeps a live one', 'dispatch-key.js', ["view.state === 'withdrawn' ? null : view", 'false ? null : view']],
   ['a keyed enqueue writes the queue-chosen ticket id to a durable ack file: its own, or the holder the key already named; a withdrawn holder is refused and acked as nothing', 'pull-enqueue.js', ["    if ((args.dispatchKey !== undefined || envelope.placementRequest !== undefined) && !stale) writeEnqueueAck(root, id, view);\n", '']],
   ['a keyed enqueue writes the queue-chosen ticket id to a durable ack file: its own, or the holder the key already named; a withdrawn holder is refused and acked as nothing', 'pull-enqueue.js', ["      if (view.state === 'withdrawn') return refuse({ reason: `dispatch key ${args.dispatchKey} was held by ticket ${view.id}, which was withdrawn; resubmit`, exitCode: DISPATCH_KEY_REFUSED_EXIT });\n", '']],
-  ['the detached parent reads the ack, not the attempt: a ticket that already finished still tells its id, a winner this machine did not submit is exit 73, and silence ends at the deadline with 75 and nothing printed', 'run.js', ["    if (ack?.ticketId === id) return { id };\n", '']],
-  ['the detached parent reads the ack, not the attempt: a ticket that already finished still tells its id, a winner this machine did not submit is exit 73, and silence ends at the deadline with 75 and nothing printed', 'run.js', ['return heldLocally(root, ack.ticketId) ? { id: ack.ticketId } : {', 'return true ? { id: ack.ticketId } : {'], /Cannot read properties of undefined/],
+  ['the detached parent reads the ack, not the attempt: a ticket that already finished still tells its id, a winner this machine did not submit is exit 73, and silence ends at the deadline with 75 and nothing printed', 'keyed-enqueue.js', ["    if (ack?.ticketId === id) return { id };\n", '']],
+  ['the detached parent reads the ack, not the attempt: a ticket that already finished still tells its id, a winner this machine did not submit is exit 73, and silence ends at the deadline with 75 and nothing printed', 'keyed-enqueue.js', ['return heldLocally(root, ack.ticketId) ? { id: ack.ticketId } : {', 'return true ? { id: ack.ticketId } : {'], /Cannot read properties of undefined/],
   ['a keyed enqueue whose row was withdrawn meanwhile is refused 76, not reported queued; an unkeyed one keeps its answer', 'pull-enqueue.js', ["args.dispatchKey !== undefined && view.state === 'withdrawn'", 'false']],
   ['a keyed envelope is version 2 and an unkeyed one version 1; a reader that checks for version 1, as every release before the key did, refuses the keyed one instead of enqueueing it without its key', 'pull-envelope.js', ['v: versionOf(fields), createdAt', 'v: ENVELOPE_VERSION, createdAt']],
   ['a keyed envelope is version 2 and an unkeyed one version 1; a reader that checks for version 1, as every release before the key did, refuses the keyed one instead of enqueueing it without its key', 'pull-envelope.js', ["  if (envelope.v !== versionOf(envelope)) throw new Error(`pull envelope version ${envelope.v} does not match its dispatch key or placement`);\n", '']],

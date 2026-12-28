@@ -293,7 +293,7 @@ const SCENARIOS = {
   },
 
   'the detached wait of a duplicate supervisor (78) follows the original through its ack and a duplicate that never gets an answer times out 75': async (load) => {
-    const { awaitKeyedEnqueue } = await load('run.js');
+    const { awaitKeyedEnqueue } = await load('keyed-enqueue.js');
     const { enqueueAckFile } = await load('pull-enqueue.js');
     const { atomicWriteJson } = await load('state.js');
     const fs = await import('node:fs');
@@ -391,7 +391,7 @@ const SCENARIOS = {
   },
 
   'the detached wait of an unkeyed ticket that timed out hands back its id and says wait, never retry': async (load) => {
-    const { awaitKeyedEnqueue } = await load('run.js');
+    const { awaitKeyedEnqueue } = await load('keyed-enqueue.js');
     const { state } = freshEnv();
     ensureStateDirs(state);
     const never = new Promise(() => {});
@@ -418,11 +418,11 @@ const CANARIES = [
   ['pull-placement.js', ['if (constrained) return { route: \'pull\', services };', ''], 'a placed ticket is never routed local or push: the queue decides, an alias that shadows a runner is refused 64, and an unreachable queue is not a refusal', null],
   ['pull-placement.js', ['const shadow = aliasesApplied.find((alias) => known.includes(alias));', 'const shadow = undefined;'], 'a placed ticket is never routed local or push: the queue decides, an alias that shadows a runner is refused 64, and an unreachable queue is not a refusal', null],
   ['config.js', ['assert(!targets.has(alias),', 'assert(true,'], 'hostAliases is validated: a key must be lower-case, a value a runner id, and no key may be another alias value', null],
-  ['run.js', ['timedOut: true, ', ''], 'the detached wait of an unkeyed ticket that timed out hands back its id and says wait, never retry', null],
+  ['keyed-enqueue.js', ['timedOut: true, ', ''], 'the detached wait of an unkeyed ticket that timed out hands back its id and says wait, never retry', null],
   ['placement.js', ['export const adoptsPlacement = (held, requested) => requested == null || samePlacement(held, requested);', 'export const adoptsPlacement = (held, requested) => samePlacement(held, requested);'], 'an unconstrained request adopts any holder and only a placed one needs the exact placement', null],
   ['placement.js', ['&& hostsOk && constrained;', '&& hostsOk;'], 'a v3 envelope must name a consistent placement: a platform with no class, a non-canonical class or list, or nothing at all is refused, and a placed envelope never selects the short enqueue', null],
   ['queue-client.js', ['const placed = namedPlaced || ', 'const placed = '], 'a v3 envelope must name a consistent placement: a platform with no class, a non-canonical class or list, or nothing at all is refused, and a placed envelope never selects the short enqueue', null],
-  ['run.js', ['if (ended !== null && ended.code !== DUPLICATE_SUBMISSION_EXIT) return', 'if (ended !== null) return'], 'the detached wait of a duplicate supervisor (78) follows the original through its ack and a duplicate that never gets an answer times out 75', null],
+  ['keyed-enqueue.js', ['if (ended !== null && ended.code !== DUPLICATE_SUBMISSION_EXIT) return', 'if (ended !== null) return'], 'the detached wait of a duplicate supervisor (78) follows the original through its ack and a duplicate that never gets an answer times out 75', null],
   ['run-budget.js', ['return ms <= 0 ? { expired: true }', 'return ms < 0 ? { expired: true }'], 'one deadline bounds the alias probe, the key lookup, the teardown and the waits: each call gets the instant, a wait gets what is left read once, and none or 0 is no deadline', null],
   ['queue-client.js', ['if ((await Promise.race([client.end().then(() => \'ended\', () => \'ended\'), expired])) === \'expired\') client.connection?.stream?.destroy();', 'await client.end();'], 'a queue call under a deadline lets the query use what connecting left, and cuts off a peer that stalls during shutdown while still returning the row', null],
   ['queue-client.js', ['Math.min(timeouts.queryTimeoutMs ?? QUEUE_QUERY_TIMEOUT_MS, deadlineAt - Date.now())', 'Math.floor((deadlineAt - Date.now()) / 2)'], 'a queue call under a deadline lets the query use what connecting left, and cuts off a peer that stalls during shutdown while still returning the row', null],
