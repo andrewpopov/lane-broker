@@ -217,8 +217,21 @@ describe('focus repos are claimed first (PKG-702) on a disposable Postgres', { s
     const older = def.replaceAll('c.focus_levels', "'{}'::int[]");
     assert.doesNotMatch(older, /focus_levels/);
     await su.query(older);
-    await assert.rejects(setGroups(w, [[G1]]), (err) => err.code === '55000' && /functions\.sql/.test(err.message));
+    await assert.rejects(setGroups(w, [[G1]]), (err) => err.code === '55000' && /function files/.test(err.message));
     assert.deepEqual((await focusOf(w)).repos, []);
+  });
+
+  test('a list with a work key is refused while the installed ld_claim ranks by repo alone (PKG-752)', async () => {
+    const w = await World.create(cluster);
+    const su = await w.su();
+    const { rows: [{ def }] } = await su.query("SELECT pg_get_functiondef(oid) AS def FROM pg_proc WHERE pronamespace = 'lane_dispatch'::regnamespace AND proname = 'ld_claim'");
+    const previous = def.replaceAll('lane_dispatch.focus_name(t.header, v_focus)', 'lane_dispatch.ticket_repo(t.header)');
+    assert.doesNotMatch(previous, /focus_name/);
+    assert.match(previous, /focus_levels/);
+    await su.query(previous);
+    await assert.rejects(setGroups(w, [[G1], [KEY]]), (err) => err.code === '55000' && /work keys/.test(err.message));
+    assert.deepEqual((await focusOf(w)).repos, []);
+    assert.deepEqual((await setGroups(w, [[G1]])).repos, [G1], 'a list of repos still works');
   });
 
   test('only the admin can set the list', async () => {

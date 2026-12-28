@@ -32,3 +32,22 @@ test('workKeyAt reads the checked-out branch; a detached HEAD and a directory gi
   assert.equal(workKeyAt(repo), undefined);
   assert.equal(workKeyAt(path.join(makeTmpDir('work-key-none-', t), 'missing')), undefined);
 });
+
+test('PKG-752: a GIT_DIR of another repo in the environment does not change the work key', (t) => {
+  const on = (branch) => {
+    const dir = makeTmpDir('work-key-env-', t);
+    gitFixture(['init', '-q'], dir);
+    gitFixture(['symbolic-ref', 'HEAD', `refs/heads/${branch}`], dir);
+    return dir;
+  };
+  const other = on('feat/brain-9-other');
+  const own = on('feat/pkg-752-x');
+  const saved = process.env.GIT_DIR;
+  process.env.GIT_DIR = path.join(other, '.git');
+  try {
+    assert.equal(workKeyAt(own), 'pkg-752');
+  } finally {
+    if (saved === undefined) delete process.env.GIT_DIR;
+    else process.env.GIT_DIR = saved;
+  }
+});

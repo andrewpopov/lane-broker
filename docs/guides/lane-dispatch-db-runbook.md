@@ -35,7 +35,8 @@ const c = await connect({ host: '/var/run/postgresql', user: 'lane_migrate', dat
 try { console.log(JSON.stringify(await applyMigrations(c))); } finally { await c.end(); }"
 ```
 
-It prints `{"version":N,"applied":[...]}`. A run with nothing new prints `"applied":[]` and only re-applies `functions.sql`.
+It prints `{"version":N,"applied":[...]}`. A run with nothing new prints `"applied":[]` and only re-applies the function files, `functions.sql` and `functions-focus.sql`, in one transaction.
+Never apply `functions.sql` by itself with `psql`: its `ld_claim` needs `focus_name` from `functions-focus.sql`, and every claim would fail.
 
 ## Cluster-level privileges
 
@@ -203,7 +204,7 @@ CREATE ROLE train_reader NOLOGIN;
 GRANT CONNECT ON DATABASE lane_queue_db TO train_reader;
 ```
 
-Then re-apply `functions.sql` as `lane_migrate` (the command under *Applying migrations*; a run with nothing new prints `"applied":[]` and re-applies it), which grants the role. An explicit `applyDatabaseAcls` by an authorized role also grants CONNECT, to every lane group role that exists. A login whose only membership is `train_reader` can then connect and select the view (`tests/lane-dispatch-ticket-status.test.js`, the provisioning case).
+Then re-apply the function files as `lane_migrate` (the command under *Applying migrations*; a run with nothing new prints `"applied":[]` and re-applies it), which grants the role. An explicit `applyDatabaseAcls` by an authorized role also grants CONNECT, to every lane group role that exists. A login whose only membership is `train_reader` can then connect and select the view (`tests/lane-dispatch-ticket-status.test.js`, the provisioning case).
 
 `lane_admin` holds SELECT only on `lane.ticket_status_v1`, `lane.pull_tickets`, `lane.pull_principals` and `lane.pull_runners`: they are single-table views, so the blanket `GRANT ALL` on schema `lane` would let it write ticket state through them past the fence; `functions.sql` revokes that after the blanket grant.
 

@@ -25,7 +25,7 @@ Plain JavaScript ES modules (`"type": "module"`, Node 20 or later). No build ste
 | Runner agent | `src/agent/` | `lane agent`: a daemon that claims tickets from the queue, fetches the snapshot, runs the command through a local supervisor and uploads the result. |
 | Runner control | `src/runner-watch.js`, `src/runner-offline.js`, `src/runner-prewarm.js`, `src/node-setup.js`, `src/agent/drain-hook.js` | Heartbeats, offline marks, prewarm, node preparation and the bosun drain hook ([runner lifecycle](../reference/runner-lifecycle.md)). |
 | Snapshot store | `src/store/`, `bin/lane-store.js` | A content-addressed HTTP store for snapshots, with an optional replica ([lane-store](../reference/lane-store.md)). Not wired into `lane run`: only `src/store/` uses its client, so no run depends on it today. Listens on port 7480 (`ops/lane-store/*.service`). |
-| Queue database SQL | `sql/lane/migrations/`, `sql/lane/functions.sql`, `src/lane-db.js` | The `lane_dispatch` schema and the `ld_*` functions ([queue database runbook](../guides/lane-dispatch-db-runbook.md)). |
+| Queue database SQL | `sql/lane/migrations/`, `sql/lane/functions.sql`, `sql/lane/functions-focus.sql`, `src/lane-db.js` | The `lane_dispatch` schema and the `ld_*` functions ([queue database runbook](../guides/lane-dispatch-db-runbook.md)). |
 | Runner admin | `ops/runner/lane-runner-admin.js`, `ops/runner/runner-admin-lib.js` | Creates and removes a pull runner's database role, `pg_hba` entry and RustFS user. |
 | Reports | `src/cost-report.js`, `src/losses-report.js`, `src/phases-report.js`, `src/placement-report.js`, `src/suggest.js`, `src/estimates*.js` | Read `history.jsonl` ([reports](../reference/reports.md), [history](../reference/history-and-suggest.md)). |
 
@@ -66,7 +66,7 @@ Which fleet host runs which role is not in this repo. The fleet docs own it (`kn
 | Store | Owner | Schema or layout |
 |---|---|---|
 | State root | `src/state.js` (`paths()`) | `leases/`, `queue/` or `queue-v2/` (after `lane migrate-scheduler`), `logs/`, `results/`, `cancel/`, `expire/`, `withdraw/`, `pull/`, `pull-ledger/`, `waits/`, `history.jsonl`, `PAUSE`, `lock` and the gate and sample files. Files are written atomically; one global lock guards every read-modify-write. |
-| Queue database `lane_queue_db` | `sql/lane/migrations/001` to `020`, `sql/lane/functions.sql`; applied by `applyMigrations` in `src/lane-db.js` | Schemas `lane` (holds `schema_version`) and `lane_dispatch` (tickets, attempts, runners, principals, claim requests, log chunks). Postgres on pitelite, reached with TLS verify-full or a Unix socket. |
+| Queue database `lane_queue_db` | `sql/lane/migrations/001` to `020`, `sql/lane/functions.sql`, `sql/lane/functions-focus.sql`; applied by `applyMigrations` in `src/lane-db.js` | Schemas `lane` (holds `schema_version`) and `lane_dispatch` (tickets, attempts, runners, principals, claim requests, log chunks). Postgres on pitelite, reached with TLS verify-full or a Unix socket. |
 | Snapshot and output objects | RustFS (S3 API), reached by `src/s3-client.js` | Buckets `lane-snap` and `lane-out` (defaults, `lanePull.rustfs`). Runners read snapshots and write outputs under their host prefix. |
 | Snapshot store | `src/store/objects.js`, `src/store/journal.js` | `blobs/ab/cd/<sha256>`, `manifests/<job>.json`, `journal.log`, `replication.json`. |
 | Pull ledger | `src/pull-ledger.js` | `pull-ledger/<id>.json`, one acceptance entry per pull ticket, kept `lanePull.ledgerRetentionMs`. |

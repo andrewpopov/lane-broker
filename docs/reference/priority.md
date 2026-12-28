@@ -261,7 +261,10 @@ its repo, as before, so an unknown or unlisted key never makes a test wait longe
 `fix/node-22` is harmless: nobody lists it.
 
 `ld_focus()` reads it (submitters and admins): `repos`, `groups`, `low_hold_s`, `set_at`, `age_s`, `off` and `active`.
-Setting it is refused while the installed `ld_claim` does not read it: apply `sql/lane/functions.sql` first. Its
+Setting it is refused while the installed `ld_claim` does not read it, and `ld_set_focus_groups` also refuses a list with a
+work key while `ld_claim` ranks by repo alone (an older release's `functions.sql` applied over this one). Apply the function
+files with `applyMigrations` ([runbook](../guides/lane-dispatch-db-runbook.md)): `functions.sql` needs
+`functions-focus.sql`, and applied alone it makes every claim fail with an undefined function. Its
 publisher sets it again every hour; a list not set for `cluster.focus_ttl_s` (6 h) counts as empty, and `ld_focus()`
 then says `active: false`.
 

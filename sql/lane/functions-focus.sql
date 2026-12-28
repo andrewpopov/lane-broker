@@ -59,7 +59,12 @@ BEGIN
   END IF;
   -- an older ld_claim would ignore the groups
   IF EXISTS (SELECT 1 FROM pg_proc f WHERE f.pronamespace = 'lane_dispatch'::regnamespace AND f.proname = 'ld_claim' AND f.prosrc NOT LIKE '%focus_levels%') THEN
-    RAISE EXCEPTION 'the installed ld_claim does not read focus_levels, so focus groups would do nothing: apply sql/lane/functions.sql first' USING ERRCODE = '55000';
+    RAISE EXCEPTION 'the installed ld_claim does not read focus_levels, so focus groups would do nothing: apply the sql/lane function files first (applyMigrations)' USING ERRCODE = '55000';
+  END IF;
+  -- an older release's functions.sql, applied over this file, reads the groups but ranks by repo alone
+  IF EXISTS (SELECT 1 FROM unnest(v_repos) AS g(repo) WHERE strpos(g.repo, '/') = 0)
+     AND EXISTS (SELECT 1 FROM pg_proc f WHERE f.pronamespace = 'lane_dispatch'::regnamespace AND f.proname = 'ld_claim' AND f.prosrc NOT LIKE '%focus_name(%') THEN
+    RAISE EXCEPTION 'the installed ld_claim does not read work keys, so those entries would do nothing: apply the sql/lane function files first (applyMigrations)' USING ERRCODE = '55000';
   END IF;
   UPDATE lane_dispatch.cluster SET focus_repos = v_repos, focus_levels = v_levels, focus_group_count = v_count, focus_low_hold_s = p_low_hold_s, focus_set_at = lane_dispatch.now()
    WHERE id = 1 AND NOT focus_off;
