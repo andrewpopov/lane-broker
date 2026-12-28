@@ -8,7 +8,10 @@ import { supervisorAlive } from './attempts.js';
  * reconcile sweep, `lane wait` or `lane cancel` settle the ticket later. No "left" mark is ever written, so there is no window between marking and
  * exiting: an attempt is left when it asked to leave from its first write, an enqueue was sent, the queue did not refuse it, and no supervisor lives.
  */
-export const isLeft = (attempt) => attempt?.leaveRequested === true && (attempt.pull?.enqueue?.attempts?.length ?? 0) > 0 && attempt.pull.enqueue.refusal === undefined && !supervisorAlive(attempt);
+/** A `--leave` ticket whose enqueue was sent and not refused: the queue may hold it, so only the queue settles it, never an outage. */
+export const mayBeQueued = (attempt) => attempt?.leaveRequested === true && (attempt.pull?.enqueue?.attempts?.length ?? 0) > 0 && attempt.pull.enqueue.refusal === undefined;
+
+export const isLeft = (attempt) => mayBeQueued(attempt) && !supervisorAlive(attempt);
 
 /** The usage refusal (exit 64) of a `--leave` without `--detach` or `--dispatch-key`, given before anything is looked up or submitted. */
 export function refuseLeaveUsage() {
@@ -37,33 +40,36 @@ export const leftAndHeld = (outcome) => outcome.state === 'running' && (QUEUE_HE
  */
 export const changedSinceSubmit = (file, dest, submittedAtMs) => dest !== null && Number.isFinite(submittedAtMs) && dest.mtimeMs > submittedAtMs && dest.sha256 !== file.sha256;
 
-function destinationFacts(realRoot, rel) {
+function sha256OfFile(file) {
+  const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
   try {
-    const target = path.join(realRoot, rel);
-    const st = fs.lstatSync(target, { throwIfNoEntry: false });
-    if (!st?.isFile()) return null;
-    return { mtimeMs: st.mtimeMs, sha256: crypto.createHash('sha256').update(fs.readFileSync(target)).digest('hex') };
-  } catch {
-    return null;
+    const hash = crypto.createHash('sha256');
+    const chunk = Buffer.alloc(1024 * 1024);
+    for (let n = fs.readSync(fd, chunk); n > 0; n = fs.readSync(fd, chunk)) hash.update(chunk.subarray(0, n));
+    return hash.digest('hex');
+  } finally {
+    fs.closeSync(fd);
   }
 }
 
-/** Splits the received files of a left result into those to install and the refusals (in the form of the installer's own) for files changed since the submit. */
-export function lateFileRefusals(worktreeRoot, files, submittedAtMs) {
-  let realRoot;
-  try {
-    realRoot = fs.realpathSync(worktreeRoot);
-  } catch {
-    return { install: files, refused: [] };
-  }
-  const install = [];
-  const refused = [];
-  for (const file of files) {
-    if (changedSinceSubmit(file, destinationFacts(realRoot, file.path), submittedAtMs)) refused.push({ path: file.path, reason: 'changed since this ticket was submitted' });
-    else install.push(file);
-  }
-  return { install, refused };
+// null only for an absent destination; one that exists but cannot be inspected throws
+function destinationFacts(target) {
+  const st = fs.lstatSync(target, { throwIfNoEntry: false });
+  return st ? { mtimeMs: st.mtimeMs, get sha256() { return sha256OfFile(target); } } : null;
 }
+
+/** The installer's per-file check of a left result, asked directly before each replace: why `target` must be kept, or null. */
+export const lateReplaceRefusal = (submittedAtMs) => (target, file) => {
+  const changed = 'changed since this ticket was submitted';
+  try {
+    const before = destinationFacts(target);
+    if (changedSinceSubmit(file, before, submittedAtMs)) return changed;
+    // hashing takes as long as the file is large: a write made meanwhile is caught by asking again
+    return destinationFacts(target)?.mtimeMs === before?.mtimeMs ? null : changed;
+  } catch (err) {
+    return `could not check the destination: ${err.message}`;
+  }
+};
 
 /** The queue's own end of a left ticket's run (`finished_at` of its row) in ms, or undefined: a result fetched late is dated when the test ended, not when it was fetched. */
 export function rowFinishedAt(row) {

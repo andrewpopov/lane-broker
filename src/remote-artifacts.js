@@ -347,7 +347,7 @@ function canonicalRel(realRoot, relPath) {
  * the adversary this guards against, and it cannot touch this filesystem; a local concurrent mutator can already write
  * the worktree directly.
  */
-function writeContained(realRoot, relPath, bytes) {
+function writeContained(realRoot, relPath, bytes, keepReason) {
   const dest = path.join(realRoot, relPath);
   const dir = path.dirname(dest);
   const check = () => {
@@ -356,6 +356,8 @@ function writeContained(realRoot, relPath, bytes) {
     if (!isInside(realRoot, fs.realpathSync(dir))) throw new Error('destination resolves outside the worktree');
     const st = fs.lstatSync(dest, { throwIfNoEntry: false });
     if (st && !st.isFile()) throw new Error(st.isSymbolicLink() ? 'destination is a symlink' : 'destination is not a regular file');
+    const kept = keepReason?.(dest);
+    if (kept) throw new Error(kept);
   };
   const reason = unsafeAncestor(realRoot, relPath);
   if (reason) throw new Error(reason);
@@ -382,9 +384,9 @@ function writeContained(realRoot, relPath, bytes) {
  * (`isDeniedArtifactPath`); a path outside the glob-free directory of a declared pattern it matches; any ancestor
  * directory that is a symlink; a destination that is not a regular file; and ANY file git tracks (checked on the
  * canonical spelling too) -- an artifact never overwrites tracked content, however it is declared. If git cannot be
- * asked, everything is refused. Never throws. Returns `{written:[path], refused:[{path, reason}]}`.
+ * asked, everything is refused. `replaceRefusal(dest, file)`, asked directly before each rename, may keep the destination by returning why. Never throws. Returns `{written:[path], refused:[{path, reason}]}`.
  */
-export function installArtifacts(worktreeRoot, files, patterns) {
+export function installArtifacts(worktreeRoot, files, patterns, { replaceRefusal } = {}) {
   const written = [];
   const refused = [];
   let realRoot;
@@ -432,7 +434,7 @@ export function installArtifacts(worktreeRoot, files, patterns) {
       continue;
     }
     try {
-      writeContained(realRoot, file.path, file.bytes);
+      writeContained(realRoot, file.path, file.bytes, replaceRefusal && ((dest) => replaceRefusal(dest, file)));
       written.push(file.path);
     } catch (err) {
       refused.push({ path: file.path, reason: err.message });
@@ -447,8 +449,8 @@ export function installArtifacts(worktreeRoot, files, patterns) {
  * through the worktree root) is fsynced BEFORE the optional `installedMarkerPath` is written, so the marker never outlives the
  * effects it suppresses. Push keeps calling `installArtifacts` directly.
  */
-export function installArtifactsDurable(worktreeRoot, files, patterns, { installedMarkerPath } = {}) {
-  const result = installArtifacts(worktreeRoot, files, patterns);
+export function installArtifactsDurable(worktreeRoot, files, patterns, { installedMarkerPath, replaceRefusal } = {}) {
+  const result = installArtifacts(worktreeRoot, files, patterns, { replaceRefusal });
   if (result.written.length > 0) {
     const realRoot = fs.realpathSync(worktreeRoot);
     const dirs = new Set(result.written.map((rel) => path.dirname(path.join(realRoot, rel))));

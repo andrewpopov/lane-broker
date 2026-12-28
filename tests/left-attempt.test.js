@@ -2,11 +2,12 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
-import { changedSinceSubmit, isLeft, lateFileRefusals, leftAndHeld, mayLeave, rowFinishedAt, storedLogPath } from '../src/left-attempt.js';
+import { changedSinceSubmit, isLeft, leftAndHeld, mayLeave, rowFinishedAt, storedLogPath } from '../src/left-attempt.js';
 import { processStartTime } from '../src/process-liveness.js';
 import { bootId, kernelBootId } from '../src/state.js';
+import { assertCanaryFails, realSrc } from './helpers/mutant-module.js';
+import { makeGitWorktree } from './remote-harness.js';
 
 const DEAD = { pid: 2 ** 22 + 7, startTime: null, bootId: 'dead' };
 const sent = (extra = {}) => ({ leaveRequested: true, supervisor: DEAD, pull: { enqueue: { attempts: [{ n: 1, answer: null }], seenRowAt: null, ...extra } } });
@@ -43,20 +44,58 @@ test('PKG-708: a late file is refused only over a destination changed since the 
   assert.equal(changedSinceSubmit(file, { mtimeMs: 50, sha256: 'bb' }, 100), false, 'older than the submit');
   assert.equal(changedSinceSubmit(file, { mtimeMs: 150, sha256: 'aa' }, 100), false, 'the same bytes (a repeated install)');
   assert.equal(changedSinceSubmit(file, { mtimeMs: 150, sha256: 'bb' }, 100), true);
+});
 
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'left-attempt-'));
-  try {
-    fs.mkdirSync(path.join(root, 'out'));
-    fs.writeFileSync(path.join(root, 'out', 'a.json'), 'newer');
-    fs.writeFileSync(path.join(root, 'out', 'b.json'), 'same');
-    const sha = (text) => crypto.createHash('sha256').update(text).digest('hex');
-    const files = [{ path: 'out/a.json', sha256: sha('late') }, { path: 'out/b.json', sha256: sha('same') }, { path: 'out/c.json', sha256: sha('new') }];
-    const { install, refused } = lateFileRefusals(root, files, Date.now() - 60_000);
-    assert.deepEqual(install.map((f) => f.path), ['out/b.json', 'out/c.json']);
-    assert.deepEqual(refused, [{ path: 'out/a.json', reason: 'changed since this ticket was submitted' }]);
-  } finally {
-    fs.rmSync(root, { recursive: true, force: true });
+const sha = (text) => crypto.createHash('sha256').update(text).digest('hex');
+const DIR = 'reports';
+const PATTERNS = [`${DIR}/*`];
+const KEPT = 'changed since this ticket was submitted';
+
+// installs `late` files over `present` ones through the real installer and returns what it refused and what each destination holds
+async function installLate(load, present, { during = () => {}, names = Object.keys(present) } = {}) {
+  const { lateReplaceRefusal: refusal } = await load('left-attempt.js');
+  const { installArtifacts: install } = await load('remote-artifacts.js');
+  const root = makeGitWorktree({ 'a.txt': 'x\n' });
+  const at = (name) => path.join(root, DIR, name);
+  fs.mkdirSync(path.join(root, DIR));
+  const submittedAt = Date.now() - 60_000;
+  for (const [name, { text, old, mode }] of Object.entries(present)) {
+    fs.writeFileSync(at(name), text);
+    if (old) fs.utimesSync(at(name), new Date(submittedAt - 60_000), new Date(submittedAt - 60_000));
+    if (mode !== undefined) fs.chmodSync(at(name), mode);
   }
+  // `bytes` is read after every early check and before the replace: what `during` writes there is another ticket's install landing in between
+  const files = names.map((name) => ({ path: `${DIR}/${name}`, sha256: sha('late'), get bytes() { during(at(name)); return Buffer.from('late'); } }));
+  const { refused } = install(root, files, PATTERNS, { replaceRefusal: refusal(submittedAt) });
+  const held = names.map((name) => { fs.chmodSync(at(name), 0o644); return fs.readFileSync(at(name), 'utf8'); });
+  return { refused: refused.map((r) => r.reason), held };
+}
+
+const BETWEEN = async (load) => {
+  const out = await installLate(load, { 'a.json': { text: 'before', old: true } }, { during: (dest) => fs.writeFileSync(dest, 'newer') });
+  assert.deepEqual(out, { refused: [KEPT], held: ['newer'] });
+};
+const UNREADABLE = async (load) => {
+  const out = await installLate(load, { 'a.json': { text: 'newer', mode: 0o000 } });
+  assert.match(out.refused[0] ?? '', /could not check the destination/);
+  assert.deepEqual(out.held, ['newer']);
+};
+
+test('PKG-708: a newer file that lands after the earlier checks is kept: the destination is asked directly before the replace', () => BETWEEN(realSrc));
+// root reads a mode-000 file, so there the case cannot be made
+test('PKG-708: a newer destination that cannot be read is kept', { skip: process.getuid?.() === 0 }, () => UNREADABLE(realSrc));
+
+test('PKG-708: an older or missing destination, and one with the same bytes, are installed', async () => {
+  const present = { 'old.json': { text: 'before', old: true }, 'same.json': { text: 'late' }, 'new.json': { text: 'newer' } };
+  const out = await installLate(realSrc, present, { names: [...Object.keys(present), 'absent.json'] });
+  assert.deepEqual(out, { refused: [KEPT], held: ['late', 'late', 'newer', 'late'] });
+});
+
+test('canary: without the check before the replace, the file that landed in between is overwritten', async () => {
+  await assertCanaryFails('remote-artifacts.js', ['    if (kept) throw new Error(kept);\n', ''], BETWEEN);
+});
+test('canary: with an unreadable destination taken for absent, it is overwritten', { skip: process.getuid?.() === 0 }, async () => {
+  await assertCanaryFails('left-attempt.js', ['return `could not check the destination: ${err.message}`;', 'return null;'], UNREADABLE);
 });
 
 test('PKG-708: a relative --log of a left ticket is stored against the submitting directory; the queue row end is read as ms', () => {

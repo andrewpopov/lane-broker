@@ -8,7 +8,7 @@ import { atomicWriteJson, paths, readJsonSafe } from '../src/state.js';
 import { sha256Hex } from '../src/s3-presign.js';
 import { freshEnv, laneRun, scaledMs } from './helpers.js';
 import { assertCanaryFails, realSrc } from './helpers/mutant-module.js';
-import { ARTIFACT_PATH, artifactsStream, deadQueue, definePullSuite, pullFixture } from './helpers/pull-fixture.js';
+import { advancing, ARTIFACT_PATH, artifactsStream, deadQueue, definePullSuite, pullFixture, transportError } from './helpers/pull-fixture.js';
 import { pullE2E } from './helpers/pull-e2e.js';
 import { pgSkipOption } from './lane-db-harness.js';
 import { startDispatchCluster, tid, World } from './lane-dispatch-fixture.js';
@@ -66,6 +66,8 @@ const KILLED = 'a supervisor killed after the queue answered and before the answ
 const CANCEL = 'lane cancel settles a left queued ticket at once; a running one stays held (exit 1) and settles on a later pass';
 const LATE_FILES = 'a late result never replaces a file changed after its ticket was submitted, says so and keeps its exit code; the same bytes install again';
 const FINISHED_AT = 'a left result is dated by the queue\'s end of the run, so an old pass reconciled after a newer failure never decides the reuse';
+const OUTAGE = 'a left submission whose enqueue reply was lost stays unresolved through a sustained outage: not lost, not moved local, no cancel owed';
+const REBUILT = 'a left result rebuilt from the ledger after the attempt is gone still keeps a file changed since the submit';
 const LOG_GONE = 'a left ticket whose log object is gone still settles with its exit code and says the log is gone';
 
 const SCENARIOS = {
@@ -304,6 +306,49 @@ const SCENARIOS = {
     assert.equal(decideReuse(rows, { contentKey: 'k', now: createdAt + 1_000_000, passTtlMs: 3_600_000, redTtlMs: 0 }).action, 'run', 'the newer failure decides: the old pass is not served');
   },
 
+  [OUTAGE]: async (load, w, t) => {
+    const { recordQueueCall } = await load('queue-health.js');
+    const { owedCancelIds } = await load('pull-envelope.js');
+    const fx = await pullFixture(t, w, { load, cfg: { queueUnreachableAfterMs: 60_000, localFallbackAfterMs: 1000 } });
+    await leave(fx);
+    await fx.prepare();
+    await recordQueueCall(fx.state, false, fx.clock.now);
+    // a stale answer first (the step that makes a local fallback possible), then a commit whose reply is lost, then nothing answers
+    let sends = 0;
+    const enqueueFenced = async (args) => {
+      if (++sends === 1) return { state: 'stale-queue-ref' };
+      if (sends === 2) await fx.queue.enqueueFenced(args);
+      throw transportError;
+    };
+    const queue = { ...deadQueue(fx), queueRef: (...args) => (sends < 2 ? fx.queue.queueRef(...args) : Promise.reject(transportError)), enqueueFenced };
+    const out = await fx.run({ queue, leaveWhenQueued: true, localFallback: { enabled: true, couldAdmitNow: async () => true }, ...advancing(fx, 100) });
+    assert.deepEqual(out, { outcome: 'unresolved', reason: 'pull-unreachable' });
+    assert.equal(fx.published(), null, 'nothing was settled');
+    assert.deepEqual(owedCancelIds(fx.state), [], 'no cancel is owed');
+    assert.equal(readAttempt(fx.state, fx.id).executor, 'remote');
+    assert.equal(readAttempt(fx.state, fx.id).unresolved, 'pull-unreachable');
+    assert.equal((await fx.row()).state, 'queued', 'the queue holds the test');
+  },
+
+  [REBUILT]: async (load, w, t) => {
+    const fx = await pullFixture(t, w, { load });
+    await leave(fx);
+    await fx.hold();
+    const dest = path.join(fx.worktreeRoot, ARTIFACT_PATH);
+    fs.mkdirSync(path.dirname(dest), { recursive: true });
+    fs.writeFileSync(dest, '{"newer":1}');
+    fs.utimesSync(dest, new Date(Date.now() + 60_000), new Date(Date.now() + 60_000));
+    await fx.runner.finish(await fx.runner.putOutputs({ log: 'late\n', artifacts: artifactsStream(fx.id, { [ARTIFACT_PATH]: '{"late":1}' }) }));
+    fx.hooks.afterLedger = () => { throw CRASH; };
+    await assert.rejects(fx.step(), CRASH);
+    delete fx.hooks.afterLedger;
+    fs.rmSync(path.join(paths(fx.state).attempts, `${fx.id}.json`));
+    const step = await fx.step();
+    assert.deepEqual([step.state, step.reconstructed], ['settled', true]);
+    assert.equal(fs.readFileSync(dest, 'utf8'), '{"newer":1}', 'the newer file is kept');
+    assert.match(fx.published().remoteArtifactsWarning ?? '', /changed since this ticket was submitted/);
+  },
+
   [LOG_GONE]: async (load, w, t) => {
     const { OBJECT_RETRY_PASSES } = await load('pull-ticket.js');
     const fx = await pullFixture(t, w, { load });
@@ -331,7 +376,10 @@ const CANARIES = [
   [AGE_OUT, 'reconcile-sweep.js', ['error && attempt.leaveRequested !== true && ', 'error && ']],
   [RETENTION, 'pull-enqueue.js', ['attempt?.leaveRequested === true ? await queue.get(id) : null', 'null']],
   [KILLED, 'cancel.js', ['if (attempt?.leaveRequested === true) {', 'if (false) {']],
-  [LATE_FILES, 'pull-ticket.js', ['attempt?.leaveRequested === true ? lateFileRefusals(', 'false ? lateFileRefusals(']],
+  [LATE_FILES, 'pull-ticket.js', ['entry.leftSubmittedAt === undefined ? undefined : ', 'true ? undefined : ']],
+  [OUTAGE, 'pull-ticket.js', ['          if (!held) return abandonUnreachableQueue(ctx);\n', '          return abandonUnreachableQueue(ctx);\n']],
+  [OUTAGE, 'pull-ticket.js', ["if (!held && isNamed(err, 'QueueError') && hostDownSince", "if (isNamed(err, 'QueueError') && hostDownSince"]],
+  [REBUILT, 'pull-ticket.js', ['...(left ? { leftSubmittedAt: run.envelope?.publication?.createdAt ?? attempt.startedAt } : {}),', '']],
   [LATE_FILES, 'left-attempt.js', [' && dest.sha256 !== file.sha256', '']],
   [FINISHED_AT, 'pull-ticket.js', ['...(finishedAt === undefined ? {} : { finishedAt }),', '']],
   [FINISHED_AT, 'pull-publication.js', ['const ends = [finishedAt, acceptedAt]', 'const ends = [acceptedAt]']],
