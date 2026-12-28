@@ -35,6 +35,7 @@ import { gcCommand } from '../src/gc.js';
 import { loadGlobalConfig } from '../src/config.js';
 import { runnerWatchCommand, runnerStatusCommand, runnerMarkCommand } from '../src/runner-watch.js';
 import { runnerBlockCommand } from '../src/runner-block.js';
+import { moveTicketCommand } from '../src/move-ticket.js';
 import { runnerPrewarmCommand } from '../src/runner-prewarm.js';
 import { reconcileCommand } from '../src/reconcile-sweep.js';
 import { capabilitiesCommand } from '../src/capabilities.js';
@@ -64,7 +65,8 @@ function usage() {
   lane estimates [--json] [--root <stateHome>]
   lane cancel [--force-settle] <id>
   lane lease-check <id>
-  lane priority <id> urgent|high|medium|low
+  lane priority <id> urgent|high|medium|low [--reason "<why>"]
+           (with --reason: moves a waiting test in the pull queue)
   lane wait <id> [--timeout <duration>]
   lane result <id> [--json]
   lane pause ["reason"]
@@ -401,6 +403,7 @@ async function main() {
     case 'lease-check':
       return leaseCheckCommand(rest).exitCode;
     case 'priority': {
+      if (rest.some((arg) => arg === '--reason' || arg.startsWith('--reason='))) return (await moveTicketCommand(rest)).exitCode;
       const unknownOption = rest.find((arg) => arg.startsWith('-'));
       if (unknownOption !== undefined) {
         process.stderr.write(`lane priority: unknown option "${unknownOption}"\n${usage()}`);

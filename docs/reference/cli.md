@@ -20,6 +20,7 @@ summary: "Every lane and lane-store command with its flags, the lane run flag ta
 | `lane cancel [--force-settle] <id>` | Cancels a queued ticket or a running or ORPHANED lease. `--force-settle` settles an orphaned remote attempt as lost locally; it takes only the id, and exits `1` when the supervisor is alive or the attempt is not an orphaned remote one. | [watchdogs](watchdogs-and-reaping.md#descendant-reap) |
 | `lane lease-check <id>` | Exits `0` only if `<id>` is a live lease on this host, otherwise `1`. | |
 | `lane priority <id> urgent\|high\|medium\|low` | Re-tiers a queued ticket in place. | [priority](priority.md#re-tiering-a-queued-ticket) |
+| `lane priority <id> urgent\|high\|medium\|low --reason "<why>"` | Moves one waiting test in the pull queue and logs it; exit 0 done, 1 refused or not confirmed, 2 usage. | [priority](priority.md#moving-one-waiting-test-pull-queue) |
 | `lane wait <id> [--timeout <duration>]` | Reattaches to a ticket and exits with its result. | [exit codes](exit-codes.md) |
 | `lane result <id> [--json]` | Reads a finished job's stored result. Exits `0` found, `82` not finished, `83` unknown, `84` state unreadable. | |
 | `lane pause ["reason"]`, `lane resume` | Stops and restarts admission of new work on this host. | [state and gc](state-and-gc.md) |

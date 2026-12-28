@@ -10,7 +10,7 @@ import { startDispatchCluster, World, logins, call, enqueue, claim, tid } from '
 
 const AGENT_FUNCTIONS = ['ld_register', 'ld_report_facts', 'ld_claim', 'ld_needed_tools', 'ld_claimable_count', 'ld_start', 'ld_heartbeat', 'ld_finish', 'ld_release', 'ld_log'];
 const SUBMIT_FUNCTIONS = ['ld_runner_drains', 'ld_enqueue', 'ld_get', 'ld_list_mine', 'ld_withdraw', 'ld_cancel', 'ld_attach_urls', 'ld_log_read', 'ld_log_ack', 'ld_queue_ref', 'ld_enqueue_fenced', 'ld_placeable', 'ld_placeable_detail', 'ld_ticket_by_key', 'ld_known_hosts', 'ld_publish_receipt', 'ld_focus'];
-const ADMIN_FUNCTIONS = ['ld_set_principal', 'ld_set_platform', 'ld_set_drain', 'ld_clear_drain', 'ld_runner_drains', 'ld_set_repo_mode', 'ld_reap', 'ld_restore_reset', 'ld_guard', 'ld_prune_candidates', 'ld_prune', 'ld_prune_chunks', 'ld_blobs_live', 'ld_focus', 'ld_set_focus'];
+const ADMIN_FUNCTIONS = ['ld_set_principal', 'ld_set_platform', 'ld_set_drain', 'ld_clear_drain', 'ld_runner_drains', 'ld_set_repo_mode', 'ld_reap', 'ld_restore_reset', 'ld_guard', 'ld_prune_candidates', 'ld_prune', 'ld_prune_chunks', 'ld_blobs_live', 'ld_focus', 'ld_set_focus', 'ld_move_ticket'];
 const GRANTED = { agent: AGENT_FUNCTIONS, submit: SUBMIT_FUNCTIONS, admin: [...ADMIN_FUNCTIONS, 'ticket_repo'], reader: ['ticket_repo'] };   // the audit view's readers call ticket_repo; it reads only its argument
 const CALLERS = { agent: logins.a1, submit: logins.s1, admin: logins.admin, reader: logins.reader, legacy: logins.legacy };
 
@@ -85,7 +85,7 @@ describe('lane_dispatch schema and ACLs', { skip: pgSkipOption, timeout: 180000 
     assert.ok(owners.length > 20);
     assert.deepEqual(owners.filter((o) => o.owner !== 'lane_definer'), []);
     const { rows: tables } = await su.query("SELECT relname FROM pg_class WHERE relnamespace = 'lane_dispatch'::regnamespace AND relkind = 'r' ORDER BY relname");
-    assert.deepEqual(tables.map((r) => r.relname), ['attempts', 'claim_requests', 'cluster', 'log_chunks', 'principals', 'receipts', 'runners', 'tickets']);
+    assert.deepEqual(tables.map((r) => r.relname), ['attempts', 'claim_requests', 'cluster', 'log_chunks', 'principals', 'receipts', 'runners', 'ticket_moves', 'tickets']);
   });
 
   test('every ld function is SECURITY DEFINER with the pinned search_path and is not executable by PUBLIC', async () => {
@@ -109,7 +109,7 @@ describe('lane_dispatch schema and ACLs', { skip: pgSkipOption, timeout: 180000 
     const { rows: tables } = await su.query(
       `SELECT c.relname, (SELECT a.attname FROM pg_attribute a WHERE a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped ORDER BY a.attnum LIMIT 1) AS col
          FROM pg_class c WHERE c.relnamespace = 'lane_dispatch'::regnamespace AND c.relkind = 'r'`);
-    assert.equal(tables.length, 8);
+    assert.equal(tables.length, 9);
     for (const login of Object.values(CALLERS)) {
       const c = await world.as(login);
       for (const { relname: t, col } of tables) {
