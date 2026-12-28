@@ -245,19 +245,34 @@ nothing here claims it: compare wait distributions by tier, and do not read a ca
 
 ### Focus repos and `urgent` (pull queue)
 
-The queue holds one focus list of `owner/name` repos (migration 021), matched against the repo name a submitter stamps
-on its ticket. `ld_set_focus(text[])` replaces it (`lane_admin` only, `'{}'` clears it) and `ld_focus()` reads it
-(submitters and admins). Setting it is refused while the installed `ld_claim` does not read the list: apply
-`sql/lane/functions.sql` first. Its publisher sets it again every hour; a list not set for `cluster.focus_ttl_s` (6 h)
-counts as empty, and `ld_focus()` then says `active: false`.
+The queue holds one focus list of `owner/name` repos, matched against the repo name a submitter stamps on its ticket,
+as up to nine ordered groups (migrations 021 and 023). Two functions replace the whole list, both `lane_admin` only:
 
-- **Order.** A runner claims priority 9 first, then focus repos, then the rest; the usual queue order holds inside each
-  group. Running and claimed tests are never touched, and an empty list leaves the order as it was.
-- **Reserve.** When the first ticket a runner could ever fit is priority 9 or a focus repo's and does not fit now, the
-  runner holds back at once instead of after an hour, but only while it runs a claim of its own whose end can make room,
-  and only against a lower group: focus tests never hold each other back this way, and nothing holds back
-  priority 9. A ticket the runner cannot run (tags, tools,
-  repo, class, total size) holds nothing. With no list in force there is no immediate hold.
+- `ld_set_focus_groups(groups jsonb, low_hold_s int DEFAULT 0)`, for example `[["a/b","c/d"],["e/f"]]`, first group
+  first. At most 64 repos, each at most once (any case), and only the last group may be empty.
+- `ld_set_focus(text[])`: one group and no low hold. `'{}'` clears the list.
+
+`ld_focus()` reads it (submitters and admins): `repos`, `groups`, `low_hold_s`, `set_at`, `age_s`, `off` and `active`.
+Setting it is refused while the installed `ld_claim` does not read it: apply `sql/lane/functions.sql` first. Its
+publisher sets it again every hour; a list not set for `cluster.focus_ttl_s` (6 h) counts as empty, and `ld_focus()`
+then says `active: false`.
+
+**Off.** `ld_focus_off(true)` (`lane_admin`) clears the list and switches it off: both set functions then change nothing
+and return `ld_focus()` with `off: true`, without an error. `ld_focus_off(false)` lets them set it again; it does not
+bring the old list back.
+
+- **Order.** A runner claims priority 9 first, then group 1, group 2 and so on; the usual queue order holds inside each
+  group. Repos in no group come with the last group, so an empty last group stands for "everything else". With only one
+  group, that group goes before every other repo. Running and claimed tests are never touched, and an empty list leaves
+  the order as it was.
+- **Low hold.** While the list is in force with `low_hold_s` above 0, a waiting low test (priority 0-3) sorts after
+  every other test of its group until it has waited that long, then takes its usual place. A ticket that does not age
+  stays behind. A low test makes no runner hold cores back, at any age.
+- **Reserve.** When the first ticket a runner could ever fit is priority 9 or in a group above the last and does not fit
+  now, the runner holds back at once instead of after an hour, but only while it runs a claim of its own whose end can
+  make room, and only against a lower group: tests of one group never hold each other back this way, and nothing holds
+  back priority 9. A ticket the runner cannot run (tags, tools, repo, class, total size) holds nothing. With no list in
+  force there is no immediate hold.
 - **`urgent`.** `lane run --priority urgent` is priority 9 in the pull queue. It is for release tests and fixes that
   keep a live service up, nothing else. A caller checks for the `priority-urgent/1` capability first: an older
   lane-broker refuses the word. On the submitting host it ranks as `high`,
