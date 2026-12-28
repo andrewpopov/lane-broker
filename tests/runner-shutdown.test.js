@@ -173,6 +173,42 @@ test('plain drain is not a shutdown drain, survives a boot change, and undrain c
   }
 });
 
+test('a drain set before a shutdown drain is in force again after the reboot, through repeated shutdowns, until undrain', async () => {
+  const ctx = setup();
+  const prev = process.env.LANE_BROKER_KERNEL_BOOT_ID;
+  const boot = (id) => { process.env.LANE_BROKER_KERNEL_BOOT_ID = id; };
+  const { remoteDrain } = paths(ctx.state);
+  try {
+    boot('boot-1');
+    await writeRemoteDrain(ctx.state, 'maint');
+    await writeRemoteDrain(ctx.state, 'going down', { shutdown: true });
+    await writeRemoteDrain(ctx.state, 'going down again', { shutdown: true });
+    assert.deepEqual([readRemoteDrain(ctx.state).reason, readRemoteDrain(ctx.state).shutdown], ['going down again', true]);
+    boot('boot-2');
+    assert.deepEqual([readRemoteDrain(ctx.state).reason, readRemoteDrain(ctx.state).shutdown], ['maint', undefined]);
+    await writeRemoteDrain(ctx.state, 'going down', { shutdown: true });
+    boot('boot-3');
+    assert.equal(readRemoteDrain(ctx.state).reason, 'maint');
+    assert.equal(await clearRemoteDrain(ctx.state), true);
+    assert.equal(readRemoteDrain(ctx.state), null);
+
+    fs.writeFileSync(remoteDrain, '{');
+    await writeRemoteDrain(ctx.state, 'going down', { shutdown: true });
+    boot('boot-4');
+    assert.equal(readRemoteDrain(ctx.state).unreadable, true, 'an unreadable drain still fails closed after the reboot');
+    await clearRemoteDrain(ctx.state);
+
+    await writeRemoteDrain(ctx.state, 'short', { expiresAt: Date.now() + 100 });
+    await writeRemoteDrain(ctx.state, 'going down', { shutdown: true });
+    boot('boot-5');
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    assert.equal(readRemoteDrain(ctx.state), null, 'a kept drain still expires');
+  } finally {
+    if (prev === undefined) delete process.env.LANE_BROKER_KERNEL_BOOT_ID;
+    else process.env.LANE_BROKER_KERNEL_BOOT_ID = prev;
+  }
+});
+
 test('shutdownStopReason: only a proven stop yields runner-shutdown, and names its proof (Codex P1s on BRAIN-350, rev 5 R5-2)', () => {
   const base = { cancelled: false, shutdownMarked: true, refusedAtStart: false };
   const proven = (proof) => ({ reason: 'runner-shutdown', proof });

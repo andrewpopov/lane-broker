@@ -30,6 +30,7 @@ using System.Windows.Forms;
 
 public class LaneShutdownDrainForm : Form {
   const int WM_QUERYENDSESSION = 0x0011, WM_ENDSESSION = 0x0016;
+  const long ENDSESSION_CLOSEAPP = 0x1; // an installer closing apps, not a shutdown
   const int RetryMs = 60000, ListTimeoutMs = 15000, AttachWaitMs = 10000;
   [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern bool ShutdownBlockReasonCreate(IntPtr hWnd, string reason);
   [DllImport("user32.dll")] static extern bool ShutdownBlockReasonDestroy(IntPtr hWnd);
@@ -112,7 +113,7 @@ public class LaneShutdownDrainForm : Form {
   }
 
   protected override void WndProc(ref Message m) {
-    if (m.Msg == WM_QUERYENDSESSION && !drained) {
+    if (m.Msg == WM_QUERYENDSESSION && !drained && (m.LParam.ToInt64() & ENDSESSION_CLOSEAPP) == 0) {
       drained = true;
       if (!ShutdownBlockReasonCreate(Handle, "Stopping lane runner work so it moves to another machine")) Log("ShutdownBlockReasonCreate failed: " + Marshal.GetLastWin32Error());
       try { Drain(); }
