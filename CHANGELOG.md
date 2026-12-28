@@ -8,6 +8,12 @@ reference restates it as of the installed 0.34.0.** Its release commits
 (`lane-broker <version> (...)`) are the other release-by-release source; this
 changelog keeps the fleet-specific incidents and install notes that are not there.
 
+## 0.152.0
+
+- `lane job status --job <name>` says, for each package of a test job, whether it passed on exactly this commit, using the broker's own result classifier; it reads the queue and submits nothing. A job can now name `"parts": N` in place of `packages`, running its command as merge-train runs gate parts (`TRAIN_SHARD=i/N`). (#435)
+- A config overlay can carry an `expiresAt` end time, after which the next reload ignores it with no restart; `lane config effective` warns about an overlay that sets `capacity` or `cpuAdmissionPercent` with no end. (#437)
+- The Windows shutdown drain works again. Its WSL half now starts at sign-in, because Windows refuses to start `wsl.exe` once a shutdown has begun, and it drains the account the `lane agent` runs as instead of the signed-in user. The agent now gives a job stopped by a host shutdown 8 seconds to upload its log, not 10 minutes, before it tells the queue. A drain somebody set by hand now survives a shutdown drain and the restart after it. Hosts that use it must reinstall both files (`ops/windows-shutdown-drain/README.md`). (#438)
+
 ## 0.151.1
 
 - The capacity a pull runner reports with a claim no longer includes the cores of a claimed simulation that holds no lease, so the queue does not hold cores for a ticket the runner cannot reach (PKG-697). (#434)

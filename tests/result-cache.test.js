@@ -5,7 +5,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { freshEnv, writeGlobalConfig, writeRepoConfig, laneRun, gitFixture, waitFor } from './helpers.js';
 import { DEFAULT_GLOBAL_CONFIG, loadGlobalConfig } from '../src/config.js';
-import { decideReuse, isQualifyingRed, MAX_UNTRACKED_FILES, computeContentKey } from '../src/result-cache.js';
+import { decideReuse, isQualifyingRed, MAX_UNTRACKED_FILES, computeContentKey, hidesEdits } from '../src/result-cache.js';
 
 /**
  * BRAIN-549. Each test runs a command whose only side effect is appending a line to a counter file OUTSIDE the worktree
@@ -528,4 +528,11 @@ test('computeContentKey returns the same digest as before the split', () => {
   fs.writeFileSync(path.join(t.repoDir, 'new.txt'), 'new\n');
   const key = computeContentKey({ cwd: t.repoDir, key: 'r:default', cmdFingerprint: 'fp', configIdentity: 'worktree-override', requiredTags: ['host:mac'] });
   assert.equal(key, 'b4a90d5e2aaf461cc75069b8d88e98627eb0622f38c5c162884c8025ec140477');
+});
+
+test('PKG-717: hidesEdits flags an assume-unchanged (lowercase) or skip-worktree (S) entry, and only those', () => {
+  const plain = 'H 100644 e69de29bb2d1d6434b8b29ae775ad8c2e48c5391 0\ta.txt';
+  assert.equal(hidesEdits([plain]), false);
+  assert.equal(hidesEdits([plain, 'h 100644 e69de29bb2d1d6434b8b29ae775ad8c2e48c5391 0\tb.txt']), true);
+  assert.equal(hidesEdits([plain, 'S 100644 e69de29bb2d1d6434b8b29ae775ad8c2e48c5391 0\tc.txt']), true);
 });

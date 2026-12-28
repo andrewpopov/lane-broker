@@ -2,9 +2,9 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { gitFixture, writeRepoConfig } from './helpers.js';
+import { freshEnv, gitFixture, laneRun, writeGlobalConfig, writeRepoConfig } from './helpers.js';
 import { makeTmpDir } from './helpers/tmp.js';
-import { JobUsageError, PACKAGE_FILE, jobKey, loadJob, patternRegExp, smallestGrantCores } from '../src/job-packages.js';
+import { JobUsageError, PACKAGE_FILE, PARTS_NOTE, jobKey, loadJob, patternRegExp, smallestGrantCores } from '../src/job-packages.js';
 
 const GIB = 1024 ** 3;
 const ORIGIN = 'https://github.com/acme/widgets.git';
@@ -323,5 +323,71 @@ test('neither module reaches the queue', () => {
     for (const banned of ['queue-client', 'pull-services', 'pull-enqueue', 'ld-client', './run.js']) {
       assert.ok(!imports.some((spec) => spec.includes(banned)), `${file} imports ${banned}`);
     }
+  }
+});
+
+// ---- PKG-717: a job made of the parts the repo's gate already has ----
+
+const partsDef = (overrides = {}) => ({ lane: 'job-deep', limitMinutes: 15, command: ['sh', 'scripts/gate.sh', '--fast'], parts: 4, ...overrides });
+
+test('a job with parts 4 plans part-1 to part-4, each the job command behind merge-train\'s TRAIN_SHARD, one argument each', (t) => {
+  const result = check(fixture(t, { def: partsDef() }));
+  assert.deepEqual(result.problems, []);
+  assert.equal(result.parts, 4);
+  assert.deepEqual(result.packages.map((p) => p.name), ['part-1', 'part-2', 'part-3', 'part-4']);
+  assert.deepEqual(result.packages[2].command, ['env', 'TRAIN_SHARD=3/4', 'TRAIN_SHARDS=4', 'sh', 'scripts/gate.sh', '--fast']);
+  assert.ok(result.packages.every((p) => p.files.length === 0 && p.limitMinutes === 15));
+});
+
+test('parts 1, 9 and 2.5, parts with packages, neither of them, and parts with {files} are each a problem', async (t) => {
+  for (const parts of [1, 9, 2.5]) {
+    await t.test(`parts ${parts}`, (tt) => {
+      assert.deepEqual(check(fixture(tt, { def: partsDef({ parts }) })).problems, ['job "deep": parts must be a whole number from 2 to 8']);
+    });
+  }
+  const { packages } = jobDef();
+  assertProblem(check(fixture(t, { def: partsDef({ packages, command: ['node', '--test', '{files}'] }) })), 'job "deep": has both "parts" and "packages"');
+  const { parts, ...neither } = partsDef();
+  assertProblem(check(fixture(t, { def: neither })), 'job "deep": needs "packages" or "parts"');
+  assert.deepEqual(check(fixture(t, { def: partsDef({ command: ['node', '--test', '{files}'] }) })).problems, [
+    'job "deep": a "parts" job\'s command has no "{files}"; the repo\'s gate deals out the files',
+  ]);
+});
+
+test('a file with only a parts job needs no inventory; a packages job without one is still a problem', (t) => {
+  const root = fixture(t, { def: partsDef() });
+  fs.writeFileSync(path.join(root, PACKAGE_FILE), JSON.stringify({ version: 1, jobs: { deep: partsDef() } }));
+  assert.deepEqual(check(root).problems, []);
+  fs.writeFileSync(path.join(root, PACKAGE_FILE), JSON.stringify({ version: 1, jobs: { deep: jobDef() } }));
+  assert.deepEqual(check(root).problems, [`${PACKAGE_FILE}: inventory must be a non-empty array of patterns`]);
+});
+
+test('a parts job in a tree whose snapshot cannot be built is a problem', (t) => {
+  const result = check(fixture(t, { def: partsDef(), files: [...FILES, 'secrets/key.pem'] }));
+  assert.equal(result.problems.length, 1);
+  assertProblem(result, 'the snapshot cannot be built');
+});
+
+test('check and plan on a parts job say the files are not checked here, and --json carries parts', async (t) => {
+  const root = fixture(t, { def: partsDef({ parts: 2 }) });
+  const run = (args) => {
+    const { env, home } = freshEnv();
+    writeGlobalConfig(home, { maxLaneWeight: 4 });
+    return laneRun(['job', ...args], { env, cwd: root });
+  };
+  const checked = await run(['check', '--job', 'deep']);
+  assert.equal(checked.code, 0, checked.stderr);
+  assert.ok(checked.stdout.includes(PARTS_NOTE));
+  assert.doesNotMatch(checked.stdout, /cover/);
+  const plan = await run(['plan', '--job', 'deep']);
+  assert.equal(plan.code, 0, plan.stderr);
+  const lines = plan.stdout.split('\n');
+  assert.equal(lines[1], PARTS_NOTE);
+  assert.ok(lines.includes('package part-1: limit 15 min'));
+  assert.ok(lines.includes('  command: env TRAIN_SHARD=2/2 TRAIN_SHARDS=2 sh scripts/gate.sh --fast'));
+  for (const sub of ['check', 'plan']) {
+    const json = await run([sub, '--job', 'deep', '--json']);
+    assert.equal(json.code, 0, json.stderr);
+    assert.equal(JSON.parse(json.stdout).parts, 2);
   }
 });

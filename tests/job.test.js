@@ -74,7 +74,7 @@ test('a missing package file, an unknown job, no origin and a bad subcommand exi
   assert.match(noOrigin.stderr, /no origin/);
   const bad = await run(root, ['run', '--job', 'deep']);
   assert.equal(bad.code, 64);
-  assert.match(bad.stderr, /use check or plan/);
+  assert.match(bad.stderr, /use check, plan or status/);
   assert.equal((await run(root, ['check'])).code, 64);
   fs.rmSync(path.join(root, PACKAGE_FILE));
   const missing = await run(root, ['plan', '--job', 'deep']);

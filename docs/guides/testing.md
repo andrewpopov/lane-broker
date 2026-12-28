@@ -84,6 +84,8 @@ summary: Testing hooks, verifying an install and running this repo's own tests
   expiry). The READY file says the supervisor is there; a fixed sleep raced a loaded runner.
 - `LANE_BROKER_TEST_HOLD_AT=remote-exec-before-result` (with `LANE_BROKER_TEST_HOLD_READY` and `LANE_BROKER_TEST_HOLD_GO`) — `lane remote-exec`
   holds after its command has ended, before it reads the broker's result and any shutdown evidence (BRAIN-1035).
+- `LANE_BROKER_TEST_PROC_DIR` — `ops/windows-shutdown-drain/lane-shutdown-drain.sh` looks for `lane agent` processes here instead of `/proc`, so a
+  test never drains the runner it runs on.
 - `LANE_BROKER_TEST_STDOUT_FILL_BYTES` — `lane drain --shutdown` writes that many bytes to stdout before its flush, so a test can
   block the pipe and prove the flush stays inside `--wait-ms`.
 - `LANE_BROKER_TEST_HOLD_AT=local-finalize` (with `LANE_BROKER_TEST_HOLD_READY` and
