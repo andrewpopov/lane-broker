@@ -81,7 +81,8 @@ public class LaneShutdownDrainForm : Form {
     ThreadPool.QueueUserWorkItem(delegate {
       try {
         if (!DistroRunning()) return;
-        var p = Process.Start(new ProcessStartInfo("wsl.exe", "-d \"" + distro + "\" -u root -- " + drainCommand) {
+        // No quotes round the name: wsl.exe reads its raw command line and takes them as part of it (WSL_E_DISTRO_NOT_FOUND).
+        var p = Process.Start(new ProcessStartInfo("wsl.exe", "-d " + distro + " -u root -- " + drainCommand) {
           UseShellExecute = false, CreateNoWindow = true, RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true,
         });
         outputDone.Reset();
