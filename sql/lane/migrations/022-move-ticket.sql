@@ -28,8 +28,9 @@ BEGIN
     RAISE EXCEPTION 'no ticket %', p_id USING ERRCODE = 'P0002';
   END IF;
   IF v_t.state <> 'queued' OR v_t.cancel_requested THEN
-    RAISE EXCEPTION 'ticket % is %, so it cannot move: only a queued ticket with no cancel request does', p_id,
-      v_t.state || CASE WHEN v_t.cancel_requested THEN ' with a cancel requested' ELSE '' END USING ERRCODE = '55000';
+    -- Returned, not raised: raising would roll back a restore that ld_entry has just settled, and that restore may be why the ticket is no longer queued.
+    RETURN jsonb_build_object('id', p_id, 'refused', format('ticket %s is %s, so it cannot move: only a queued ticket with no cancel request does', p_id,
+      v_t.state || CASE WHEN v_t.cancel_requested THEN ' with a cancel requested' ELSE '' END));
   END IF;
   v_moved := v_t.priority <> p_priority;
   IF v_moved THEN

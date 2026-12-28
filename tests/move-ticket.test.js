@@ -39,6 +39,12 @@ test('a move succeeds only on the row that matches the request', async () => {
   await assert.rejects(move(''), /returned no row/);
 });
 
+test('a refusal from the queue exits 1 with its reason and prints no success', async () => {
+  const refusal = JSON.stringify({ id: ID, refused: `ticket ${ID} is running, so it cannot move` });
+  const out = await captured(() => moveTicketCommand([ID, 'urgent', '--reason', 'why'], { exec: answers(refusal), config: { laneQueueUrl: QUEUE } }));
+  assert.deepEqual([out.result, out.stdout, out.stderr], [{ exitCode: 1 }, '', `lane priority: ticket ${ID} is running, so it cannot move\n`]);
+});
+
 test('an unconfirmed answer exits 1 and prints no success', async () => {
   for (const stdout of ['', 'null', JSON.stringify({ ...moved, to: 7 })]) {
     const out = await captured(() => moveTicketCommand([ID, 'urgent', '--reason', 'why'], { exec: answers(stdout), config: { laneQueueUrl: QUEUE } }));
@@ -123,17 +129,17 @@ describe('ld_move_ticket against a disposable Postgres', { skip: pgSkipOption, t
     await enqueue(s1, ID);
     const a2 = await w.as(logins.a2);
     const lease = await claim(a2);
-    await assert.rejects(move(w, ID), /is claimed,/);
+    assert.match((await move(w, ID)).refused, /is claimed,/);
     await start(a2, lease);
-    await assert.rejects(move(w, ID), /is running,/);
+    assert.match((await move(w, ID)).refused, /is running,/);
     await finish(a2, lease);
-    await assert.rejects(move(w, ID), /is finished,/);
+    assert.match((await move(w, ID)).refused, /is finished,/);
     await enqueue(s1, tid(2));
     await call(s1, 'ld_cancel', tid(2));
-    await assert.rejects(move(w, tid(2)), /is cancelled with a cancel requested,/);
+    assert.match((await move(w, tid(2))).refused, /is cancelled with a cancel requested,/);
     await enqueue(s1, tid(3));
     await (await w.su()).query('UPDATE lane_dispatch.tickets SET cancel_requested = true WHERE id = $1', [tid(3)]);
-    await assert.rejects(move(w, tid(3)), /is queued with a cancel requested,/);
+    assert.match((await move(w, tid(3))).refused, /is queued with a cancel requested,/);
     await assert.rejects(move(w, tid(9)), /no ticket/);
     assert.deepEqual(await log(w), []);
   });
@@ -144,13 +150,13 @@ describe('ld_move_ticket against a disposable Postgres', { skip: pgSkipOption, t
     const a2 = await w.as(logins.a2);
     await a2.query('BEGIN');
     assert.equal((await claim(a2)).id, ID);
-    const refused = assert.rejects(move(w, ID), /is claimed,/);
+    const answer = move(w, ID);
     const su = await w.su();
     const waiting = async () => (await su.query("SELECT 1 FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE '%ld_move_ticket%'")).rowCount > 0;
     for (let i = 0; i < 100 && !(await waiting()); i += 1) await new Promise((resolve) => { setTimeout(resolve, 50); });
     assert.ok(await waiting(), 'the move waits for the claim');
     await a2.query('COMMIT');
-    await refused;
+    assert.match((await answer).refused, /is claimed,/);
     assert.deepEqual([(await w.ticket(ID)).priority, await log(w)], [0, []]);
   });
 
