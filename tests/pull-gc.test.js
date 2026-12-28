@@ -23,6 +23,12 @@ const NS = 'n'.repeat(32);
 const sha = (n) => String(n).repeat(64).slice(0, 64);
 const OUT = 'lane-out';
 const SNAP = 'lane-snap';
+const NS_A = 'a'.repeat(32);
+const NS_B = 'b'.repeat(32);
+const PLANTED_LIST_ERROR = 'planted folder listing failure';
+const FOLDER_FAILS = 'one folder that cannot be listed does not stop the others';
+const FOLDER_ROTATES = 'the blob sweep starts at another folder each hour';
+const FOLDER_EACH = 'the blob sweep never lists all folders in one call';
 
 async function gcFixture(t, w, load, { cfg = {}, now } = {}) {
   const stub = await startS3Stub();
@@ -242,6 +248,51 @@ const SCENARIOS = {
     assert.deepEqual([summary.blobsDeleted, summary.budgetCut], [1, true]);
   },
 
+  [FOLDER_FAILS]: async (load, w, t) => {
+    const fx = await gcFixture(t, w, load);
+    const [bad, good] = [`blobs/${NS_A}/${sha(1)}`, `blobs/${NS_B}/${sha(2)}`];
+    for (const key of [bad, good]) fx.put(SNAP, key, 20 * DAY * 1000);
+    const failing = {
+      ...fx.s3,
+      listObjects: async (bucket, opts) => {
+        if (opts?.prefix === `blobs/${NS_A}/`) throw new S3Error(PLANTED_LIST_ERROR, { status: 503 });
+        return fx.s3.listObjects(bucket, opts);
+      },
+    };
+    const summary = await fx.run({ s3: failing });
+    assert.equal(summary.blobsDeleted, 1, 'the folder that could be listed was swept');
+    assert.deepEqual([fx.has(SNAP, bad), fx.has(SNAP, good)], [true, false]);
+    assert.deepEqual(summary.failures.map((f) => f.key), [`blobs/${NS_A}/`], 'the folder that could not be listed is reported');
+  },
+
+  [FOLDER_ROTATES]: async (load, w, t) => {
+    const fx = await gcFixture(t, w, load);
+    // two old blobs per folder, so both folders are still there for the second run
+    for (const ns of [NS_A, NS_B]) for (const n of [1, 2]) fx.put(SNAP, `blobs/${ns}/${sha(n)}`, 20 * DAY * 1000);
+    const hourStart = Math.floor(Date.now() / 3_600_000) * 3_600_000;
+    const clockAt = (hour) => {
+      let at = hourStart + hour * 3_600_000;
+      return () => (at += 1000);
+    };
+    const deletedFolders = () => fx.events.filter((e) => e[0] === 'delete').map((e) => e[1].split('/')[1]);
+    const first = await fx.run({ now: clockAt(0), budgetMs: 2500 });
+    const second = await fx.run({ now: clockAt(1), budgetMs: 2500 });
+    assert.deepEqual([first.blobsDeleted, second.blobsDeleted, first.budgetCut, second.budgetCut], [1, 1, true, true]);
+    const [a, b] = deletedFolders();
+    assert.notEqual(a, b, 'a run an hour later starts at another folder');
+  },
+
+  [FOLDER_EACH]: async (load, w, t) => {
+    const fx = await gcFixture(t, w, load);
+    for (const ns of [NS_A, NS_B]) fx.put(SNAP, `blobs/${ns}/${sha(3)}`, 20 * DAY * 1000);
+    const prefixes = [];
+    const recording = { ...fx.s3, listObjects: async (bucket, opts) => { if (bucket === SNAP) prefixes.push(opts?.prefix); return fx.s3.listObjects(bucket, opts); } };
+    const summary = await fx.run({ s3: recording });
+    assert.equal(summary.blobsDeleted, 2);
+    assert.ok(!prefixes.includes('blobs/'), `blobs/ was listed as a whole: ${JSON.stringify(prefixes)}`);
+    assert.deepEqual(prefixes.filter((p) => p.startsWith('blobs/')).sort(), [`blobs/${NS_A}/`, `blobs/${NS_B}/`], 'each folder is listed on its own');
+  },
+
   'local retention: a ticket accepted longer ago than ledgerRetentionMs loses its ledger entry and pull directory, unless an attempt exists; a younger one and the floor are respected': async (load, w, t) => {
     const fx = await gcFixture(t, w, load, { cfg: { blobGc: false } });
     const day = 24 * 3_600_000;
@@ -388,6 +439,9 @@ const CANARIES = [
   ['a failed delete on one page never lets a later clean page advance objectsDone past it: its objects are cleaned before its row goes', 'pull-gc.js', ['  const cleaned = new Set();\n  for (const item of items) {', '  const cleaned = new Set();\n  ctx.prefixClean = true;\n  for (const item of items) {']],
   ['the blob sweep stops at the run budget like the ticket sweep', 'pull-gc.js', ['      if (overBudget(ctx)) {\n        summary.budgetCut = true;\n        return;\n      }\n      await ctx.hooks.beforeBlobDelete', '      await ctx.hooks.beforeBlobDelete']],
   ['T35d: a run stops when its budget is spent after k pages, and the next run continues from the persisted cursors without re-cleaning them', 'pull-gc.js', ['state.resume = cut ? page.next : null;', 'state.resume = null;']],
+  [FOLDER_FAILS, 'pull-gc.js', ['    summary.failures.push({ key: folder, error: err.message });\n    return;\n', '    throw err;\n'], new RegExp(PLANTED_LIST_ERROR)],
+  [FOLDER_ROTATES, 'pull-gc.js', ['const first = Math.floor(listedAt / HOUR_MS) % folders.length;', 'const first = 0;']],
+  [FOLDER_EACH, 'pull-gc.js', ['listed = await ctx.s3.listObjects(snapBucket, { prefix: folder });', "listed = await ctx.s3.listObjects(snapBucket, { prefix: 'blobs/' });"]],
   ['local retention: a ticket accepted longer ago than ledgerRetentionMs loses its ledger entry and pull directory, unless an attempt exists; a younger one and the floor are respected', 'pull-gc.js', ['if (settings.ledgerRetentionMs < LEDGER_RETENTION_FLOOR_MS) throw', 'if (false) throw']],
   ['local retention: a ticket accepted longer ago than ledgerRetentionMs loses its ledger entry and pull directory, unless an attempt exists; a younger one and the floor are respected', 'pull-gc.js', ['const ledgerDue = () => now - (readLedger(root, id)?.acceptedAt ?? now) >= retentionMs;', 'const ledgerDue = () => true;']],
   ['local retention: a ticket accepted longer ago than ledgerRetentionMs loses its ledger entry and pull directory, unless an attempt exists; a younger one and the floor are respected', 'pull-gc.js', ['if (readAttempt(root, id) || fs.existsSync(owedCancelFile(root, id)) || !due()) return false;', 'if (fs.existsSync(owedCancelFile(root, id)) || !due()) return false;']],

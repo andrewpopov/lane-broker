@@ -32,7 +32,7 @@ import { readLease, writeLease, removeLease, listLeases, isGroupAlive, processSt
 import { isPidAlive, isProcessAlive } from './process-liveness.js';
 import { selectLeaseTree } from './cpu.js';
 import { DescendantTracker, hasLiveMembers, leaderIdentityOf, reapLogLine, cancelGraceMs, REAP_TAG_VAR } from './descendants.js';
-import { reloadGlobalConfig, isDispatchOnly, pushRunners, pullRunners, pullQueuedTimeoutMs, pullLocalFallbackEnabled, noPushRunnersReason } from './config.js';
+import { reloadGlobalConfig, isDispatchOnly, pushRunners, pullLocalFallbackEnabled, noPushRunnersReason } from './config.js';
 import { evaluateSync } from './agent/facts.js';
 import { localFallbackActive } from './queue-health.js';
 import { enforceCpuLimitStartup, CpuLimitUnavailableError, resolveExecutionCpuCores, CPU_LIMIT_CAPABILITY, spawnInCpuScope, stopLeaseCpuScope, scopeMemoryPeakReader, scopeMemoryPeakTracker, enforcementLabel } from './cpu-limit.js';
@@ -44,7 +44,7 @@ import { expectedRunMs } from './estimates-history.js';
 import { missingLocalDeps, speedRatio, localRunEstimateMs, localWaitMs, chooseSpeedPlacement, externalCpuSlots, DEFAULT_REMOTE_OVERHEAD_MS, runnerRunEstimateMs, runnerRunEstimatesMs, runnerWaitMs, placementOf, RUN_ESTIMATE_WINDOW_MS } from './speed-placement.js';
 import { starvedStaleMs } from './external-cpu.js';
 import { effectiveNow } from './priority-clock.js';
-import { isPriorityTier, priorityAuditOf, priorityOf, pullQueuePriority, resolveLaneNice, waitedMs } from './priority.js';
+import { isPriorityTier, priorityAuditOf, priorityOf, resolveLaneNice, waitedMs } from './priority.js';
 import { CLASS_ENFORCEMENT_ENV, CLASSES_CAPABILITY, isEnforcementRequired, classTransport, resolveClasses } from './classes.js';
 import { effectiveWeightCapacity, detectResourceCapacity, checkResourceBudget, localSimRefusal, noRunnerRefusal, noRunnerLocallyIneligibleRefusal, dispatchOnlyRefusal, LOCAL_REFUSED_EXIT_CODE, NO_RUNNER_EXIT_CODE, locallyRefusedNow, localWindowAllowing, leaseCpuCores, terminalRowDefaults, sampleAtCapacity } from './resources.js';
 import { downRunnerReasons, heartbeatUpRunners, recordReadiness, recordEnforcement } from './runner-unreachable.js';
@@ -56,10 +56,9 @@ import { PLACEMENT_REFUSED_EXIT, PLACEMENT_UNREACHABLE_EXIT, isConstrained, isPl
 import { DISPATCH_KEY_REFUSED_REASON } from './pull-enqueue.js';
 import { publicationBindings, publicationOf, refusalExitOf } from './pull-publication.js';
 import { pullContextFor } from './pull-services.js';
-import { withRepoIdentity } from './pull-snapshot.js';
-import { withSubmitterStamp } from './repo-name.js';
+import { pullDispatchEnvelope } from './pull-dispatch-envelope.js';
 import { assertWithdrawCommitted, PrepareAbandoned, PULL_UNREACHABLE_REASON, preparePullTicketWithRetry, proveNeverEnqueued, pullExitCode, runPullTicket, sleepUnlessAborted, withdrawQueued as withdrawPullQueued } from './pull-ticket.js';
-import { remoteCpuAllocation, selectRunner, dispatchRemote, remoteCancel, buildExecHeader, needsProtocol2, rebalanceBlocked, hasMeasuredHeadroom, estimatedFinish, haveDeadlineFor, DRAIN_MOVE_REASON, SOURCE_LEAVING_REASONS, QUEUED_TOO_LONG_REASON, REFUSED_MOVE_TARGET } from './remote-client.js';
+import { remoteCpuAllocation, selectRunner, dispatchRemote, remoteCancel, needsProtocol2, rebalanceBlocked, hasMeasuredHeadroom, estimatedFinish, haveDeadlineFor, DRAIN_MOVE_REASON, SOURCE_LEAVING_REASONS, QUEUED_TOO_LONG_REASON, REFUSED_MOVE_TARGET } from './remote-client.js';
 import { runnerUnavailableReason } from './runner-schedule.js';
 import { remoteExcludeWarnings } from './remote-exclude.js';
 import { buildManifest, RemoteIneligibleError, validateRemoteDeps } from './remote-manifest.js';
@@ -602,9 +601,6 @@ function returnRemoteArtifacts(root, enriched, dispatch) {
  *  local -- run.js skipped both checks specifically so a runner could still take an oversized
  *  or local-refused request (BRAIN-319 T3b-1, BRAIN-320). Shared by both refusal reasons since
  *  they carry the same {exitCode, message} shape. */
-/** What the envelope records of a placement: the canonical request, without the config aliases that were applied to it. */
-const envelopePlacement = ({ capabilityClass, classPlatform, classTags, avoidHosts }) => ({ capabilityClass, classPlatform, classTags, avoidHosts });
-
 function localRefusalResult(ticket, refusal) {
   return { id: ticket.id, exit: refusal.exitCode, signal: null, startedAt: null, endedAt: Date.now(), waitedMs: 0, error: refusal.message.trim(), ...(refusal.failureKind ? { failureKind: refusal.failureKind } : {}) };
 }
@@ -1312,25 +1308,9 @@ async function dispatchRemoteAttempt(root, enriched, globalCfg, abortSignal, reb
     const line = `lane: queuing for pull dispatch: ${reason}${requiredTags.length > 0 ? `; waiting for a runner with [${requiredTags.join(', ')}]` : ''}\n`;
     process.stderr.write(line);
     writeBrokerLog(root, line);
-    const [pullRunner] = pullRunners(globalCfg);
     const { worktreeRoot } = enriched.remote;
-    const header = withRepoIdentity(withSubmitterStamp(buildExecHeader({
-      ...enriched.remote,
-      runner: pullRunner,
-      argv: enriched.cmd,
-      lane: enriched.lane,
-      ticketId: enriched.id,
-      generation: gen,
-      noProgressTimeoutMs: enriched.noProgressTimeoutMs ?? globalCfg.noProgressTimeoutMs,
-      silenceTimeoutMs: enriched.silenceTimeoutMs ?? globalCfg.silenceTimeoutMs,
-      deadlineMs: enriched.deadlineMs ?? globalCfg.deadlineMs,
-      deadlineSource: enriched.deadlineSource ?? 'global',
-      priorityRequested: enriched.priorityRequested,
-      group: enriched.group,
-      ...classTransport(enriched, resolveClasses(globalCfg, root)),
-      priorityAccruedMs: waitedMs(enriched, effectiveNow(root)),
-    }), enriched.remote.repoName), worktreeRoot);
     const publication = publicationOf(enriched, { placement, attemptStartedAt, refusalExit: refusalExitOf({ dispatchOnly: isDispatchOnly(globalCfg), pullOnly: isPullOnly(enriched) }, NO_RUNNER_EXIT_CODE) });
+    const envelopeFields = pullDispatchEnvelope({ root, globalCfg, enriched, manifest, generation: gen, publication });
     const ctx = {
       ...pullContextFor(root, globalCfg, services, { id: enriched.id, generation: gen }),
       ...(isPlaced(enriched) ? { neverEnqueuedExit: PLACEMENT_UNREACHABLE_EXIT } : {}),
@@ -1339,27 +1319,7 @@ async function dispatchRemoteAttempt(root, enriched, globalCfg, abortSignal, reb
       prepare: {
         worktreeRoot,
         manifest,
-        envelopeFields: {
-          binding: { protocol: header.protocol, ticketId: enriched.id, generation: gen, manifestHash: manifest.manifestHash },
-          header,
-          repoKey: enriched.remote.repoKey,
-          lane: enriched.lane,
-          laneKey: enriched.key,
-          ...(enriched.dispatchKey ? { dispatchKey: enriched.dispatchKey } : {}),
-          cpuCores: enriched.remote.cpuCores,
-          ...(enriched.remote.minCpuCores !== undefined ? { minCpuCores: enriched.remote.minCpuCores } : {}),
-          memoryBytes: enriched.remote.memoryBytes ?? 0,
-          requiresTags: resolvedPlacement(enriched.remote.requiresTags ?? [], enriched.placementRequest).requiresTags,
-          ...(isConstrained(enriched.placementRequest) ? { placementRequest: envelopePlacement(enriched.placementRequest) } : enriched.dispatchKey && isPinnedToHost(enriched.remote.requiresTags ?? []) ? { pinCompare: true } : {}),
-          requires: enriched.remote.requires ?? [],
-          avoidTags: enriched.remote.avoidTags ?? [],
-          priority: pullQueuePriority(enriched.priorityRequested),
-          queuedTimeoutMs: pullQueuedTimeoutMs(globalCfg, enriched.lane),
-          publication,
-          worktreeRoot,
-          declaredArtifacts: enriched.remote.remoteArtifacts ?? [],
-          artifactLimits: artifactLimitsOf(globalCfg),
-        },
+        envelopeFields,
       },
       forward: stdoutForward ?? undefined,
       cancelRequested: () => abortSignal.aborted,
