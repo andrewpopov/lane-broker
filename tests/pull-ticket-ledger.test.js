@@ -293,7 +293,7 @@ const SCENARIOS = {
 };
 
 const SKIP_BARRIERS = 'for (const dir of dirs) ensureDurableDir(dir, { boundary: realRoot });';
-const EARLY_MARKER = '  const result = installArtifacts(worktreeRoot, files, patterns);\n';
+const EARLY_MARKER = '  const result = installArtifacts(worktreeRoot, files, patterns, { replaceRefusal });\n';
 
 const CANARIES = [
   ['T37b: with the attempt and the result both gone, the ledger entry rebuilds the result durably, once', 'pull-ticket.js', ['reconstructResult(run, entry, extra));', "{ state: 'settled', already: true, decision: entry.decision });"]],
