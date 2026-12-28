@@ -77,7 +77,7 @@ test('after a pre-016 answer the reporter asks again once the retry interval pas
 });
 
 test('a deny entry over the queue\'s 120 characters is refused by validation, 120 is accepted', () => {
-  assert.equal(denyEntryProblem(`repo:${'a'.repeat(5)}`), null);
+  assert.equal(denyEntryProblem(`repo:o/${'a'.repeat(5)}`), null);
   assert.equal(denyEntryProblem(`tool:${'a'.repeat(115)}`), null);
   assert.match(denyEntryProblem(`tool:${'a'.repeat(116)}`), /at most 120/);
 });

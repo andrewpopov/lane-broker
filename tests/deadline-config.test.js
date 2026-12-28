@@ -9,7 +9,7 @@ import { writeLease, LEASE_STATE } from '../src/lease.js';
 import { atomicWriteJson, bootId } from '../src/state.js';
 import { runCommand } from '../src/run.js';
 
-/** BRAIN-940 R1: the run deadline's config, CLI and resolution. Validation and transport only; nothing enforces. */
+/** BRAIN-940: the run deadline's config, CLI and resolution (the kill is in run-deadline.test.js). */
 
 const BASE_GLOBAL = { version: 1, capacity: 4, loadClose: 1000, loadOpen: 900, loadOpenSamples: 1, sampleMs: 100 };
 
@@ -26,21 +26,21 @@ function withHome(globalExtra, fn) {
   }
 }
 
-test('global deadlineMs defaults to 6 h and deadlineEnforcement to audit', () => {
-  assert.equal(DEFAULT_GLOBAL_CONFIG.deadlineMs, 21_600_000);
-  assert.equal(DEFAULT_GLOBAL_CONFIG.deadlineEnforcement, 'audit');
-  withHome({}, () => assert.deepEqual([loadGlobalConfig().deadlineMs, loadGlobalConfig().deadlineEnforcement], [21_600_000, 'audit']));
+test('global deadlineMs defaults to 1 h and deadlineEnforcement to enforce', () => {
+  assert.equal(DEFAULT_GLOBAL_CONFIG.deadlineMs, 3_600_000);
+  assert.equal(DEFAULT_GLOBAL_CONFIG.deadlineEnforcement, 'enforce');
+  withHome({}, () => assert.deepEqual([loadGlobalConfig().deadlineMs, loadGlobalConfig().deadlineEnforcement], [3_600_000, 'enforce']));
 });
 
-test('global deadlineMs accepts 60000..86400000 and refuses anything else, 0 and null included', () => {
-  for (const ok of [60_000, 86_400_000]) withHome({ deadlineMs: ok }, () => assert.equal(loadGlobalConfig().deadlineMs, ok));
-  for (const bad of [59_999, 86_400_001, 0, null, 1.5, '6h', -1]) {
-    withHome({ deadlineMs: bad }, () => assert.throws(() => loadGlobalConfig(), (err) => err instanceof ConfigError && /"deadlineMs" must be an integer number of milliseconds from 60000 to 86400000/.test(err.message), String(bad)));
+test('global deadlineMs accepts 60000..7200000 and refuses anything else, 0 and null included', () => {
+  for (const ok of [60_000, 7_200_000]) withHome({ deadlineMs: ok }, () => assert.equal(loadGlobalConfig().deadlineMs, ok));
+  for (const bad of [59_999, 7_200_001, 0, null, 1.5, '6h', -1]) {
+    withHome({ deadlineMs: bad }, () => assert.throws(() => loadGlobalConfig(), (err) => err instanceof ConfigError && /"deadlineMs" must be an integer number of milliseconds from 60000 to 7200000/.test(err.message), String(bad)));
   }
 });
 
 test('global deadlineEnforcement is audit or enforce', () => {
-  withHome({ deadlineEnforcement: 'enforce' }, () => assert.equal(loadGlobalConfig().deadlineEnforcement, 'enforce'));
+  withHome({ deadlineEnforcement: 'audit' }, () => assert.equal(loadGlobalConfig().deadlineEnforcement, 'audit'));
   for (const bad of ['on', '', null, true]) withHome({ deadlineEnforcement: bad }, () => assert.throws(() => loadGlobalConfig(), ConfigError, String(bad)));
 });
 
@@ -54,9 +54,9 @@ function repoWith(lanes, extra = {}) {
 test('lane deadlineMs: absent falls through (null), in range loads, out of range and explicit null/0 are refused', () => {
   const resolve = (lane) => resolveTicketConfig({ cwd: repoWith({ default: { weight: 1, ...lane } }), repo: 'r', lane: 'default' });
   assert.equal(resolve({}).deadlineMs, null);
-  for (const ok of [60_000, 86_400_000]) assert.equal(resolve({ deadlineMs: ok }).deadlineMs, ok);
-  for (const bad of [59_999, 86_400_001, 0, null, 2.5, '1h']) {
-    assert.throws(() => resolve({ deadlineMs: bad }), (err) => err instanceof ConfigError && /lane "default"\.deadlineMs must be an integer number of milliseconds from 60000 to 86400000/.test(err.message), String(bad));
+  for (const ok of [60_000, 7_200_000]) assert.equal(resolve({ deadlineMs: ok }).deadlineMs, ok);
+  for (const bad of [59_999, 7_200_001, 0, null, 2.5, '1h']) {
+    assert.throws(() => resolve({ deadlineMs: bad }), (err) => err instanceof ConfigError && /lane "default"\.deadlineMs must be an integer number of milliseconds from 60000 to 7200000/.test(err.message), String(bad));
   }
 });
 
@@ -65,8 +65,31 @@ test('an undeclaredLanes template passes its deadlineMs to the ad-hoc lane', () 
   assert.equal(resolveTicketConfig({ cwd: repoDir, repo: 'r', lane: 'adhoc' }).deadlineMs, 900_000);
 });
 
+test('laneDeadlines entries take the same range and default to none', () => {
+  assert.deepEqual(DEFAULT_GLOBAL_CONFIG.laneDeadlines, {});
+  withHome({ laneDeadlines: { 'o/r/slow': 7_200_000 } }, () => assert.deepEqual(loadGlobalConfig().laneDeadlines, { 'o/r/slow': 7_200_000 }));
+  for (const bad of [7_200_001, 59_999, null]) withHome({ laneDeadlines: { 'o/r/slow': bad } }, () => assert.throws(() => loadGlobalConfig(), /"laneDeadlines\.o\/r\/slow" must be/, String(bad)));
+  withHome({ laneDeadlines: [] }, () => assert.throws(() => loadGlobalConfig(), ConfigError));
+});
+
+test('a host laneDeadlines entry keyed <owner>/<repo>/<lane> beats the lane value and loses to --deadline', async () => {
+  const ctx = setup({ lane: { deadlineMs: 600_000 }, global: { laneDeadlines: { 'andrewpopov/durvivors/default': 7_200_000 } } });
+  gitFixture(['remote', 'add', 'origin', 'https://github.com/andrewpopov/durvivors.git'], ctx.repoDir);
+  const viaHost = await submit(ctx, {});
+  assert.deepEqual([viaHost.ticket.deadlineMs, viaHost.ticket.deadlineSource], [7_200_000, 'host-lane']);
+  const viaCli = await submit(ctx, { deadline: '2m' });
+  assert.deepEqual([viaCli.ticket.deadlineMs, viaCli.ticket.deadlineSource], [120_000, 'cli']);
+});
+
+test('a runner-side run takes the submitted deadline, else its own global, never its lane or host list', () => {
+  const submitted = { deadlineMs: 2, deadlineSource: 'host-lane' };
+  assert.deepEqual(resolveDeadline({ cli: null, submitted, host: 5, lane: 6, global: 3 }), submitted);
+  assert.deepEqual(resolveDeadline({ cli: null, submitted: null, host: 5, lane: 6, global: 3 }), { deadlineMs: 3, deadlineSource: 'global' });
+});
+
 test('resolveDeadline: CLI over lane over global, each with its source', () => {
   assert.deepEqual(resolveDeadline({ cli: 1, lane: 2, global: 3 }), { deadlineMs: 1, deadlineSource: 'cli' });
+  assert.deepEqual(resolveDeadline({ cli: 9, lane: 2, global: 3 }), { deadlineMs: 2, deadlineSource: 'lane' }, 'the CLI never lengthens a run');
   assert.deepEqual(resolveDeadline({ cli: null, lane: 2, global: 3 }), { deadlineMs: 2, deadlineSource: 'lane' });
   assert.deepEqual(resolveDeadline({ cli: null, lane: null, global: 3 }), { deadlineMs: 3, deadlineSource: 'global' });
 });
@@ -125,12 +148,12 @@ test('the ticket carries the effective deadline and its source: CLI, then lane, 
   const viaGlobal = await submit(setup({ global: { deadlineMs: 7_200_000 } }), {});
   assert.deepEqual([viaGlobal.ticket.deadlineMs, viaGlobal.ticket.deadlineSource], [7_200_000, 'global']);
   const dflt = await submit(setup(), {});
-  assert.deepEqual([dflt.ticket.deadlineMs, dflt.ticket.deadlineSource], [21_600_000, 'global']);
+  assert.deepEqual([dflt.ticket.deadlineMs, dflt.ticket.deadlineSource], [3_600_000, 'global']);
 });
 
-test('--deadline outside 60s..24h, or not a duration, exits 64 and never enqueues', async () => {
+test('--deadline outside 60s..2h, or not a duration, exits 64 and never enqueues', async () => {
   const ctx = setup();
-  for (const spec of ['59s', '25h', 'soon', '', '0']) {
+  for (const spec of ['59s', '121m', 'soon', '', '0']) {
     const bad = await submit(ctx, { deadline: spec });
     assert.equal(bad.result.exitCode, 64, spec);
     assert.equal(bad.ticket, null, spec);

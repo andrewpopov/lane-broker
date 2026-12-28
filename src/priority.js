@@ -6,7 +6,8 @@
  * Slice 1 only BUILDS these; no selector calls `orderQueue` yet, so scheduling stays FIFO.
  */
 
-export const PRIORITY_TIERS = ['low', 'medium', 'high'];
+/** `urgent` is a `high` on this host and priority 9 (`pullQueuePriority`) in the pull queue. */
+export const PRIORITY_TIERS = ['low', 'medium', 'high', 'urgent'];
 export const DEFAULT_PRIORITY = 'medium';
 
 /** BRAIN-380 §6: the capability a runner advertises when it reads the priority header fields (`priority/1`). */
@@ -14,7 +15,7 @@ export const PRIORITY_CAPABILITY = 'priority/1';
 /** A submitter's accrued wait is trusted only up to a day, the same bound as the age cap in config. */
 const MAX_ACCRUED_MS = 86_400_000;
 
-const TIER_BASE = { low: 0, medium: 1, high: 2 };
+const TIER_BASE = { low: 0, medium: 1, high: 2, urgent: 2 };
 const MAX_BASE = 2;
 
 export function isPriorityTier(value) {
@@ -34,7 +35,7 @@ export function tierRank(tier) {
 
 // the first value of each band the queue's eff_score reads: 0-3 low, 4-6 medium, 7-9 high (9 is a release candidate's)
 const PULL_QUEUE_BAND_START = [0, 4, 7];
-export const pullQueuePriority = (tier) => PULL_QUEUE_BAND_START[tierRank(tier)];
+export const pullQueuePriority = (tier) => (tier === 'urgent' ? 9 : PULL_QUEUE_BAND_START[tierRank(tier)]);
 
 /**
  * BRAIN-627: the nice a lane runs at. An explicit lane `nice` (the ticket's `niceOverride`) wins, then the config's
@@ -42,7 +43,7 @@ export const pullQueuePriority = (tier) => PULL_QUEUE_BAND_START[tierRank(tier)]
  */
 export function resolveLaneNice(ticket, tier, cfg) {
   if (Number.isInteger(ticket?.niceOverride)) return ticket.niceOverride;
-  const tiered = cfg.priorityNice?.[tier];
+  const tiered = cfg.priorityNice?.[tier] ?? cfg.priorityNice?.[PRIORITY_TIERS[tierRank(tier)]];
   return Number.isInteger(tiered) ? tiered : cfg.laneNice;
 }
 
@@ -125,7 +126,7 @@ export function score(ticket, nowEff, cfg) {
   const tierFactor = TIER_BASE[priorityOf(ticket)] / MAX_BASE;
   const creditedMs = creditedWaitMs(ticket, nowEff);
   const ageFactor = Math.min(1, creditedMs / cfg.priorityAgeMaxMs);
-  const reachesTop = priorityOf(ticket) === 'high' || creditedMs >= starvationHorizonMs(cfg);
+  const reachesTop = tierRank(priorityOf(ticket)) === MAX_BASE || creditedMs >= starvationHorizonMs(cfg);
   const ceiling = reachesTop ? tier : tier * (1 - AGED_CEILING_EPSILON);
   return Math.min(ceiling, tier * tierFactor + age * ageFactor);
 }

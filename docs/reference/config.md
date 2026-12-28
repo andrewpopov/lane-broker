@@ -72,8 +72,9 @@ Every key the loader (`src/config.js`) accepts, with its type or range and its d
 | `hostAliases` | object of alias to runner id | `{}` | [placement](runner-placement.md) |
 | `localExecution` | `"allowed"` or `"refused"` | `"allowed"` | [resources](runner-resources.md) |
 | `noProgressTimeoutMs`, `silenceTimeoutMs` | non-negative integer, `0` disables | `0`, `0` | [watchdogs](watchdogs-and-reaping.md) |
-| `deadlineMs` | integer from 60000 to 86400000 | `21600000` | [watchdogs](watchdogs-and-reaping.md) |
-| `deadlineEnforcement` | `"audit"` or `"enforce"` | `"audit"` | [watchdogs](watchdogs-and-reaping.md) |
+| `deadlineMs` | integer from 60000 to 7200000 | `3600000` | [watchdogs](watchdogs-and-reaping.md) |
+| `laneDeadlines` | object of `"<owner>/<repo>/<lane>"` to an integer from 60000 to 7200000 | `{}` | [watchdogs](watchdogs-and-reaping.md) |
+| `deadlineEnforcement` | `"audit"` or `"enforce"` | `"enforce"` | [watchdogs](watchdogs-and-reaping.md) |
 | `spawnDeadlineMs` | non-negative integer | `300000` | [watchdogs](watchdogs-and-reaping.md) |
 | `hungAfterMs` | positive integer | `1800000` | [watchdogs](watchdogs-and-reaping.md) |
 | `hungCpuCores` | non-negative number | `0.05` | [watchdogs](watchdogs-and-reaping.md) |
@@ -164,7 +165,7 @@ Every key the loader (`src/config.js`) accepts, with its type or range and its d
 | `pullLocalFallback` | boolean | unset | [pull transport](pull-transport.md) |
 | `nice` | integer in [0, 19] | unset | [resources](runner-resources.md) |
 | `noProgressTimeoutMs`, `silenceTimeoutMs` | non-negative integer, `0` disables | global value | [watchdogs](watchdogs-and-reaping.md) |
-| `deadlineMs` | integer from 60000 to 86400000 | global value | [watchdogs](watchdogs-and-reaping.md) |
+| `deadlineMs` | integer from 60000 to 7200000 | global value | [watchdogs](watchdogs-and-reaping.md) |
 | `class` | `"test"` or `"sim"` | `"test"` | [work classes](work-classes.md) |
 | `classEnforcement` | `"required"` | unset | [work classes](work-classes.md) |
 | `priority` | `"high"`, `"medium"` or `"low"` | `"medium"` | [priority](priority.md) |
@@ -201,7 +202,7 @@ Every key the loader (`src/config.js`) accepts, with its type or range and its d
 | `brokerHome`, `stateDir` | absolute path | `~/.config/lane-broker`, `~/.cache/lane-broker` |
 | `metricsTextfileDir` | absolute path | unset |
 | `schedule` | same shape as a runner's `schedule` | unset |
-| `deny` | array of at most `32` entries: `repo:<name>`, `lane:<repo>/<lane>` or a requirement | `[]` |
+| `deny` | array of at most `32` entries: `repo:<owner>/<name>`, `lane:<owner>/<name>/<lane>` or a requirement | `[]` |
 | `firstWork` | array of `{ name, leadMinutes, schedule }`: see [below](#firstwork) | `[]` |
 | `stopClaimingBeforeCloseMs` | positive number | `1800000` |
 | `pollMs` | number in (0, `15000`] | `15000` |

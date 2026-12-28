@@ -18,7 +18,7 @@ import { DenialStreak, resourceDeniedNow } from './admission-stall.js';
 import { isDraining, readLaneId, toolsOnPath } from './claims.js';
 import { isBareRequirement } from './facts.js';
 import { Waker } from './waker.js';
-import { RunGuard, WorkloadTree, guardKillSettlement, windowOf } from './run-guard.js';
+import { RunGuard, deadlineBackstopMs, WorkloadTree, guardKillSettlement, windowOf } from './run-guard.js';
 import { forceStopRun } from './guard-stop.js';
 import { readProcessTable } from '../descendants.js';
 
@@ -461,6 +461,7 @@ export class ExecutionDriver {
       startedAt, now: this.now, logFile: logPath(this.remoteRoot, record.execId), maxRunMs: this.config.maxRunMs,
       noProgressTimeoutMs: windowOf(header.noProgressTimeoutMs, this.config.noProgressTimeoutMs), silenceTimeoutMs: windowOf(header.silenceTimeoutMs, this.config.silenceTimeoutMs),
       spawnDeadlineMs: this.config.spawnDeadlineMs,
+      backstopMs: deadlineBackstopMs(header, this.config),
       tree: new WorkloadTree({ root: ensureStateDirs().root, readLeaseId: () => readLaneId(this.remoteRoot, record.execId) }),
     });
     return context.guard;

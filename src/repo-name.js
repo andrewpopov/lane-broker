@@ -37,6 +37,9 @@ function classify(originUrl) {
   return { localPath: originUrl };
 }
 
+/** Whether `name` is one `repoName` can return: a full `owner/name`, or `adhoc`. */
+export const isRepoName = (name) => name === ADHOC_REPO || (name.split('/').length === 2 && name.split('/').every((segment) => SEGMENT.test(segment)));
+
 /** The `remote.origin.url` of the git repo at `dir`, or `null` when `dir` has none. */
 export function originUrlOf(dir) {
   try {
