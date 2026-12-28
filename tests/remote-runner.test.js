@@ -629,33 +629,40 @@ for (const shellValue of ['high', 'low', 'not-a-tier']) {
 
 // BRAIN-319 T3: reworked to not depend on `lane cancel`'s SIGTERM grace
 // window (that wait is real, host-load-dependent time -- it was the source
-// of an observed flake under heavy ambient machine load). A bounded sleep
-// that exits on its own removes cancellation from this test entirely; the
+// of an observed flake under heavy ambient machine load). A child that exits
+// on its own once released removes cancellation from this test entirely; the
 // separate cancel tests below still cover cancellation itself.
 test('the lease key is derived from repoKey, not the ticket directory path, even with the synthetic git repo present', async () => {
   const { env, state } = freshShadowEnv();
   const root = tmpDir('remote-exec-root');
   const { dir: src, entries } = makeSnapshotSource({ 'a.txt': 'hello' });
-  const header = makeHeader({ argv: [process.execPath, '-e', 'setTimeout(() => process.exit(0), 3000)'] });
+  const release = path.join(tmpDir('remote-exec-release'), 'release');
+  const header = makeHeader({ argv: [process.execPath, '-e', `setInterval(() => { if (require('fs').existsSync(${JSON.stringify(release)})) process.exit(0); }, 20)`] });
 
   const stream = encodeSnapshot(src, header, entries);
   const { child } = spawnRemoteExec(stream, { env, root });
 
-  const foundKey = await waitFor(() => {
-    const leasesDir = paths(state).leases;
-    let names;
-    try {
-      names = fs.readdirSync(leasesDir);
-    } catch {
+  let foundKey;
+  try {
+    // The first lease key found, whatever its prefix: a wrong key fails the assertion below at once, not by timing out.
+    foundKey = await waitFor(() => {
+      const leasesDir = paths(state).leases;
+      let names;
+      try {
+        names = fs.readdirSync(leasesDir);
+      } catch {
+        return null;
+      }
+      for (const n of names) {
+        const lease = readJsonSafe(path.join(leasesDir, n));
+        if (lease && lease.key) return lease.key;
+      }
       return null;
-    }
-    for (const n of names) {
-      const lease = readJsonSafe(path.join(leasesDir, n));
-      if (lease && lease.key && lease.key.startsWith(`${sanitizeKey(header.repoKey)}:`)) return lease.key;
-    }
-    return null;
-  });
-  assert.ok(foundKey.startsWith(`${sanitizeKey(header.repoKey)}:`));
+    });
+  } finally {
+    fs.writeFileSync(release, '');
+  }
+  assert.ok(foundKey.startsWith(`${sanitizeKey(header.repoKey)}:`), foundKey);
 
   const code = await waitClose(child);
   assert.equal(code, 0);
