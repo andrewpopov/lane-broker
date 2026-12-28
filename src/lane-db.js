@@ -8,6 +8,8 @@ import pg from 'pg';
  * It connects, applies the versioned `sql/lane` migrations, and calls `lane.claim_next`.
  */
 export const LANE_SQL_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'sql', 'lane');
+/** The function files re-applied after the migrations, in this order and in one transaction (PKG-752 split the focus functions out of functions.sql). */
+export const FUNCTION_FILES = ['functions.sql', 'functions-focus.sql'];
 
 /** Connect with a pg client config (host may be a Unix socket directory). The caller owns `end()`. */
 export async function connect(config) {
@@ -97,8 +99,8 @@ export async function applyDatabaseAcls(client) {
 
 /**
  * Bring the lane schema to the latest version: every `migrations/NNN-*.sql` above the recorded version runs in order, each in its
- * own transaction together with its lane.schema_version row, then `functions.sql` (CREATE OR REPLACE, ownership and grants) is
- * re-applied in a transaction of its own, then applyDatabaseAcls when `databaseAcls` is set. Concurrent appliers are serialised by a session advisory lock.
+ * own transaction together with its lane.schema_version row, then `functions.sql` and `functions-focus.sql` (FUNCTION_FILES: CREATE OR
+ * REPLACE, ownership and grants) are re-applied together in a transaction of their own, then applyDatabaseAcls when `databaseAcls` is set. Concurrent appliers are serialised by a session advisory lock.
  * `transform(sql, file)` rewrites a file before it runs (tests use it to break the SQL on purpose).
  * Returns the version reached and the migration files applied by THIS call.
  */
@@ -115,7 +117,9 @@ export async function applyMigrations(client, { dir = LANE_SQL_DIR, transform = 
       });
       applied.push(m.file);
     }
-    await inTransaction(client, () => client.query(transform(fs.readFileSync(path.join(dir, 'functions.sql'), 'utf8'), 'functions.sql')));
+    await inTransaction(client, async () => {
+      for (const file of FUNCTION_FILES) await client.query(transform(fs.readFileSync(path.join(dir, file), 'utf8'), file));
+    });
     if (databaseAcls) await applyDatabaseAcls(client);
     return { version: migrations.length, applied };
   } finally {

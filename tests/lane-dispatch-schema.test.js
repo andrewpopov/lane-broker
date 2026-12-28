@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { LANE_SQL_DIR, applyDatabaseAcls, applyMigrations } from '../src/lane-db.js';
+import { FUNCTION_FILES, LANE_SQL_DIR, applyDatabaseAcls, applyMigrations } from '../src/lane-db.js';
 import { pgSkipOption } from './lane-db-harness.js';
 import { startDispatchCluster, World, logins, call, enqueue, claim, tid } from './lane-dispatch-fixture.js';
 
@@ -204,7 +204,7 @@ describe('lane_dispatch schema and ACLs', { skip: pgSkipOption, timeout: 180000 
     t.diagnostic(`failed as expected: ${String(failure.message).split('\n')[0]}`);
   });
 
-  for (const [what, grant] of [['ld_restore_reset to an agent login', 'ld_restore_reset() TO lane_agent'], ['the re-signed ld_register to a submit login', 'ld_register(text, int, jsonb) TO lane_submit'], ['ld_set_platform to a submit login', 'ld_set_platform(text, text) TO lane_submit'], ['ld_set_drain to a submit login', 'ld_set_drain(text, interval, text, text) TO lane_submit'], ['ld_clear_drain to a submit login', 'ld_clear_drain(text) TO lane_submit'], ['the placement ld_placeable to an agent login', 'ld_placeable(text, text[], text, text, text[]) TO lane_agent'], ['the placement ld_placeable_detail to an agent login', 'ld_placeable_detail(text, text[], text, text, text[]) TO lane_agent'], ['the CPU-aware ld_placeable_detail to an agent login', 'ld_placeable_detail(text, text[], text, text, text[], real) TO lane_agent'], ['the placement ld_ticket_by_key to an agent login', 'ld_ticket_by_key(text, jsonb) TO lane_agent']]) {
+  for (const [what, grant] of [['ld_restore_reset to an agent login', 'ld_restore_reset() TO lane_agent'], ['the re-signed ld_register to a submit login', 'ld_register(text, int, jsonb) TO lane_submit'], ['ld_set_platform to a submit login', 'ld_set_platform(text, text) TO lane_submit'], ['ld_set_drain to a submit login', 'ld_set_drain(text, interval, text, text) TO lane_submit'], ['ld_clear_drain to a submit login', 'ld_clear_drain(text) TO lane_submit'], ['the placement ld_placeable to an agent login', 'ld_placeable(text, text[], text, text, text[]) TO lane_agent'], ['the placement ld_placeable_detail to an agent login', 'ld_placeable_detail(text, text[], text, text, text[]) TO lane_agent'], ['the CPU-aware ld_placeable_detail to an agent login', 'ld_placeable_detail(text, text[], text, text, text[], real) TO lane_agent'], ['the placement ld_ticket_by_key to an agent login', 'ld_ticket_by_key(text, jsonb) TO lane_agent'], ['ld_set_focus_groups to a submit login', 'ld_set_focus_groups(jsonb, int) TO lane_submit']]) {
     test(`canary: with ${what} granted, the function ACL matrix fails`, async (t) => {
       const mutated = await World.create(cluster, { mutate: ['GRANT EXECUTE ON FUNCTION lane_dispatch.ld_set_principal(', `GRANT EXECUTE ON FUNCTION lane_dispatch.${grant};\nGRANT EXECUTE ON FUNCTION lane_dispatch.ld_set_principal(`] });
       let failure;
@@ -215,7 +215,7 @@ describe('lane_dispatch schema and ACLs', { skip: pgSkipOption, timeout: 180000 
   }
 
   test('cluster-level privileges stay out of the migration and functions SQL (they need a superuser; docs/guides/lane-dispatch-db-runbook.md)', () => {
-    const files = [path.join(LANE_SQL_DIR, 'functions.sql'), ...fs.readdirSync(path.join(LANE_SQL_DIR, 'migrations')).map((f) => path.join(LANE_SQL_DIR, 'migrations', f))];
+    const files = [...FUNCTION_FILES.map((f) => path.join(LANE_SQL_DIR, f)), ...fs.readdirSync(path.join(LANE_SQL_DIR, 'migrations')).map((f) => path.join(LANE_SQL_DIR, 'migrations', f))];
     for (const file of files) {
       assert.doesNotMatch(fs.readFileSync(file, 'utf8'), /pg_signal_backend|pg_read_all_stats|CONNECTION LIMIT|ALTER ROLE\s+\S+\s+SET|ALTER ROLE ALL/i, file);
     }

@@ -249,8 +249,16 @@ The queue holds one focus list of `owner/name` repos, matched against the repo n
 as up to nine ordered groups (migrations 021 and 023). Two functions replace the whole list, both `lane_admin` only:
 
 - `ld_set_focus_groups(groups jsonb, low_hold_s int DEFAULT 0)`, for example `[["a/b","c/d"],["e/f"]]`, first group
-  first. At most 64 repos, each at most once (any case), and only the last group may be empty.
+  first. At most 4000 entries, each at most once (any case), and only the last group may be empty. The definition in
+  `sql/lane/functions-focus.sql` replaces migration 023's limit of 64.
 - `ld_set_focus(text[])`: one group and no low hold. `'{}'` clears the list.
+
+**Work keys.** An entry with no `/` is a work key: a ticket key such as `pkg-752`, or a fleet task id `t-<12 hex>`. A
+submitter stamps `header.work` from the branch it submits on: `t-<12 hex>` for a fleet task branch
+`fleet/task/t-<12 hex>-<attempt>`, else the first ticket key in the branch name, in lower case. A detached HEAD, or a
+branch with no key, stamps nothing. A test whose work key is in the list ranks by that entry; any other test ranks by
+its repo, as before, so an unknown or unlisted key never makes a test wait longer. A false key such as `node-22` of
+`fix/node-22` is harmless: nobody lists it.
 
 `ld_focus()` reads it (submitters and admins): `repos`, `groups`, `low_hold_s`, `set_at`, `age_s`, `off` and `active`.
 Setting it is refused while the installed `ld_claim` does not read it: apply `sql/lane/functions.sql` first. Its

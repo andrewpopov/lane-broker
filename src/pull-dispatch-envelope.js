@@ -8,6 +8,7 @@ import { withRepoIdentity } from './pull-snapshot.js';
 import { withSubmitterStamp } from './repo-name.js';
 import { buildExecHeader } from './remote-client.js';
 import { artifactLimitsOf } from './remote-artifacts.js';
+import { workKeyAt } from './work-key.js';
 
 /** What the envelope records of a placement: the canonical request, without the config aliases that were applied to it. */
 const envelopePlacement = ({ capabilityClass, classPlatform, classTags, avoidHosts }) => ({ capabilityClass, classPlatform, classTags, avoidHosts });
@@ -32,6 +33,9 @@ export function pullDispatchEnvelope({ root, globalCfg, enriched, manifest, gene
     ...classTransport(enriched, resolveClasses(globalCfg, root)),
     priorityAccruedMs: waitedMs(enriched, effectiveNow(root)),
   }), enriched.remote.repoName), worktreeRoot);
+  // PKG-752: the work key ranks the test in a focus list that names it; a runner passes over the field
+  const work = workKeyAt(worktreeRoot);
+  if (work) header.work = work;
   return {
     binding: { protocol: header.protocol, ticketId: enriched.id, generation: gen, manifestHash: manifest.manifestHash },
     header,

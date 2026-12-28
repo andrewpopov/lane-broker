@@ -2,7 +2,10 @@
 // PKG-702: the focus list in ld_claim: order, the immediate reservation, who may set it, and `--priority urgent`.
 import { describe, test, before, after, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 import { resolvePriority } from '../src/config.js';
+import { LANE_SQL_DIR, applyMigrations } from '../src/lane-db.js';
 import { pullQueuePriority } from '../src/priority.js';
 import { pgSkipOption } from './lane-db-harness.js';
 import { startDispatchCluster, World, logins, call, enqueue, claim, finish, openRepoMode, setNow, tid } from './lane-dispatch-fixture.js';
@@ -43,6 +46,40 @@ async function drain(w) {
   const ids = [];
   for (let id = await run(w); id !== undefined; id = await run(w)) ids.push(id);
   return ids;
+}
+
+// PKG-752: a focus entry with no '/' is a work key (header.work), which ranks a test before its repo does.
+const KEY = 'pkg-752';
+const keys = (n) => Array.from({ length: n }, (_, i) => `pkg-${i + 1}`);
+
+/** A listed key ranks its test before a repo of a later group though the test is newer, and before another test of its own repo. */
+async function keyRanksFirst(w) {
+  await openRepoMode(w, logins.a1);
+  await setNow(w, at(0));
+  await setGroups(w, [['PKG-752'], [G2], []]);
+  await add(w, 1, 1, { repoName: G2, priority: 7 });
+  await add(w, 2, 2, { repoName: G1, work: KEY, priority: 4 });
+  await add(w, 3, 3, { repoName: G1, priority: 7 });
+  assert.deepEqual(await drain(w), [tid(2), tid(1), tid(3)]);
+}
+
+/** A waiting head with a listed key holds cores back from a test of a lower group, though its repo is in no group. */
+async function headHoldsByKey(w) {
+  await busy(w);
+  await setGroups(w, [[KEY], [G2], []]);
+  await add(w, 1, 1, { repoName: G2 });
+  await add(w, 2, 2, { repoName: 'acme/other', work: KEY, cpu: 8 });
+  assert.deepEqual(await take(w, tight), { status: 'none', reserved_for: tid(2) });
+}
+
+/** 4000 entries are taken and 4001 refused, by lane_admin only. */
+async function setterContract(w) {
+  assert.equal((await setGroups(w, [keys(4000)])).repos.length, 4000);
+  await assert.rejects(setGroups(w, [keys(4001)]), (err) => err.code === '22023' && /at most 4000 repo names or work keys/.test(err.message));
+  assert.equal((await focusOf(w)).repos.length, 4000, 'the refused list changed nothing');
+  for (const login of [logins.s1, logins.a1]) {
+    await assert.rejects(call(await w.as(login), 'ld_set_focus_groups', '[["pkg-1"]]', 0), /permission denied/, login);
+  }
 }
 
 test('--priority urgent is queue priority 9', () => {
@@ -306,7 +343,7 @@ describe('focus repos are claimed first (PKG-702) on a disposable Postgres', { s
       [[[G1], G2], /arrays of repo names/],
       [[], /arrays of repo names/],
       [Array.from({ length: 10 }, (_, i) => [`acme/r${i}`]), /arrays of repo names/],
-      [[Array.from({ length: 65 }, (_, i) => `acme/r${i}`)], /at most 64/],
+      [[Array.from({ length: 4001 }, (_, i) => `acme/r${i}`)], /at most 4000/],
     ]) await assert.rejects(setGroups(w, groups), message, JSON.stringify(groups).slice(0, 80));
     await assert.rejects(setGroups(w, [[G2]], -1), /low hold/);
     for (const login of [logins.s1, logins.a1, logins.reader]) {
@@ -356,4 +393,72 @@ describe('focus repos are claimed first (PKG-702) on a disposable Postgres', { s
       assert.equal((await set()).off, true, name);
     }
   });
+
+  test('a listed work key ranks its test before a later group and before its own repo (PKG-752)', async () => keyRanksFirst(await World.create(cluster)));
+
+  test('an unlisted work key, and none, claim in the same order as the repo alone', async () => {
+    const order = async (work) => {
+      const w = await World.create(cluster);
+      await openRepoMode(w, logins.a1);
+      await setNow(w, at(0));
+      await setGroups(w, [[G1], [G2], []]);
+      await add(w, 1, 1, { repoName: G2, priority: 0, work });
+      await add(w, 2, 2, { priority: 4, work });
+      await add(w, 3, 3, { repoName: G1, priority: 0, work });
+      await add(w, 4, 4, { priority: 7 });
+      const ids = await drain(w);
+      await cluster.closeClients();
+      return ids;
+    };
+    const plain = await order(undefined);
+    assert.deepEqual(plain, [tid(3), tid(1), tid(4), tid(2)]);
+    assert.deepEqual(await order('pkg-1'), plain, 'an unlisted key');
+    assert.deepEqual(await order('acme/one'), plain, 'a key with a / never stands for a repo');
+  });
+
+  test('the head reservation ranks by the work key too', async () => headHoldsByKey(await World.create(cluster)));
+
+  test('4000 entries are taken, a claim then succeeds under the agent login\'s statement timeout, and 4001 are refused', async () => {
+    const w = await World.create(cluster);
+    await openRepoMode(w, logins.a1);
+    await setNow(w, at(0));
+    const all = keys(4000);
+    assert.equal((await setGroups(w, [all.slice(0, 2000), all.slice(2000), []])).repos.length, 4000);
+    await add(w, 1, 1, { repoName: G1, priority: 7 });
+    await add(w, 2, 2, { repoName: G1, work: 'pkg-4000' });
+    assert.deepEqual(await drain(w), [tid(2), tid(1)], 'the last entry of the list ranks its test');
+    await assert.rejects(setGroups(w, [keys(4001)]), /at most 4000/);
+    assert.equal((await focusOf(w)).repos.length, 4000);
+  });
+
+  test('ld_set_focus_groups keeps its limits and grants on a fresh install and after the function files are applied again', async () => {
+    const w = await World.create(cluster);
+    await setterContract(w);
+    await applyMigrations(await w.su());
+    await setterContract(w);
+  });
+
+  test('the function files apply in one transaction: an error in functions-focus.sql undoes functions.sql too', async () => {
+    const w = await World.create(cluster);
+    const su = await w.su();
+    assert.ok(fs.readFileSync(path.join(LANE_SQL_DIR, 'functions.sql'), 'utf8').includes('RETURN 600;'));
+    const transform = (sql, file) => (file === 'functions.sql' ? sql.replace('RETURN 600;', 'RETURN 1;') : file === 'functions-focus.sql' ? `${sql}\nSELECT 1/0;` : sql);
+    await assert.rejects(applyMigrations(su, { transform }), /division by zero/);
+    assert.equal((await su.query('SELECT lane_dispatch.high_fifo_s() AS v')).rows[0].v, 600);
+  });
+
+  for (const [what, mutate, scenario] of [
+    ['focus_rank given the repo only', ['THEN v_work ELSE', 'THEN lane_dispatch.ticket_repo(p_header) ELSE'], keyRanksFirst],
+    ['the head query ranking by the repo', ['lane_dispatch.focus_name(t.header, v_focus), v_focus, v_levels, v_groups) AS focus_rank, lane_dispatch.claim_need', 'lane_dispatch.ticket_repo(t.header), v_focus, v_levels, v_groups) AS focus_rank, lane_dispatch.claim_need'], headHoldsByKey],
+    ['the limit kept at 64', ['cardinality(v_repos) > 4000', 'cardinality(v_repos) > 64'], setterContract],
+    ['ld_set_focus_groups granted to a submit login after the ownership loop', ['GRANT EXECUTE ON FUNCTION lane_dispatch.ld_set_focus_groups(jsonb, int) TO lane_admin;', 'GRANT EXECUTE ON FUNCTION lane_dispatch.ld_set_focus_groups(jsonb, int) TO lane_admin, lane_submit;'], setterContract],
+  ]) {
+    test(`canary: with ${what}, its test fails`, async (t) => {
+      const mutated = await World.create(cluster, { mutate });
+      let failure;
+      await scenario(mutated).catch((err) => { failure = err; });
+      assert.ok(failure, 'the test still passed with the fault planted, so it proves nothing');
+      t.diagnostic(`failed as expected: ${String(failure.message).split('\n')[0]}`);
+    });
+  }
 });
