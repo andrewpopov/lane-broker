@@ -39,7 +39,7 @@
       "scripts/train-gate.sh"
     ],
     "maxConcurrent": 1,
-    "shards": 4,
+    "shards": 8,
     "failFirst": true,
     "batch": true,
     "checkUnenrolled": false,
