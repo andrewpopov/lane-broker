@@ -8,6 +8,11 @@ reference restates it as of the installed 0.34.0.** Its release commits
 (`lane-broker <version> (...)`) are the other release-by-release source; this
 changelog keeps the fleet-specific incidents and install notes that are not there.
 
+## 0.149.1
+
+- A pull runner no longer offers the processors of tests (sims excepted) it has claimed but that hold no lease yet, so it does not claim a second test it has no room to run (PKG-697). (#424)
+- CPU admission now measures "how busy is this machine" against every processor on it, not this account's cgroup CPU quota: `cpuReserveCores` and `cpuAdmissionPercent` apply to the host, and our own leases are still held to the quota. On a machine with a CPU quota the budget RISES (12 of 16 CPUs with a reserve of 6: from 6 to 10), so check `cpuReserveCores` in the same step as the upgrade. Unchanged without a quota. (#425)
+
 ## 0.149.0
 
 - A pull runner now claims a waiting test of a focus repo before other repos' tests, and holds its cores free for one that does not fit yet; priority 9 still goes first and reserves at once too. New `--priority urgent` (queue priority 9). The list is empty until an admin sets it with `ld_set_focus`. Needs queue migration 021. (#422)
