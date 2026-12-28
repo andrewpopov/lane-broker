@@ -3,7 +3,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { freshEnv, writeGlobalConfig, writeRepoConfig, laneRun } from './helpers.js';
+import { freshEnv, writeCpuBusyFile, writeGlobalConfig, writeMemoryFile, writeRepoConfig, laneRun } from './helpers.js';
 import { realSrc, assertCanaryFails } from './helpers/mutant-module.js';
 import { DEFAULT_GLOBAL_CONFIG } from '../src/config.js';
 import { bootId, paths } from '../src/state.js';
@@ -231,8 +231,10 @@ test('canary: learning a sim fails the sim test', () => assertCanaryFails(SCHEDU
 const PEAK = 800 * MIB;
 
 async function laneFixture(bin) {
-  const { base, home, state, env } = freshEnv();
-  writeGlobalConfig(home, { version: 1, capacity: 8, loadClose: 1000, loadOpen: 900, loadOpenSamples: 1, sampleMs: 100 });
+  const { base, home, state, env: brokerEnv } = freshEnv();
+  // writeGlobalConfig defaults to shadow mode, which never learns; the fixed readings keep this machine's load out of admission.
+  writeGlobalConfig(home, { version: 1, capacity: 8, loadClose: 1000, loadOpen: 900, loadOpenSamples: 1, sampleMs: 100, schedulerMode: 'active', admissionCooldownMs: 0, memoryReserveBytes: 0 });
+  const env = { ...brokerEnv, LANE_BROKER_CPU_BUSY_FILE: writeCpuBusyFile(base, 0, 10), LANE_BROKER_MEMORY_FILE: writeMemoryFile(base, 0, 0, 0, 64 * GIB, 64 * GIB) };
   const repoDir = path.join(base, 'repo');
   writeRepoConfig(repoDir, { version: 1, lanes: { default: { weight: 1, cpuCores: 1, memoryBytes: 4 * GIB } } });
   const run = (cmd) => laneRun(['run', '--repo', 'r', '--lane', 'default', '--', 'sh', '-c', cmd], { env, cwd: repoDir, bin });
