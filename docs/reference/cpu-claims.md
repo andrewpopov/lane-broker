@@ -95,7 +95,9 @@ arguments, the CPU and memory this runner could offer once its own claims end
 (its free figures plus what those claims hold, CPU capped at `cpuBudgetCores`;
 outside load stays counted). A claimed simulation's cores are added back only
 while a lease holds them (PKG-697); unleased, they were never taken off the free
-figure. An agent sends them only when `ld_register` answers
+figure. Under an enforced bosun grant, which charges every live claim, this
+host's own figure is added back that way and then capped at the grant's free
+CPU plus what the claims hold. An agent sends them only when `ld_register` answers
 `head_reserve: true`, so a new agent keeps claiming from a queue still at schema 8.
 The head is the top ticket this runner could ever fit (same eligibility and order
 as the claim; a static test pins the two queries together). When it has waited

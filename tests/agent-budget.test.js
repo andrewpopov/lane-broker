@@ -5,7 +5,7 @@ import test from 'node:test';
 import { MAX_USAGE_ROOTS, requestSocket } from '@andrewpopov/bosun/module';
 import { createFakeBudget } from '@andrewpopov/bosun/testing/budget';
 import { capByGrant, openBudgetShadow, rootsReader, standaloneBudget, USAGE_HEARTBEAT_MS } from '../src/agent/budget.js';
-import { claimFigures } from '../src/agent/claims.js';
+import { claimCapacity, claimFigures } from '../src/agent/claims.js';
 import { renderAgentMetrics } from '../src/agent/metrics.js';
 import { DEFAULT_GLOBAL_CONFIG } from '../src/config.js';
 import { waitFor } from './helpers.js';
@@ -173,15 +173,15 @@ const OFFERED = { freeCpu: 5, freeMem: 10 * GIB, budgetCpu: 7, freeWeight: 4, we
 
 async function enforcementScenario(load) {
   const { capByGrant: cap } = await load('agent/budget.js');
-  assert.deepEqual(cap(OFFERED, { source: 'bosun', ...GRANT }), { ...OFFERED, freeCpu: 3.5, freeMem: 8 * GIB, budgetCpu: 6.5 }, 'a grant below admission caps every figure');
+  assert.deepEqual(cap(OFFERED, { source: 'bosun', ...GRANT }), { ...OFFERED, freeCpu: 3.5, freeMem: 8 * GIB, budgetCpu: 6.5, localFreeCpu: 5, grantCapacityCpu: 3.5 }, 'a grant below admission caps every figure');
   const roomy = { source: 'bosun', cpu: { free: 9, ceiling: 9 }, mem: { free: 20 * GIB, ceiling: 20 * GIB } };
-  assert.deepEqual(cap(OFFERED, roomy), OFFERED, 'a grant above admission changes nothing');
-  assert.deepEqual(cap(OFFERED, { source: 'bosun', cpu: { free: -1, ceiling: 2 }, mem: { free: -GIB, ceiling: GIB } }), { ...OFFERED, freeCpu: 0, freeMem: 0, budgetCpu: 2 }, 'an overdrawn grant offers nothing, never a negative');
+  assert.deepEqual(cap(OFFERED, roomy), { ...OFFERED, localFreeCpu: 5, grantCapacityCpu: 9 }, 'a grant above admission changes nothing');
+  assert.deepEqual(cap(OFFERED, { source: 'bosun', cpu: { free: -1, ceiling: 2 }, mem: { free: -GIB, ceiling: GIB } }), { ...OFFERED, freeCpu: 0, freeMem: 0, budgetCpu: 2, localFreeCpu: 5, grantCapacityCpu: 0 }, 'an overdrawn grant offers nothing, never a negative');
   assert.deepEqual(cap(OFFERED, { source: 'standalone', ...GRANT }), OFFERED, 'a standalone budget never caps');
   assert.equal(cap(null, { source: 'bosun', ...GRANT }), null, 'an unmeasurable claim stays unmeasurable');
   const fullGrant = { source: 'bosun', cpu: { free: 2, ceiling: 2 }, mem: { free: 4 * GIB, ceiling: 4 * GIB } };
   const holding = [{ subphase: 'FETCHING', claim: { cpuCores: 2, header: { memoryBytes: 4 * GIB } } }, { subphase: 'DONE', claim: { cpuCores: 2, header: { memoryBytes: 4 * GIB } } }];
-  assert.deepEqual(cap(OFFERED, fullGrant, holding), { ...OFFERED, freeCpu: 0, freeMem: 0, budgetCpu: 2 }, 'a claim made since the last heartbeat is charged against the grant at once; a DONE one is not');
+  assert.deepEqual(cap(OFFERED, fullGrant, holding), { ...OFFERED, freeCpu: 0, freeMem: 0, budgetCpu: 2, localFreeCpu: 5, grantCapacityCpu: 4 }, 'a claim made since the last heartbeat is charged against the grant at once; a DONE one is not');
 }
 
 test('an enforced bosun grant caps what a claim offers, and a standalone budget leaves it alone', () => enforcementScenario(realSrc));
@@ -191,6 +191,20 @@ test('canary: a cap that trusts the heartbeat-stale free fails the enforcement t
 
 test('canary: a claim the grant does not cap fails the enforcement test', () => assertCanaryFails('agent/budget.js',
   ["if (!offered || budget?.source !== 'bosun') return offered;", 'return offered;'], enforcementScenario));
+
+test('a grant that already charges an unleased simulation does not take it off the capacity, and a low grant still caps it (PKG-697)', () => {
+  const offered = { freeCpu: 8, freeMem: 10 * GIB, budgetCpu: 8 };
+  const claimOf = (cpuCores, laneClass) => ({ subphase: 'FETCHING', execId: 'none', claim: { cpuCores, header: { memoryBytes: GIB, laneClass } } });
+  const capacity = (free, records) => {
+    const budget = { source: 'bosun', cpu: { free, ceiling: 8 }, mem: { free: 10 * GIB, ceiling: 10 * GIB } };
+    return claimCapacity(capByGrant(offered, budget, records), records, { head_reserve: true }).cpu;
+  };
+  assert.equal(capacity(5, [claimOf(3, 'sim')]), 8, 'the sim is all that holds cores');
+  assert.equal(capacity(2, [claimOf(3)]), 5, "another user's 3 cores stay out of reach");
+  assert.equal(capacity(2, [claimOf(3, 'sim')]), 5, 'beside an unleased sim too');
+  const records = [claimOf(3)];
+  assert.equal(claimCapacity(capByGrant({ ...offered, freeCpu: 4 }, { source: 'standalone' }, records), records, { head_reserve: true }).cpu, 7, 'no grant: the free figure plus the held claim');
+});
 
 test('the grant is enforced only while lanePull.budgetEnforce is set, and each switch is logged once', async (t) => {
   const { shadow, logs } = await harness(t);
