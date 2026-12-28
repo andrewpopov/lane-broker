@@ -231,8 +231,8 @@ function unsentProblems(root, lane, selected) {
       const target = path.posix.join(path.posix.dirname(file), entry.target);
       const steps = `${path.posix.dirname(file)}/${entry.target}`.split('/').filter(Boolean).slice(0, -1);
       const gap = steps.map((_, i) => path.posix.join(...steps.slice(0, i + 1))).find((dir) => dir !== '.' && !manifest.entries.some((e) => e.path.startsWith(`${dir}/`)));
-      if (gap !== undefined) problems.push(`file ${file}: would not reach the runner (its symlink passes through ${gap}, which the snapshot does not hold)`);
       if (sent.get(target)?.type !== 'file') problems.push(`file ${file}: would not reach the runner (it is a symlink to ${target}, which the snapshot does not hold as a file)`);
+      else if (gap !== undefined) problems.push(`file ${file}: would not reach the runner (its symlink passes through ${gap}, which the snapshot does not hold)`);
     }
     if (entry) continue;
     const pattern = lane.remoteExclude ? excludingPattern(lane.remoteExclude, file) : null;
