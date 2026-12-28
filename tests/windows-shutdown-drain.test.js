@@ -2,7 +2,7 @@ import test, { afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { BIN } from './helpers.js';
 import { makeTmpDir } from './helpers/tmp.js';
@@ -17,15 +17,28 @@ afterEach(reapSpawned);
 
 function fakeProc(processes) {
   const proc = makeTmpDir('fake-proc-');
-  for (const [pid, { argv, env = {}, exe = process.execPath }] of Object.entries(processes)) {
+  for (const [pid, { argv, uids = Array(4).fill(process.getuid()) }] of Object.entries(processes)) {
     const dir = path.join(proc, pid);
     fs.mkdirSync(dir);
     fs.writeFileSync(path.join(dir, 'cmdline'), argv.map((a) => `${a}\0`).join(''));
-    fs.writeFileSync(path.join(dir, 'environ'), Object.entries(env).map(([k, v]) => `${k}=${v}\0`).join(''));
-    fs.symlinkSync(exe, path.join(dir, 'exe'));
+    fs.writeFileSync(path.join(dir, 'environ'), `PATH=${process.env.PATH}\0SECRET=x\0`);
+    fs.writeFileSync(path.join(dir, 'status'), `Name:\tnode\nUid:\t${uids.join('\t')}\nGid:\t0\t0\t0\t0\n`);
+    fs.symlinkSync(process.execPath, path.join(dir, 'exe'));
+    fs.symlinkSync('/', path.join(dir, 'cwd'));
   }
   return proc;
 }
+
+/** An agent whose state and broker home come from its config, as `startAgent` takes them; nothing in its environment names them. */
+function agentOf(ctx) {
+  const config = makeTmpDir('lane-agent-');
+  fs.writeFileSync(path.join(config, 'config.json'), JSON.stringify({ stateDir: ctx.env.LANE_BROKER_STATE, brokerHome: ctx.env.LANE_BROKER_HOME }));
+  fs.mkdirSync(path.join(ctx.root, 'agent', 'executions'), { recursive: true });
+  return { argv: ['node', BIN, 'agent', '--root', ctx.root, '--config', config] };
+}
+
+const record = (ctx, name, subphase) => fs.writeFileSync(path.join(ctx.root, 'agent', 'executions', `${name}.json`), `${JSON.stringify({ subphase }, null, 2)}\n`);
+const drainMarker = (ctx) => path.join(ctx.env.LANE_BROKER_STATE, 'remote-drain.json');
 
 function run(proc, input, env = {}) {
   const child = spawn('bash', [SCRIPT], { env: { PATH: process.env.PATH, LANE_BROKER_TEST_PROC_DIR: proc, LANE_SHUTDOWN_DRAIN_WAIT_MS: '15000', LANE_SHUTDOWN_SETTLE_SECONDS: '1', ...env } });
@@ -35,8 +48,6 @@ function run(proc, input, env = {}) {
   child.stdin.end(input);
   return new Promise((resolve) => { child.on('close', (code) => resolve({ code, out })); });
 }
-
-const agentOf = (ctx) => ({ argv: ['node', BIN, 'agent', '--root', ctx.root], env: { HOME: ctx.env.HOME, PATH: process.env.PATH, LANE_BROKER_STATE: ctx.env.LANE_BROKER_STATE, LANE_BROKER_HOME: ctx.env.LANE_BROKER_HOME, SECRET: 'x' } });
 
 test('drain stops a running job through the state of the agent it found, not the caller\'s', opts, async () => {
   const ctx = setupRunner();
@@ -52,25 +63,54 @@ test('drain stops a running job through the state of the agent it found, not the
   assert.equal(result.shutdownProof, 'stop-proven');
 });
 
-test('drain reports a job the agent has not yet told the queue about', opts, async () => {
+test('only a job the queue may still count as running is reported, and it fails the drain', opts, async () => {
   const ctx = setupRunner();
-  fs.mkdirSync(path.join(ctx.root, 'agent', 'executions'), { recursive: true });
-  fs.writeFileSync(path.join(ctx.root, 'agent', 'executions', 'x.json'), '{}');
-  const { code, out } = await run(fakeProc({ 41: agentOf(ctx) }), 'drain\n');
+  const proc = fakeProc({ 41: agentOf(ctx) });
+  for (const [name, subphase] of [['a', 'FETCHING'], ['b', 'KILLING'], ['c', 'DONE']]) record(ctx, name, subphase);
+  const settled = await run(proc, 'drain\n');
+  assert.equal(settled.code, 0, settled.out);
+  assert.match(settled.out, /drained, 0 still unreported/);
+  record(ctx, 'd', 'OUTBOX');
+  const { code, out } = await run(proc, 'drain\n');
   assert.equal(code, 1);
   assert.match(out, /drained, 1 still unreported/);
 });
 
-test('EOF and check drain nothing, and only a running agent counts', opts, async () => {
+test('a missing executions directory fails the drain instead of counting as none left', opts, async () => {
   const ctx = setupRunner();
+  const proc = fakeProc({ 41: agentOf(ctx) });
+  fs.rmSync(path.join(ctx.root, 'agent'), { recursive: true });
+  const { code, out } = await run(proc, 'drain\n');
+  assert.equal(code, 1);
+  assert.match(out, /cannot read/);
+});
+
+test('starting again lifts a shutdown drain left from this boot, and leaves a person\'s drain alone', opts, async () => {
+  const ctx = setupRunner();
+  const proc = fakeProc({ 41: agentOf(ctx) });
+  await run(proc, 'drain\n');
+  assert.equal(JSON.parse(fs.readFileSync(drainMarker(ctx), 'utf8')).shutdown, true);
+  assert.match((await run(proc, '')).out, /lifting the drain/);
+  assert.equal(fs.existsSync(drainMarker(ctx)), false);
+  spawnSync(process.execPath, [BIN, 'drain', 'by hand'], { env: ctx.env });
+  assert.equal(fs.existsSync(drainMarker(ctx)), true);
+  assert.deepEqual(await run(proc, ''), { code: 0, out: 'ready\n' });
+  assert.equal(fs.existsSync(drainMarker(ctx)), true);
+});
+
+test('EOF and check drain nothing, and only a running agent of one plain account counts', opts, async () => {
+  const ctx = setupRunner();
+  const me = process.getuid();
+  const agent = agentOf(ctx);
   const proc = fakeProc({
-    41: agentOf(ctx), 42: { argv: ['node', BIN, 'agent', '--check'] }, 43: { argv: ['node', BIN, 'run', 'agent'] }, 44: { argv: ['bash'] },
+    41: agent, 42: { argv: ['node', BIN, 'agent', '--check'] }, 43: { argv: ['node', BIN, 'run', 'agent'] }, 44: { argv: ['bash'] },
+    45: { ...agent, uids: [me + 1000, me, me, me] }, 46: { ...agent, argv: ['sudo', 'x/bin/lane.js', 'agent'] },
   });
   assert.deepEqual(await run(proc, ''), { code: 0, out: 'ready\n' });
   const { code, out } = await run(proc, 'check\n');
   assert.equal(code, 0);
-  assert.equal(out, `ready\nwould drain agent 41 (uid ${process.getuid()})\n`);
-  assert.deepEqual(fs.existsSync(ctx.env.LANE_BROKER_STATE) ? fs.readdirSync(ctx.env.LANE_BROKER_STATE).filter((n) => n.includes('drain')) : [], []);
+  assert.equal(out, `ready\nwould drain agent 41 (uid ${me}, state ${ctx.env.LANE_BROKER_STATE})\n`);
+  assert.equal(fs.existsSync(drainMarker(ctx)), false);
 });
 
 test('drain with no agent says so and exits 3', opts, async () => {

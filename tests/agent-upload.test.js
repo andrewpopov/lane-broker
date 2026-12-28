@@ -6,6 +6,7 @@ import { makeTmpDir } from './helpers/tmp.js';
 import { recordingFetch, happens, scenarioSuite } from './agent-run-harness.js';
 import { agentPaths } from '../src/agent/store.js';
 import { sha256Hex } from '../src/s3-presign.js';
+import { RUNNER_SHUTDOWN_REASON } from '../src/state.js';
 
 const ARTIFACT_BYTES = Buffer.from('artifact bytes\n');
 const storeArtifacts = (dir) => {
@@ -85,6 +86,27 @@ const scenarios = {
     assert.ok(fetchImpl.count('PUT', '/log') >= 2, 'it retried before giving up');
     await rw.untilGone(agent, rw.execId(row));
   },
+
+  'a job stopped by a host shutdown is finished within shutdownUploadMs when its upload never answers': async (w, rw, load) => {
+    const { ExecutionDriver } = await load('agent/execution.js');
+    const { readRemoteResultRecord } = await load('remote-runner.js');
+    const readResult = async (execId, options) => {
+      const real = await readRemoteResultRecord(execId, options);
+      return real.missing ? real : { ...real, kind: 'unfinished', reason: RUNNER_SHUTDOWN_REASON, shutdownProof: { at: Date.now() } };
+    };
+    class ShutdownDriver extends ExecutionDriver {
+      constructor(options) { super({ ...options, readResult }); }
+    }
+    let hung = false;
+    rw.s3.hangMatching = (p) => p.startsWith('/lane-out/') && (hung = true);
+    const ticket = await rw.submit({ code: 'process.exit(0)' });
+    await rw.agent({ load, Driver: ShutdownDriver, timing: { uploadRetryMs: 600_000, shutdownUploadMs: 500 } });
+    await happens('the first output PUT hangs', () => hung, 60_000);
+    await happens('the ticket finishes without waiting for uploadRetryMs', async () => (await w.ticket(ticket.id)).state === 'finished', 500 + 3000);
+    const { result } = await w.ticket(ticket.id);
+    assert.equal(result.reason, RUNNER_SHUTDOWN_REASON);
+    assert.ok(result.uploadError);
+  },
 };
 
 const UPLOAD = 'agent/upload.js';
@@ -94,6 +116,7 @@ const canaries = [
   ['a pulled ticket runs end to end, and its outputs are PUT under the host prefix the queue and the runner both derive', UPLOAD, ['`${host}/${ticketId}/e${epoch}/${name}`', '`${ticketId}/e${epoch}/${name}`']],
   ['stored artifacts are spooled to a temp file and PUT under the same prefix, with their hash and size in the finish', UPLOAD, ['await put(\'artifacts\', artifactsFile)', 'await put(\'artifacts\', artifactsFile.replace(/spool$/, "none"))'], /ENOENT/],
   ['a log PUT that keeps failing finishes with uploadError once uploadRetryMs has passed, and still finishes the ticket', 'agent/execution.js', ['if (remainingMs() <= 0) uploadError = err.message;', 'if (false) uploadError = err.message;']],
+  ['a job stopped by a host shutdown is finished within shutdownUploadMs when its upload never answers', 'agent/execution.js', ['result.reason === RUNNER_SHUTDOWN_REASON ? this.timing.shutdownUploadMs : this.timing.uploadRetryMs', 'this.timing.uploadRetryMs']],
 ];
 
 scenarioSuite('agent outputs and uploads on a disposable Postgres', { scenarios, canaries });

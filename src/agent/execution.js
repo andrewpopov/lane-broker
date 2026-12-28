@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { probeLifetimeScope, supervisorLaunch } from '../cpu-limit.js';
-import { MEMORY_STALLED_REASON, ensureStateDirs, kernelBootId, processStartTime, readJsonSafe } from '../state.js';
+import { MEMORY_STALLED_REASON, RUNNER_SHUTDOWN_REASON, ensureStateDirs, kernelBootId, processStartTime, readJsonSafe } from '../state.js';
 import { readProcCpuRows } from '../preemptible.js';
 import { isProcessAlive } from '../process-liveness.js';
 import { childExitSafeFlags } from '../node-exit-safe.js';
@@ -28,7 +28,7 @@ const POST_START = ['SPAWNING', 'RUNNING', 'SETTLING'];
 
 export const DEFAULT_TIMING = {
   tickMs: 1000, heartbeatMs: 15_000, killRetryMs: 5000, killGiveUpMs: 24 * 3_600_000, errorRetryMs: 15_000,
-  uploadRetryMs: 10 * 60_000, guardMs: 15_000, guardEscalateMs: 60_000, guardStopMs: 30_000, guardStopSlackMs: 5000, blobLeaseRenewMs: 5 * 60_000, backoff: { minMs: 250, maxMs: 15_000 },
+  uploadRetryMs: 10 * 60_000, shutdownUploadMs: 8000, guardMs: 15_000, guardEscalateMs: 60_000, guardStopMs: 30_000, guardStopSlackMs: 5000, blobLeaseRenewMs: 5 * 60_000, backoff: { minMs: 250, maxMs: 15_000 },
 };
 
 class FetchBudgetError extends Error {}
@@ -541,7 +541,9 @@ export class ExecutionDriver {
     try {
       const since = record.uploadSince ?? this.now();
       if (record.uploadSince === undefined) this.#cas(execId, ['SETTLING'], { uploadSince: since });
-      const remainingMs = () => since + this.timing.uploadRetryMs - this.now();
+        // The host is going down: telling the queue the job stopped matters more than its log.
+      const budgetMs = result.reason === RUNNER_SHUTDOWN_REASON ? this.timing.shutdownUploadMs : this.timing.uploadRetryMs;
+      const remainingMs = () => since + budgetMs - this.now();
       let outputs;
       let uploadError;
       for (let attempt = 0; outputs === undefined && uploadError === undefined; attempt++) {
