@@ -49,6 +49,7 @@ import { pullCheckCommand } from '../src/pull-check.js';
 import { pullGcCommand } from '../src/pull-gc.js';
 import { ticketByKeyCommand } from '../src/ticket-by-key.js';
 import { doctorCommand } from '../src/doctor.js';
+import { jobCommand } from '../src/job.js';
 import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
@@ -79,6 +80,8 @@ function usage() {
   lane gc [--dry-run] [--max <n>] [--root <remoteRoot>]
   lane reconcile [--now] [--json]
   lane pull check [--json]
+  lane job check --job <name> [--json]
+  lane job plan --job <name> [--json]
   lane doctor --dispatch-only [--node <runner>] [--repo <owner/name>]
   lane agent [--check | --claimable] [--root <remoteRoot>] [--config <dir>]
   lane drain-hook --apply|--lift|--status [--root <remoteRoot>] [--config <dir>]
@@ -549,6 +552,8 @@ async function main() {
     }
     case 'doctor':
       return (await doctorCommand(rest)).exitCode;
+    case 'job':
+      return jobCommand(rest[0], rest.slice(1)).exitCode;
     case 'drain-hook': {
       const { drainHookCommand } = await import('../src/agent/drain-hook.js');
       return (await drainHookCommand(rest, { remoteRoot: parseRootFlag(rest) || defaultRemoteRoot() })).exitCode;
