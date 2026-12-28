@@ -56,6 +56,20 @@ for (const [name, record] of Object.entries(RECORDS)) {
   });
 }
 
+const MEMORY_KILLED = { exit: 1, reason: 'memory-killed', memoryPeakBytes: 400 * 2 ** 20 };
+const adoptedMemoryKill = (load) => adoptedResult(load, MEMORY_KILLED, { settled: true, state: 'adopted', exit: 1 });
+
+test('push adoption: a memory-killed record reaches lane result --json with its reason, peak and own exit code', async () => {
+  const result = await adoptedMemoryKill(realLoad);
+  assert.equal(result.exit, 1);
+  assert.equal(result.reason, 'memory-killed');
+  assert.equal(result.memoryPeakBytes, MEMORY_KILLED.memoryPeakBytes);
+});
+
+test('canary: with the memory-killed case removed from relayedSettlement, the adopted record loses its reason', async () => {
+  await assertCanaryFails('reasons.js', ["record?.reason === MEMORY_KILLED_REASON ? 'memoryPeakBytes' : ", ''], (load) => adoptedMemoryKill(load).then((r) => assert.equal(r.reason, 'memory-killed')));
+});
+
 test('push adoption: an ordinary exit 124 carries no reason', async () => {
   const result = await adoptedResult(realLoad, { exit: 124, reason: null });
   assert.equal(result.reason ?? null, null);

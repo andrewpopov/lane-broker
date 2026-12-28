@@ -8,6 +8,11 @@ reference restates it as of the installed 0.34.0.** Its release commits
 (`lane-broker <version> (...)`) are the other release-by-release source; this
 changelog keeps the fleet-specific incidents and install notes that are not there.
 
+## 0.151.0
+
+- A run that fails after the kernel killed one of its processes for memory now records `reason: "memory-killed"` and `memoryPeakBytes`, locally and through every remote hop, and keeps its exit code. The proof is the scope's `memory.events` `oom_kill` count; macOS has no detection.
+  A measured scope now sets `OOMPolicy=continue`, so systemd no longer ends the whole run when one helper is killed: the run's own command decides. A pass stays a pass, and a command that waits forever for the dead helper now ends at its enforced deadline or a watchdog instead of at once; with neither, it keeps waiting. (#431)
+
 ## 0.150.0
 
 - `lane priority <id> urgent|high|medium|low --reason "<why>"` moves one test that waits in the pull queue to another priority; it keeps its age and the move is logged. Without `--reason` the local command is unchanged. Needs queue migration 022. (#430)

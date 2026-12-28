@@ -36,6 +36,28 @@ test('scopeMemoryPeakTracker keeps the highest read, so a spike seen only at exi
   assert.equal(tracker.sample(), 900, 'a lower later read never lowers it');
 });
 
+test('scopeMemoryPeakTracker keeps an oom_kill count seen once, when later reads are null', () => {
+  const kills = [null, 1, null, null];
+  const tracker = scopeMemoryPeakTracker({ read: () => 100, oomKills: () => kills.shift() });
+  assert.equal(tracker.oomKills(), null, 'nothing read yet');
+  tracker.sample();
+  assert.equal(tracker.oomKills(), null);
+  tracker.sample();
+  assert.equal(tracker.oomKills(), 1);
+  tracker.sample();
+  tracker.sample();
+  assert.equal(tracker.oomKills(), 1, 'a scope gone later does not forget the kill');
+});
+
+test('scopeMemoryPeakTracker: a reader whose oomKills throws still gives the peak, and a throwing read still gives the count', () => {
+  const tracker = scopeMemoryPeakTracker({ read: () => 500, oomKills: () => { throw new Error('gone'); } });
+  assert.equal(tracker.sample(), 500);
+  assert.equal(tracker.oomKills(), null);
+  const other = scopeMemoryPeakTracker({ read: () => { throw new Error('gone'); }, oomKills: () => 3 });
+  assert.equal(other.sample(), null);
+  assert.equal(other.oomKills(), 3);
+});
+
 test('scopeMemoryPeakTracker: a reader that throws or returns null, or no reader, leaves the peak null', () => {
   assert.equal(scopeMemoryPeakTracker({ read: () => { throw new Error('gone'); } }).sample(), null);
   assert.equal(scopeMemoryPeakTracker({ read: () => null }).sample(), null);

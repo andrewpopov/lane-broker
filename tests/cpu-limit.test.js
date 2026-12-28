@@ -44,7 +44,7 @@ test('probe: success runs systemd-run --user --scope with CPUQuota=100% and read
   assert.deepEqual(probeCpuLimit({ platform: 'linux', exec: okExec }), { available: true, reason: 'ok' });
   const [file, ...args] = calls[0];
   assert.equal(file, 'systemd-run');
-  assert.deepEqual(args.slice(0, 9), ['--user', '--scope', '--expand-environment=no', '-p', 'CPUQuota=100%', '-p', 'MemoryAccounting=yes', '--quiet', 'sh']);
+  assert.deepEqual(args.slice(0, 11), ['--user', '--scope', '--expand-environment=no', '-p', 'CPUQuota=100%', '-p', 'MemoryAccounting=yes', '-p', 'OOMPolicy=continue', '--quiet', 'sh']);
   assert.match(args.join(' '), /cpu\.max/);
   assert.match(args.join(' '), /memory\.peak/);
 });
@@ -87,6 +87,16 @@ test('cpuLimitArgv: CPUQuota is 100% per booked core, and the original argv foll
   for (const tiny of [0.001, 0.0099]) assert.throws(() => cpuLimitArgv(tiny, ['x']), /below the 0\.01-core minimum/);
   assert.ok(cpuLimitArgv(2, ['x'], { measureMemory: true }).includes('MemoryAccounting=yes'));
   for (const bad of [0, -1, Infinity, NaN, undefined, '2']) assert.throws(() => cpuLimitArgv(bad, ['x']), /positive and finite/);
+});
+
+test('cpuLimitArgv: OOMPolicy=continue goes with memory accounting only, and oomPolicy:false omits it', () => {
+  const POLICY = 'OOMPolicy=continue';
+  assert.ok(cpuLimitArgv(1, ['x'], { measureMemory: true }).includes(POLICY));
+  assert.ok(!cpuLimitArgv(1, ['x']).includes(POLICY));
+  assert.ok(!cpuLimitArgv(null, ['x']).includes(POLICY));
+  const refused = cpuLimitArgv(1, ['x'], { measureMemory: true, oomPolicy: false });
+  assert.ok(!refused.includes(POLICY));
+  assert.ok(refused.includes('MemoryAccounting=yes'));
 });
 
 test('resolveCpuLimit: mode off never probes', () => {
@@ -174,6 +184,38 @@ test('scope memory reader: memory.peak when present, else the running max of mem
   assert.equal(reader.read(), 900, 'memory.peak wins');
   const gone = scopeMemoryPeakReader(unit, { pid: 8, readFile: () => { throw new Error('gone'); }, uid: 1, exists: () => false });
   assert.equal(gone.read(), null);
+});
+
+test('scope oom reader: the count on the `oom_kill ` line of memory.events, never the `oom` or `oom_group_kill` line', () => {
+  const unit = 'lane-oom.scope';
+  const base = `/sys/fs/cgroup/app.slice/${unit}`;
+  const files = { '/proc/7/cgroup': `0::/app.slice/${unit}\n`, [`${base}/memory.events`]: 'low 0\nhigh 0\nmax 4\noom 7\noom_kill 2\noom_group_kill 5\n' };
+  const readFile = (p) => {
+    if (!(p in files)) throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+    return files[p];
+  };
+  assert.equal(scopeMemoryPeakReader(unit, { pid: 7, readFile }).oomKills(), 2);
+});
+
+test('scope oom reader: a missing file, a missing line, `oom_kill x` and `oom_kill -1` each give null and never throw', () => {
+  const unit = 'lane-oom.scope';
+  const base = `/sys/fs/cgroup/app.slice/${unit}`;
+  const readerFor = (events) => scopeMemoryPeakReader(unit, {
+    pid: 7,
+    readFile: (p) => {
+      if (p === '/proc/7/cgroup') return `0::/app.slice/${unit}\n`;
+      if (p === `${base}/memory.events` && events !== undefined) return events;
+      throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+    },
+  });
+  assert.equal(readerFor(undefined).oomKills(), null, 'missing file');
+  assert.equal(readerFor('oom 3\noom_group_kill 1\n').oomKills(), null, 'missing line');
+  assert.equal(readerFor('oom_kill x\n').oomKills(), null, 'not a number');
+  assert.equal(readerFor('oom_kill -1\n').oomKills(), null, 'negative');
+  assert.equal(readerFor('oom_kill 1.5\n').oomKills(), null, 'not whole');
+  assert.equal(readerFor('oom_kill 0\n').oomKills(), 0);
+  const gone = scopeMemoryPeakReader(unit, { pid: 8, readFile: () => { throw new Error('gone'); }, uid: 1, exists: () => false });
+  assert.equal(gone.oomKills(), null, 'no scope directory');
 });
 
 test('MEM-OVER: only when the measured cgroup peak exceeds the booked memory', () => {
@@ -321,4 +363,29 @@ test('probe: a retry that also fails reports the second failure and unavailable'
   const probed = probeCgroupControllers({ platform: 'linux', exec });
   assert.equal(seen.length, 2);
   assert.equal(probed.cpu.reason, 'systemd-run-exit-1: Failed to connect to bus');
+});
+
+const POLICY = 'OOMPolicy=continue';
+// assumed refusal text: no systemd older than 253 was at hand
+const policyRejection = { status: 1, stdout: '', stderr: 'Failed to start transient scope unit: Cannot set property OOMPolicy, or unknown property.\n' };
+const measured = { status: 0, stdout: '100000 100000\n4096\n', stderr: '' };
+const BOTH_AVAILABLE = { cpu: { available: true, reason: 'ok' }, memory: { available: true, reason: 'ok' } };
+
+test('probe: a systemd that refuses OOMPolicy only is tried twice, keeps CPU, memory and the expand flag', () => {
+  const { seen, exec } = recordingExec((args) => (args.includes(POLICY) ? policyRejection : measured));
+  const probed = probeCgroupControllers({ platform: 'linux', exec });
+  assert.equal(seen.length, 2);
+  assert.ok(seen[1].includes(FLAG));
+  assert.ok(!seen[1].includes(POLICY));
+  assert.deepEqual(probed, { ...BOTH_AVAILABLE, oomPolicy: false });
+});
+
+test('probe: a systemd that refuses --expand-environment and then OOMPolicy is tried three times and keeps CPU and memory', () => {
+  const { seen, exec } = recordingExec((args) => {
+    if (args.includes(FLAG)) return flagRejection;
+    return args.includes(POLICY) ? policyRejection : measured;
+  });
+  const probed = probeCgroupControllers({ platform: 'linux', exec });
+  assert.equal(seen.length, 3);
+  assert.deepEqual(probed, { ...BOTH_AVAILABLE, expandFlag: false, oomPolicy: false });
 });
