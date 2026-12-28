@@ -8,6 +8,11 @@ reference restates it as of the installed 0.34.0.** Its release commits
 (`lane-broker <version> (...)`) are the other release-by-release source; this
 changelog keeps the fleet-specific incidents and install notes that are not there.
 
+## 0.150.0
+
+- `lane priority <id> urgent|high|medium|low --reason "<why>"` moves one test that waits in the pull queue to another priority; it keeps its age and the move is logged. Without `--reason` the local command is unchanged. Needs queue migration 022. (#430)
+- `lane job check` and `lane job plan` read a test job made of packages from `.test-packages.json`: check says whether every test file is in exactly one package and the lane fits, plan prints each package's files, limit and command. Neither submits anything. (#432)
+
 ## 0.149.1
 
 - A pull runner no longer offers the processors of tests (sims excepted) it has claimed but that hold no lease yet, so it does not claim a second test it has no room to run (PKG-697). (#424)
