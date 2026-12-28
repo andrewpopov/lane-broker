@@ -282,11 +282,12 @@ export function elasticBelowFloor(ticket, cfg, host = detectResourceCapacity()) 
   return cap < 1 || cap < Math.ceil(min);
 }
 
+/** What a held lease is charged. PKG-716: memory is the figure the running machine learned (`learnedMemoryBytes`), else the declaration. */
 export function leaseResources(lease, cfg) {
   return resolveTicketResources({
     weight: lease.weight,
     cpuCores: leaseCpuCores(lease),
-    memoryBytes: lease.resources?.memoryBytes,
+    memoryBytes: Number.isFinite(lease.learnedMemoryBytes) ? lease.learnedMemoryBytes : lease.resources?.memoryBytes,
     defaultMemoryBytesPerWeight: cfg.defaultMemoryBytesPerWeight,
   });
 }

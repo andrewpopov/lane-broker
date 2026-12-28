@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { claimCapacity, claimFigures } from '../src/agent/claims.js';
 import { claimCpuArgs } from '../src/agent/execution.js';
 import { newExecutionRecord } from '../src/agent/store.js';
+import { realSrc, assertCanaryFails } from './helpers/mutant-module.js';
 
 const GIB = 2 ** 30;
 const record = (claim, subphase = 'RUNNING') => ({ subphase, claim });
@@ -41,3 +42,39 @@ test('the queue grant reaches the record and the remote-exec argv, and a claim a
   assert.equal('cpuCores' in old.claim, false);
   assert.deepEqual(claimCpuArgs(old.claim), []);
 });
+
+// PKG-716: a lease may hold a learned figure, so what the claims free is measured (`drainedMem`), not their declared memory.
+async function drainedScenario(load) {
+  const { claimCapacity: capacityOf } = await load('agent/claims.js');
+  const records = [record({ header: { cpuCores: 1, memoryBytes: 4 * GIB } })];
+  const offered = { freeCpu: 1, freeMem: 10 * GIB, budgetCpu: 12 };
+  assert.equal(capacityOf({ ...offered, drainedMem: 11 * GIB }, records, reserving).mem, 11 * GIB, 'the measured figure, not free plus the declared claim');
+  assert.equal(capacityOf(offered, records, reserving).mem, 14 * GIB, 'without it, free plus the declared claim, as before');
+  assert.equal(capacityOf({ ...offered, drainedMem: null }, records, reserving), null, 'a figure that could not be measured reports no capacity');
+}
+
+test('capacity offers drainedMem when active mode measured it, and today\'s sum without it', () => drainedScenario(realSrc));
+test('canary: ignoring drainedMem fails the drained test', () => assertCanaryFails('agent/claims.js',
+  ['clampMem(offered.drainedMem ?? offered.freeMem + heldMem)', 'clampMem(offered.freeMem + heldMem)'], drainedScenario));
+
+async function bosunScenario(load) {
+  const { claimCapacity: capacityOf } = await load('agent/claims.js');
+  const { capByGrant } = await load('agent/budget.js');
+  const records = [1, 2, 3].map(() => record({ cpuCores: 1, header: { cpuCores: 1, memoryBytes: 4 * GIB } }, 'FETCHING'));
+  const offered = { freeCpu: 4, freeMem: 2 * GIB, budgetCpu: 8, budgetMem: 64 * GIB, drainedMem: 20 * GIB };
+  const mem = (free) => {
+    const budget = { source: 'bosun', cpu: { free: 8, ceiling: 8 }, mem: { free: free * GIB, ceiling: 16 * GIB } };
+    return capacityOf(capByGrant(offered, budget, records), records, reserving).mem;
+  };
+  assert.equal(mem(6), 16 * GIB, "6 GiB free and three claims of 4 make 18; bosun's ceiling of 16 caps it");
+  assert.equal(mem(4), 16 * GIB, '4 GiB free and the claims make 16');
+  assert.equal(mem(2), 14 * GIB, '2 GiB free and the claims make 14');
+}
+
+test('through capByGrant, drainedMem is capped at bosun\'s free memory plus the claims, and at its ceiling', () => bosunScenario(realSrc));
+test('canary: leaving drainedMem uncapped fails the bosun test', () => assertCanaryFails('agent/budget.js',
+  ['...(Number.isFinite(offered.drainedMem) ? { drainedMem:', '...(false ? { drainedMem:'], bosunScenario));
+test('canary: dropping the ceiling cap fails the bosun test', () => assertCanaryFails('agent/budget.js',
+  [', clampMem(budget.mem.free + held.mem), clampMem(budget.mem.ceiling)) }', ', clampMem(budget.mem.free + held.mem)) }'], bosunScenario));
+test('canary: dropping the free cap fails the bosun test', () => assertCanaryFails('agent/budget.js',
+  ['Math.min(offered.drainedMem, clampMem(budget.mem.free + held.mem), ', 'Math.min(offered.drainedMem, '], bosunScenario));

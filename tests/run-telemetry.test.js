@@ -223,3 +223,15 @@ test('orphan-cancel rows (attempt only, lease + attempt, lease only) carry the g
     assert.equal(row.cancelled, true, id);
   }
 });
+
+test('PKG-716: the orphan-cancel row of a lease holding a learned memory figure carries the declared memory', async () => {
+  const f = localEnv(100);
+  await withState(f.state, async () => {
+    const dead = await deadPid();
+    writeLease(f.state, { id: 'learned', key: 'r:learned', resultPath: path.join(f.base, 'learned.json'), bootId: bootId(), supervisorPid: dead, supervisorStart: null, childPgid: null, weight: 1, resources: declared, learnedMemoryBytes: GIB / 4, state: 'running' });
+    assert.equal((await cancelCommand('learned')).exitCode, 0);
+  });
+  const row = rows(f.state).find((r) => r.id === 'learned');
+  assert.equal(row.grantedMemoryBytes, GIB, 'the declaration, not the learned quarter');
+  assert.equal(row.cancelled, true);
+});

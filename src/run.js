@@ -29,7 +29,7 @@ import { hostOnlyPaths, hostPathsRefusal } from './host-paths.js';
 import { acceptedLocalReason, LOCAL_REASON_CATEGORIES, localReasonRefusal } from './local-reason.js';
 import { argvFingerprint } from './cpu-estimates.js';
 import { readHistoryRows } from './suggest.js';
-import { rightSizedCpuCores } from './right-size.js';
+import { learnsMemory, rightSizedCpuCores } from './right-size.js';
 import { scrubbedGitEnv } from './remote-manifest.js';
 import { repoName, originUrlOf } from './repo-name.js';
 import { hostLaneDeadline } from './run-deadline.js';
@@ -593,8 +593,7 @@ export async function runCommand({
   const localReason = localReasonFor(resolved, remoteEligible, forced, exclusive);
   const configLocal = configLocalStamp(resolved, { remoteEligible, runnerIntake });
   const { headSha, headTree, checkoutRoot } = gitTreeAndRoot(cwd);
-  // No fingerprint (so no history relief, charge declared) when the checkout root is
-  // unknown: falling back to cwd would fold a sub-package into the repo-root workload.
+  // No fingerprint (so no history relief, charge declared) when the checkout root is unknown: falling back to cwd would fold a sub-package into the repo-root workload.
   const fingerprintRoot = checkoutRoot ?? remoteWorktreeRoot;
   const cmdFingerprint = fingerprintRoot
     ? argvFingerprint(cmd, { root: fingerprintRoot, cwd: realpathOr(cwd), tmp: process.env.TMPDIR || os.tmpdir() })
@@ -673,7 +672,7 @@ export async function runCommand({
       // under any lane, not just the one it happens to nest inside).
       const prepushUnderSameRepo = resolved.lane === 'prepush' && inheritedRepoId !== null && inheritedRepoId === resolved.repoId;
       if (sameKey || prepushUnderSameRepo) {
-        const inheritedResources = leaseResources(inheritedLeaseRecord, globalCfg);
+        const inheritedResources = leaseResources({ ...inheritedLeaseRecord, learnedMemoryBytes: undefined }, globalCfg);
         if (weight > inheritedLeaseRecord.weight) {
           process.stderr.write(
             `lane run: refusing to widen the inherited lease's weight (have ${inheritedLeaseRecord.weight}, ` +
@@ -965,6 +964,7 @@ export async function runCommand({
     ...configProvenance,
     weight,
     resources,
+    ...(learnsMemory({ cfg: globalCfg, resolved, exclusive, memoryBytes: declaredResources.memoryBytes }) ? { learnMemory: true } : {}),
     ...(maxExecutionCpuCores !== undefined ? { maxExecutionCpuCores } : {}),
     ...(resources !== declaredResources ? { declaredCpuCores: declaredResources.cpuCores } : {}),
     nice,

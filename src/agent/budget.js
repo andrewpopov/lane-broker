@@ -42,6 +42,7 @@ export function rootsReader({ startsOf, lstartsOf = processStartTimes, pidAlive 
  * less what this agent's live claims hold now, or a burst of claims would spend one grant several times. A standalone budget (no bosun, or an expired
  * grant) leaves the claim as admission computed it, so enforcement never fails closed.
  * PKG-697: `freeCpu` has every live claim off it, an unleased sim too, so `claimCapacity` gets this host's own figure and the grant's limit apart.
+ * PKG-716: `drainedMem` is capped at what bosun would grant once the claims end, and at its ceiling.
  */
 export function capByGrant(offered, budget, records = []) {
   if (!offered || budget?.source !== 'bosun') return offered;
@@ -53,6 +54,8 @@ export function capByGrant(offered, budget, records = []) {
     budgetCpu: Math.min(offered.budgetCpu, budget.cpu.ceiling),
     localFreeCpu: offered.freeCpu,
     grantCapacityCpu: Math.max(0, budget.cpu.free + held.cpu),
+    // PKG-716: what this host could admit once its claims end is no more than bosun grants then; `held` is declared, as bosun's figures are
+    ...(Number.isFinite(offered.drainedMem) ? { drainedMem: Math.min(offered.drainedMem, clampMem(budget.mem.free + held.mem), clampMem(budget.mem.ceiling)) } : {}),
   };
 }
 

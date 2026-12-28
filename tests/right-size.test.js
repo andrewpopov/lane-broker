@@ -9,6 +9,7 @@ import { collectStatus, renderStatusText } from '../src/status.js';
 import { DEFAULT_GLOBAL_CONFIG } from '../src/config.js';
 import { writeLease, LEASE_STATE } from '../src/lease.js';
 import { bootId } from '../src/state.js';
+import { realSrc, assertCanaryFails } from './helpers/mutant-module.js';
 
 const REPO_PR_LANE = JSON.parse(fs.readFileSync(new URL('../.lane-broker.json', import.meta.url), 'utf8')).lanes.pr;
 
@@ -166,3 +167,130 @@ test('lane status shows declared to granted for a right-sized lease', async () =
     else process.env.LANE_BROKER_STATE = prev;
   }
 });
+
+// PKG-716: a lane's memory reservation learned from the cgroup peaks of its own passing runs on this machine.
+const RS = 'right-size.js';
+const GIB = 1024 ** 3;
+const MIB = 1024 ** 2;
+const mrow = (peak, i, over = {}) => ({
+  repo: 'r', lane: 'default', startedAt: NOW - 400_000 - i * 1000, endedAt: NOW - 100_000 - i * 1000, runMs: 300_000,
+  exit: 0, signal: null, observedCpu: { peak: 1, mean: 0.5, samples: 10 }, observedCgroupMemoryPeakBytes: peak, ...over,
+});
+const mrows = (peaks, over) => peaks.map((p, i) => mrow(p, i, over));
+async function needOf(load, history, lane = 'default') {
+  const { memoryNeeds, memoryNeedKey } = await load(RS);
+  return memoryNeeds(history, { now: NOW }).get(memoryNeedKey('r', lane));
+}
+const bytesOf = async (load, history, lane) => (await needOf(load, history, lane))?.bytes ?? null;
+
+async function figureScenario(load) {
+  assert.equal(await bytesOf(load, mrows([GIB, 2 * GIB, 4 * GIB, 3 * GIB, 2 * GIB])), Math.ceil(4 * GIB * 1.15), '1.15 x the highest peak');
+  assert.equal(await bytesOf(load, mrows([100 * MIB, 100 * MIB, 100 * MIB, 100 * MIB, 100 * MIB])), 512 * MIB, 'never below 512 MiB');
+  assert.equal(await bytesOf(load, mrows([GIB, GIB, GIB, GIB])), null, '4 samples learn nothing');
+}
+
+test('PKG-716: the learned memory is 1.15 x the highest peak, at least 512 MiB, from 5 samples', () => figureScenario(realSrc));
+test('canary: dropping the factor fails the figure test', () => assertCanaryFails(RS, ['Math.ceil(peak * RIGHT_SIZE_MEMORY_FACTOR)', 'Math.ceil(peak)'], figureScenario));
+test('canary: dropping the floor fails the figure test', () => assertCanaryFails(RS, ['MIN_LEARNED_MEMORY_BYTES, Math.ceil', '0, Math.ceil'], figureScenario));
+test('canary: dropping the run count fails the figure test', () => assertCanaryFails(RS, ['recent.length >= RIGHT_SIZE_MIN_RUNS ?', 'recent.length >= 1 ?'], figureScenario));
+
+const NOT_SAMPLES = {
+  failed: { exit: 1 },
+  signalled: { exit: null, signal: 'SIGTERM' },
+  cancelled: { cancelled: true },
+  remote: { executor: 'remote' },
+  '15 days old': { endedAt: NOW - 15 * 24 * 3600 * 1000 },
+  'RSS only': { observedCgroupMemoryPeakBytes: undefined, observedRssPeakBytes: GIB },
+  '2 readings': { observedCpu: { peak: 1, mean: 0.5, samples: 2 } },
+};
+
+async function filterScenario(load) {
+  for (const [name, over] of Object.entries(NOT_SAMPLES)) {
+    assert.equal(await bytesOf(load, [...mrows([GIB, GIB, GIB, GIB]), mrow(GIB, 9, over)]), null, `a ${name} row is no sample`);
+  }
+}
+
+test('PKG-716: failed, signalled, cancelled, remote, old, RSS-only and 2-reading rows are no samples', () => filterScenario(realSrc));
+test('canary: counting failed runs fails the filter test', () => assertCanaryFails(RS, ['const passed = (r) => r.exit === 0 && ', 'const passed = (r) => '], filterScenario));
+test('canary: counting remote runs fails the filter test', () => assertCanaryFails(RS, [" || (r.executor ?? 'local') !== 'local'", ''], filterScenario));
+test('canary: counting old runs fails the filter test', () => assertCanaryFails(RS, ['now - r.endedAt > WINDOW_MS', 'false'], filterScenario));
+test('canary: counting runs with 2 readings fails the filter test', () => assertCanaryFails(RS, ['r.observedCpu?.samples >= RIGHT_SIZE_MIN_SAMPLES', 'true'], filterScenario));
+
+test('PKG-716: an ad-hoc lane learns under its declared lane; another repo or lane does not count', async () => {
+  assert.equal(await bytesOf(realSrc, mrows([GIB, GIB, GIB, GIB, GIB], { lane: 'zirk812', configLane: 'default' })), Math.ceil(GIB * 1.15));
+  const noise = [...mrows([GIB, GIB, GIB, GIB]), mrow(GIB, 5, { repo: 'x' }), mrow(GIB, 6, { lane: 'other' })];
+  assert.equal(await bytesOf(realSrc, noise), null);
+});
+
+async function failedScenario(load) {
+  const { learnedMemoryBytes } = await load(RS);
+  const declared = 4 * GIB;
+  const learn = async (extra) => learnedMemoryBytes({ need: await needOf(load, [...mrows([GIB, GIB, GIB, GIB, GIB]), ...extra]), declared, admissible: null });
+  assert.equal(await learn([]), Math.ceil(GIB * 1.15), 'passing runs alone lower it');
+  assert.equal(await learn([mrow(2 * GIB, 9, { exit: 1 })]), declared, 'a failed run that peaked above the figure keeps the declared one');
+  assert.equal(await learn([mrow(2 * GIB, 9, { exit: 1, cancelled: true })]), Math.ceil(GIB * 1.15), 'a cancelled one does not');
+}
+
+test('PKG-716: a lane that failed above its learned figure keeps the declared one; a cancelled run does not count', () => failedScenario(realSrc));
+test('canary: dropping failedPeak fails the failed-run test', () => assertCanaryFails(RS, ['need.failedPeak > need.bytes ? Math.max(need.bytes, declared) : need.bytes', 'need.bytes'], failedScenario));
+test('canary: counting cancelled runs fails the failed-run test', () => assertCanaryFails(RS, ['} else if (r.cancelled !== true) {', '} else {'], failedScenario));
+
+// PKG-715: a run the kernel killed keeps no peak, so only its end shows it.
+async function killedScenario(load) {
+  const { learnedMemoryBytes } = await load(RS);
+  const declared = 4 * GIB;
+  const lowered = Math.ceil(GIB * 1.15);
+  const learn = async (extra) => learnedMemoryBytes({ need: await needOf(load, [...mrows([GIB, GIB, GIB, GIB, GIB]), ...extra]), declared, admissible: null });
+  const noPeak = { observedCgroupMemoryPeakBytes: undefined };
+  assert.equal(await learn([mrow(0, 9, { ...noPeak, exit: null, signal: 'SIGKILL' })]), declared, 'killed by SIGKILL without a peak');
+  assert.equal(await learn([mrow(0, 9, { ...noPeak, exit: 137 })]), declared, 'exit 137 without a peak');
+  assert.equal(await learn([mrow(0, 9, { ...noPeak, exit: 1, reason: 'leader-exited-group-reaped' })]), declared, 'its group reaped without a peak');
+  assert.equal(await learn([mrow(0, 9, { ...noPeak, exit: 1 })]), lowered, 'an ordinary failed run without a peak does not mark the lane');
+  assert.equal(await learn([mrow(0, 9, { ...noPeak, exit: null, signal: 'SIGKILL', cancelled: true })]), lowered, 'a cancelled one does not either');
+}
+
+test('PKG-715: a run killed without a peak keeps the declared figure; an ordinary failure or a cancel does not', () => killedScenario(realSrc));
+test('canary: counting only runs with a peak fails the killed-run test', () => assertCanaryFails(RS, ['killedWithoutPeak(r) ? Infinity : cgroupPeakOf(r) ?? 0', 'cgroupPeakOf(r) ?? 0'], killedScenario));
+test('canary: marking every failed run without a peak fails the killed-run test', () => assertCanaryFails(RS,
+  ["(r.signal === 'SIGKILL' || r.exit === 137 || r.reason === GROUP_REAPED_REASON) && cgroupPeakOf(r) === null", 'cgroupPeakOf(r) === null'], killedScenario));
+
+async function raiseScenario(load) {
+  const { learnedMemoryBytes } = await load(RS);
+  const need = { bytes: 8 * GIB, failedPeak: 0 };
+  const declared = 4 * GIB;
+  assert.equal(learnedMemoryBytes({ need, declared, admissible: 5 * GIB }), 5 * GIB, 'a raise stops at the room left');
+  assert.equal(learnedMemoryBytes({ need, declared, admissible: 10 * GIB }), 8 * GIB, 'and takes no more than learned');
+  assert.equal(learnedMemoryBytes({ need, declared, admissible: 2 * GIB }), declared, 'never below the declared figure');
+  assert.equal(learnedMemoryBytes({ need, declared, admissible: null }), declared, 'unknown room raises nothing');
+  assert.equal(learnedMemoryBytes({ need: { bytes: GIB, failedPeak: 0 }, declared, admissible: null }), GIB, 'a smaller figure always applies');
+  assert.equal(learnedMemoryBytes({ need: undefined, declared, admissible: 10 * GIB }), declared, 'nothing learned: declared');
+}
+
+test('PKG-716: a raise stops at the room left, never below declared, and not at all with the room unknown', () => raiseScenario(realSrc));
+test('canary: a raise without the room cap fails the raise test', () => assertCanaryFails(RS, ['Math.max(declared, Math.min(learned, Math.floor(admissible)))', 'Math.max(declared, learned)'], raiseScenario));
+test('canary: a raise without the declared floor fails the raise test', () => assertCanaryFails(RS, ['Math.max(declared, Math.min(learned, Math.floor(admissible)))', 'Math.min(learned, Math.floor(admissible))'], raiseScenario));
+
+async function learnsScenario(load) {
+  const { learnsMemory } = await load(RS);
+  const cfg = { rightSizeFromHistory: true, defaultMemoryBytesPerWeight: GIB };
+  const lane = { weight: 1, memoryBytes: 4 * GIB, rightSize: true };
+  const learns = (over = {}) => learnsMemory({ cfg, resolved: lane, exclusive: false, memoryBytes: 4 * GIB, ...over });
+  assert.equal(learns(), true, "the lane's own declared memory, also when a runner passes it as an override equal to the snapshot's lane");
+  assert.equal(learns({ resolved: { ...lane, rightSize: false } }), false, 'rightSize: false');
+  assert.equal(learns({ cfg: { ...cfg, rightSizeFromHistory: false } }), false, 'the global switch');
+  assert.equal(learns({ exclusive: true }), false, 'an exclusive run');
+  assert.equal(learns({ memoryBytes: 6 * GIB }), false, 'a memory someone chose');
+  assert.equal(learns({ resolved: { weight: 1, memoryBytes: null, rightSize: true }, memoryBytes: 4 * GIB }), false, 'a weight-1 lane run with --weight 4');
+  const half = { weight: 0.5, memoryBytes: null, rightSize: true };
+  assert.equal(learns({ resolved: half, memoryBytes: GIB }), true, 'a weight-0.5 lane with no memory declares 1 GiB');
+  assert.equal(learns({ resolved: half, memoryBytes: 512 * MIB }), false, 'and --memory 512 MiB is chosen');
+}
+
+test("PKG-716: learnsMemory only for the lane's own declared memory, with both switches on and no exclusive", () => learnsScenario(realSrc));
+test('canary: ignoring rightSize fails the learns test', () => assertCanaryFails(RS, [' || resolved.rightSize === false', ''], learnsScenario));
+test('canary: ignoring the global switch fails the learns test', () => assertCanaryFails(RS, ['!cfg.rightSizeFromHistory || ', ''], learnsScenario));
+test('canary: learning an exclusive run fails the learns test', () => assertCanaryFails(RS, [' || exclusive) return false;', ') return false;'], learnsScenario));
+test('canary: treating every memory as declared fails the learns test', () => assertCanaryFails(RS, ['return memoryBytes === own;', 'return true;'], learnsScenario));
+test('canary: the lane memory without the weight floor fails the learns test', () => assertCanaryFails(RS,
+  ['resolveTicketResources({ weight: resolved.weight, memoryBytes: resolved.memoryBytes ?? undefined, defaultMemoryBytesPerWeight: cfg.defaultMemoryBytesPerWeight }).memoryBytes',
+    '(resolved.memoryBytes ?? (Number(resolved.weight) || 1) * cfg.defaultMemoryBytesPerWeight)'], learnsScenario));
