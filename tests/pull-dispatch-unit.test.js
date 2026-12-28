@@ -496,7 +496,7 @@ const CANARIES = [
   ['T2: a pull attempt may not fall back until the queue committed the withdraw or no enqueue was ever recorded; push and absent attempts are not held', 'pull-ticket.js', [' || pull?.neverEnqueued === true;', ';']],
   ['a result rebuilt from the ledger adds no second history row; one never counted gets its row; a push write always appends', 'supervisor.js', ['if (rebuilt && historyHasRow(root, enriched.id)) return;', '']],
   ['the queued timeout is unbounded by default, the global one when set, and a lane\'s own over it', 'config.js', ['cfg?.lanePull?.queuedTimeoutMsByLane?.[lane] ?? ', '']],
-  ['a queued timeout that is not a positive integer, or a lane map that is not lane to milliseconds, is refused naming the key', 'config.js', ['assert(pull.queuedTimeoutMs === undefined ||', 'assert(true ||']],
+  ['a queued timeout that is not a positive integer, or a lane map that is not lane to milliseconds, is refused naming the key', 'config-pull-limits.js', ['assert(pull.queuedTimeoutMs === undefined ||', 'assert(true ||']],
 ];
 
 for (const [name, scenario] of Object.entries(ALL)) test(name, () => scenario(realSrc));

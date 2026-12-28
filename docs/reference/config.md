@@ -114,6 +114,7 @@ Every key the loader (`src/config.js`) accepts, with its type or range and its d
 | `localFallbackWhenUnreachable` | boolean | `false` |
 | `localFallbackAfterMs` | positive integer | `600000` |
 | `blobGc`, `budgetEnforce` | boolean | `true`, `false` |
+| `budgetFallback` | object of optional `cpuCores` (a number of at least `0.25`, decimals allowed) and `memoryBytes` (positive integer): with `budgetEnforce` true, the limit of a runner under bosun whose grant is missing or expired | unset (each figure half of the standalone one) |
 | `blobRefreshAfterDays` | positive integer | `7` |
 | `rowRetentionMs` | positive integer | `604800000` |
 | `ledgerRetentionMs` | integer of at least `3024000000` (35 days) | `3888000000` |
