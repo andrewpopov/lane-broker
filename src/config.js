@@ -16,6 +16,7 @@ import { HOST_ID_RE } from './placement.js';
 import { CPU_LIMIT_MODES, MEMORY_LIMIT_MODES, MIN_CPU_GRANT_CORES } from './cpu-limit.js';
 import { readOfflineMarks, applyOfflineMarks } from './runner-offline.js';
 import { CONFIG_OVERLAY_DIR, LIVE_RELOAD_KEYS, isPlainObject, loadOverlayLayers, noEndNotices, overlaysSetting, parseConfigFile } from './config-overlays.js';
+import { validatePullLimits } from './config-pull-limits.js';
 
 /** The largest delay Node's setTimeout honours; above it the timer fires after 1 ms. */
 const MAX_TIMER_MS = 2_147_483_647;
@@ -677,11 +678,7 @@ function validateLanePull(cfg, sourcePath) {
   assert(typeof pull.localFallbackWhenUnreachable === 'boolean', `${sourcePath}: "lanePull.localFallbackWhenUnreachable" must be a boolean`);
   for (const field of LANE_PULL_NUMBERS) assert(Number.isInteger(pull[field]) && pull[field] > 0, `${sourcePath}: "lanePull.${field}" must be a positive integer`);
   assert(pull.ledgerRetentionMs >= LEDGER_RETENTION_FLOOR_MS, `${sourcePath}: "lanePull.ledgerRetentionMs" must be at least ${LEDGER_RETENTION_FLOOR_MS} (35 days, the queue's backup retention)`);
-  assert(pull.queuedTimeoutMs === undefined || (Number.isInteger(pull.queuedTimeoutMs) && pull.queuedTimeoutMs > 0), `${sourcePath}: "lanePull.queuedTimeoutMs" must be a positive integer`);
-  if (pull.queuedTimeoutMsByLane !== undefined) {
-    assert(isPlainObject(pull.queuedTimeoutMsByLane), `${sourcePath}: "lanePull.queuedTimeoutMsByLane" must be an object of lane name to milliseconds`);
-    for (const [lane, ms] of Object.entries(pull.queuedTimeoutMsByLane)) assert(Number.isInteger(ms) && ms > 0, `${sourcePath}: "lanePull.queuedTimeoutMsByLane.${lane}" must be a positive integer`);
-  }
+  validatePullLimits(pull, sourcePath, assert);
   for (const field of LANE_PULL_PATHS) {
     if (pull[field] !== undefined) assert(typeof pull[field] === 'string' && pull[field].length > 0, `${sourcePath}: "lanePull.${field}" must be a non-empty string`);
   }

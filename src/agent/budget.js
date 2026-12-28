@@ -43,15 +43,19 @@ export function rootsReader({ startsOf, lstartsOf = processStartTimes, pidAlive 
  * grant) leaves the claim as admission computed it, so enforcement never fails closed.
  * PKG-697: `freeCpu` has every live claim off it, an unleased sim too, so `claimCapacity` gets this host's own figure and the grant's limit apart.
  * PKG-716: `drainedMem` is capped at what bosun would grant once the claims end, and at its ceiling.
+ * PKG-723: a `fallback` budget (under bosun, the grant missing or expired) caps alike. Its processor figures are rounded down to a quarter as the
+ * last step, after the held claims are off, so the queue's Postgres `real` holds them exactly. A bosun grant is never rounded.
  */
 export function capByGrant(offered, budget, records = []) {
-  if (!offered || budget?.source !== 'bosun') return offered;
+  if (!offered || !CAPPING_SOURCES.has(budget?.source)) return offered;
   const { held } = usageOf(records);
+  const rounded = budget.source === 'fallback' ? toQuarter : (x) => x;
   return {
     ...offered,
-    freeCpu: Math.max(0, Math.min(offered.freeCpu, budget.cpu.free, budget.cpu.ceiling - held.cpu)),
+    freeCpu: rounded(Math.max(0, Math.min(offered.freeCpu, budget.cpu.free, budget.cpu.ceiling - held.cpu))),
     freeMem: Math.min(offered.freeMem, clampMem(budget.mem.free), clampMem(budget.mem.ceiling - held.mem)),
-    budgetCpu: Math.min(offered.budgetCpu, budget.cpu.ceiling),
+    budgetCpu: rounded(Math.min(offered.budgetCpu, budget.cpu.ceiling)),
+    budgetMem: Math.min(offered.budgetMem ?? Infinity, clampMem(budget.mem.ceiling)),
     localFreeCpu: offered.freeCpu,
     grantCapacityCpu: Math.max(0, budget.cpu.free + held.cpu),
     // PKG-716: what this host could admit once its claims end is no more than bosun grants then; `held` is declared, as bosun's figures are
@@ -59,11 +63,27 @@ export function capByGrant(offered, budget, records = []) {
   };
 }
 
+const CAPPING_SOURCES = new Set(['bosun', 'fallback']);
+const toQuarter = (x) => Math.floor(x * 4) / 4;
+const CAPPED_FIGURES = ['freeCpu', 'freeMem', 'budgetCpu', 'budgetMem'];
+
+/** PKG-723: the limit of a runner under bosun without a live grant: `lanePull.budgetFallback`, a figure not configured half the standalone one. */
+export function fallbackBudget(cfg, standalone) {
+  const configured = cfg?.lanePull?.budgetFallback ?? {};
+  const cpu = configured.cpuCores ?? standalone().cpu.ceiling / 2;
+  const mem = configured.memoryBytes ?? clampMem(standalone().mem.ceiling / 2);
+  return { source: 'fallback', cpu: { free: cpu, ceiling: cpu }, mem: { free: mem, ceiling: mem }, gates: [] };
+}
+
+const halvedOf = (cfg) => ['cpuCores', 'memoryBytes'].some((key) => cfg?.lanePull?.budgetFallback?.[key] === undefined);
+
 export const budgetEnforced = (cfg) => cfg?.lanePull?.budgetEnforce === true;
 
 export function openBudgetShadow({ readConfig, records, log, now = Date.now, env = process.env, host = detectResourceCapacity, call = requestSocket, heartbeatMs = USAGE_HEARTBEAT_MS, clientOptions = {}, rootOptions = {} }) {
   let capacity;
-  const standalone = () => standaloneBudget({ cfg: readConfig(), host: capacity ??= host() });
+  // While `enforced(cfg)` asks bosun, the standalone getters use that cfg: with `capacity` cached, a measure never reads the disk.
+  let measuring = null;
+  const standalone = () => standaloneBudget({ cfg: measuring ?? readConfig(), host: capacity ??= host() });
   const client = budgetClient({ standalone: { get cpu() { return standalone().cpu; }, get mem() { return standalone().mem; } }, env, now, call, ...clientOptions });
   const rootsOf = rootsReader(rootOptions);
   const abort = new AbortController();
@@ -100,22 +120,97 @@ export function openBudgetShadow({ readConfig, records, log, now = Date.now, env
       return null;
     }
   };
+  const underBosun = () => Boolean(env[ENV.socket] && env[ENV.module] && env[ENV.token]);
+  const current = (cfg) => {
+    measuring = cfg;
+    try {
+      return client.current();
+    } finally {
+      measuring = null;
+    }
+  };
   let lastEnforced = false;
+  let lastFallback = false;
+  const fallback = (cfg) => {
+    const budget = fallbackBudget(cfg, () => standaloneBudget({ cfg, host: capacity ??= host() }));
+    if (!lastFallback) log(`budget: no bosun grant, claims capped by the fallback: ${budget.cpu.ceiling} cpu, ${budget.mem.ceiling} bytes${halvedOf(cfg) ? ' (default: half)' : ''}`);
+    lastFallback = true;
+    return budget;
+  };
   const enforced = (cfg) => {
     const on = budgetEnforced(cfg);
     if (on !== lastEnforced) log(`budget: claims ${on ? 'capped by the bosun grant' : 'no longer capped by bosun'}`);
     lastEnforced = on;
-    if (!on) return null;
+    if (!on) {
+      lastFallback = false;
+      return null;
+    }
     try {
-      return client.current();
+      if (!underBosun()) return current(cfg);
+      let budget = null;
+      try {
+        budget = current(cfg);
+      } catch (err) {
+        report(`budget unreadable: ${err.message}`);
+      }
+      if (budget?.source !== 'bosun') return fallback(cfg);
+      if (lastFallback) log('budget: claims no longer capped by the fallback');
+      lastFallback = false;
+      return budget;
     } catch (err) {
       report(`budget unreadable: ${err.message}`);
       return null;
     }
   };
+  // PKG-723: the last offer `cap` measured, kept so that `overtaken` can tell at a send whether anything it was measured under has changed.
+  let last = null;
+  const lower = () => {
+    const budget = enforced(last.cfg);
+    if (!budget) return true;
+    const again = capByGrant(last.offered, budget, records());
+    return CAPPED_FIGURES.some((figure) => (again[figure] ?? Infinity) < (last.capped[figure] ?? Infinity));
+  };
   return {
     shadow,
     enforced,
+    /** `offered` capped by the budget in force under `cfg`, the broker config it was measured under. Kept for `overtaken`. */
+    cap(offered, cfg) {
+      last = null;
+      if (!offered || !underBosun()) return capByGrant(offered, enforced(cfg), records());
+      const on = budgetEnforced(cfg);
+      const kept = { offered, cfg, config: JSON.stringify(cfg), on };
+      if (on) {
+        try {
+          capacity ??= host();
+        } catch (err) {
+          report(`budget unreadable: ${err.message}`);
+          last = { ...kept, capped: offered, measured: false };
+          return offered;
+        }
+      }
+      const budget = enforced(cfg);
+      const capped = capByGrant(offered, budget, records());
+      last = { ...kept, capped, measured: !on || budget !== null };
+      return capped;
+    },
+    /**
+     * True when the last offer may no longer stand, so its send must only return a claim its request already committed. The budget is read
+     * before the config (an overlay can end while it is read) and again after it (a grant can end during the disk read). A throw answers true.
+     */
+    overtaken(readConfigNow) {
+      if (!last || !underBosun()) return false;
+      if (!last.measured) return true;
+      try {
+        if (last.on && lower()) return true;
+        const cfg = readConfigNow();
+        if (!last.on && !budgetEnforced(cfg)) return false;
+        if (JSON.stringify(cfg) !== last.config) return true;
+        return last.on && lower();
+      } catch (err) {
+        report(`budget unreadable: ${err.message}`);
+        return true;
+      }
+    },
     heartbeat() {
       if (inFlight || now() - lastBeatAt < heartbeatMs) return inFlight ?? Promise.resolve();
       lastBeatAt = now();

@@ -8,6 +8,13 @@ reference restates it as of the installed 0.34.0.** Its release commits
 (`lane-broker <version> (...)`) are the other release-by-release source; this
 changelog keeps the fleet-specific incidents and install notes that are not there.
 
+## 0.153.0
+
+- The pull queue's focus list takes up to nine ordered groups (`ld_set_focus_groups`), can hold waiting low tests behind the rest of their group and keeps them from reserving cores, and has an off switch (`ld_focus_off`). Needs queue migration 023.
+- Internal: the keyed-enqueue wait moves out of `run.js` into `src/keyed-enqueue.js`, and the pull dispatch envelope builder moves out of `supervisor.js` into `src/pull-dispatch-envelope.js`. No behaviour change.
+- `lane pull gc` lists old blobs one `blobs/<ns>/` folder at a time, starting at another folder each hour, so a store that cancels long listings no longer stops the whole blob sweep and one folder that cannot be listed is reported while the others are still swept.
+- The Windows shutdown drain attaches to WSL. It passed the distro's name in quotes, which `wsl.exe` takes as part of the name, so it logged `WSL_E_DISTRO_NOT_FOUND` every minute and would have drained nothing; `-Check` starts WSL another way and still passed. Reinstall `lane-shutdown-drain.ps1`.
+
 ## 0.152.0
 
 - `lane job status --job <name>` says, for each package of a test job, whether it passed on exactly this commit, using the broker's own result classifier; it reads the queue and submits nothing. A job can now name `"parts": N` in place of `packages`, running its command as merge-train runs gate parts (`TRAIN_SHARD=i/N`). (#435)
