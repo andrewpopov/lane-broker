@@ -77,12 +77,15 @@ test('"*" stays inside one directory, "**/" crosses any number of them', (t) => 
 });
 
 test('limitMinutes is 1 to 55, and over 15 needs a "slow" reason', async (t) => {
-  for (const limitMinutes of [0, 56, 20, 1.5]) {
+  for (const limitMinutes of [0, 56, 1.5]) {
     await t.test(`${limitMinutes} is refused`, (tt) => {
-      const result = check(fixture(tt, { def: jobDef({ limitMinutes }) }));
-      assertProblem(result, 'limitMinutes');
+      const result = check(fixture(tt, { def: jobDef({ limitMinutes, slow: 'a reason, so only the range can refuse it' }) }));
+      assert.deepEqual(result.problems, ['job "deep": limitMinutes must be a whole number from 1 to 55']);
     });
   }
+  await t.test('20 with no slow reason is refused', (tt) => {
+    assertProblem(check(fixture(tt, { def: jobDef({ limitMinutes: 20 }) })), 'needs a "slow" reason');
+  });
   await t.test('20 with a slow reason passes', (tt) => {
     const result = check(fixture(tt, { def: jobDef({ limitMinutes: 20, slow: 'the replay suite needs 18 minutes' }) }));
     assert.deepEqual(result.problems, []);
@@ -111,6 +114,51 @@ test('an unknown key anywhere and a bad name are problems', (t) => {
   const packages = { top: { match: ['tests/*.test.js'], weight: 1 }, sub: { match: ['tests/sub/**/*.test.js'] } };
   assertProblem(check(fixture(t, { def: jobDef({ packages }) })), 'package "top": unknown key "weight"');
   assertProblem(check(fixture(t, { job: 'deep job' }), { job: 'deep job' }), 'a job name is');
+});
+
+test('an unknown key or a bad name in a job that was not selected is a problem', (t) => {
+  const root = fixture(t);
+  const sweep = jobDef({ retries: 2, packages: { 'a b': { match: ['tests/*.test.js'], weight: 1 } } });
+  fs.writeFileSync(path.join(root, PACKAGE_FILE), JSON.stringify({ version: 1, inventory: ['tests/**/*.test.js'], jobs: { deep: jobDef(), sweep } }));
+  assert.deepEqual(check(root).problems, [
+    'job "sweep": unknown key "retries"',
+    'job "sweep" package "a b": a package name is letters, digits, ".", "_" or "-"',
+    'job "sweep" package "a b": unknown key "weight"',
+  ]);
+});
+
+test('one run names the limit, the coverage, the lane and the snapshot problems together', (t) => {
+  const packages = { top: { match: ['tests/a.test.js'] }, sub: { match: ['tests/sub/**/*.test.js'] } };
+  const root = fixture(t, { lane: { weight: 2, cpuCores: 2 }, def: jobDef({ limitMinutes: 20, packages }) });
+  fs.rmSync(path.join(root, 'tests/a.test.js'));
+  assert.deepEqual(check(root).problems, [
+    'job "deep": limitMinutes 20 is over 15 and needs a "slow" reason',
+    'file tests/b.test.js: is in no package',
+    'lane "job-deep": is not remote; a job\'s packages run on runners',
+    'file tests/a.test.js: would not reach the runner (it is missing from the working tree)',
+  ]);
+});
+
+test('a package named "__proto__" has its files checked like any other', (t) => {
+  const packages = { ['__proto__']: { match: ['tests/b.test.js'] }, top: { match: ['tests/a.test.js'] }, sub: { match: ['tests/sub/**/*.test.js'] } };
+  const result = check(fixture(t, { lane: { ...JOB_LANE, remoteExclude: ['tests/b.test.js'] }, def: jobDef({ packages }) }));
+  assert.deepEqual(result.problems, ['file tests/b.test.js: would not reach the runner (remoteExclude "tests/b.test.js" drops it)']);
+});
+
+test('a symlinked test file needs its target in the snapshot', (t) => {
+  const link = (lane) => {
+    const root = fixture(t, { lane });
+    fs.mkdirSync(path.join(root, 'fixtures'));
+    fs.writeFileSync(path.join(root, 'fixtures/a.js'), '\n');
+    fs.symlinkSync('../fixtures/a.js', path.join(root, 'tests/link.test.js'));
+    gitFixture(['add', '-A'], root);
+    gitFixture(['commit', '-q', '-m', 'link'], root);
+    return root;
+  };
+  assert.deepEqual(check(link(JOB_LANE)).problems, []);
+  assert.deepEqual(check(link({ ...JOB_LANE, remoteExclude: ['fixtures/a.js'] })).problems, [
+    'file tests/link.test.js: would not reach the runner (it is a symlink to fixtures/a.js, which the snapshot does not hold as a file)',
+  ]);
 });
 
 test('"{files}" is one whole argument, exactly once', (t) => {

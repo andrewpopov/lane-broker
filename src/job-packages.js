@@ -110,24 +110,33 @@ function shapeProblems(doc, job) {
   return problems;
 }
 
+/** Names and keys of one job and its packages. Every job gets this: an unknown key anywhere fails the file. */
+function schemaProblems(job, def, prefix) {
+  const where = `job "${job}"`;
+  const problems = NAME_RE.test(job) ? [] : [`${where}: a job name is letters, digits, ".", "_" or "-"`];
+  if (!isObject(def)) return [...problems, `${where}: must be an object`];
+  problems.push(...unknownKeys(def, JOB_KEYS).map((key) => `${where}: unknown key "${key}"`));
+  for (const [name, pkg] of Object.entries(isObject(def.packages) ? def.packages : {})) {
+    const at = `${prefix}package "${name}"`;
+    if (!NAME_RE.test(name)) problems.push(`${at}: a package name is letters, digits, ".", "_" or "-"`);
+    if (!isObject(pkg)) problems.push(`${at}: must be an object`);
+    else problems.push(...unknownKeys(pkg, PACKAGE_KEYS).map((key) => `${at}: unknown key "${key}"`));
+  }
+  return problems;
+}
+
+/** The values of the selected job. */
 function jobProblems(job, def) {
   const where = `job "${job}"`;
-  if (!NAME_RE.test(job)) return [`${where}: a job name is letters, digits, ".", "_" or "-"`];
-  if (!isObject(def)) return [`${where}: must be an object`];
-  const problems = unknownKeys(def, JOB_KEYS).map((key) => `${where}: unknown key "${key}"`);
+  const problems = [];
   if (typeof def.lane !== 'string' || def.lane === '') problems.push(`${where}: lane must be a lane name`);
   problems.push(...limitProblems(where, def.limitMinutes, def.slow), ...commandProblems(where, def.command));
   for (const key of ['slow', 'wide']) if (def[key] !== undefined && !isReason(def[key])) problems.push(`${where}: ${key} must be a non-empty reason`);
   if (!isObject(def.packages) || Object.keys(def.packages).length === 0) return [...problems, `${where}: packages must be a non-empty object`];
   if (Object.keys(def.packages).length > MAX_PACKAGES) problems.push(`${where}: has ${Object.keys(def.packages).length} packages; at most ${MAX_PACKAGES}`);
   for (const [name, pkg] of Object.entries(def.packages)) {
+    if (!isObject(pkg)) continue;
     const at = `package "${name}"`;
-    if (!NAME_RE.test(name)) problems.push(`${at}: a package name is letters, digits, ".", "_" or "-"`);
-    if (!isObject(pkg)) {
-      problems.push(`${at}: must be an object`);
-      continue;
-    }
-    problems.push(...unknownKeys(pkg, PACKAGE_KEYS).map((key) => `${at}: unknown key "${key}"`));
     if (!isPatternList(pkg.match)) problems.push(`${at}: match must be a non-empty array of patterns`);
     if (pkg.slow !== undefined && !isReason(pkg.slow)) problems.push(`${at}: slow must be a non-empty reason`);
     if (pkg.limitMinutes !== undefined) problems.push(...limitProblems(at, pkg.limitMinutes, pkg.slow ?? def.slow));
@@ -151,7 +160,7 @@ function splitFiles(listed, inventory, packages) {
   const inventorySet = new Set(inInventory);
   const owners = new Map(inInventory.map((file) => [file, []]));
   const problems = [];
-  const files = {};
+  const files = Object.create(null); // a package may be named "__proto__"
   for (const [name, pkg] of Object.entries(packages)) {
     const matched = listed.filter(matcher(pkg.match));
     for (const file of matched.filter((f) => !inventorySet.has(f))) problems.push(`package "${name}": matches ${file}, which is outside the inventory`);
@@ -208,11 +217,17 @@ function unsentProblems(root, lane, selected) {
     if (!(err instanceof RemoteIneligibleError)) throw err;
     return [`lane "${lane.name}": the snapshot cannot be built (${err.message})`];
   }
-  const sent = new Set(manifest.entries.map((entry) => entry.path));
+  const sent = new Map(manifest.entries.map((entry) => [entry.path, entry]));
   const omitted = new Set(manifest.omittedSymlinks ?? []);
   const problems = [];
   for (const file of selected) {
-    if (sent.has(file)) continue;
+    const entry = sent.get(file);
+    if (entry?.type === 'symlink') {
+      // the runner recreates the link itself, so its target has to travel too
+      const target = path.posix.join(path.posix.dirname(file), entry.target);
+      if (sent.get(target)?.type !== 'file') problems.push(`file ${file}: would not reach the runner (it is a symlink to ${target}, which the snapshot does not hold as a file)`);
+    }
+    if (entry) continue;
     const pattern = lane.remoteExclude ? excludingPattern(lane.remoteExclude, file) : null;
     const why = pattern !== null ? `remoteExclude "${pattern}" drops it` : omitted.has(file) ? 'it is a symlink the snapshot leaves out' : 'it is missing from the working tree';
     problems.push(`file ${file}: would not reach the runner (${why})`);
@@ -238,21 +253,30 @@ export function loadJob({ root, job, globalCfg }) {
   } catch (err) {
     return { problems: [`${PACKAGE_FILE}: invalid JSON (${err.message})`] };
   }
-  const shape = shapeProblems(doc, job);
-  const jobs = isObject(doc) && isObject(doc.jobs) ? doc.jobs : null;
-  const def = jobs?.[job];
-  const problems = [...shape, ...(jobs ? jobProblems(job, def) : [])];
-  if (problems.length > 0) return { problems };
+  const problems = shapeProblems(doc, job);
+  if (!isObject(doc) || !isObject(doc.jobs)) return { problems };
+  for (const [name, other] of Object.entries(doc.jobs)) problems.push(...schemaProblems(name, other, name === job ? '' : `job "${name}" `));
+  const def = doc.jobs[job];
+  if (!isObject(def)) return { problems };
+  problems.push(...jobProblems(job, def));
 
+  // each check below runs whenever its own inputs are sound, so one run names every problem
   const repo = jobRepoName(root);
-  const names = Object.keys(def.packages);
-  problems.push(...nameProblems(repo, job, names));
-  const listed = git(root, ['ls-files', '-z']).split('\0').filter(Boolean);
-  const split = splitFiles(listed, doc.inventory, def.packages);
-  problems.push(...split.problems);
-  const facts = laneFacts(root, def, globalCfg);
-  problems.push(...facts.problems);
-  if (facts.lane !== null) problems.push(...unsentProblems(root, facts.lane, [...new Set(Object.values(split.files).flat())].sort()));
+  const entries = isObject(def.packages) ? Object.entries(def.packages) : [];
+  const names = entries.map(([name]) => name);
+  if (NAME_RE.test(job)) problems.push(...nameProblems(repo, job, names.filter((name) => NAME_RE.test(name))));
+  let split = null;
+  if (isPatternList(doc.inventory) && entries.length > 0 && entries.every(([, pkg]) => isObject(pkg) && isPatternList(pkg.match))) {
+    const listed = git(root, ['ls-files', '-z']).split('\0').filter(Boolean);
+    split = splitFiles(listed, doc.inventory, def.packages);
+    problems.push(...split.problems);
+  }
+  let facts = null;
+  if (typeof def.lane === 'string' && def.lane !== '') {
+    facts = laneFacts(root, def, globalCfg);
+    problems.push(...facts.problems);
+  }
+  if (split !== null && facts !== null && facts.lane !== null) problems.push(...unsentProblems(root, facts.lane, [...new Set(Object.values(split.files).flat())].sort()));
   if (problems.length > 0) return { problems };
 
   const packages = names.map((name) => {
