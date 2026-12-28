@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url';
 import { pipeline } from 'node:stream/promises';
 import { atomicWriteFile, atomicWriteJson, ensureStateDirs, paths, processStartTime, readJsonSafe, readRemoteDrain, stateHome, writeCancelMarkerFile, writeWithdrawMarkerFile, syncWithdrawMarkers, isWithdrawn, isCancelled, assertNotMigrating, drainBlocksIntake, testDrainAt, testHoldAt, withLock, MigrationInProgressError, LockTimeoutError, isUuid, isExecutionId, readIfExists, executionIdOf, parseExecutionId, tombstonePath, RUNNER_SHUTDOWN_REASON, RUNNER_SHUTDOWN_UNPROVEN_REASON, DEAD_QUEUED_SUPERVISOR_REASON, kernelBootId } from './state.js';
 import { checkRemoteDepsDirsOnDisk, manifestHashOf, scrubbedGitEnv, validateRemoteDeps, verifyManifestNoGit } from './remote-manifest.js';
-import { isValidDepsKeyFilesShape, isValidRemoteDepsShape, isValidRemoteSetupShape, isValidRemoteArtifactsShape, REMOTE_ARTIFACTS_ON, RUNNER_NAME_RE, loadGlobalConfig, loadGlobalConfigOrError } from './config.js';
+import { isValidDepsKeyFilesShape, isValidRemoteDepsShape, isValidRemoteSetupShape, isValidRemoteArtifactsShape, REMOTE_ARTIFACTS_ON, RUNNER_NAME_RE, DEADLINE_SOURCES, deadlineProblem, loadGlobalConfig, loadGlobalConfigOrError } from './config.js';
 import { advertisedCapabilities } from './capabilities.js';
 import { enforcementOf, infraEvidence } from './cpu-limit.js';
 import { createStrictGunzip, TRANSFER_GZIP, REMOTE_EXEC_NO_TICKET_EXIT } from './remote-gzip.js';
@@ -221,6 +221,9 @@ function validateHeaderFields(header) {
   if (header.silenceTimeoutMs !== undefined && !(Number.isInteger(header.silenceTimeoutMs) && header.silenceTimeoutMs >= 0)) {
     return { ok: false, reason: 'invalid silenceTimeoutMs' };
   }
+  // BRAIN-940: additive, same shape
+  if (header.deadlineMs !== undefined && deadlineProblem(header.deadlineMs) !== null) return { ok: false, reason: 'invalid deadlineMs' };
+  if (header.deadlineSource !== undefined && !DEADLINE_SOURCES.includes(header.deadlineSource)) return { ok: false, reason: 'invalid deadlineSource' };
   // BRAIN-398: additive on both protocols (an older runner ignores them; the submitter checks the probe capability first).
   if (header.remoteArtifacts !== undefined && !isValidRemoteArtifactsShape(header.remoteArtifacts)) {
     return { ok: false, reason: 'invalid remoteArtifacts' };
@@ -677,6 +680,7 @@ export async function remoteExecCommand({ root = defaultRemoteRoot(), stdin = pr
     // An older submitter sends no timeout: the kill is opt-in, so absent means disabled, never this runner's own default.
     noProgressTimeoutOverride: Number.isFinite(header.noProgressTimeoutMs) ? header.noProgressTimeoutMs : 0,
     silenceTimeoutOverride: Number.isFinite(header.silenceTimeoutMs) ? header.silenceTimeoutMs : 0,
+    submittedDeadline: header.deadlineMs === undefined ? null : { deadlineMs: header.deadlineMs, deadlineSource: header.deadlineSource ?? 'global' },
     // Unchanged by protocol: `.lane-broker.json` resolution (via
     // `configRoot` below) walks from this same cwd, and a protocol-2
     // pipeline resolves its own phase cwds from `pipeline.json`'s absolute
@@ -1337,7 +1341,7 @@ export function shutdownStopReason({ cancelled, shutdownMarked, refusedAtStart, 
   if (refusedAtStart) return { reason: RUNNER_SHUTDOWN_REASON, proof: 'refused-at-start' };
   if (unstarted) return { reason: RUNNER_SHUTDOWN_REASON, proof: 'dequeued' };
   if (neverStarted) return { reason: RUNNER_SHUTDOWN_REASON, proof: 'never-started' };
-  if (structured?.stopProven === true) return { reason: RUNNER_SHUTDOWN_REASON, proof: 'stop-proven' };
+  if (structured?.stopProven === true && structured.cancelled === true) return { reason: RUNNER_SHUTDOWN_REASON, proof: 'stop-proven' };
   if (!structured || structured.cancelled === true) return { reason: RUNNER_SHUTDOWN_UNPROVEN_REASON, proof: null };
   return null;
 }

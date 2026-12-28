@@ -41,6 +41,9 @@ const isRanOnLine = (line) => line.startsWith('lane: executing on ');
 
 const jsonLines = (file) => (fs.existsSync(file) ? fs.readFileSync(file, 'utf8').split('\n').filter(Boolean).map((line) => JSON.parse(line)) : []);
 
+// BRAIN-940 added these two after the recording
+const headerAsRecorded = ({ deadlineMs, deadlineSource, ...header }) => header;
+
 export async function observeFixture(spec, laneBin) {
   const base = setup(spec);
   const log = path.join(makeTmpDir('push-golden-'), 'golden.jsonl');
@@ -54,7 +57,7 @@ export async function observeFixture(spec, laneBin) {
     laneLines: res.stderr.split('\n').filter((line) => line.startsWith('lane') && !isRanOnLine(line)),
     patches: recorded.filter((r) => 'patch' in r).map((r) => r.patch),
     fallbackOrRefuse: recorded.filter((r) => 'fallbackOrRefuse' in r).map((r) => r.fallbackOrRefuse),
-    header: header === null ? null : JSON.parse(header),
+    header: header === null ? null : headerAsRecorded(JSON.parse(header)),
   })));
 }
 

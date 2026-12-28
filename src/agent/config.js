@@ -168,6 +168,8 @@ export function loadAgentConfig({ file = path.join(AGENT_CONFIG_DIR, 'config.jso
     noProgressTimeoutMs: broker.noProgressTimeoutMs,
     silenceTimeoutMs: broker.silenceTimeoutMs,
     spawnDeadlineMs: broker.spawnDeadlineMs,
+    deadlineMs: broker.deadlineMs,
+    deadlineEnforcement: broker.deadlineEnforcement,
     pg: { ...target, ...PG_LIVENESS, password, ssl: { ca, rejectUnauthorized: true, servername: target.host } },
     schedule: cfg.schedule ?? null,
     deny: parseDeny(cfg),

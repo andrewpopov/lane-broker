@@ -54,7 +54,7 @@ import { fileURLToPath } from 'node:url';
 function usage() {
   return `Usage:
   lane --version | lane version
-  lane run [--repo <name>] [--lane <name>] [--weight <n>] [--cpu <cores>] [--memory <size>] [--priority high|medium|low] [--group <id>] [--exclusive [--exclusive-purpose upgrade|calibration] [--exclusive-deadline <dur>]] [--tag <tag>]... [--runner <name> | --target-host <name>] [--class <platform[+tag...]>] [--avoid-host <host>]... [--deadline <dur>] [--no-cache] [--no-reuse] [--retry "<why>"] [--detach [--id <ticket-id>]] [--dispatch-key <key> [--json]]
+  lane run [--repo <name>] [--lane <name>] [--weight <n>] [--cpu <cores>] [--memory <size>] [--priority urgent|high|medium|low] [--group <id>] [--exclusive [--exclusive-purpose upgrade|calibration] [--exclusive-deadline <dur>]] [--tag <tag>]... [--runner <name> | --target-host <name>] [--class <platform[+tag...]>] [--avoid-host <host>]... [--deadline <dur>] [--no-cache] [--no-reuse] [--retry "<why>"] [--detach [--id <ticket-id>]] [--dispatch-key <key> [--json]]
            [--timeout <duration>] [--allow-local-sim] [--local] [--log <path>] -- <command...>
   lane status [--json] [--no-reconcile] [--root <remoteRoot>]
   lane status --dispatch-key <key> [--json]
@@ -64,7 +64,7 @@ function usage() {
   lane estimates [--json] [--root <stateHome>]
   lane cancel [--force-settle] <id>
   lane lease-check <id>
-  lane priority <id> high|medium|low
+  lane priority <id> urgent|high|medium|low
   lane wait <id> [--timeout <duration>]
   lane result <id> [--json]
   lane pause ["reason"]
@@ -407,7 +407,7 @@ async function main() {
         return 2;
       }
       if (rest.length !== 2) {
-        process.stderr.write('lane priority: usage: lane priority <id> high|medium|low (missing <id>|<tier>, or extra arguments)\n');
+        process.stderr.write('lane priority: usage: lane priority <id> urgent|high|medium|low (missing <id>|<tier>, or extra arguments)\n');
         return 2;
       }
       const result = await priorityCommand(canonicalTicketId(rest[0]), rest[1]);

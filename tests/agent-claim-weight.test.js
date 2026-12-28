@@ -57,7 +57,7 @@ test('canary: weights sent to a queue that does not advertise claim_weight fail 
 
 test('shadow mode offers the static budget as free, the whole weight capacity free, and the broker weight limit', async () => {
   const { claimFigures } = await realSrc(CLAIMS);
-  assert.deepEqual(await claimFigures({ cfg: CFG, host: HOST }), { freeCpu: 8, freeMem: 15 * GIB, budgetCpu: 8, freeWeight: 8, weightLimit: 4 });
+  assert.deepEqual(await claimFigures({ cfg: CFG, host: HOST }), { freeCpu: 8, freeMem: 15 * GIB, budgetCpu: 8, budgetMem: 15 * GIB, freeWeight: 8, weightLimit: 4 });
 });
 
 const FREE_WEIGHT_CASES = [

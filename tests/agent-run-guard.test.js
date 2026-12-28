@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { assertCanaryFails, realSrc } from './helpers/mutant-module.js';
 import { sleep } from './helpers.js';
+import { RunGuard, deadlineBackstopMs } from '../src/agent/run-guard.js';
 
 const SILENCE_MS = 50;
 
@@ -96,4 +97,23 @@ test('cancelConfirmedOf: a never-started cancel confirms, a started unproven one
   assert.equal(cancelConfirmedOf({ kind: 'refused', neverStarted: true }), false);
   const header = { ticketId: 't', generation: 1, protocol: 2, manifest: { manifestHash: 'h' } };
   assert.equal(buildResult(header, '/nonexistent-ticket-dir', { kind: 'cancelled', neverStarted: true }).stopProven, undefined, 'a never-started cancel must not read as stopProven, or a guard kill of a queued run turns into a completed 124');
+});
+
+test('the deadline backstop is the run deadline (header, else this host\'s) plus 10 minutes, and only when enforced', () => {
+  const enforced = { deadlineEnforcement: 'enforce', deadlineMs: 3_600_000 };
+  assert.equal(deadlineBackstopMs({ deadlineMs: 7_200_000 }, enforced), 7_800_000);
+  assert.equal(deadlineBackstopMs({}, enforced), 4_200_000);
+  assert.equal(deadlineBackstopMs({ deadlineMs: 7_200_000 }, { ...enforced, deadlineEnforcement: 'audit' }), Infinity);
+});
+
+test('the backstop counts from the command\'s admission, not from the queue wait, and maxRunMs still bounds it', () => {
+  const clock = { at: 5_000_000 };
+  const guardWith = (maxRunMs) => new RunGuard({ startedAt: 0, now: () => clock.at, logFile: '/nonexistent/log', maxRunMs, noProgressTimeoutMs: 0, silenceTimeoutMs: 0, backstopMs: 4_200_000, tree: { admission: () => ({ spawned: true, admittedAt: 5_000_000 }) } });
+  const guard = guardWith(21_600_000);
+  assert.equal(guard.check(null, null), null);
+  clock.at += 4_200_000;
+  const kill = guard.check(null, null);
+  assert.deepEqual([kill.reason, kill.runLimitMs], ['run-limit', 4_200_000]);
+  clock.at = 5_000_000;
+  assert.equal(guardWith(1_000_000).check(null, null).runLimitMs, 1_000_000);
 });

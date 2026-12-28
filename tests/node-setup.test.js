@@ -402,14 +402,14 @@ test('memoryReserveBytes: an unreadable agent config or a relative brokerHome is
 });
 
 test('BRAIN-2082 deny: the flag parses, the entries are written to the agent config as an array the agent loads, idempotently, and "-" removes them', () => {
-  assert.equal(parseNodeSetupArgs(['--apply', '--deny', 'repo:durvivors']).deny, 'repo:durvivors');
+  assert.equal(parseNodeSetupArgs(['--apply', '--deny', 'repo:andrewpopov/durvivors']).deny, 'repo:andrewpopov/durvivors');
   const home = newHome();
-  const first = setup(home, { ...PARAMS, deny: ' repo:durvivors, lane:rouge/sim-full ,tool:node>=22,repo:durvivors' });
+  const first = setup(home, { ...PARAMS, deny: ' repo:andrewpopov/durvivors, lane:popovlabs/rouge/sim-full ,tool:node>=22,repo:andrewpopov/durvivors' });
   assert.equal(first.code, 0, first.err);
-  assert.deepEqual(JSON.parse(fs.readFileSync(configFile(home), 'utf8')).deny, ['repo:durvivors', 'lane:rouge/sim-full', 'tool:node>=22']);
-  assert.deepEqual(loadAgentConfig({ file: configFile(home), uid: process.getuid() }).deny, ['repo:durvivors', 'lane:rouge/sim-full', 'tool:node>=22']);
+  assert.deepEqual(JSON.parse(fs.readFileSync(configFile(home), 'utf8')).deny, ['repo:andrewpopov/durvivors', 'lane:popovlabs/rouge/sim-full', 'tool:node>=22']);
+  assert.deepEqual(loadAgentConfig({ file: configFile(home), uid: process.getuid() }).deny, ['repo:andrewpopov/durvivors', 'lane:popovlabs/rouge/sim-full', 'tool:node>=22']);
   const before = stamp(configFile(home));
-  const again = setup(home, { ...PARAMS, deny: 'repo:durvivors,lane:rouge/sim-full,tool:node>=22' });
+  const again = setup(home, { ...PARAMS, deny: 'repo:andrewpopov/durvivors,lane:popovlabs/rouge/sim-full,tool:node>=22' });
   assert.doesNotMatch(again.out, /wrote:/);
   assert.equal(stamp(configFile(home)), before);
   assert.equal(setup(home, { ...PARAMS, mode: 'check' }).code, 1, 'an unset deny is drift while the config still holds one');
@@ -419,7 +419,7 @@ test('BRAIN-2082 deny: the flag parses, the entries are written to the agent con
 });
 
 test('BRAIN-2082 deny: an entry that is not repo:, lane: or a requirement, or a list that names nothing, is refused and the agent config is not written', () => {
-  for (const deny of ['durvivors repo', 'repo:', 'repo:Bad Name', 'lane:rouge', 'lane:rouge/', 'os:plan9', ',', 'repo:a,z y', `tool:${'a'.repeat(121)}`]) {
+  for (const deny of ['durvivors repo', 'repo:', 'repo:Bad Name', 'repo:durvivors', 'lane:rouge/ci', 'lane:popovlabs/rouge/', 'os:plan9', ',', 'repo:a,z y', `tool:${'a'.repeat(121)}`]) {
     const home = newHome();
     const { code, err } = setup(home, { ...PARAMS, deny });
     assert.equal(code, 1, deny);
@@ -431,7 +431,7 @@ test('BRAIN-2082 deny: an entry that is not repo:, lane: or a requirement, or a 
 test('BRAIN-2082 deny: the agent config loader refuses a deny that is not an array of valid entries', () => {
   const home = newHome();
   setup(home, PARAMS);
-  for (const deny of ['repo:x', [1], ['repo:'], Array.from({ length: 33 }, (_, i) => `repo:r${i}`)]) {
+  for (const deny of ['repo:o/x', [1], ['repo:'], Array.from({ length: 33 }, (_, i) => `repo:o/r${i}`)]) {
     fs.writeFileSync(configFile(home), JSON.stringify({ ...JSON.parse(fs.readFileSync(configFile(home), 'utf8')), deny }), { mode: 0o600 });
     assert.throws(() => loadAgentConfig({ file: configFile(home), uid: process.getuid() }), /"deny"/, JSON.stringify(deny).slice(0, 30));
   }

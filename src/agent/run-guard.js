@@ -3,6 +3,7 @@ import { NoProgressWatchdog, NO_PROGRESS_EXIT, NO_PROGRESS_REASON, SILENCE_REASO
 import { DescendantTracker } from '../descendants.js';
 import { readLease } from '../lease.js';
 import { RUN_LIMIT_REASON, SPAWN_DEADLINE_REASON } from '../reasons.js';
+import { deadlineProblem } from '../config.js';
 
 export { RUN_LIMIT_REASON, SPAWN_DEADLINE_REASON };
 export const runLimitMessage = (limitMs) => `lane run: still running after ${formatWindow(limitMs)} — killed (run limit)\n`;
@@ -56,14 +57,24 @@ export class WorkloadTree {
   }
 }
 
+/** How long past a run's own deadline the agent waits for its supervisor to have ended it. */
+export const DEADLINE_BACKSTOP_SLACK_MS = 10 * 60_000;
+
+/** The agent's wall-clock limit for the command from the run's deadline; none unless the host enforces deadlines. */
+export function deadlineBackstopMs(header, config) {
+  if (config.deadlineEnforcement !== 'enforce') return Infinity;
+  return (deadlineProblem(header.deadlineMs) === null ? header.deadlineMs : config.deadlineMs) + DEADLINE_BACKSTOP_SLACK_MS;
+}
+
 /**
  * PKG-397: the agent's own backstop for a pull lane, beside the runner-side supervisor's watchdog (which a hung supervisor never runs).
  * The shared NoProgressWatchdog watches the workload tree, with growth of the lane's log as its output; `maxRunMs` is a wall-clock cap.
  * `check()` returns the kill to apply, or null. The CPU scan is shared by the caller and taken only when `needsCpu`.
  */
 export class RunGuard {
-  constructor({ startedAt, now, logFile, maxRunMs, noProgressTimeoutMs, silenceTimeoutMs, spawnDeadlineMs = 0, tree }) {
-    Object.assign(this, { startedAt, now, logFile, maxRunMs, spawnDeadlineMs, tree });
+  constructor({ startedAt, now, logFile, maxRunMs, noProgressTimeoutMs, silenceTimeoutMs, spawnDeadlineMs = 0, backstopMs = Infinity, tree }) {
+    Object.assign(this, { startedAt, now, logFile, maxRunMs, spawnDeadlineMs, backstopMs, tree });
+    this.commandStartedAt = null;
     this.logBytes = 0;
     this.cpuRows = [];
     this.watchdog = new NoProgressWatchdog({ timeoutMs: noProgressTimeoutMs, silenceTimeoutMs, readRows: () => this.cpuRows });
@@ -75,13 +86,16 @@ export class RunGuard {
   }
 
   check(cpuRows, hostTable) {
-    if (this.now() - this.startedAt >= this.maxRunMs) return { reason: RUN_LIMIT_REASON, runLimitMs: this.maxRunMs, message: runLimitMessage(this.maxRunMs) };
+    if (this.now() - this.startedAt >= this.maxRunMs) return this.#runLimitKill(this.maxRunMs);
     if (!this.commandStarted) {
       const admission = this.tree.admission();
       if (!admission?.spawned) return this.#spawnDeadlineKill(admission);
       this.commandStarted = true;
+      this.commandStartedAt = admission?.admittedAt ?? this.now();
       this.watchdog.start();
     }
+    // counted from the command's admission, so time queued on this host does not count
+    if (this.now() - this.commandStartedAt >= this.backstopMs) return this.#runLimitKill(Math.min(this.maxRunMs, this.backstopMs));
     this.#noteOutput();
     const { watchdog } = this;
     if (watchdog.shouldKillSilent()) return { reason: SILENCE_REASON, silenceTimeoutMs: watchdog.silenceTimeoutMs, message: silenceMessage(watchdog.silenceTimeoutMs) };
@@ -89,6 +103,10 @@ export class RunGuard {
     this.cpuRows = cpuRows ?? [];
     const idleMs = watchdog.observe(cpuRows ? this.tree.pids(hostTable) : null);
     return watchdog.shouldKill(idleMs) ? { reason: NO_PROGRESS_REASON, noProgressTimeoutMs: watchdog.timeoutMs, message: noProgressMessage(watchdog.timeoutMs) } : null;
+  }
+
+  #runLimitKill(runLimitMs) {
+    return { reason: RUN_LIMIT_REASON, runLimitMs, message: runLimitMessage(runLimitMs) };
   }
 
   /** A supervisor that hung between admission and spawn holds its lease with no `childPgid` while its PID stays alive, so nothing else reaps it. */

@@ -75,7 +75,7 @@ test('bosun absent: standalone figures from the config keys, source=standalone, 
   assert.equal(sample.source, 'standalone');
   assert.deepEqual(sample.figures, { cpu_free: STANDALONE.cpu.free, cpu_ceiling: STANDALONE.cpu.ceiling, mem_free: STANDALONE.mem.free, mem_ceiling: STANDALONE.mem.ceiling, items: Math.floor(STANDALONE.cpu.ceiling) });
   const offered = await claimFigures({ cfg: CFG, host: HOST });
-  assert.deepEqual(offered, { freeCpu: STANDALONE.cpu.free, freeMem: STANDALONE.mem.free, budgetCpu: STANDALONE.cpu.ceiling, freeWeight: offered.freeWeight, weightLimit: offered.weightLimit });
+  assert.deepEqual(offered, { freeCpu: STANDALONE.cpu.free, freeMem: STANDALONE.mem.free, budgetCpu: STANDALONE.cpu.ceiling, budgetMem: STANDALONE.mem.ceiling, freeWeight: offered.freeWeight, weightLimit: offered.weightLimit });
   const text = renderAgentMetrics({ now: 0, records: [], claimed: 0, claimAttempts: {}, version: '1', budgetShadow: sample });
   assert.match(series(text, 'cpu_ceiling'), /source="standalone"/);
 });
