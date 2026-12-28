@@ -80,6 +80,12 @@ function untrackedFingerprint(root) {
 }
 
 /**
+ * Whether any entry of `git ls-files -v -s -z` is one git hides edits to: assume-unchanged (a lowercase tag) or skip-worktree
+ * (`S`). `git diff` and `git status` both skip such a path, so an edit under one goes unseen. An unflagged entry starts with `H`.
+ */
+export const hidesEdits = (entries) => entries.some((entry) => entry[0] !== 'H');
+
+/**
  * The content key of the worktree at `cwd` for one (lane key, command): sha256 over the lane key, the command
  * fingerprint, HEAD's tree, the binary `git diff HEAD` (every tracked edit, staged or not, and mode changes) and the
  * sorted path/mode/content-hash list of untracked non-ignored files. Ignored files are NOT in it (node_modules, build
@@ -93,7 +99,7 @@ export function contentState({ cwd, key, cmdFingerprint, configIdentity = null, 
     if (!headTree || !root || fs.existsSync(path.join(root, '.gitmodules'))) return null;
     // `git diff` ignores a path flagged assume-unchanged or skip-worktree, so a file edited under one would go unseen.
     const tracked = git(root, ['ls-files', '-v', '-s', '-z']).toString('utf8').split('\0').filter(Boolean);
-    if (tracked.some((entry) => entry[0] !== 'H')) return null;
+    if (hidesEdits(tracked)) return null;
     // a gitlink's own checkout is not hashed, `.gitmodules` or not
     const gitlink = tracked.some((entry) => entry.startsWith('H 160000 '));
     const diff = git(root, ['diff', headTree, '--binary', '--full-index', '--no-ext-diff', '--no-textconv', '--no-color', '--ignore-submodules=none']);
