@@ -85,8 +85,8 @@ anything queued.
 lane drain --shutdown ["reason"] [--wait-ms N]   # default reason "host shutting down", default wait 60000
 ```
 
-Run it just before the machine goes down; on a Windows host running the runner in WSL, `ops/windows-shutdown-drain/` runs it
-from the user's session. It writes a drain marker that records the boot it was written in, so it ends with that boot: the runner
+Run it just before the machine goes down; run it as the account the runner runs as, since it reaches only that
+account's state. On a Windows host running the runner in WSL, `ops/windows-shutdown-drain/` does this from the user's session. It writes a drain marker that records the boot it was written in, so it ends with that boot: the runner
 takes work again after it comes back, with no `lane undrain`. Then, under the broker lock, every remote ticket that has not
 published gets a `shutdown` marker, and its local lane is stopped: a queued or not-yet-enqueued one is dequeued or fenced so it can
 never start, a running one is cancelled. A `remote-exec` that arrives later sees the drain and never starts its command. It waits
