@@ -88,7 +88,9 @@ client then polls `lane remote-result` (5 s backoff, growing to 30 s) as
 long as the runner reports the ticket `queued` or `running`, and uses the
 result when it lands; it does not rerun the work locally. "Alive" means
 the `remote-exec` process that will publish `result.json` is alive: it
-records itself in the ticket's `publisher.json` (pid and start time)
+records itself in the ticket's `publisher.json` (pid, start time and
+kernel boot id; GC uses the boot id to free `work/` of a ticket killed
+by a restart, see [state and GC](state-and-gc.md))
 as soon as the ticket dir exists, and `queued` vs `running` is only a
 label. The client gives up (and falls back to local) as soon as the
 runner reports `gone` (no such ticket, a dead publisher, or a ticket from

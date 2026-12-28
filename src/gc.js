@@ -4,6 +4,7 @@ import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { atomicWriteFile, isCancelled, isExecutionId, isExpired, isUuid, isWithdrawn, listJsonRecordsStrict, paths, readIfExists, readJsonSafe, stateHome, ticketMarkerPaths, tombstonePath, withLock } from './state.js';
 import { isSupervisorAlive } from './lease.js';
+import { publisherEndedByRestart, readPublisherRecord } from './publisher-record.js';
 import { writeBrokerLog } from './admission.js';
 
 /**
@@ -122,7 +123,7 @@ function readTrimmed(file) {
  * the ticket is provably finished (`finishedAndExpired`: result published and past retention); a dead supervisor never clears it.
  */
 function liveReason(ticketDir, brokerRoot, live, laneId, finishedAndExpired) {
-  const publisher = readJsonSafe(path.join(ticketDir, 'publisher.json'));
+  const publisher = readPublisherRecord(ticketDir);
   if (publisher && isSupervisorAlive({ supervisorPid: publisher.pid, supervisorStart: publisher.start })) return 'publisher-alive';
   if (!laneId) return null;
   if (live.has(laneId)) return 'leased-or-queued';
@@ -144,10 +145,21 @@ function statRealDirInBase(dir) {
   }
 }
 
-function markerOfRealTmpDir(dir) {
+/** The owner marker of a real `lb-*` dir under the tmp base and its lstat, or null; a marker that cannot be looked at
+ *  (EACCES: another user's dir) is null too, so a sweep skips that dir and goes on (PKG-759). */
+function markerStatOfRealTmpDir(dir) {
   if (!statRealDirInBase(dir)) return null;
   const marker = path.join(dir, TMP_OWNER_FILE);
-  return fs.lstatSync(marker, { throwIfNoEntry: false })?.isFile() ? marker : null;
+  try {
+    const stat = fs.lstatSync(marker, { throwIfNoEntry: false });
+    return stat?.isFile() ? { marker, stat } : null;
+  } catch {
+    return null;
+  }
+}
+
+function markerOfRealTmpDir(dir) {
+  return markerStatOfRealTmpDir(dir)?.marker ?? null;
 }
 
 /**
@@ -234,7 +246,8 @@ function exists(file) {
  *
  * Per ticket, with no live reason (see liveReason) and no tombstone:
  *   - older than `retentionMs`: the whole directory goes;
- *   - else, a terminal `result.json`: its `work/` and tmp dir go (the result and artifacts stay for the submitter).
+ *   - else, a terminal `result.json`, or a `publisher.json` of an earlier kernel boot (killed by a restart, PKG-759): its
+ *     `work/` and tmp dir go (the ticket dir, its records, result and artifacts stay until the retention).
  */
 export async function gcRemoteTickets({ remoteRoot, brokerRoot = stateHome(), retentionMs, maxTickets = Infinity, maxExamined = Infinity, now = Date.now(), dryRun = false, remove = removeNow }) {
   const summary = { tickets: 0, work: 0, examined: 0, skippedLive: 0, skippedMarker: 0, tmpSkipped: 0, bounded: false };
@@ -288,7 +301,9 @@ export async function gcRemoteTickets({ remoteRoot, brokerRoot = stateHome(), re
         const workDir = path.join(ticketDir, 'work');
         const recordedTmp = exists(path.join(ticketDir, TMP_DIR_FILE));
         const tmpDir = recordedTmp ? ownedTmpDir(ticketDir, name) : null;
-        if (!expired && !(isTerminal(ticketDir) && (exists(workDir) || tmpDir))) continue;
+        // PKG-759: a publisher of an earlier boot was killed by the restart, and so was every process that used `work/`.
+        const finished = isTerminal(ticketDir) || publisherEndedByRestart(ticketDir);
+        if (!expired && !(finished && (exists(workDir) || tmpDir))) continue;
         acted += 1;
         if (expired) summary.tickets += 1;
         else summary.work += 1;
@@ -378,11 +393,11 @@ export async function gcLeaseTmpDirs(root, { maxDirs = Infinity, now = Date.now(
       if (stat && now - stat.mtimeMs >= HOUR_MS) candidates.push({ dir, owner: null, dead: true });
       continue;
     }
-    const marker = markerOfRealTmpDir(dir);
-    const owner = marker && parseLeaseMarker(marker);
+    // One guarded look at the marker gives both its path and its age; a second unguarded lstat could throw and end the sweep.
+    const found = markerStatOfRealTmpDir(dir);
+    const owner = found && parseLeaseMarker(found.marker);
     if (!owner || owner.root !== rootReal) continue;
-    const markerStat = fs.lstatSync(marker, { throwIfNoEntry: false });
-    if (!markerStat || now - markerStat.mtimeMs < HOUR_MS) continue;
+    if (now - found.stat.mtimeMs < HOUR_MS) continue;
     candidates.push({ dir, owner, dead: false });
   }
   if (candidates.length === 0) return summary;

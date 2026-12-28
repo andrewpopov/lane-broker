@@ -261,6 +261,24 @@ test('LEASE_TMP_SWEEP_UNREADABLE: an unreadable lease record aborts the sweep an
   assert.equal(fs.existsSync(orphan), true);
 });
 
+test('PKG-759 LEASE_TMP_SWEEP_NO_ACCESS: a dir the sweep may not look into is skipped, and a dead orphan after it is still removed', async () => {
+  const s = setup();
+  // Sorts first ('0' is the lowest mkdtemp character after the prefix); its marker is young, so it stays even where mode 000 is no barrier (root).
+  const locked = leaseDir(s.tmpBase, s.state, { id: 'locked', name: 'lb-0', ageMs: HOUR / 2 });
+  const orphan = leaseDir(s.tmpBase, s.state, { id: 'gone', name: 'lb-1' });
+  assert.ok(path.basename(locked) < path.basename(orphan));
+  fs.chmodSync(locked, 0o000);
+  try {
+    const summary = await gcLeaseTmpDirs(s.state);
+    assert.equal(summary.tmpDirs, 1);
+    assert.equal(fs.existsSync(orphan), false);
+    assert.equal(fs.existsSync(locked), true);
+  } finally {
+    fs.chmodSync(locked, 0o700);
+  }
+  await settle(lbEntries(s.tmpBase).filter((n) => n.startsWith('lb-dead-')).map((n) => path.join(s.tmpBase, n)));
+});
+
 test('LEASE_TMP_SWEEP_SYMLINK: a symlink named lb-* is never followed', async () => {
   const s = setup();
   const target = leaseDir(makeTmpDir('lease-tmp-elsewhere-'), s.state, { id: 'gone' });
