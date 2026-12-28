@@ -182,6 +182,92 @@ test('the agent keeps its last good broker config when the file breaks, and says
   });
 });
 
+// ---- PKG-714: an overlay may carry an end time ----
+
+const overlayFile = (env, name) => path.join(env.home, CONFIG_OVERLAY_DIR, name);
+const isoIn = (ms) => new Date(Date.now() + ms).toISOString();
+
+test('PKG-714: an overlay applies before its expiresAt and not at or after it', () => {
+  const env = freshEnv();
+  writeGlobalConfig(env.home, { capacity: 4 });
+  const end = isoIn(3_600_000);
+  writeOverlay(env.home, '50-bosun.json', { capacity: 6, expiresAt: end });
+  const at = Date.parse(end);
+  const before = loadEffectiveGlobalConfig({ home: env.home, now: at - 1 });
+  assert.deepEqual([before.config.capacity, before.files, before.expires, before.expired, before.warnings], [6, ['config.json', 'config.d/50-bosun.json'], { 'config.d/50-bosun.json': end }, [], []]);
+  for (const now of [at, at + 60_000]) {
+    const after = loadEffectiveGlobalConfig({ home: env.home, now });
+    assert.deepEqual([after.config.capacity, after.sources.capacity, after.files, after.expires, after.expired, after.warnings], [4, 'config.json', ['config.json'], {}, [{ source: 'config.d/50-bosun.json', expiresAt: end }], []], `now = end + ${now - at} ms`);
+  }
+});
+
+test('PKG-714: reloadGlobalConfig drops an overlay once its end has passed, in the same process', async () => {
+  const env = freshEnv();
+  writeGlobalConfig(env.home, { capacity: 4 });
+  const end = isoIn(1_500);
+  writeOverlay(env.home, '50-bosun.json', { capacity: 6, expiresAt: end });
+  await inEnv(env, async () => {
+    const first = reloadGlobalConfig(undefined);
+    assert.equal(first.capacity, 6);
+    await new Promise((resolve) => setTimeout(resolve, Date.parse(end) - Date.now() + 50));
+    const second = reloadGlobalConfig(first);
+    assert.deepEqual([second.capacity, second.overlayWarnings], [4, undefined]);
+  });
+});
+
+test('PKG-714: "expiresAt" is not a key an overlay is refused for, and a bad one drops the overlay with a warning', () => {
+  const env = freshEnv();
+  writeGlobalConfig(env.home, { capacity: 4 });
+  writeOverlay(env.home, '50-bosun.json', { laneNice: 12, expiresAt: isoIn(3_600_000) });
+  const good = loadGlobalConfig({ home: env.home });
+  assert.deepEqual([good.laneNice, good.overlayWarnings, good.expiresAt], [12, undefined, undefined]);
+  for (const expiresAt of ['tonight', '2026-12-31T18:00:00', '2026-12-31', 1798740000000, '2026-02-30T00:00:00Z', '2027-02-29T12:00:00Z', '2027-04-31T12:00:00+02:00']) {
+    writeOverlay(env.home, '50-bosun.json', { laneNice: 12, expiresAt });
+    const cfg = loadGlobalConfig({ home: env.home });
+    assert.equal(cfg.laneNice, DEFAULT_GLOBAL_CONFIG.laneNice, `${expiresAt}: the whole overlay is set aside`);
+    assert.equal(cfg.overlayWarnings.length, 1);
+    assert.ok(cfg.overlayWarnings[0].startsWith(`${overlayFile(env, '50-bosun.json')}: "expiresAt" must be an ISO 8601 time`), cfg.overlayWarnings[0]);
+  }
+});
+
+test('PKG-714: an overlay setting capacity or cpuAdmissionPercent with no end applies and is noted; with an end, or another key, it is not', async () => {
+  const env = freshEnv();
+  writeGlobalConfig(env.home, { capacity: 4, cpuAdmissionPercent: 90 });
+  writeOverlay(env.home, '50-bosun.json', { capacity: 6, cpuAdmissionPercent: 60 });
+  const open = loadEffectiveGlobalConfig({ home: env.home });
+  const file = overlayFile(env, '50-bosun.json');
+  assert.deepEqual([open.config.capacity, open.config.cpuAdmissionPercent, open.faults], [6, 60, []]);
+  assert.deepEqual(open.warnings, [`${file}: sets "capacity" with no "expiresAt", so it stays until removed`, `${file}: sets "cpuAdmissionPercent" with no "expiresAt", so it stays until removed`]);
+  assert.match((await laneRun(['config', 'effective'], { env: env.env })).stdout, /^WARNING: .*50-bosun\.json: sets "capacity" with no "expiresAt"/m);
+  for (const body of [{ capacity: 6, cpuAdmissionPercent: 60, expiresAt: isoIn(3_600_000) }, { laneNice: 12 }]) {
+    writeOverlay(env.home, '50-bosun.json', body);
+    assert.deepEqual(loadEffectiveGlobalConfig({ home: env.home }).warnings, [], JSON.stringify(body));
+  }
+});
+
+test('PKG-714: an overlay that validation drops gets its fault and no notice', () => {
+  const env = freshEnv();
+  writeGlobalConfig(env.home, { capacity: 4 });
+  writeOverlay(env.home, '50-bosun.json', { capacity: -1 });
+  const { config, warnings, faults } = loadEffectiveGlobalConfig({ home: env.home });
+  assert.equal(config.capacity, 4);
+  assert.equal(warnings.length, 1, warnings.join('\n'));
+  assert.match(warnings[0], /50-bosun\.json: "capacity" must be/);
+  assert.deepEqual(faults, warnings);
+});
+
+test('PKG-714: a capacity with no end is not a failed config: no overlayWarnings, and the supervisor records no warning', () => {
+  const env = freshEnv();
+  writeGlobalConfig(env.home, { capacity: 4 });
+  writeOverlay(env.home, '50-bosun.json', { capacity: 6 });
+  inEnv(env, () => {
+    const cfg = reloadGlobalConfig(undefined);
+    assert.deepEqual([cfg.capacity, cfg.overlayWarnings], [6, undefined]);
+    assert.equal(noteOverlayWarnings(env.state, cfg), false);
+    assert.equal(fs.existsSync(paths(env.state).configWarning), false);
+  });
+});
+
 // ---- (b) lane config effective ----
 
 test('loadEffectiveGlobalConfig names the file that set each top-level key', () => {
