@@ -55,7 +55,8 @@ Windows lets the user choose "Shut down anyway" after about 5 seconds, which cut
    Start-ScheduledTask -TaskName 'lane-shutdown-drain'
    ```
 
-   `%LOCALAPPDATA%\lane-shutdown-drain.log` gets a `wsl: ready` line within about a minute.
+   `%LOCALAPPDATA%\lane-shutdown-drain.log` gets a `wsl: ready` line within about a minute. Do not skip this:
+   `-Check` starts WSL its own way, so it can pass while the window cannot connect.
 5. Verify: restart Windows once while a job runs, then read the log. It holds `wsl: agent <pid>: drained, 0 still
    unreported to the queue` and `exit 0`. Exit `1` means a drain failed or a job went unreported; `3` means no agent was running.
 
