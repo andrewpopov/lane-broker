@@ -314,7 +314,8 @@ export async function gcRemoteTickets({ remoteRoot, brokerRoot = stateHome(), re
         const doomed = expired ? ticketDir : workDir;
         if (expired && isUuid(laneId)) removeTicketMarkers(brokerRoot, laneId);
         if (exists(doomed)) fs.renameSync(doomed, path.join(trashDir, `${name}-${crypto.randomBytes(4).toString('hex')}`));
-        if (!expired) fs.rmSync(path.join(ticketDir, TMP_DIR_FILE), { force: true });
+        // PKG-759: a dir this sweep could not verify keeps its record, the only way a later sweep finds it.
+        if (!expired && tmpDir) fs.rmSync(path.join(ticketDir, TMP_DIR_FILE), { force: true });
       }
     },
     lockOptions,

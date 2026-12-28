@@ -163,6 +163,25 @@ for (const [why, hold] of Object.entries({
   });
 }
 
+test('PKG-759: a tmp dir whose marker answers EACCES keeps its record, and a later sweep removes it', async (t) => {
+  const { state, remoteRoot } = setup();
+  const ticket = makeTicket(remoteRoot, { tmp: true });
+  const marker = path.join(ticket.tmpDir, TMP_OWNER_FILE);
+  const lstat = fs.lstatSync;
+  const denied = t.mock.method(fs, 'lstatSync', (file, options) => {
+    if (file === marker) throw Object.assign(new Error('EACCES'), { code: 'EACCES' });
+    return lstat(file, options);
+  });
+  const first = await gc(remoteRoot, state);
+  denied.mock.restore();
+  assert.deepEqual([first.work, first.tmpSkipped], [1, 1]);
+  assert.equal(fs.existsSync(ticket.workDir), false);
+  assert.ok(fs.existsSync(path.join(ticket.dir, 'tmp-dir')), 'the record stays');
+  await gc(remoteRoot, state);
+  assert.equal(fs.existsSync(ticket.tmpDir), false, 'the later sweep found it');
+  assert.equal(fs.existsSync(path.join(ticket.dir, 'tmp-dir')), false);
+});
+
 test('--dry-run reports what it would do and removes nothing', async () => {
   const { state, remoteRoot } = setup();
   const t = makeTicket(remoteRoot);

@@ -38,7 +38,10 @@ What a run leaves behind is collected; what a live one owns never is. Everything
   Runs at the start of every `lane remote-exec` and from `lane gc`. A ticket's `work/` and tmp dir (recorded in its
   `tmp-dir` file) are removed once it has a terminal `result.json`, or once its `publisher.json` names a kernel boot id
   other than the current one (PKG-759: the test was killed by a restart and never wrote a result; a record without a boot
-  id, from an older runner, waits for the retention); the ticket directory and its records stay. The whole ticket directory is removed once it is older
+  id, from an older runner, waits for the retention); the ticket directory and its records stay. The pull agent's recovery of a
+  run that was enqueued in an earlier boot writes no cancel marker (none would ever be cleared); a cancel the queue had
+  asked for still writes one and holds the ticket. A tmp dir whose owner marker cannot be verified keeps its `tmp-dir`
+  record when only `work/` is removed, so a later sweep retries. The whole ticket directory is removed once it is older
   than the retention. Either way only if all of these hold, checked under the broker lock: its `publisher.json` pid is
   dead, its broker ticket (`remote-id`) has no lease and no queue entry, no cancel/withdraw/expiry marker is pending for
   it, and its id has no tombstone. A marker stops holding a ticket once it is finished (`result.json` published) and past the

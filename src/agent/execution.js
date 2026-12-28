@@ -46,6 +46,12 @@ export const cancelConfirmedOf = (result, guardKill) => result.stopProven === tr
 export const mayStillRun = (result) => result.reason === 'publisher-gone' || (result.kind === 'cancelled' && result.stopProven !== true && result.neverStarted !== true)
   || (result.kind === 'unfinished' && result.neverStarted !== true && result.stopProven !== true && !result.shutdownProof);
 
+/** True only when the run was spawned in an earlier kernel boot, so the restart ended every process of it. */
+function startedInEarlierBoot(record) {
+  const bootNow = kernelBootId();
+  return Boolean(record.kernelBootId && bootNow && record.kernelBootId !== bootNow);
+}
+
 /**
  * The per-execution state machines of a `lane agent`: one loop per record, advancing it through FETCHING, STARTING, SPAWNING, RUNNING,
  * SETTLING, OUTBOX, KILLING and DONE. Every transition is persisted through the record table before its side effect. Before `ld_start`
@@ -527,9 +533,11 @@ export class ExecutionDriver {
 
   /** The process that publishes `result.json` is gone without one. The broker-locked fence in `cancelRemoteExecution` proves a never-admitted run; otherwise it may still run. */
   async #publisherGone(record) {
-    const cancel = await this.cancelExecution(record.execId, { root: this.remoteRoot });
+    // PKG-759: a restart already stopped an enqueued run, and no supervisor is left to clear a cancel marker, which would keep the ticket from GC for good.
+    const stoppedByRestart = startedInEarlierBoot(record) ? readLaneId(this.remoteRoot, record.execId) : null;
+    const cancel = stoppedByRestart === null ? await this.cancelExecution(record.execId, { root: this.remoteRoot }) : null;
     if (stopEvidence(cancel, null)) return this.#rejected(record, POST_START, 'never-admitted');
-    const result = buildResult(headerOf(record), this.#ticketDir(record.execId), { kind: 'unfinished', reason: 'publisher-gone', remoteLaneId: cancel.remoteLaneId });
+    const result = buildResult(headerOf(record), this.#ticketDir(record.execId), { kind: 'unfinished', reason: 'publisher-gone', remoteLaneId: stoppedByRestart ?? cancel.remoteLaneId });
     return this.#finishing(record, POST_START, result);
   }
 
@@ -604,8 +612,7 @@ export class ExecutionDriver {
       this.#cas(execId, ['KILLING'], { killingSince: this.now() });
       return;
     }
-    const bootNow = kernelBootId();
-    const rebooted = Boolean(record.kernelBootId && bootNow && record.kernelBootId !== bootNow);
+    const rebooted = startedInEarlierBoot(record);
     const cancel = rebooted ? null : await this.cancelExecution(execId, { root: this.remoteRoot });
     const evidence = rebooted ? null : stopEvidence(cancel, await this.readResult(execId, { root: this.remoteRoot }));
     const expired = this.now() - record.killingSince >= this.timing.killGiveUpMs;
