@@ -441,7 +441,7 @@ SCENARIOS['after queueUnreachableAfterMs of a dead queue the ticket settles lost
     await (held ? fx.hold() : fx.enqueue());
     const { sleeps, sleep } = advancing(fx);
     const outcome = await fx.run({ queue: deadQueue(fx), sleep });
-    assert.deepEqual([outcome.outcome, outcome.exitCode, outcome.decision.reason], ['lost', 75, 'queue-unreachable']);
+    assert.deepEqual([outcome.outcome, outcome.exitCode, outcome.decision?.reason], ['lost', 75, 'queue-unreachable']);
     assert.equal(sleeps.length, 8, 'it waited the whole 120 s, a poll at a time, before giving up');
     assert.deepEqual([fx.published().exit, fx.published().reason], [75, 'queue-unreachable'], 'the caller is answered at once');
     assert.equal(readLedger(fx.state, fx.id).decision.reason, 'queue-unreachable', 'ledgered like any decision');
