@@ -11,7 +11,7 @@ BEGIN
   RETURN (SELECT jsonb_build_object('repos', to_jsonb(c.focus_repos), 'set_at', c.focus_set_at,
                    'active', NOT c.focus_off AND cardinality(c.focus_repos) > 0 AND coalesce(c.focus_set_at > lane_dispatch.now() - make_interval(secs => c.focus_ttl_s), false),
                    'age_s', floor(extract(epoch FROM lane_dispatch.now() - c.focus_set_at))::bigint,
-                   'groups', CASE WHEN cardinality(c.focus_repos) = 0 THEN '[]'::jsonb ELSE
+                   'groups', CASE WHEN cardinality(c.focus_repos) = 0 THEN '[]'::jsonb WHEN c.focus_group_count = 1 THEN jsonb_build_array(to_jsonb(c.focus_repos)) ELSE
                      (SELECT jsonb_agg(coalesce((SELECT jsonb_agg(c.focus_repos[i] ORDER BY i) FROM generate_subscripts(c.focus_repos, 1) AS i WHERE c.focus_levels[i] = level), '[]'::jsonb) ORDER BY level)
                         FROM generate_series(1, c.focus_group_count) AS level) END,
                    'low_hold_s', c.focus_low_hold_s, 'off', c.focus_off)
@@ -23,6 +23,7 @@ CREATE OR REPLACE FUNCTION lane_dispatch.ld_set_focus(p_repos text[]) RETURNS js
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, lane_dispatch, pg_temp AS $$
 BEGIN
   PERFORM lane_dispatch.ld_entry();
+  IF (SELECT c.focus_off FROM lane_dispatch.cluster c WHERE c.id = 1) THEN RETURN lane_dispatch.ld_focus(); END IF;
   IF p_repos IS NULL OR cardinality(p_repos) > 32 OR EXISTS (SELECT 1 FROM unnest(p_repos) AS g(repo) WHERE coalesce(g.repo !~ '\S', true) OR length(g.repo) > 200) THEN
     RAISE EXCEPTION 'the focus list is at most 32 repo names of 1 to 200 characters' USING ERRCODE = '22023';
   END IF;
@@ -41,6 +42,7 @@ LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, lane_dispatch, p
 DECLARE v_count int; v_repos text[]; v_levels int[]; v_bad boolean;
 BEGIN
   PERFORM lane_dispatch.ld_entry();
+  IF (SELECT c.focus_off FROM lane_dispatch.cluster c WHERE c.id = 1) THEN RETURN lane_dispatch.ld_focus(); END IF;
   IF jsonb_typeof(p_groups) IS DISTINCT FROM 'array' THEN
     RAISE EXCEPTION 'the focus groups are a JSON array of 1 to 9 arrays of repo names' USING ERRCODE = '22023';
   END IF;

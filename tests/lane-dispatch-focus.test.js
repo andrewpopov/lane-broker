@@ -315,4 +315,45 @@ describe('focus repos are claimed first (PKG-702) on a disposable Postgres', { s
     }
     assert.deepEqual((await focusOf(w)).groups, [[G1]]);
   });
+
+  test('a low about to be claimed is not held back by an aged test of a later group', async () => {
+    for (const [lowAt, label] of [[420, 'held'], [0, 'waited out']]) {
+      const w = await World.create(cluster);
+      await busy(w);
+      await add(w, lowAt, 1, { repoName: G1, priority: 0, cpu: 2 });
+      await add(w, 350, 2, { repoName: G2, priority: 7, cpu: 8 });
+      await setNow(w, at(420));
+      await setGroups(w, [[G1], [G2], []], HOLD);
+      assert.equal((await take(w, tight)).id, tid(1), label);
+      await cluster.closeClients();
+    }
+  });
+
+  test('the three-argument focus_rank of an ld_claim in flight during the upgrade still answers', async () => {
+    const w = await World.create(cluster);
+    const { rows: [r] } = await (await w.su()).query("SELECT lane_dispatch.focus_rank(7, 'Acme/Focus', ARRAY['acme/focus']) AS v");
+    assert.equal(r.v, 1);
+  });
+
+  test('a list the previous setter wrote during the upgrade, with no levels, is one group', async () => {
+    const w = await World.create(cluster);
+    await openRepoMode(w, logins.a1);
+    await setNow(w, at(0));
+    await (await w.su()).query('UPDATE lane_dispatch.cluster SET focus_repos = $1, focus_set_at = $2 WHERE id = 1', [[FOCUS], at(0)]);
+    assert.deepEqual((await focusOf(w)).groups, [[FOCUS]]);
+    await add(w, 1, 1, { priority: 7 });
+    await add(w, 2, 2, { repoName: FOCUS, priority: 4 });
+    assert.deepEqual(await drain(w), [tid(2), tid(1)]);
+  });
+
+  test('a switched-off list answers both set functions without an error, even for bad input or an older ld_claim', async () => {
+    const w = await World.create(cluster);
+    await setOff(w, true);
+    const su = await w.su();
+    const { rows: [{ def }] } = await su.query("SELECT pg_get_functiondef(oid) AS def FROM pg_proc WHERE pronamespace = 'lane_dispatch'::regnamespace AND proname = 'ld_claim'");
+    await su.query(def.replaceAll('c.focus_repos', "'{}'::text[]").replaceAll('c.focus_levels', "'{}'::int[]"));
+    for (const [name, set] of [['groups', () => setGroups(w, [[G1]], 60)], ['one group', () => setFocus(w)], ['bad groups', () => setGroups(w, [[''], []])], ['bad list', () => setFocus(w, [''])]]) {
+      assert.equal((await set()).off, true, name);
+    }
+  });
 });
