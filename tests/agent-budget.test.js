@@ -1,14 +1,18 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import fs from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
 import { MAX_USAGE_ROOTS, requestSocket } from '@andrewpopov/bosun/module';
 import { createFakeBudget } from '@andrewpopov/bosun/testing/budget';
 import { capByGrant, openBudgetShadow, rootsReader, standaloneBudget, USAGE_HEARTBEAT_MS } from '../src/agent/budget.js';
-import { claimCapacity, claimFigures } from '../src/agent/claims.js';
+import { brokerConfigReader, claimCapacity, claimFigures, clampMem } from '../src/agent/claims.js';
 import { renderAgentMetrics } from '../src/agent/metrics.js';
 import { DEFAULT_GLOBAL_CONFIG } from '../src/config.js';
-import { waitFor } from './helpers.js';
+import { executionIdOf } from '../src/state.js';
+import { waitFor, writeGlobalConfig } from './helpers.js';
+import { makeStubPg, sqlError } from './helpers/stub-pg.js';
 import { makeTmpDir } from './helpers/tmp.js';
 import { processStartTime, processStartTimes } from '../src/process-liveness.js';
 import { assertCanaryFails, realSrc } from './helpers/mutant-module.js';
@@ -173,15 +177,15 @@ const OFFERED = { freeCpu: 5, freeMem: 10 * GIB, budgetCpu: 7, freeWeight: 4, we
 
 async function enforcementScenario(load) {
   const { capByGrant: cap } = await load('agent/budget.js');
-  assert.deepEqual(cap(OFFERED, { source: 'bosun', ...GRANT }), { ...OFFERED, freeCpu: 3.5, freeMem: 8 * GIB, budgetCpu: 6.5, localFreeCpu: 5, grantCapacityCpu: 3.5 }, 'a grant below admission caps every figure');
+  assert.deepEqual(cap(OFFERED, { source: 'bosun', ...GRANT }), { ...OFFERED, freeCpu: 3.5, freeMem: 8 * GIB, budgetCpu: 6.5, budgetMem: 12 * GIB, localFreeCpu: 5, grantCapacityCpu: 3.5 }, 'a grant below admission caps every figure');
   const roomy = { source: 'bosun', cpu: { free: 9, ceiling: 9 }, mem: { free: 20 * GIB, ceiling: 20 * GIB } };
-  assert.deepEqual(cap(OFFERED, roomy), { ...OFFERED, localFreeCpu: 5, grantCapacityCpu: 9 }, 'a grant above admission changes nothing');
-  assert.deepEqual(cap(OFFERED, { source: 'bosun', cpu: { free: -1, ceiling: 2 }, mem: { free: -GIB, ceiling: GIB } }), { ...OFFERED, freeCpu: 0, freeMem: 0, budgetCpu: 2, localFreeCpu: 5, grantCapacityCpu: 0 }, 'an overdrawn grant offers nothing, never a negative');
+  assert.deepEqual(cap(OFFERED, roomy), { ...OFFERED, budgetMem: 20 * GIB, localFreeCpu: 5, grantCapacityCpu: 9 }, 'a grant above admission changes nothing');
+  assert.deepEqual(cap(OFFERED, { source: 'bosun', cpu: { free: -1, ceiling: 2 }, mem: { free: -GIB, ceiling: GIB } }), { ...OFFERED, freeCpu: 0, freeMem: 0, budgetCpu: 2, budgetMem: GIB, localFreeCpu: 5, grantCapacityCpu: 0 }, 'an overdrawn grant offers nothing, never a negative');
   assert.deepEqual(cap(OFFERED, { source: 'standalone', ...GRANT }), OFFERED, 'a standalone budget never caps');
   assert.equal(cap(null, { source: 'bosun', ...GRANT }), null, 'an unmeasurable claim stays unmeasurable');
   const fullGrant = { source: 'bosun', cpu: { free: 2, ceiling: 2 }, mem: { free: 4 * GIB, ceiling: 4 * GIB } };
   const holding = [{ subphase: 'FETCHING', claim: { cpuCores: 2, header: { memoryBytes: 4 * GIB } } }, { subphase: 'DONE', claim: { cpuCores: 2, header: { memoryBytes: 4 * GIB } } }];
-  assert.deepEqual(cap(OFFERED, fullGrant, holding), { ...OFFERED, freeCpu: 0, freeMem: 0, budgetCpu: 2, localFreeCpu: 5, grantCapacityCpu: 4 }, 'a claim made since the last heartbeat is charged against the grant at once; a DONE one is not');
+  assert.deepEqual(cap(OFFERED, fullGrant, holding), { ...OFFERED, freeCpu: 0, freeMem: 0, budgetCpu: 2, budgetMem: 4 * GIB, localFreeCpu: 5, grantCapacityCpu: 4 }, 'a claim made since the last heartbeat is charged against the grant at once; a DONE one is not');
 }
 
 test('an enforced bosun grant caps what a claim offers, and a standalone budget leaves it alone', () => enforcementScenario(realSrc));
@@ -190,7 +194,7 @@ test('canary: a cap that trusts the heartbeat-stale free fails the enforcement t
   ['Math.min(offered.freeCpu, budget.cpu.free, budget.cpu.ceiling - held.cpu)', 'Math.min(offered.freeCpu, budget.cpu.free)'], enforcementScenario));
 
 test('canary: a claim the grant does not cap fails the enforcement test', () => assertCanaryFails('agent/budget.js',
-  ["if (!offered || budget?.source !== 'bosun') return offered;", 'return offered;'], enforcementScenario));
+  ['if (!offered || !CAPPING_SOURCES.has(budget?.source)) return offered;', 'return offered;'], enforcementScenario));
 
 test('a grant that already charges an unleased simulation does not take it off the capacity, and a low grant still caps it (PKG-697)', () => {
   const offered = { freeCpu: 8, freeMem: 10 * GIB, budgetCpu: 8 };
@@ -222,4 +226,278 @@ test('an unreadable budget under enforcement is logged and leaves the claim unca
   t.after(() => shadow.close());
   assert.equal(shadow.enforced(ENFORCE), null);
   assert.ok(logs.includes('budget: budget unreadable: no host'), logs.join('\n'));
+});
+
+// PKG-723: under bosun, a missing or expired grant falls back to a safe limit, and a send whose offer was overtaken takes nothing new.
+
+const ROOMY = { cpu: { free: 9, ceiling: 9 }, mem: { free: 20 * GIB, ceiling: 20 * GIB } };
+const WITH_FALLBACK = { ...ENFORCE, lanePull: { ...ENFORCE.lanePull, budgetFallback: { cpuCores: 2.5, memoryBytes: 4 * GIB } } };
+const OFFER = { freeCpu: 5, freeMem: 10 * GIB, budgetCpu: 7, budgetMem: 16 * GIB };
+const capped = ({ freeCpu, freeMem, budgetCpu, budgetMem }) => ({ freeCpu, freeMem, budgetCpu, budgetMem });
+const grantLogs = (logs) => logs.filter((line) => line.startsWith('budget: bosun grants')).length;
+
+/** As the expiry test above: bosun goes silent, and the clock passes the last grant's `expiresAt`. */
+async function endGrant({ fake, clock, logs }) {
+  const before = grantLogs(logs);
+  await fake.close();
+  await waitFor(() => grantLogs(logs) > before);
+  clock.advance(61_000);
+}
+
+/** A shadow under the fake bosun; `grant: false` points it at a socket nobody serves, so no grant ever comes. `inNextClockRead(fn)` runs fn inside the next clock read, bosun's `current()`. */
+async function grantHarness(t, { grant = true, bosun = true, readConfig = () => CFG, host = () => HOST, records = () => [] } = {}) {
+  const clock = scheduler();
+  const socketPath = join(makeTmpDir('lb-budget-', t), 'b.sock');
+  const fake = grant ? await createFakeBudget({ socketPath, elastic: ['lane'], token: 'tok', timers: clock, budget: ROOMY }) : null;
+  const env = bosun ? { BOSUN_SOCKET: socketPath, BOSUN_MODULE: 'lane', BOSUN_TOKEN: 'tok', BOSUN_INCARNATION: '7' } : {};
+  let pending = null;
+  const now = () => {
+    const run = pending;
+    pending = null;
+    run?.();
+    return clock.now();
+  };
+  const logs = [];
+  const call = (socket, options) => (options.method === 'PUT' ? Promise.resolve({ status: 204 }) : requestSocket(socket, options));
+  const shadow = openBudgetShadow({ readConfig, host, records, log: (line) => logs.push(line), now, env, call, rootOptions: ROOTS });
+  t.after(async () => { await shadow.close(); await fake?.close(); });
+  if (grant) await waitFor(() => shadow.shadow()?.source === 'bosun');
+  return { shadow, clock, fake, logs, inNextClockRead: (fn) => { pending = fn; } };
+}
+
+test('PKG-723 under bosun with the grant expired, an enforced offer is capped at the configured fallback, a decimal kept as it is', async (t) => {
+  const h = await grantHarness(t);
+  assert.deepEqual(capped(h.shadow.cap(OFFER, WITH_FALLBACK)), OFFER, 'the live grant is above the offer');
+  await endGrant(h);
+  assert.deepEqual(h.shadow.cap(OFFER, WITH_FALLBACK), { ...OFFER, freeCpu: 2.5, freeMem: 4 * GIB, budgetCpu: 2.5, budgetMem: 4 * GIB, localFreeCpu: 5, grantCapacityCpu: 2.5 });
+  assert.ok(h.logs.includes(`budget: no bosun grant, claims capped by the fallback: 2.5 cpu, ${4 * GIB} bytes`), h.logs.join('\n'));
+});
+
+test('PKG-723 under bosun before any grant, with no budgetFallback, the fallback is half the standalone figures', async (t) => {
+  const { shadow, logs } = await grantHarness(t, { grant: false });
+  const half = { cpu: STANDALONE.cpu.ceiling / 2, mem: clampMem(STANDALONE.mem.ceiling / 2) };
+  assert.ok(half.cpu < OFFER.freeCpu && half.mem < OFFER.budgetMem, 'the halved figures bind');
+  const quarter = Math.floor(half.cpu * 4) / 4;
+  assert.deepEqual(capped(shadow.cap(OFFER, ENFORCE)), { freeCpu: quarter, freeMem: Math.min(OFFER.freeMem, half.mem), budgetCpu: quarter, budgetMem: half.mem });
+  assert.ok(logs.some((line) => line.startsWith('budget: no bosun grant') && line.endsWith('(default: half)')), logs.join('\n'));
+});
+
+test('PKG-723 with no bosun and enforcement on, or with enforcement off under bosun, the offer is unchanged and never overtaken, also after a config change', async (t) => {
+  const changed = (cfg) => () => ({ ...cfg, cpuAdmissionPercent: 37 });
+  const none = await grantHarness(t, { bosun: false, grant: false });
+  assert.deepEqual(none.shadow.cap(OFFER, ENFORCE), OFFER);
+  assert.equal(none.shadow.overtaken(changed(ENFORCE)), false);
+  const off = await grantHarness(t);
+  assert.deepEqual(off.shadow.cap(OFFER, CFG), OFFER);
+  assert.equal(off.shadow.overtaken(changed(CFG)), false);
+});
+
+test('PKG-723 a fallback caps budgetMem and rounds its processor figures down to a quarter after the held claims are off; a bosun grant is not rounded', () => {
+  const fallback = (cpu) => ({ source: 'fallback', cpu: { free: cpu, ceiling: cpu }, mem: { free: 4 * GIB, ceiling: 4 * GIB }, gates: [] });
+  assert.equal(capByGrant(OFFER, fallback(2.5)).budgetMem, 4 * GIB);
+  const held = [{ subphase: 'FETCHING', claim: { cpuCores: 0.25000003, header: {} } }];
+  const withClaim = capByGrant(OFFER, fallback(2.25), held);
+  const nearlyTwo = capByGrant(OFFER, fallback(1.99999999));
+  const figures = [withClaim.freeCpu, withClaim.budgetCpu, nearlyTwo.freeCpu, nearlyTwo.budgetCpu];
+  assert.deepEqual(figures, [1.75, 2.25, 1.75, 1.75]);
+  for (const figure of figures) assert.equal(Math.fround(figure), figure, 'a Postgres real holds it exactly');
+  const grant = capByGrant(OFFER, { source: 'bosun', cpu: { free: 1.9, ceiling: 1.9 }, mem: { free: 4 * GIB, ceiling: 4 * GIB } });
+  assert.deepEqual([grant.freeCpu, grant.budgetCpu], [1.9, 1.9]);
+});
+
+test('PKG-723 any config change before the send overtakes the offer, though the grant is above it in every figure', async (t) => {
+  const { shadow } = await grantHarness(t);
+  for (const [measured, now] of [
+    [ENFORCE, { ...ENFORCE, cpuAdmissionPercent: 37 }],
+    [ENFORCE, { ...ENFORCE, schedulerMode: 'active' }],
+    [CFG, ENFORCE],
+  ]) {
+    assert.deepEqual(capped(shadow.cap(OFFER, measured)), OFFER, 'the grant changes no figure');
+    assert.equal(shadow.overtaken(() => measured), false, 'nothing changed');
+    assert.equal(shadow.overtaken(() => now), true, JSON.stringify(now));
+  }
+});
+
+test('PKG-723 an overlay that goes away overtakes the offer though the agent sees 2 processors and the limit it computes is the same', async (t) => {
+  const host = () => ({ cpuCores: 2, hostCpuCores: 8, memoryBytes: 16 * GIB });
+  const { shadow } = await grantHarness(t, { host });
+  const overlay = { ...ENFORCE, cpuAdmissionPercent: 75 };
+  const base = { ...ENFORCE, cpuAdmissionPercent: 50 };
+  assert.equal(standaloneBudget({ cfg: overlay, host: host() }).cpu.ceiling, standaloneBudget({ cfg: base, host: host() }).cpu.ceiling, 'a limit from the agent\'s own host cannot tell them apart');
+  shadow.cap(OFFER, overlay);
+  assert.equal(shadow.overtaken(() => base), true);
+});
+
+test('PKG-723 a config file written again with the same content and another file time, read by the real reader, does not overtake the offer', async (t) => {
+  const home = makeTmpDir('lb-budget-home-', t);
+  writeGlobalConfig(home, { version: 1, lanePull: { budgetEnforce: true } });
+  const prior = process.env.LANE_BROKER_HOME;
+  process.env.LANE_BROKER_HOME = home;
+  t.after(() => { if (prior === undefined) delete process.env.LANE_BROKER_HOME; else process.env.LANE_BROKER_HOME = prior; });
+  const read = brokerConfigReader({ log: () => {} });
+  const { shadow } = await grantHarness(t);
+  shadow.cap(OFFER, read());
+  const file = join(home, 'config.json');
+  fs.writeFileSync(file, fs.readFileSync(file));
+  const later = new Date(Date.now() + 60_000);
+  fs.utimesSync(file, later, later);
+  assert.equal(shadow.overtaken(read), false);
+  writeGlobalConfig(home, { version: 1, lanePull: { budgetEnforce: true }, cpuAdmissionPercent: 37 });
+  assert.equal(shadow.overtaken(read), true, 'a real change still overtakes');
+});
+
+test('PKG-723 a host that cannot be read at the offer overtakes it, nothing throws, and the send reads no host', async (t) => {
+  let hostReads = 0;
+  const { shadow } = await grantHarness(t, { host: () => { hostReads += 1; throw new Error('no host'); } });
+  assert.deepEqual(shadow.cap(OFFER, ENFORCE), OFFER);
+  const before = hostReads;
+  assert.equal(shadow.overtaken(() => ENFORCE), true);
+  assert.equal(hostReads, before);
+});
+
+test('PKG-723 an overlay that ends while the budget is read at the send overtakes the offer', async (t) => {
+  const { shadow, clock, inNextClockRead } = await grantHarness(t);
+  const endsAt = clock.now() + 1000;
+  const overlay = { ...ENFORCE, cpuAdmissionPercent: 75 };
+  const readNow = () => (clock.now() >= endsAt ? { ...overlay, cpuAdmissionPercent: 50 } : overlay);
+  shadow.cap(OFFER, readNow());
+  assert.equal(shadow.overtaken(readNow), false);
+  inNextClockRead(() => clock.advance(1000));
+  assert.equal(shadow.overtaken(readNow), true);
+});
+
+test('PKG-723 a grant that ends while the config is read at the send overtakes the offer, on a first send and on a retry', async (t) => {
+  for (const retry of [false, true]) {
+    const { shadow, clock } = await grantHarness(t);
+    let endWhileReading = false;
+    const readNow = () => {
+      if (endWhileReading) clock.advance(61_000);
+      endWhileReading = false;
+      return WITH_FALLBACK;
+    };
+    shadow.cap(OFFER, WITH_FALLBACK);
+    if (retry) assert.equal(shadow.overtaken(readNow), false, 'the first send');
+    endWhileReading = true;
+    assert.equal(shadow.overtaken(readNow), true, retry ? 'the retry' : 'the first send');
+  }
+});
+
+test('PKG-723 with no grant at the offer or the send, overtaken reads the config once and nothing reads it after that', async (t) => {
+  let reads = 0;
+  const read = () => {
+    reads += 1;
+    return reads === 1 ? WITH_FALLBACK : { ...WITH_FALLBACK, cpuAdmissionPercent: 37 };
+  };
+  const { shadow } = await grantHarness(t, { grant: false, readConfig: read });
+  shadow.cap(OFFER, WITH_FALLBACK);
+  assert.equal(reads, 0, 'the offer is measured under the cfg it was given');
+  assert.equal(shadow.overtaken(read), false);
+  assert.equal(reads, 1);
+});
+
+const AGENT_OFFER = { freeCpu: 5, freeMem: 8 * GIB, budgetCpu: 7 };
+const figuresOf = (args) => args.slice(1, 3);
+
+/** An agent under the fake bosun with a stub queue, `budgetEnforce` on and a fallback of 2.25 processors and 2 GiB. It claims once `start()` is called. */
+async function agentUnderBosun(t, { grant = true, answers = {}, tools = () => null } = {}) {
+  const { startAgent } = await realSrc('agent/run.js');
+  const tmp = makeTmpDir('lb-budget-agent-', t);
+  const home = join(tmp, 'home');
+  fs.mkdirSync(home, { recursive: true });
+  writeGlobalConfig(home, { version: 1, lanePull: { budgetEnforce: true, budgetFallback: { cpuCores: 2.25, memoryBytes: 2 * GIB } } });
+  const clock = scheduler();
+  const socketPath = join(tmp, 'b.sock');
+  const fake = grant ? await createFakeBudget({ socketPath, elastic: ['lane'], token: 'tok', timers: clock, budget: ROOMY }) : null;
+  const logs = [];
+  const stub = makeStubPg({ answers: { ld_claim: () => ({ status: 'none' }), ...answers } });
+  let drained = true;
+  class Driver { adoptAll() {} adopt() {} poke() {} watchScope() {} scopeBlock() { return null; } async close() {} }
+  const prior = { LANE_BROKER_HOME: process.env.LANE_BROKER_HOME, LANE_BROKER_STATE: process.env.LANE_BROKER_STATE };
+  const agent = await startAgent({
+    remoteRoot: join(tmp, 'remote'), version: 't', s3: {}, Driver, figures: () => AGENT_OFFER, tools, draining: () => drained, log: (line) => logs.push(line),
+    deviceSampler: async () => ({ thermal: {}, power: {}, memory: {}, load: {} }),
+    config: { runnerName: 'a1', pollMs: 100, schedule: null, stopClaimingBeforeCloseMs: 0, brokerHome: home, stateDir: join(tmp, 'state'), pg: {} },
+    coreOptions: { connect: stub.connect, backoff: { minMs: 5, maxMs: 20 } },
+    budgetOptions: {
+      env: { BOSUN_SOCKET: socketPath, BOSUN_MODULE: 'lane', BOSUN_TOKEN: 'tok', BOSUN_INCARNATION: '7' }, host: () => HOST, now: clock.now, rootOptions: ROOTS,
+      call: (socket, options) => (options.method === 'PUT' ? Promise.resolve({ status: 204 }) : requestSocket(socket, options)),
+    },
+  });
+  t.after(async () => {
+    await agent.stop();
+    await fake?.close();
+    for (const [name, value] of Object.entries(prior)) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+  });
+  if (grant) await waitFor(() => grantLogs(logs) > 0);
+  const claims = () => stub.sqlLog.filter((c) => c.name === 'ld_claim').map((c) => c.args);
+  return { agent, fake, clock, logs, claims, start: () => { drained = false; } };
+}
+
+test('PKG-723 agent: when nothing changes, the first send carries the capped figures and a retry repeats them', async (t) => {
+  let sends = 0;
+  const h = await agentUnderBosun(t, { answers: { ld_claim: () => {
+    sends += 1;
+    if (sends === 1) throw sqlError('57P01');
+    return { status: 'none' };
+  } } });
+  h.start();
+  await waitFor(() => h.claims().length >= 2);
+  const [sent, retried] = h.claims();
+  assert.deepEqual(figuresOf(sent), [5, String(8 * GIB)]);
+  assert.deepEqual(retried, sent);
+});
+
+test('PKG-723 agent: a grant that ends while the tools check runs makes the first send take nothing new, and the next is within the fallback', async (t) => {
+  let armed = true;
+  const h = await agentUnderBosun(t, { tools: async () => {
+    if (armed) {
+      armed = false;
+      await endGrant(h);
+    }
+    return null;
+  } });
+  h.start();
+  await waitFor(() => h.claims().length >= 2);
+  const [first, next] = h.claims();
+  assert.deepEqual(figuresOf(first), [-1, '-1']);
+  assert.deepEqual(figuresOf(next), [2.25, String(2 * GIB)]);
+});
+
+test('PKG-723 agent: a send that fails with 57P01 and whose grant ends before the retry is retried with the same req taking nothing new, and its claim is recorded', async (t) => {
+  const id = randomUUID();
+  let sends = 0;
+  const claimed = { status: 'claimed', id, epoch: 1, token: randomUUID(), repo_key: 'r', lane: 'default', lane_key: 'lk', binding: {}, header: {}, snapshot: {} };
+  const h = await agentUnderBosun(t, { answers: { ld_claim: async () => {
+    sends += 1;
+    if (sends === 1) {
+      await endGrant(h);
+      throw sqlError('57P01');
+    }
+    return sends === 2 ? claimed : { status: 'none' };
+  } } });
+  h.start();
+  await waitFor(() => h.agent.core.table.get(executionIdOf(id, 1)));
+  const [first, retried] = h.claims();
+  assert.deepEqual(figuresOf(first), [5, String(8 * GIB)]);
+  assert.deepEqual(retried, [first[0], -1, '-1', []]);
+});
+
+test('PKG-723 agent: a claim that starts between the offer and the send makes the send take nothing new, and the next offer is rounded with it off', async (t) => {
+  const id = randomUUID();
+  let armed = true;
+  const h = await agentUnderBosun(t, { grant: false, tools: () => {
+    if (armed) {
+      armed = false;
+      h.agent.core.table.put({ id, epoch: 1, token: randomUUID(), execId: executionIdOf(id, 1), claim: { laneKey: 'lk-held', header: {}, cpuCores: 0.25000003 }, subphase: 'FETCHING', claimedAt: 0, kernelBootId: null });
+    }
+    return null;
+  } });
+  h.start();
+  await waitFor(() => h.claims().length >= 2);
+  const [first, next] = h.claims();
+  assert.deepEqual(figuresOf(first), [-1, '-1']);
+  assert.deepEqual(figuresOf(next), [1.75, String(2 * GIB)]);
 });

@@ -256,6 +256,26 @@ test('PKG-401 lanePull.localFallbackWhenUnreachable defaults to false and must b
   refusesNaming({ lanePull: { localFallbackAfterMs: 0 } }, 'lanePull.localFallbackAfterMs');
 });
 
+test('PKG-723 lanePull.budgetFallback is optional, each figure in it too, and cpuCores takes a decimal', () => {
+  assert.equal(load({}).lanePull.budgetFallback, undefined);
+  for (const budgetFallback of [{}, { cpuCores: 2.5 }, { memoryBytes: 4 * 1024 ** 3 }, { cpuCores: 0.25, memoryBytes: 1 }]) {
+    assert.deepEqual(load({ lanePull: { budgetFallback } }).lanePull.budgetFallback, budgetFallback);
+  }
+});
+
+async function budgetFallbackRefusals(loadModule) {
+  const { ConfigError: Refusal, loadGlobalConfig: loadFrom } = await loadModule('config.js');
+  const refuses = (budgetFallback, key) => assert.throws(() => load({ lanePull: { budgetFallback } }, loadFrom), (err) => err instanceof Refusal && err.message.includes(`"${key}"`), JSON.stringify(budgetFallback));
+  for (const bad of [[], '2', null]) refuses(bad, 'lanePull.budgetFallback');
+  for (const cpuCores of [0, 0.1, -1, '2']) refuses({ cpuCores }, 'lanePull.budgetFallback.cpuCores');
+  for (const memoryBytes of [0, -1, 1.5]) refuses({ memoryBytes }, 'lanePull.budgetFallback.memoryBytes');
+}
+
+test('PKG-723 a lanePull.budgetFallback that is not an object of a cpuCores of 0.25 or more and a positive memoryBytes is refused by name', async () => {
+  await budgetFallbackRefusals((file) => import(`../src/${file}`));
+  await assertCanaryFails('config.js', ['  validatePullLimits(pull, sourcePath, assert);\n', ''], budgetFallbackRefusals);
+});
+
 test('a pull-only fleet says so instead of "no runners configured" (BRAIN-1301)', () => {
   const pullOnly = { runners: [{ name: 'wintop', transport: 'pull' }, { name: 'skybox', transport: 'pull', offline: true }] };
   assert.equal(noPushRunnersReason(pullOnly), 'no push runners; pull runners claim from the lane queue: wintop, skybox (offline)');
