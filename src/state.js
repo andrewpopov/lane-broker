@@ -701,8 +701,7 @@ export function readRemoteDrain(root = stateHome()) {
 
 // Called under the state lock, so a re-drain cannot land between the read and the unlink.
 export function pruneExpiredDrains(root, now = Date.now()) {
-  for (const owner of drainOwnersOnDisk(root)) {
-    if (owner === null) continue;
+  for (const owner of drainOwnersOnDisk(root).filter((o) => o !== null)) {
     const file = drainFileOf(root, owner);
     const marker = loadDrainFile(file, owner);
     if (marker !== null && drainExpired(marker, now)) fs.rmSync(file, { force: true });
@@ -714,7 +713,8 @@ export async function writeRemoteDrain(root, reason, { shutdown = false, timeout
     pruneExpiredDrains(root);
     const file = drainFileOf(root, owner);
     const raw = readDrainJson(file);
-    const [prev, kept] = [parseDrain(raw, owner), raw?.shutdown === true ? raw.kept : raw];
+    const prev = parseDrain(raw, owner); // null after a reboot when nothing was kept
+    const kept = raw?.shutdown === true && !prev?.unreadable ? raw.kept : raw;
     const marker = {
       version: DRAIN_MARKER_VERSION,
       reason: sanitizeDrainReason(reason) || DEFAULT_DRAIN_REASON,

@@ -192,10 +192,19 @@ test('a drain set before a shutdown drain is in force again after the reboot, th
     assert.equal(await clearRemoteDrain(ctx.state), true);
     assert.equal(readRemoteDrain(ctx.state), null);
 
-    fs.writeFileSync(remoteDrain, '{');
+    for (const [text, next] of [['{', 'boot-4'], ['{"version":99,"shutdown":true}', 'boot-4b']]) {
+      fs.writeFileSync(remoteDrain, text);
+      await writeRemoteDrain(ctx.state, 'going down', { shutdown: true });
+      boot(next);
+      assert.equal(readRemoteDrain(ctx.state).unreadable, true, `an unreadable drain still fails closed after the reboot: ${text}`);
+      await clearRemoteDrain(ctx.state);
+    }
+
     await writeRemoteDrain(ctx.state, 'going down', { shutdown: true });
-    boot('boot-4');
-    assert.equal(readRemoteDrain(ctx.state).unreadable, true, 'an unreadable drain still fails closed after the reboot');
+    boot('boot-4c');
+    await writeRemoteDrain(ctx.state, 'going down', { shutdown: true });
+    boot('boot-4d');
+    assert.equal(readRemoteDrain(ctx.state), null, 'shutdown drains alone never outlive their boots');
     await clearRemoteDrain(ctx.state);
 
     await writeRemoteDrain(ctx.state, 'short', { expiresAt: Date.now() + 100 });
