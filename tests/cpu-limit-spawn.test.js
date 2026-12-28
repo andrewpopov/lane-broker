@@ -95,6 +95,17 @@ test('memory accounting is switched on in the scope only when the memory probe p
   assert.ok(off.calls[0].args.includes('CPUQuota=200%'), 'CPU enforcement does not depend on memory');
 });
 
+test('oomPolicy:false from resolveCpuLimit reaches the spawned argv, which still measures memory', () => {
+  const exec = (file, args) => (args.includes('OOMPolicy=continue')
+    ? { status: 1, stdout: '', stderr: 'Cannot set property OOMPolicy, or unknown property.\n' }
+    : { status: 0, stdout: '100000 100000\n4096\n', stderr: '' });
+  const resolved = resolveCpuLimit({ cpuLimit: 'prefer', memoryLimit: 'measure' }, { platform: 'linux', exec });
+  const { fn, calls } = recordingSpawn();
+  run(fn, { resolved });
+  assert.ok(calls[0].args.includes('MemoryAccounting=yes'));
+  assert.ok(!calls[0].args.includes('OOMPolicy=continue'));
+});
+
 test('not wrapped when off, when prefer found no support, on darwin, or when there is no usable grant', () => {
   const cases = [
     { resolved: resolveCpuLimit({ cpuLimit: 'off' }) },

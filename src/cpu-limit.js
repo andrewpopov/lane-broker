@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import { execFile, spawnSync } from 'node:child_process';
+import { MEMORY_KILLED_REASON } from './reasons.js';
 
 /** BRAIN-651 L1: advertised only when `cpuLimit` is not "off" and this host's probe passed. */
 export const CPU_LIMIT_CAPABILITY = 'cpu-limit/1';
@@ -21,8 +22,13 @@ const READBACK = 'cg="/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)"; cat "$cg/
 // carry `expandFlag: false` only in that case; absent means "pass the flag".
 const EXPAND_FLAG = '--expand-environment=no';
 const REJECTED_EXPAND_FLAG = /unrecognized option '--expand-environment/;
-const PROBE_ARGV = (expandFlag) => ['systemd-run', '--user', '--scope', ...(expandFlag ? [EXPAND_FLAG] : []), '-p', 'CPUQuota=100%', '-p', 'MemoryAccounting=yes', '--quiet', 'sh', '-c', READBACK];
+// PKG-715: without `continue`, a user manager whose OOMPolicy is `stop` ends the whole run when one helper is killed, so the kill goes unreported.
+const OOM_POLICY = 'OOMPolicy=continue';
+// An older systemd's refusal text is assumed, not observed, so only the property name is matched.
+const REJECTED_OOM_POLICY = /OOMPolicy/;
+const PROBE_ARGV = (expandFlag, oomPolicy) => ['systemd-run', '--user', '--scope', ...(expandFlag ? [EXPAND_FLAG] : []), '-p', 'CPUQuota=100%', '-p', 'MemoryAccounting=yes', ...(oomPolicy ? ['-p', OOM_POLICY] : []), '--quiet', 'sh', '-c', READBACK];
 const rejectsExpandFlag = (res) => res.status !== 0 && REJECTED_EXPAND_FLAG.test(String(res.stderr ?? ''));
+const rejectsOomPolicy = (res) => res.status !== 0 && REJECTED_OOM_POLICY.test(String(res.stderr ?? ''));
 /** Whether a probe result says to pass `--expand-environment=no`: yes unless the probe saw the host reject it. */
 export const expandFlagOf = (probe) => probe?.expandFlag !== false;
 
@@ -39,17 +45,24 @@ const defaultExec = (file, args) => spawnSync(file, args, { encoding: 'utf8', ti
 
 /**
  * Can the broker's own user create a transient systemd scope with CPUQuota, and does the cgroup show it applied? Independently, can that
- * scope's memory accounting be read? Returns `{cpu: {available, reason}, memory: {available, reason}}`, plus `expandFlag: false` when the host rejects `--expand-environment=no`.
+ * scope's memory accounting be read? Returns `{cpu: {available, reason}, memory: {available, reason}}`, plus `expandFlag: false` when the host rejects `--expand-environment=no`
+ * and `oomPolicy: false` when it rejects `OOMPolicy`.
  * The readback runs INSIDE the scope (it is gone once its process exits). `exec(file, args)` returns spawnSync's shape.
  */
 export function probeCgroupControllers({ platform = process.platform, exec = defaultExec } = {}) {
   const both = (reason) => ({ cpu: { available: false, reason }, memory: { available: false, reason } });
   if (platform !== 'linux') return both('unsupported-platform');
-  let [file, ...args] = PROBE_ARGV(true);
-  let res = exec(file, args);
-  const expandFlag = !rejectsExpandFlag(res);
-  if (!expandFlag) [file, ...args] = PROBE_ARGV(false), res = exec(file, args);
-  const flagged = expandFlag ? {} : { expandFlag: false };
+  let expandFlag = true;
+  let oomPolicy = true;
+  let res;
+  for (;;) {
+    const [file, ...args] = PROBE_ARGV(expandFlag, oomPolicy);
+    res = exec(file, args);
+    if (expandFlag && rejectsExpandFlag(res)) expandFlag = false;
+    else if (oomPolicy && rejectsOomPolicy(res)) oomPolicy = false;
+    else break;
+  }
+  const flagged = { ...(expandFlag ? {} : { expandFlag: false }), ...(oomPolicy ? {} : { oomPolicy: false }) };
   if (res.error) return both(res.error.code === 'ENOENT' ? 'systemd-run-missing' : `systemd-run-failed: ${res.error.message}`);
   if (res.status !== 0) {
     const detail = String(res.stderr ?? '').trim().split('\n')[0];
@@ -74,8 +87,9 @@ export const probeCpuLimit = (deps = {}) => {
  * PKG-562: the `infraError` a runner can vouch for. `systemd-run` can exit non-zero before it reaches the command, so a red that ran in a scope,
  * or one from a supervisor that does not say (`cpuScoped` absent), proves neither value and carries none. Exits 126 and 127 are also what `nice` returns for a command it could not start.
  */
-export function infraEvidence({ error, startedAt, exit, signal, cpuScoped }) {
-  if (error !== undefined || !Number.isFinite(startedAt)) return { infraError: true };
+export function infraEvidence({ error, startedAt, exit, signal, cpuScoped, reason }) {
+  // PKG-715: a submitter too old to relay `memory-killed` still relays this, so it never refuses a memory kill as known red
+  if (error !== undefined || !Number.isFinite(startedAt) || reason === MEMORY_KILLED_REASON) return { infraError: true };
   const wrapperMayHaveFailed = cpuScoped !== false || exit === 126 || exit === 127;
   return (exit === 0 && !signal) || !wrapperMayHaveFailed ? { infraError: false } : {};
 }
@@ -93,11 +107,11 @@ export function cpuQuotaPercent(cores) {
   return percent;
 }
 
-/** The argv that runs `argv` in its own scope capped at `grantCores` cores (named `unit` when given; `measureMemory` turns memory accounting on, with no cap). A `null` grant makes a scope for lifetime only, with no quota. `expandFlag: false` (a host that rejects the flag) omits `--expand-environment=no`. Spawns nothing. */
-export function cpuLimitArgv(grantCores, argv, { unit, measureMemory = false, expandFlag = true } = {}) {
+/** The argv that runs `argv` in its own scope capped at `grantCores` cores (named `unit` when given; `measureMemory` turns memory accounting on, with no cap). A `null` grant makes a scope for lifetime only, with no quota. `expandFlag: false` (a host that rejects the flag) omits `--expand-environment=no`. A measured scope also sets `OOMPolicy=continue` unless `oomPolicy: false`. Spawns nothing. */
+export function cpuLimitArgv(grantCores, argv, { unit, measureMemory = false, expandFlag = true, oomPolicy = true } = {}) {
   const uncapped = grantCores === null;
   if (!uncapped && (!Number.isFinite(grantCores) || grantCores <= 0)) throw new Error(`cpuLimitArgv: grantCores must be positive and finite, got ${grantCores}`);
-  return ['systemd-run', '--user', '--scope', ...(expandFlag ? [EXPAND_FLAG] : []), ...(unit ? [`--unit=${unit}`] : []), ...(uncapped ? [] : ['-p', `CPUQuota=${cpuQuotaPercent(grantCores)}%`]), ...(measureMemory ? ['-p', 'MemoryAccounting=yes'] : []), '--quiet', '--collect', '--', ...argv];
+  return ['systemd-run', '--user', '--scope', ...(expandFlag ? [EXPAND_FLAG] : []), ...(unit ? [`--unit=${unit}`] : []), ...(uncapped ? [] : ['-p', `CPUQuota=${cpuQuotaPercent(grantCores)}%`]), ...(measureMemory ? ['-p', 'MemoryAccounting=yes', ...(oomPolicy ? ['-p', OOM_POLICY] : [])] : []), '--quiet', '--collect', '--', ...argv];
 }
 
 /** A pull agent's `remote-exec` supervisor scope: deterministic per execution, and a name systemd accepts. */
@@ -163,7 +177,7 @@ export function spawnInCpuScope(spawnFn, { resolved, platform = process.platform
   if (grantTooSmall && resolved?.mode === 'require') throw unenforceable();
   if (!enforce) return { child: spawnFn(cmd, args, options), unit: null };
   const unit = cpuScopeUnit(leaseId);
-  const [file, ...wrapped] = cpuLimitArgv(grantCores, [cmd, ...args], { unit, measureMemory: resolved.memory?.available === true, expandFlag: expandFlagOf(resolved) });
+  const [file, ...wrapped] = cpuLimitArgv(grantCores, [cmd, ...args], { unit, measureMemory: resolved.memory?.available === true, expandFlag: expandFlagOf(resolved), oomPolicy: resolved.oomPolicy });
   return { child: spawnFn(file, wrapped, options), unit };
 }
 
@@ -175,8 +189,8 @@ export function resolveCpuLimit(cfg, deps = {}) {
   const mode = cfg.cpuLimit;
   const memoryMode = cfg.memoryLimit ?? 'off';
   if (mode === 'off') return { mode, available: false, reason: 'off', memory: { mode: memoryMode, available: false, reason: 'off' } };
-  const { cpu, memory, expandFlag } = probeCgroupControllers(deps);
-  return { mode, ...cpu, ...(expandFlag === false ? { expandFlag } : {}), memory: { mode: memoryMode, ...(memoryMode === 'off' ? { available: false, reason: 'off' } : memory) } };
+  const { cpu, memory, expandFlag, oomPolicy } = probeCgroupControllers(deps);
+  return { mode, ...cpu, ...(expandFlag === false ? { expandFlag } : {}), ...(oomPolicy === false ? { oomPolicy } : {}), memory: { mode: memoryMode, ...(memoryMode === 'off' ? { available: false, reason: 'off' } : memory) } };
 }
 
 /** BRAIN-695: what a lease on this host is held to: `{cpu: "enforced"|"unenforced", memory: "measured"|"off"|"unavailable", reason}`. */
@@ -262,6 +276,7 @@ export function scopeCgroupDir(unit, { pid, uid = process.getuid?.(), readFile =
  */
 export function scopeMemoryPeakTracker(reader) {
   let peak = null;
+  let oomKills = null;
   return {
     /** Reads once more and returns the highest value seen so far (null when nothing was ever readable); never throws. */
     sample() {
@@ -271,8 +286,16 @@ export function scopeMemoryPeakTracker(reader) {
       } catch {
         // best effort: an unreadable scope leaves the previous peak
       }
+      try {
+        const kills = reader?.oomKills?.() ?? null;
+        if (kills !== null) oomKills = Math.max(oomKills ?? 0, kills);
+      } catch {
+        // PKG-715: a failed kill-count read never costs the peak, and the other way round
+      }
       return peak;
     },
+    /** PKG-715: the highest `oom_kill` count seen in the scope's `memory.events`, or null when it was never readable. */
+    oomKills: () => oomKills,
   };
 }
 
@@ -298,6 +321,18 @@ export function scopeMemoryPeakReader(unit, { pid, ...deps } = {}) {
         const current = num('memory.current');
         if (current !== null) currentMax = Math.max(currentMax ?? 0, current);
         return currentMax;
+      } catch {
+        return null;
+      }
+    },
+    /** PKG-715: the count on the `oom_kill ` line of the scope's `memory.events` (not `oom` nor `oom_group_kill`), or null. Never throws. */
+    oomKills() {
+      try {
+        dir ??= scopeCgroupDir(unit, { pid, ...deps });
+        if (!dir) return null;
+        const line = readFile(`${dir}/memory.events`).split('\n').find((l) => l.startsWith('oom_kill '));
+        const value = line?.slice('oom_kill '.length).trim();
+        return value !== undefined && /^\d+$/.test(value) ? Number(value) : null;
       } catch {
         return null;
       }

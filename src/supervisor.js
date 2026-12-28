@@ -78,7 +78,8 @@ import { EXCLUSIVE_DEADLINE_EXIT, EXCLUSIVE_DEADLINE_REASON, exclusiveDeadlineEx
 import { NoProgressWatchdog, NO_PROGRESS_EXIT, NO_PROGRESS_REASON, SILENCE_REASON, noProgressMessage, silenceMessage } from './no-progress.js';
 import { settleRun, isCleanPass, ranToEnd } from './result-cache.js';
 import { scrubCommandEnv } from './scrub-command-env.js';
-import { applyHeartbeatObservation, summarizeObservedCpu, sanitizeRssPeak, integratedCpuSeconds } from './observed.js';
+import { applyHeartbeatObservation, summarizeObservedCpu, integratedCpuSeconds } from './observed.js';
+import { settleMemoryKill, withObservedMemory } from './memory-kill.js';
 
 const LOG_CAP_BYTES = 50 * 1024 * 1024;
 const LOG_TRUNCATION_MARKER = '\n[lane-broker] log truncated at 50MB\n';
@@ -2759,6 +2760,9 @@ async function main() {
       result = { ...result, exit: NO_PROGRESS_EXIT, signal: null, reason: watchdogKill, ...(stopProven ? { stopProven: true } : {}), ...fields };
       logWriter.write(message);
       stderrForward?.write(message);
+    } else {
+      // PKG-715: last, so a deadline, a cancel or a watchdog wins; before finish(), so the line reaches the saved log
+      result = settleMemoryKill(result, { lease: readLease(root, ticket.id), memoryPeak, reservedBytes: started.lease.resources?.memoryBytes, write: (line) => { logWriter.write(line); stderrForward?.write(line); } });
     }
     await logWriter.finish();
     // Flush the forward pipes before exiting (BRAIN-308) -- process.exit()
@@ -2792,12 +2796,7 @@ async function main() {
       const finalLease = readLease(root, ticket.id);
       const observedCpu = summarizeObservedCpu(finalLease?.observedCpuStats);
       if (observedCpu) finalResult = { ...finalResult, observedCpu };
-      const rssPeak = sanitizeRssPeak(finalLease?.observedRssPeakBytes);
-      if (rssPeak !== undefined) finalResult = { ...finalResult, observedRssPeakBytes: rssPeak };
-      const leasePeak = sanitizeRssPeak(finalLease?.observedCgroupMemoryPeakBytes);
-      const exitPeak = memoryPeak.sample();
-      const cgroupPeak = leasePeak === undefined ? (exitPeak ?? undefined) : Math.max(leasePeak, exitPeak ?? 0);
-      if (cgroupPeak !== undefined) finalResult = { ...finalResult, observedCgroupMemoryPeakBytes: cgroupPeak };
+      finalResult = withObservedMemory(finalResult, { lease: finalLease, memoryPeak });
       const cpuSeconds = integratedCpuSeconds(finalLease?.observedCpuStats, startedAt, finalResult.endedAt);
       if (cpuSeconds !== undefined) finalResult = { ...finalResult, cpuSeconds };
       // BRAIN-431: the longest stretch with no output and no CPU, whether or not the opt-in kill is on (monitoring reads it)

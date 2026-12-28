@@ -26,7 +26,7 @@ supervisor reaping after a cancel, a signal or the silence/no-progress watchdog,
 after the stop returns, or after 15 s: a stop that did not complete is logged in the admission log as `lane-broker-cpu-scope id=<id> unit=<unit> stop-incomplete reason=<why>`
 and the lease is released anyway. A scope that is already unloaded counts as stopped. A lease without `cpuScopeUnit` (cpuLimit off, macOS, failed probe) behaves exactly as before.
 
-- The probe runs `systemd-run --user --scope -p CPUQuota=100% -p MemoryAccounting=yes --quiet sh -c <read cpu.max, then memory.peak/memory.current>` as the broker's own user and requires the
+- The probe runs `systemd-run --user --scope -p CPUQuota=100% -p MemoryAccounting=yes -p OOMPolicy=continue --quiet sh -c <read cpu.max, then memory.peak/memory.current>` as the broker's own user and requires the
   scope's `cpu.max` to read back `100000 100000`. It reports `{mode, available, reason, memory: {mode, available, reason}}`: `unsupported-platform` on macOS,
   `systemd-run-missing`, `systemd-run-exit-N: <first stderr line>`, or `cpu-max-not-applied: <readback>`. Mode `off` never probes.
 - `"require"` on a host whose probe fails makes the supervisor refuse the ticket before it queues, exit `69`, with `CPU_LIMIT_UNAVAILABLE`
@@ -37,6 +37,16 @@ and the lease is released anyway. A scope that is already unloaded counts as sto
   The placement line `lane: running on <runner> (cpu enforced, memory measured)` names the chosen runner's enforcement (a runner older than 0.62.0 reads `unknown (runner older than 0.62.0)`), and the `lane status` RUNNERS block repeats the last one placement saw.
 - Quota limits CPU time over a period, not instantaneous concurrency, and it needs a user systemd instance with the `cpu` controller delegated;
   that is what the probe checks.
+
+#### Memory kill (`memory-killed`, PKG-715)
+
+A run that fails after the kernel killed one of its processes for memory ends as failed with `reason: "memory-killed"` and `memoryPeakBytes`, locally or on a runner. The exit code is kept.
+The proof is the scope's `memory.events`: its `oom_kill` count is above 0 (the `oom` and `oom_group_kill` lines do not count) and the command did not exit 0. SIGKILL or exit 137 alone proves nothing.
+The peak is the scope's cgroup peak, else the sampled RSS peak; a run with neither keeps no reason. One line naming the peak and the booked memory goes to stderr and to the saved log (a pull run returns both streams as one, so its submitter gets the line on stdout); a log already cut at its 50 MB cap does not get it.
+A runner also marks the result `infraError: true`, which a submitter from before this version relays, so it does not refuse the kill as known red although it drops the reason.
+Any process of the run counts, a helper too: a run that then fails on something else is no longer refused as known red, since the missing helper may be why it failed. A run that exits 0 stays a pass.
+A measured scope sets `OOMPolicy=continue`. With the usual `stop`, systemd ends the whole run when one helper is killed, and the kill is not reported. So after a helper is killed the run's own command decides: a pass stays a pass, and a command that waits forever for the dead helper now ends at its enforced deadline or a watchdog instead of at once; where the deadline is only audited and no watchdog is set, it keeps waiting. A systemd that refuses the property (or `--expand-environment`) is probed again without it, and keeps the CPU quota and the memory reading; the refusal text of an older systemd is assumed. Known limit: when the main process is killed while helpers still live, the run keeps `leader-exited-group-reaped`. After any exit of the main process, a process that left the run's group and dropped its lease variables is not found: it keeps running with no time limit, since the run deadline does nothing once the main process has exited, and it holds the lease for as long as it keeps the run's output open.
+A cancel, a deadline, a watchdog kill or a reason already set wins over it. It is not a `WINDOW_FIELD` reason, so the queue needs no change. It cannot be seen on macOS (no cgroups), without a scope, or once the scope is gone before `memory.events` was read (so in all 5 trials on SkyBox where the main process itself was killed, which kept no peak either; also possible when it exits at once after its helper was killed): such a run fails as before, with no reason. Nothing is retried and no booking changes yet (PKG-716).
 
 ### Execution ceiling (`maxExecutionCpuCores`)
 
