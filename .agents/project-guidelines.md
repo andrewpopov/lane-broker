@@ -12,7 +12,7 @@
 - `tests/heavy/` (scale, soak) runs only on the master verify (`npm run test:heavy`). Do not run it by hand.
 - A test file that needs Postgres starts with `// @requires pg`; `tests/test-requirements-guard.test.js` fails a file tagged wrongly.
 - `npm run hooks` once after cloning turns on the pre-push gate (`npm run verify:fast`, lint only, takes no lane).
-- Land with `train pr add <pr>`; PR CI runs `scripts/train-gate.sh` in 4 shards, batched up to 4 PRs.
+- Land with `train pr add <pr>`; PR CI runs `scripts/train-gate.sh` in 8 shards, batched up to 4 PRs.
 - A PR never bumps the version or edits `CHANGELOG.md` or `npm-shrinkwrap.json`. Add `changes/<name>.md` with `bump: patch|minor|major` frontmatter ([`changes/README.md`](../changes/README.md)). The train cuts the version, the changelog and the `v<version>` tag, and the registry publishes from the tag. Test-, docs- or config-only PRs need no fragment.
 - A PR that edits `scripts/train-gate.sh` or `.lane-broker.json` (the `gatePaths`) is not landable by the train; it lands on the operator path.
 - Release, install, upgrade, rollback and recovery: [`docs/guides/operations.md`](../docs/guides/operations.md).
