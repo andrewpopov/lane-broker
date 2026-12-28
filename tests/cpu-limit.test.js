@@ -176,6 +176,38 @@ test('scope memory reader: memory.peak when present, else the running max of mem
   assert.equal(gone.read(), null);
 });
 
+test('scope oom reader: the count on the `oom_kill ` line of memory.events, never the `oom` or `oom_group_kill` line', () => {
+  const unit = 'lane-oom.scope';
+  const base = `/sys/fs/cgroup/app.slice/${unit}`;
+  const files = { '/proc/7/cgroup': `0::/app.slice/${unit}\n`, [`${base}/memory.events`]: 'low 0\nhigh 0\nmax 4\noom 7\noom_kill 2\noom_group_kill 5\n' };
+  const readFile = (p) => {
+    if (!(p in files)) throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+    return files[p];
+  };
+  assert.equal(scopeMemoryPeakReader(unit, { pid: 7, readFile }).oomKills(), 2);
+});
+
+test('scope oom reader: a missing file, a missing line, `oom_kill x` and `oom_kill -1` each give null and never throw', () => {
+  const unit = 'lane-oom.scope';
+  const base = `/sys/fs/cgroup/app.slice/${unit}`;
+  const readerFor = (events) => scopeMemoryPeakReader(unit, {
+    pid: 7,
+    readFile: (p) => {
+      if (p === '/proc/7/cgroup') return `0::/app.slice/${unit}\n`;
+      if (p === `${base}/memory.events` && events !== undefined) return events;
+      throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+    },
+  });
+  assert.equal(readerFor(undefined).oomKills(), null, 'missing file');
+  assert.equal(readerFor('oom 3\noom_group_kill 1\n').oomKills(), null, 'missing line');
+  assert.equal(readerFor('oom_kill x\n').oomKills(), null, 'not a number');
+  assert.equal(readerFor('oom_kill -1\n').oomKills(), null, 'negative');
+  assert.equal(readerFor('oom_kill 1.5\n').oomKills(), null, 'not whole');
+  assert.equal(readerFor('oom_kill 0\n').oomKills(), 0);
+  const gone = scopeMemoryPeakReader(unit, { pid: 8, readFile: () => { throw new Error('gone'); }, uid: 1, exists: () => false });
+  assert.equal(gone.oomKills(), null, 'no scope directory');
+});
+
 test('MEM-OVER: only when the measured cgroup peak exceeds the booked memory', () => {
   assert.equal(memOver({ observedCgroupMemoryPeakBytes: 3e9 }, { memoryBytes: 2e9 }), true);
   assert.equal(memOver({ observedCgroupMemoryPeakBytes: 2e9 }, { memoryBytes: 2e9 }), false);

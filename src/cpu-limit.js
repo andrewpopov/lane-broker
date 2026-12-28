@@ -262,6 +262,7 @@ export function scopeCgroupDir(unit, { pid, uid = process.getuid?.(), readFile =
  */
 export function scopeMemoryPeakTracker(reader) {
   let peak = null;
+  let oomKills = null;
   return {
     /** Reads once more and returns the highest value seen so far (null when nothing was ever readable); never throws. */
     sample() {
@@ -271,8 +272,16 @@ export function scopeMemoryPeakTracker(reader) {
       } catch {
         // best effort: an unreadable scope leaves the previous peak
       }
+      try {
+        const kills = reader?.oomKills?.() ?? null;
+        if (kills !== null) oomKills = Math.max(oomKills ?? 0, kills);
+      } catch {
+        // PKG-715: a failed kill-count read never costs the peak, and the other way round
+      }
       return peak;
     },
+    /** PKG-715: the highest `oom_kill` count seen in the scope's `memory.events`, or null when it was never readable. */
+    oomKills: () => oomKills,
   };
 }
 
@@ -298,6 +307,18 @@ export function scopeMemoryPeakReader(unit, { pid, ...deps } = {}) {
         const current = num('memory.current');
         if (current !== null) currentMax = Math.max(currentMax ?? 0, current);
         return currentMax;
+      } catch {
+        return null;
+      }
+    },
+    /** PKG-715: the count on the `oom_kill ` line of the scope's `memory.events` (not `oom` nor `oom_group_kill`), or null. Never throws. */
+    oomKills() {
+      try {
+        dir ??= scopeCgroupDir(unit, { pid, ...deps });
+        if (!dir) return null;
+        const line = readFile(`${dir}/memory.events`).split('\n').find((l) => l.startsWith('oom_kill '));
+        const value = line?.slice('oom_kill '.length).trim();
+        return value !== undefined && /^\d+$/.test(value) ? Number(value) : null;
       } catch {
         return null;
       }

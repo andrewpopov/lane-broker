@@ -38,6 +38,14 @@ and the lease is released anyway. A scope that is already unloaded counts as sto
 - Quota limits CPU time over a period, not instantaneous concurrency, and it needs a user systemd instance with the `cpu` controller delegated;
   that is what the probe checks.
 
+#### Memory kill (`memory-killed`, PKG-715)
+
+A run that fails after the kernel killed one of its processes for memory ends as failed with `reason: "memory-killed"` and `memoryPeakBytes`, locally or on a runner. The exit code is kept.
+The proof is the scope's `memory.events`: its `oom_kill` count is above 0 (the `oom` and `oom_group_kill` lines do not count) and the command did not exit 0. SIGKILL or exit 137 alone proves nothing.
+The peak is the scope's cgroup peak, else the sampled RSS peak; a run with neither keeps no reason. One line naming the peak and the booked memory goes to the saved log and to stderr.
+Any process of the run counts, a helper too: a run that then fails on something else is no longer refused as known red, since the missing helper may be why it failed. A run that exits 0 stays a pass.
+A cancel, a deadline, a watchdog kill or a reason already set wins over it. It is not a `WINDOW_FIELD` reason, so the queue needs no change. It cannot be seen on macOS (no cgroups), without a scope, or once the scope is gone before `memory.events` was read (possible when the main process itself was killed): such a run fails as before, with no reason. Nothing is retried and no booking changes yet (PKG-716).
+
 ### Execution ceiling (`maxExecutionCpuCores`)
 
 A lane may set a positive-integer `maxExecutionCpuCores` independently of its reservation:

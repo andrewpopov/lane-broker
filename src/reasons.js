@@ -16,11 +16,18 @@ export const WINDOW_FIELD = Object.freeze({
 export const SETTLEMENT_REASONS = Object.freeze(Object.keys(WINDOW_FIELD));
 
 /**
+ * PKG-715: the kernel killed a process of the run for memory and the run failed. It carries `memoryPeakBytes`, not a window, and is kept
+ * out of `WINDOW_FIELD` on purpose: the queue strips each `WINDOW_FIELD` entry when a cancel wins over a `guard` result, so an entry there
+ * would need a live database change. A memory kill has no `guard`; the broker did not make it.
+ */
+export const MEMORY_KILLED_REASON = 'memory-killed';
+
+/**
  * The settlement fields every relay of a command's terminal record forwards, so a kill's reason survives each hop instead of reading as a bare exit.
- * Only a completed record relays: a cancel recorded before publication wins, so its result never keeps a kill reason. A reason is relayed only with its finite window; `deadlineMs`, `deadlineSource`, `lastOutput`, `deadline`, `guard` and `stopProven` ride with it. Empty for any other record.
+ * Only a completed record relays: a cancel recorded before publication wins, so its result never keeps a kill reason. A reason is relayed only with its finite window (`memoryPeakBytes` for a memory kill); `deadlineMs`, `deadlineSource`, `lastOutput`, `deadline`, `guard` and `stopProven` ride with it. Empty for any other record.
  */
 export function relayedSettlement(record) {
-  const windowField = WINDOW_FIELD[record?.reason];
+  const windowField = record?.reason === MEMORY_KILLED_REASON ? 'memoryPeakBytes' : WINDOW_FIELD[record?.reason];
   if (record.kind !== 'completed' || windowField === undefined || !Number.isFinite(record[windowField])) return {};
   return {
     reason: record.reason,
