@@ -107,6 +107,23 @@ const scenarios = {
     assert.equal(typeof calls.find(([n]) => n === 'ld_claim')[1][2], 'string');
   },
 
+  'a machine with room for one 4-core test claims one while it is not yet admitted, and two with room for two (PKG-697)': async (w, rw, load) => {
+    const { claimOnce, claimFigures } = await load('agent/claims.js');
+    const s1 = await w.as(logins.s1);
+    for (const n of [1, 2]) {
+      await call(s1, 'ld_enqueue', tid(n), 'repoA', 'default', `lk${n}`, { protocol: 1 }, { cpuCores: 4 }, { key: 'k', sha256: 'x', bytes: 1, blobs: [] }, [], 4, 2 ** 20, 0);
+    }
+    writeGlobalConfig(rw.ctx.home, { schedulerMode: 'active', cpuAdmissionPercent: 100, cpuReserveCores: 1, memoryReserveBytes: 0 });
+    const core = await coreFor(rw, load, []);
+    const attempt = (cores) => claimOnce({ core, remoteRoot: rw.root, block: open, figures: (ask) => claimFigures({
+      ...ask, host: { cpuCores: cores, memoryBytes: 2 ** 36 }, measure: async () => ({ hostBusyCores: 0, cores }), memoryReader: () => ({ totalBytes: 2 ** 36, availableBytes: 2 ** 35, macPressure: null }),
+    }) });
+    assert.equal((await attempt(5)).status, 'claimed');
+    assert.equal((await attempt(5)).status, 'none', 'the first claim holds all 4 cores before it is admitted');
+    assert.equal((await w.ticket(tid(2))).state, 'queued');
+    assert.equal((await attempt(9)).status, 'claimed');
+  },
+
   'none leaves no pending req, and upgrade is answered, clears the req and is not an error': async (w, rw, load) => {
     const { claimOnce } = await load('agent/claims.js');
     const { readPendingClaim } = await load('agent/store.js');
@@ -305,7 +322,7 @@ const canaries = [
   ['a claim whose answer was lost is replayed under the same req however old it is, and adopts exactly one ticket', CLAIMS, ['const req = pending?.req ?? randomUUID();', 'const req = randomUUID();']],
   ['a crash after the record and before the pending delete: the replay adopts the record unchanged', CLAIMS, ['if (!core.table.get(execId)) core.table.put(', 'core.table.put(']],
   ['null headroom makes no claim and leaves no req; shadow mode claims a 64 GiB ticket with finite figures sent as a decimal string', CLAIMS,
-    ["const offered = await figures({ executions: () => liveExecutions(core.table.all(), remoteRoot) });\n  if (!offered) return { status: 'skipped', reason: 'no-headroom' };", 'const offered = (await figures()) ?? { freeCpu: Infinity, freeMem: Infinity };'], /invalid input syntax for type bigint/],
+    ["const offered = await figures({ executions: () => liveExecutions(counted = core.table.all(), remoteRoot) });\n  if (!offered) return { status: 'skipped', reason: 'no-headroom' };", 'const offered = (await figures()) ?? { freeCpu: Infinity, freeMem: Infinity };'], /invalid input syntax for type bigint/],
   ['none leaves no pending req, and upgrade is answered, clears the req and is not an error', CLAIMS, ["a.status !== 'none' && a.status !== 'upgrade'", "a.status !== 'none'"], /ld_claim answered/],
   ['an upgrade answer stops the claim loop for good: no further ld_claim, and every tick logs it', 'agent/run.js', ["if (answer.status === 'upgrade') upgradeRequired = true;", 'if (false) upgradeRequired = true;']],
   ['the schedule window is respected: outside it, or too close to its close, no ld_claim is made', CLAIMS, ["if (!available) return 'outside-schedule';", '']],

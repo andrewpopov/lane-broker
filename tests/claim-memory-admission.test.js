@@ -14,13 +14,13 @@ const GIB = 2 ** 30;
 const MIB = 2 ** 20;
 const GLOBAL = { schedulerMode: 'active', capacity: 10, maxLaneWeight: 4, cpuAdmissionPercent: 100, cpuReserveCores: 1 };
 
-const lease = (id, { requested, observed, observedAgeMs = 0 }) => ({
+const lease = (id, { requested, observed, observedAgeMs = 0, cpuCores = 1 }) => ({
   id, key: `r:${id}`, bootId: bootId(), supervisorPid: process.pid, supervisorStart: null, childPgid: null, heartbeatAt: Date.now(), weight: 1,
-  state: LEASE_STATE.RUNNING, resources: { cpuCores: 1, memoryBytes: requested },
+  state: LEASE_STATE.RUNNING, resources: { cpuCores, memoryBytes: requested },
   ...(observed === undefined ? {} : { observedMemoryBytes: observed, observedAt: Date.now() - observedAgeMs }),
 });
 
-async function figuresFor(load, { total, available, reserve, leases, queued = [] }, executions = () => []) {
+async function figuresFor(load, { total, available, reserve, leases, queued = [], cores }, executions = () => []) {
   const { claimFigures } = await load(CLAIMS);
   const { state, home } = freshEnv();
   const saved = [process.env.LANE_BROKER_HOME, process.env.LANE_BROKER_STATE];
@@ -30,16 +30,18 @@ async function figuresFor(load, { total, available, reserve, leases, queued = []
     writeGlobalConfig(home, { ...GLOBAL, memoryReserveBytes: reserve });
     const held = leases.map((spec, i) => lease(`held${i}`, spec));
     held.forEach((l) => writeLease(state, l));
-    for (const [id, memoryBytes] of queued) {
-      await enqueue(state, { id, key: `r:${id}`, repoId: id, weight: 1, resources: { cpuCores: 1, memoryBytes }, cwd: process.cwd(), cmd: ['true'], supervisorPid: process.pid, supervisorStart: null, logPath: '/dev/null', resultPath: '/dev/null' });
+    for (const [id, memoryBytes, cpuCores = 1] of queued) {
+      await enqueue(state, { id, key: `r:${id}`, repoId: id, weight: 1, resources: { cpuCores, memoryBytes }, cwd: process.cwd(), cmd: ['true'], supervisorPid: process.pid, supervisorStart: null, logPath: '/dev/null', resultPath: '/dev/null' });
     }
     const cfg = loadGlobalConfig({ home });
-    const offered = await claimFigures({ cfg, executions, memoryReader: () => ({ totalBytes: total, availableBytes: available, macPressure: null }) });
+    // `cores` fixes the machine and leaves it idle, so the free CPU is exact: cores less the 1-core reserve and the leases.
+    const cpu = cores === undefined ? {} : { host: { cpuCores: cores, memoryBytes: total }, measure: async () => ({ hostBusyCores: 0, cores }) };
+    const offered = await claimFigures({ cfg, executions, memoryReader: () => ({ totalBytes: total, availableBytes: available, macPressure: null }), ...cpu });
     assert.notEqual(offered, null, 'headroom could be measured');
     const admits = (candidateBytes) => evaluateMemoryAdmission({
       memoryInfo: { totalBytes: total, availableBytes: available }, heldLeases: held, candidateResources: { cpuCores: 1, memoryBytes: candidateBytes }, cfg,
     });
-    return { freeMem: offered.freeMem, admits };
+    return { freeCpu: offered.freeCpu, budgetCpu: offered.budgetCpu, freeMem: offered.freeMem, offered, admits };
   } finally {
     for (const [key, value] of [['LANE_BROKER_HOME', saved[0]], ['LANE_BROKER_STATE', saved[1]]]) {
       if (value === undefined) delete process.env[key];
@@ -128,3 +130,66 @@ test('a 2.6 GiB host with a 1 GiB reserve does not offer memory for a 2 GiB tick
 
 test('canary: offering the OS-available memory less the reserve fails the stalled-host test', () => assertCanaryFails(CLAIMS,
   ['clampMem(admissibleMem - queuedMem - pendingMem)', 'clampMem(headroom.memoryBytes)'], stalledHostScenario));
+
+// PKG-697: a budget of 4 cores fits one 4-core test.
+const ONE_TEST = { total: 64 * GIB, available: 40 * GIB, reserve: GIB, leases: [], cores: 5 };
+const claimed = (laneId, cpuCores = 4) => () => [{ weight: 1, cpuCores, memoryBytes: GIB, laneId }];
+
+async function pendingCpuScenario(load) {
+  assert.equal((await figuresFor(load, ONE_TEST)).freeCpu, 4, 'the idle machine offers its whole budget');
+  assert.equal((await figuresFor(load, ONE_TEST, claimed(null))).freeCpu, 0, 'the claimed test not yet admitted holds its 4 cores');
+  assert.equal((await figuresFor(load, ONE_TEST, claimed(null, 8))).freeCpu, 0, 'never below 0');
+  assert.equal((await figuresFor(load, { ...ONE_TEST, cores: 9 }, claimed(null))).freeCpu, 4, 'with room for two, the second still fits');
+}
+
+test('a claimed execution not yet admitted is charged against the offered CPU (PKG-697)', () => pendingCpuScenario(realSrc));
+
+test('canary: not charging unadmitted executions fails the pending-CPU test', () => assertCanaryFails(CLAIMS,
+  ['headroom.cpuCores - unleasedCpu', 'headroom.cpuCores'], pendingCpuScenario));
+
+async function countedOnceCpuScenario(load) {
+  const roomForTwo = { ...ONE_TEST, cores: 9 };
+  const leased = { ...roomForTwo, leases: [{ requested: GIB, observed: GIB, cpuCores: 4 }] };
+  assert.equal((await figuresFor(load, leased, claimed('held0'))).freeCpu, 4, 'an execution that is a lease is charged by the lease alone');
+  const waiting = { ...roomForTwo, queued: [['q1', GIB, 4]] };
+  assert.equal((await figuresFor(load, waiting, claimed('q1'))).freeCpu, 4, "this runner's own execution in the local queue is charged once");
+}
+
+test('a claimed execution that is leased or queued locally is charged its CPU once (PKG-697)', () => countedOnceCpuScenario(realSrc));
+
+test('canary: dropping own locally queued executions from the CPU charge fails the counted-once test', () => assertCanaryFails(CLAIMS,
+  ['unadmittedExecutions(own, new Set(leases.map((l) => l.id)))', 'unadmittedExecutions(own, known)'], countedOnceCpuScenario));
+
+async function otherQueueScenario(load) {
+  const { claimCapacity } = await load(CLAIMS);
+  const waiting = { ...ONE_TEST, queued: [['other', GIB, 4]] };
+  const { offered } = await figuresFor(load, waiting);
+  assert.equal(offered.freeCpu, 4, "a queued lane that is not this runner's claim does not lower the offered CPU");
+  assert.equal(claimCapacity(offered, [], { head_reserve: true }).cpu, offered.budgetCpu, 'nor the capacity reported to the queue');
+}
+
+test('a local queue row the agent does not own is not charged for CPU (PKG-697)', () => otherQueueScenario(realSrc));
+
+test('canary: charging every local queue row fails the foreign-row test', () => assertCanaryFails(CLAIMS,
+  ['headroom.cpuCores - unleasedCpu', 'headroom.cpuCores - unleasedCpu - queued.filter(Boolean).reduce((sum, t) => sum + leaseResources(t, cfg).cpuCores, 0)'], otherQueueScenario));
+
+async function recordScenario(load) {
+  const { claimCapacity, liveExecutions } = await load(CLAIMS);
+  const record = (subphase, claim) => ({ subphase, execId: 'none', claim: { header: { cpuCores: 4, memoryBytes: GIB }, ...claim } });
+  const offer = async (records) => (await figuresFor(load, { ...ONE_TEST, cores: 9 }, () => liveExecutions(records, '/nonexistent'))).offered;
+  assert.equal((await offer([record('DONE')])).freeCpu, 8, 'a DONE execution holds nothing');
+  assert.equal((await offer([record('FETCHING', { cpuCores: 3 })])).freeCpu, 5, "the queue's grant is charged, not the header's declaration");
+  assert.equal((await offer([record('FETCHING', { header: { cpuCores: 4, memoryBytes: GIB, laneClass: 'sim' } })])).freeCpu, 8, 'a sim holds no cores before its lease');
+  const records = [record('FETCHING'), record('STARTING'), record('DONE')];
+  const full = await offer(records);
+  assert.equal(full.freeCpu, 0);
+  assert.equal(claimCapacity(full, records, { head_reserve: true }).cpu, full.budgetCpu, 'the held claims come back, up to the budget');
+  assert.equal(claimCapacity(await offer(records.slice(0, 1)), records.slice(0, 1), { head_reserve: true }).cpu, full.budgetCpu, 'and are not counted twice');
+}
+
+test('an execution without cpuCores gives a finite offer (PKG-697)', async () => {
+  const { freeCpu } = await figuresFor(realSrc, ONE_TEST, () => [{ weight: 1, memoryBytes: GIB, laneId: null }]);
+  assert.equal(freeCpu, 4);
+});
+
+test('the offered CPU counts live claims at their grant and the reservation adds them back (PKG-697)', () => recordScenario(realSrc));
