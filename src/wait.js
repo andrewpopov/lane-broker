@@ -10,6 +10,7 @@ import { readLedger } from './pull-ledger.js';
 import { settleAbandonedLocalAttempt } from './local-reconcile.js';
 import { isSuperseded } from './push-gate.js';
 import { readPending, settleDeadPending } from './pending.js';
+import { isLeft } from './left-attempt.js';
 
 const RECONCILE_SSH_DEADLINE_MS = 30_000;
 // Under this much of --timeout left, asking the runner cannot finish in time: keep polling so the timeout path answers 75.
@@ -171,7 +172,11 @@ export async function waitCommand(id, { timeoutMs, pullContext } = {}) {
             // out of time is not an orphan verdict: the ordinary timeout answer (75) applies
             if (outcome.timedOut || (deadline && Date.now() > deadline)) return timedOutResult();
             if (outcome.state === 'running') lastReconcileAt = Date.now();
-            else if (outcome.state !== 'skipped') {
+            else if (outcome.state === 'unreachable' && isLeft(settledAttempt)) {
+              // PKG-708: a left ticket has no supervisor by design; the queue still holds it
+              process.stderr.write(`lane wait: ${id} was submitted with --leave and the pull queue could not be read (${outcome.state}${outcome.reason ? `: ${outcome.reason}` : ''}); it is not lost: wait again with lane wait ${id}\n`);
+              return { exitCode: 75 };
+            } else if (outcome.state !== 'skipped') {
               const runnerName = settledAttempt.transport === 'pull' ? 'the pull queue' : settledAttempt.runner ?? 'unknown';
               process.stderr.write(
                 `lane wait: ${id} is ORPHANED-REMOTE (runner ${runnerName}) -- its supervisor is gone and the runner could not settle it ` +

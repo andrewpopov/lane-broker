@@ -23,8 +23,10 @@ export function publicationOf(enriched, { placement, attemptStartedAt, refusalEx
   };
 }
 
-export function pullFinishedResult(publication, { result, decision, host, acceptedAt }, _attempt, extra) {
-  const endedAt = acceptedAt ?? Date.now();
+export function pullFinishedResult(publication, { result, decision, host, acceptedAt, finishedAt }, _attempt, extra) {
+  // PKG-708: a left ticket's entry carries the queue's own end of the run, so an old result fetched late never looks newer than a later one
+  const ends = [finishedAt, acceptedAt].filter(Number.isFinite);
+  const endedAt = ends.length > 0 ? Math.min(...ends) : Date.now();
   const runMs = Number.isFinite(result.runMs) && result.runMs >= 0 ? result.runMs : null;
   const waited = runMs === null ? null : Math.max(0, endedAt - publication.createdAt - runMs);
   return {

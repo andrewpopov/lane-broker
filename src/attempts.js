@@ -138,10 +138,12 @@ export const isStrandedWithdrawingMove = (attempt) =>
  *  phase 'probe'), stamped with THIS process's own identity as the owning
  *  supervisor. `runner` is not yet known at this point in the real dispatch
  *  flow (selection happens after), so it defaults to null. */
-export async function createAttempt(root, id, { runner = null, resources, logPath, cwd, key, refuseIf } = {}) {
+export async function createAttempt(root, id, { runner = null, resources, logPath, cwd, key, refuseIf, leaveRequested = false } = {}) {
   const attempt = {
     id,
     generation: 0,
+    // PKG-708: `--leave` is in the attempt's first write, so the attempt says it at every moment it exists (force-settle refuses on it alone)
+    ...(leaveRequested ? { leaveRequested: true } : {}),
     executor: 'remote',
     phase: 'probe',
     runner,

@@ -193,6 +193,11 @@ export async function cancelCommand(id, { exec, quiet = false, deadline, forceSe
 
   if (forceSettle) {
     const attempt = readAttempt(root, id);
+    // PKG-708: a ticket submitted with --leave is settled only by the queue; `leaveRequested` is on the attempt from its first write, so no lock or queue read is needed
+    if (attempt?.leaveRequested === true) {
+      process.stderr.write(`lane cancel: cannot force-settle ${id}: it was submitted with --leave, so only the queue settles it; use lane cancel ${id} or lane reconcile --now\n`);
+      return { exitCode: 1 };
+    }
     if (attempt?.executor !== 'remote' || attempt.moving || supervisorAlive(attempt)) {
       const reason = attempt && supervisorAlive(attempt) ? 'its supervisor is alive' : 'expected an orphaned remote attempt without an interrupted move';
       process.stderr.write(`lane cancel: cannot force-settle ${id}: ${reason}\n`);

@@ -16,7 +16,8 @@ import { sha256AndSize } from './s3-client.js';
 import { sha256Hex } from './s3-presign.js';
 import { relayedRanOn } from './ran-on.js';
 import { relayedSettlement, SPAWN_DEADLINE_REASON } from './reasons.js';
-import { atomicWriteJson, ensureDurableDir, fsyncDirectory, fsyncFile, isCancelled, LockTimeoutError, readJsonSafe } from './state.js';
+import { atomicWriteJson, ensureDurableDir, fsyncDirectory, fsyncFile, isCancelled, LockTimeoutError, readJsonSafe, testHoldAt } from './state.js';
+import { lateFileRefusals, mayLeave, rowFinishedAt } from './left-attempt.js';
 import { CappedLogWriter, LOG_CAP_BYTES, publishAttemptTerminal } from './supervisor.js';
 
 export const OBJECT_RETRY_PASSES = 5;
@@ -90,6 +91,9 @@ async function persistPull(run, patch, attemptFields = {}) {
 
 function entryFor(run, row, decision, extra = {}) {
   const runnerResult = row?.result && !isQueueAuthored(row) ? row.result : null;
+  const attempt = readAttempt(run.root, run.id);
+  // PKG-708: a left result may be fetched long after its test ended; the queue's end of the run dates it (`pullFinishedResult`)
+  const finishedAt = attempt?.leaveRequested === true ? rowFinishedAt(row) : undefined;
   return {
     logicalId: run.id,
     binding: run.envelope?.binding ?? null,
@@ -97,11 +101,12 @@ function entryFor(run, row, decision, extra = {}) {
     attemptRef: runnerResult ? row.attempt_ref ?? null : null,
     resultSha256: runnerResult ? sha256Hex(JSON.stringify(runnerResult)) : null,
     host: row?.host ?? null,
-    startedAt: readAttempt(run.root, run.id)?.startedAt ?? null,
+    startedAt: attempt?.startedAt ?? null,
     generation: run.generation,
     logBase: logSizeOf(run.logPath),
     decision,
     ...(runnerResult ? { result: runnerResult } : {}),
+    ...(finishedAt === undefined ? {} : { finishedAt }),
     ...extra,
   };
 }
@@ -279,7 +284,12 @@ async function installStaged(run, entry, warnings) {
       warnings.artifacts = `not returned: ${received.reason}`;
       return {};
     }
-    const { written, refused } = installArtifactsDurable(envelope.worktreeRoot, received.files, patterns, { installedMarkerPath: marker });
+    // PKG-708: a left result never replaces a file that changed after its ticket was submitted
+    const attempt = readAttempt(run.root, run.id);
+    const late = attempt?.leaveRequested === true ? lateFileRefusals(envelope.worktreeRoot, received.files, envelope.publication?.createdAt ?? attempt.startedAt) : { install: received.files, refused: [] };
+    const installed = installArtifactsDurable(envelope.worktreeRoot, late.install, patterns, { installedMarkerPath: marker });
+    const { written } = installed;
+    const refused = [...late.refused, ...installed.refused];
     if (refused.length > 0) warnings.artifacts = refused.map((r) => `refused ${r.path}: ${r.reason}`).join('; ');
     return { remoteArtifacts: written };
   } catch (err) {
@@ -498,6 +508,7 @@ async function enqueueStage(run) {
     const reason = await missingSnapshotObject(run);
     if (reason) return { outcome: 'lost', reason };
   }
+  await testHoldAt('pull-before-enqueue');
   return enqueueOnce({
     root: run.root, id: run.id, generation: run.generation, queue: run.queue, ledgered: () => readLedger(run.root, run.id) !== null,
     now: run.now, rowRetentionMs: run.cfg.rowRetentionMs, lockTimeoutMs: run.lockTimeoutMs,
@@ -525,7 +536,9 @@ export async function stepPullTicket(ctx) {
     // a decision like any other, so it is ledgered and published, and a recovery after a crash publishes it instead of sending the enqueue again
     if (sent.outcome === DISPATCH_KEY_REFUSED) return await afterStep(run, await guarded(run, () => settle(run, entryFor(run, null, { ...lost(DISPATCH_KEY_REFUSED_REASON, sent.reason), exit: sent.exitCode }))));
     if (sent.outcome === 'queued') await persistPull(run, { stage: 'QUEUED' }, { phase: 'running' });
-    return { state: 'waiting', next: 0 };
+    // PKG-708: a sweep tells a row the queue answered in this pass from a stale reference; `view` is null when another step had already recorded it
+    const rowSeen = sent.outcome === 'queued' && sent.view != null && readAttempt(run.root, run.id)?.leaveRequested === true;
+    return { state: 'waiting', next: 0, ...(rowSeen ? { rowSeen: true } : {}) };
   } catch (err) {
     if (err instanceof LockTimeoutError) return { state: 'contended', next: run.cfg.pollMs };
     throw err;
@@ -708,6 +721,8 @@ export async function runPullTicket(ctx) {
     if (step.state === 'unresolved') return { outcome: 'unresolved', reason: step.reason, exitCode: step.exitCode };
     if (step.state === 'withdrawn') return { outcome: 'withdrawn', ...(step.proof ? { proof: true, reason: step.reason } : {}) };
     if (step.state === 'gone' || step.state === 'stale') return { outcome: step.state };
+    // PKG-708: `--leave`: the queue holds the test, so the supervisor ends here and publishes nothing; the attempt and any cancel marker stay for the reconcile
+    if (ctx.leaveWhenQueued && mayLeave(step, readAttempt(ctx.root, ctx.id), ctx.cancelRequested?.() === true || isCancelled(ctx.root, ctx.id))) return { outcome: 'left' };
     await sleep(step.next ?? settingsOf(ctx).pollMs);
   }
 }
