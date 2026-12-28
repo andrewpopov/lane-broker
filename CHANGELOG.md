@@ -8,6 +8,10 @@ reference restates it as of the installed 0.34.0.** Its release commits
 (`lane-broker <version> (...)`) are the other release-by-release source; this
 changelog keeps the fleet-specific incidents and install notes that are not there.
 
+## 0.151.1
+
+- The capacity a pull runner reports with a claim no longer includes the cores of a claimed simulation that holds no lease, so the queue does not hold cores for a ticket the runner cannot reach (PKG-697). (#434)
+
 ## 0.151.0
 
 - A run that fails after the kernel killed one of its processes for memory now records `reason: "memory-killed"` and `memoryPeakBytes`, locally and through every remote hop, and keeps its exit code. The proof is the scope's `memory.events` `oom_kill` count; macOS has no detection.

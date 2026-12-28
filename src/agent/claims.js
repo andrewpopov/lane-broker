@@ -128,20 +128,22 @@ export async function claimFigures({ cfg = loadGlobalConfig(), host = detectReso
   const queuedMem = queued.filter(Boolean).reduce((sum, t) => sum + leaseResources(t, cfg).memoryBytes, 0);
   const unleasedCpu = unadmittedExecutions(own, new Set(leases.map((l) => l.id))).reduce((sum, e) => sum + (Number(e.cpuCores) || 0), 0);
   const pendingMem = pending.reduce((sum, e) => sum + e.memoryBytes, 0);
-  return { freeCpu: Math.max(0, headroom.cpuCores - unleasedCpu), freeMem: clampMem(admissibleMem - queuedMem - pendingMem), budgetCpu, budgetMem, freeWeight, weightLimit };
+  return { freeCpu: Math.max(0, headroom.cpuCores - unleasedCpu), freeMem: clampMem(admissibleMem - queuedMem - pendingMem), budgetCpu, budgetMem, freeWeight, weightLimit, leasedLaneIds: new Set(heldLeases.map((l) => l.id)) };
 }
 
 /**
  * BRAIN-1099: what this runner could offer once its own claims end, its free figures plus what those claims hold (CPU and memory capped at their budgets). Outside
  * load stays counted, so the queue holds back only for a head this runner can really reach. Null unless the queue supports the reservation.
  */
-export function claimCapacity(offered, records, registered) {
+export function claimCapacity(offered, records, registered, remoteRoot) {
   if (registered?.head_reserve !== true || !Number.isFinite(offered.budgetCpu)) return null;
   const live = records.filter((r) => r.subphase !== 'DONE');
-  const heldCpu = live.reduce((sum, r) => sum + (r.claim.cpuCores ?? r.claim.header?.cpuCores ?? 0), 0);
+  // PKG-697: a sim's cores come back only if a lease charged them against freeCpu.
+  const charged = live.filter((r) => r.claim.header?.laneClass !== 'sim' || offered.leasedLaneIds?.has(readLaneId(remoteRoot, r.execId)));
+  const heldCpu = charged.reduce((sum, r) => sum + (r.claim.cpuCores ?? r.claim.header?.cpuCores ?? 0), 0);
   const heldMem = live.reduce((sum, r) => sum + (r.claim.header?.memoryBytes ?? 0), 0);
   const weight = registered.claim_weight === true && Number.isFinite(offered.freeWeight) ? { freeWeight: offered.freeWeight, weightLimit: offered.weightLimit } : {};
-  return { cpu: Math.min(offered.budgetCpu, offered.freeCpu + heldCpu), mem: Math.min(offered.budgetMem ?? MAX_FREE_MEM, clampMem(offered.freeMem + heldMem)), ...weight };
+  return { cpu: Math.min(offered.budgetCpu, offered.grantCapacityCpu ?? Infinity, (offered.localFreeCpu ?? offered.freeCpu) + heldCpu), mem: Math.min(offered.budgetMem ?? MAX_FREE_MEM, clampMem(offered.freeMem + heldMem)), ...weight };
 }
 
 /** PKG-529: the lane keys this runner's live claims have filled to their ceiling (the header's `maxConcurrent`, else 1), the keys `ld_claim` must not offer again. */
@@ -242,7 +244,7 @@ export async function claimOnce({ core, remoteRoot, figures = claimFigures, bloc
   if (!pending) writePendingClaim(remoteRoot, req);
   const heldKeys = saturatedKeys(core.table.all());
   let execId;
-  const capacity = claimCapacity(offered, counted ?? core.table.all(), core.ld.registered);
+  const capacity = claimCapacity(offered, counted ?? core.table.all(), core.ld.registered, remoteRoot);
   const answer = await core.ld.claim(req, offered.freeCpu, offered.freeMem, heldKeys, hasTools, {
     live: () => {
       const current = block();
