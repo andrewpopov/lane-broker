@@ -7,6 +7,7 @@ import { loadPullRecovery, reconcileRemoteAttempt, settleLostOrphan } from './re
 import { envelopeFile, owedCancelIds } from './pull-envelope.js';
 import { heartbeatUpRunners } from './runner-unreachable.js';
 import { settleAbandonedLocalAttempts } from './local-reconcile.js';
+import { leftAndHeld } from './left-attempt.js';
 
 /**
  * BRAIN-515: settle every ORPHANED-REMOTE attempt whose runner answers, without anyone typing `lane cancel`. A runner that comes
@@ -135,7 +136,9 @@ export async function sweepOrphans(root, { globalCfg, force = false, now = Date.
           if (outcome.transport && !vouchedUp.has(attempt.runner)) downRunners.add(attempt.runner);
           if (!outcome.settled) {
             error = reconcileError(attempt.id, outcome, previousError, now);
-            if (!assumeDown && !attempt.moving && canAgeOut(error) && now - Date.parse(error.firstSeenAt) > RECONCILE_MAX_ERROR_AGE_MS) {
+            // PKG-708: a left ticket ends only through the queue: never aged out by guess, and no error while the queue answered and holds it
+            if (attempt.leaveRequested === true && leftAndHeld(outcome)) error = null;
+            if (error && attempt.leaveRequested !== true && !assumeDown && !attempt.moving && canAgeOut(error) && now - Date.parse(error.firstSeenAt) > RECONCILE_MAX_ERROR_AGE_MS) {
               outcome = await settleLostOrphan(root, attempt, 'reconcile-gave-up', error.reason);
               error = undefined;
             }
@@ -145,7 +148,7 @@ export async function sweepOrphans(root, { globalCfg, force = false, now = Date.
         outcome = { settled: false, state: 'error', reason: err.message || String(err) };
         error = undefined;
       }
-      if (!outcome.settled) {
+      if (!outcome.settled && error !== null) {
         errors.push(error ?? reconcileError(attempt.id, outcome, previousError, now));
       }
       results.push({

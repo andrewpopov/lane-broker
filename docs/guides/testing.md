@@ -82,6 +82,9 @@ summary: Testing hooks, verifying an install and running this repo's own tests
   durable cancel marker, so a test can land a `lane cancel` write inside the window between an expiry being recorded
   and the expiry being finalized (BRAIN-320 review fix B: a cancel that lands in that window must still win over the
   expiry). The READY file says the supervisor is there; a fixed sleep raced a loaded runner.
+- `LANE_BROKER_TEST_HOLD_AT=pull-before-enqueue` (with `LANE_BROKER_TEST_HOLD_READY` and `LANE_BROKER_TEST_HOLD_GO`) — a pull step
+  holds after the snapshot is prepared and before it sends (or replays) the enqueue, so a test can read the attempt the queue has not
+  received yet, for example that `leaveRequested` is already on it (PKG-708).
 - `LANE_BROKER_TEST_HOLD_AT=remote-exec-before-result` (with `LANE_BROKER_TEST_HOLD_READY` and `LANE_BROKER_TEST_HOLD_GO`) — `lane remote-exec`
   holds after its command has ended, before it reads the broker's result and any shutdown evidence (BRAIN-1035).
 - `LANE_BROKER_TEST_PROC_DIR` — `ops/windows-shutdown-drain/lane-shutdown-drain.sh` looks for `lane agent` processes here instead of `/proc`, so a

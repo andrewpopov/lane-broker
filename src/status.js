@@ -13,6 +13,7 @@ import { resolveClasses, bookedSims, classQueuePolicy } from './classes.js';
 import { queuedClaimsByClass } from './allocation-shadow.js';
 import { readLastSimDemandAt } from './sim-arm.js';
 import { listAttempts, supervisorAlive, moveInterruptedLabel, isStrandedWithdrawingMove } from './attempts.js';
+import { isLeft } from './left-attempt.js';
 import { readGateState } from './load.js';
 import { liveDeviceGates, readMemoryGate, renderDeviceGatesLine, sampleDevice } from './device-gates.js';
 import { readMemorySample, classifyMemorySample } from './memory.js';
@@ -381,7 +382,9 @@ export async function collectStatus({ lockTimeoutMs = 5000, scanExternal = false
       commandStartedAt: a.commandStartedAt ?? null,
       waitedMs: a.runnerPhase && a.startedAt ? nonNegative((a.commandStartedAt ?? now) - a.startedAt) : null,
       runMs: a.commandStartedAt ? nonNegative(now - a.commandStartedAt) : null,
-      orphaned: !supervisorAlive(a),
+      // PKG-708: a ticket submitted with --leave waits in the queue with no supervisor by design: not an orphan
+      left: isLeft(a),
+      orphaned: !supervisorAlive(a) && !isLeft(a),
       moveInterrupted: !supervisorAlive(a) ? moveInterruptedLabel(a.id, a) : null,
       reconcilable: isStrandedWithdrawingMove(a),
       awaitingProof: supervisorAlive(a) ? (a.awaitingProof ?? null) : null,
@@ -775,7 +778,7 @@ export function renderStatusText(status) {
       for (const r of status.remote) {
         const sweepError = sweepErrors.get(r.id);
         const orphanDetails = `age ${fmtMs(r.elapsedMs)}${sweepError ? `, last sweep error: ${sweepError}` : ''}`;
-        const flag = r.moveInterrupted ? `  [${r.moveInterrupted}] — ${r.reconcilable ? `reconciles automatically once ${r.runner} and the destination answer (or: lane cancel ${r.id})` : `reconcile with: lane cancel ${r.id}`}` : r.awaitingProof ? `  awaiting proof from ${r.awaitingProof.runner} since ${new Date(r.awaitingProof.since).toTimeString().slice(0, 5)} (dropped)` : r.orphaned ? `  [ORPHANED-${r.transport === 'pull' ? 'PULL' : 'REMOTE'}] — ${orphanDetails} (lane cancel ${r.id})` : '';
+        const flag = r.moveInterrupted ? `  [${r.moveInterrupted}] — ${r.reconcilable ? `reconciles automatically once ${r.runner} and the destination answer (or: lane cancel ${r.id})` : `reconcile with: lane cancel ${r.id}`}` : r.awaitingProof ? `  awaiting proof from ${r.awaitingProof.runner} since ${new Date(r.awaitingProof.since).toTimeString().slice(0, 5)} (dropped)` : r.orphaned ? `  [ORPHANED-${r.transport === 'pull' ? 'PULL' : 'REMOTE'}] — ${orphanDetails} (lane cancel ${r.id})` : r.left ? `  [left] — waiting in the queue; settled by lane reconcile or lane wait ${r.id}${sweepError ? ` (last sweep error: ${sweepError})` : ''}` : '';
         const pullWhere = r.transport === 'pull' ? `pull${r.pullHost ? `@${r.pullHost}` : ''}  stage=${r.pullStage ?? '-'}${r.pullUnplaceable ? ` queued (unplaceable: ${r.pullUnplaceable})` : ''}  phase=${r.phase}  elapsed=${fmtMs(r.elapsedMs)}${r.requiredTags?.length > 0 ? `  tags=[${r.requiredTags.join(', ')}]` : ''}` : null;
         const where = pullWhere ?? (r.runnerPhase ? (r.commandStartedAt ? `running@${r.runner}  run=${fmtMs(r.runMs)}  waited=${fmtMs(r.waitedMs)}` : `queued@${r.runner}  waited=${fmtMs(r.waitedMs)}`) : `runner=${r.runner ?? '-'}  phase=${r.phase}  elapsed=${fmtMs(r.elapsedMs)}`);
         lines.push(`  ${r.id}${r.key ? `  ${r.key}` : ''}  ${where}${flag}`);
@@ -808,7 +811,7 @@ function writeAndFlush(stream, text) {
  *  on it (status does no ssh itself); the sweep's own 5-minute claim rate-limits it, so every status call may spawn one. */
 function spawnReconcileSweep(status) {
   if (process.env.LANE_BROKER_TEST_NO_STATUS_RECONCILE === '1') return;
-  if (!status.remote?.some((r) => r.orphaned && (!r.moveInterrupted || r.reconcilable))) return;
+  if (!status.remote?.some((r) => (r.orphaned || r.left) && (!r.moveInterrupted || r.reconcilable))) return;
   try {
     const child = spawn(process.execPath, [...childExitSafeFlags(), LANE_BIN, 'reconcile'], { detached: true, stdio: 'ignore', env: process.env });
     if (process.env.LANE_BROKER_TEST_RECONCILE_SPAWN_LOG) {

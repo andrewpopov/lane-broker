@@ -20,6 +20,7 @@ import { timeoutBudget } from './run-budget.js';
 import { QUEUE_CONNECT_TIMEOUT_MS, QUEUE_PROBE, QUEUE_QUERY_TIMEOUT_MS } from './queue-client.js';
 import { enqueueAckFile } from './pull-enqueue.js';
 import { awaitKeyedEnqueue, heldLocally } from './keyed-enqueue.js';
+import { refuseLeaveUsage, storedLogPath } from './left-attempt.js';
 import { waitCommand } from './wait.js';
 import { stampPriorityOrigin } from './priority-clock.js';
 import { isValidGroupId } from './priority.js';
@@ -296,6 +297,7 @@ export async function runCommand({
   noReuse,
   retryReason: retryReasonFlag,
   detach,
+  leave = false,
   timeoutMs,
   allowLocalSim,
   // BRAIN-320 S1d: opt-in queue timeout (relative ms) for a runner-side
@@ -369,6 +371,7 @@ export async function runCommand({
     process.stderr.write('lane run: no command given (pass it after --)\n');
     return { exitCode: 2 };
   }
+  if (leave && (!detach || dispatchKey === undefined)) return refuseLeaveUsage();
   if (ticketId !== undefined && (capabilityClass !== undefined || avoidHosts.length > 0)) {
     process.stderr.write('lane run: placement constraints cannot be combined with --id; use --dispatch-key for idempotent resubmission\n');
     return { exitCode: PLACEMENT_USAGE_EXIT };
@@ -910,7 +913,7 @@ export async function runCommand({
     }
   }
   const p = paths(root);
-  const logPath = log || path.join(p.logs, `${id}.log`);
+  const logPath = log ? storedLogPath(log, cwd, leave) : path.join(p.logs, `${id}.log`);
   const resultPath = path.join(p.results, `${id}.json`);
 
   const scrubNames = parseScrubCommandEnv(process.env[SCRUB_COMMAND_ENV_VAR]);
@@ -921,6 +924,7 @@ export async function runCommand({
     ...(pushGate ? { pushGate } : {}),
     ...(ticketId ? { clientId: true } : {}),
     ...(dispatchKey !== undefined ? { dispatchKey } : {}),
+    ...(leave ? { leave: true } : {}),
     ...(placement === null ? {} : { placementRequest: placement }),
     ...(aliasesApplied.length > 0 ? { aliasesApplied } : {}),
     key: resolved.key,
@@ -971,9 +975,7 @@ export async function runCommand({
     prioOriginAt,
     logPath,
     resultPath,
-    // Told explicitly rather than inferred from fd state on the supervisor
-    // side (BRAIN-308): a `--detach` caller's own stdio is irrelevant to the
-    // supervisor, which never even inherits it (stdio stays 'ignore' below).
+    // Told, not inferred from fd state (BRAIN-308): a `--detach` caller's stdio is irrelevant to the supervisor, which never inherits it.
     forwardOutput: !detach,
     ...(dispatchedAs ? { dispatchedAs } : {}),
     // BRAIN-347: history provenance, stamped once here and read back by the
@@ -1089,9 +1091,7 @@ export async function runCommand({
       [...supervisorNodeFlags(), supervisorPath],
       {
         detached: true,
-        // A detached caller must never hold the supervisor's pipes -- `ID=$(lane
-        // run --detach ...)` has to return immediately, so only a foreground
-        // (waiting) caller gets piped stdio to forward (BRAIN-308).
+        // A detached caller never holds the supervisor's pipes, so `ID=$(lane run --detach ...)` returns at once; only a foreground caller gets piped stdio (BRAIN-308).
         stdio: detach ? 'ignore' : ['ignore', 'pipe', 'pipe'],
         env: {
           ...process.env,
@@ -1145,7 +1145,7 @@ export async function runCommand({
       printedId = answer.id;
     }
     process.stdout.write(`${printedId}\n`);
-    process.stderr.write(`lane run: detached ${printedId}; log ${logPath}; reattach with: lane wait ${printedId}\n`);
+    process.stderr.write(`lane run: detached ${printedId}; log ${log || logPath}; reattach with: lane wait ${printedId}\n`);
     return { exitCode: 0 };
   }
 

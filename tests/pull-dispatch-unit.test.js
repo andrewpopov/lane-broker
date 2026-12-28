@@ -484,7 +484,7 @@ const CANARIES = [
   ['a probe that keeps timing out stops after its attempt budget, and a probe that cannot be sent twice (a bad password file) is not retried', 'queue-client.js', ['&& !(err instanceof QueueError)', '']],
   ['the probe budget fits a relayed tailnet and still fails a dead or slow queue within 40 seconds (BRAIN-1275)', 'queue-client.js', ['attempts: 4, connectTimeoutMs: 6_000', 'attempts: 1, connectTimeoutMs: 2_000']],
   ['a ticket\'s requested tier maps onto the queue\'s 0-9 priority column, higher claimed first, unrequested as medium', 'priority.js', ['PULL_QUEUE_BAND_START[tierRank(tier)]', '0']],
-  ['the finished result is a pure function of the publication block and the ledger entry, and the writer records one history row', 'pull-publication.js', ['const endedAt = acceptedAt ?? Date.now();', 'const endedAt = Date.now();']],
+  ['the finished result is a pure function of the publication block and the ledger entry, and the writer records one history row', 'pull-publication.js', ['const ends = [finishedAt, acceptedAt]', 'const ends = [finishedAt]']],
   ['the finished result is a pure function of the publication block and the ledger entry, and the writer records one history row', 'pull-publication.js', ['rebuilt, placement: publication.placement', 'placement: publication.placement']],
   [RELAY, 'pull-publication.js', ['    ...relayedSettlement(result),\n', '']],
   ['readiness refuses a missing credential file, an enabled lifecycle rule and a queue login that fails', 'pull-placement.js', ["  if (refusals.length > 0) return { ready: false, reason: refusals[0] };\n", '']],

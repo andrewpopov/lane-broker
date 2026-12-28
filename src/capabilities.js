@@ -28,6 +28,8 @@ export const REMOTE_DRAIN_CAPABILITY = 'remote-drain/1';
 export const DISPATCH_ONLY_CAPABILITY = 'dispatch-only/1';
 // BRAIN-700: `lane run --no-reuse` answers nothing from history (neither a cached pass nor a known-red refusal).
 export const REUSE_GREEN_CAPABILITY = 'reuse-green/1';
+// PKG-708: `lane run --detach --leave --dispatch-key` ends its supervisor once the queue holds the test; a caller checks this before passing the flag.
+export const LEAVE_CAPABILITY = 'leave/1';
 export const QUEUE_RETIER_CAPABILITY = 'queue-retier/1';
 
 // BRAIN-597: `lane runner watch|status`, the runner heartbeat feeding runner-unreachable.json.
@@ -74,6 +76,7 @@ export const CAPABILITIES = [
   SNAPSHOT_GZIP_CAPABILITY,
   SCRUB_COMMAND_ENV_CAPABILITY,
   REUSE_GREEN_CAPABILITY,
+  LEAVE_CAPABILITY,
   DEPS_KEY_FILES_CAPABILITY,
   DEPS_KEY_FILES_COVER_CAPABILITY,
   PRIORITY_GROUP_CAPABILITY,

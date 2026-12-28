@@ -56,11 +56,12 @@ import { fileURLToPath } from 'node:url';
 function usage() {
   return `Usage:
   lane --version | lane version
-  lane run [--repo <name>] [--lane <name>] [--weight <n>] [--cpu <cores>] [--memory <size>] [--priority urgent|high|medium|low] [--group <id>] [--exclusive [--exclusive-purpose upgrade|calibration] [--exclusive-deadline <dur>]] [--tag <tag>]... [--runner <name> | --target-host <name>] [--class <platform[+tag...]>] [--avoid-host <host>]... [--deadline <dur>] [--no-cache] [--no-reuse] [--retry "<why>"] [--detach [--id <ticket-id>]] [--dispatch-key <key> [--json]]
+  lane run [--repo <name>] [--lane <name>] [--weight <n>] [--cpu <cores>] [--memory <size>] [--priority urgent|high|medium|low] [--group <id>] [--exclusive [--exclusive-purpose upgrade|calibration] [--exclusive-deadline <dur>]] [--tag <tag>]... [--runner <name> | --target-host <name>] [--class <platform[+tag...]>] [--avoid-host <host>]... [--deadline <dur>] [--no-cache] [--no-reuse] [--retry "<why>"] [--detach [--id <ticket-id>]] [--dispatch-key <key> [--json]] [--leave]
            [--timeout <duration>] [--allow-local-sim] [--local] [--log <path>] -- <command...>
   lane status [--json] [--no-reconcile] [--root <remoteRoot>]
   lane status --dispatch-key <key> [--json]
            (--dispatch-key idempotency lasts while the queue keeps the ticket row, 7 days by default: use attempt-scoped keys, never resubmit one after that)
+           (--leave, with --detach and --dispatch-key: return once the queue has the test and keep no process here; lane reconcile, lane wait or lane cancel settle it)
   lane capabilities --json
   lane suggest [--repo <name>] [--days <n>] [--json]
   lane estimates [--json] [--root <stateHome>]
@@ -182,6 +183,10 @@ function parseRunArgs(args) {
         break;
       case '--detach':
         opts.detach = true;
+        break;
+      // PKG-708: validated (exit 64: needs --detach and --dispatch-key) by runCommand
+      case '--leave':
+        opts.leave = true;
         break;
       case '--timeout':
         opts.timeout = flagArgs[++i];
@@ -346,6 +351,7 @@ async function main() {
         noReuse: opts.noReuse,
         retryReason: opts.retryReason,
         detach: opts.detach,
+        leave: opts.leave === true,
         timeoutMs: opts.timeout ? parseDurationMs(opts.timeout) : undefined,
         allowLocalSim: opts.allowLocalSim,
         local: opts.local,

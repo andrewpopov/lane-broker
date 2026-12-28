@@ -78,7 +78,8 @@ export function enqueueOnce({ root, id, generation, queue, ledgered = () => fals
     if (ledgered()) return { outcome: 'settled' };
     const envelope = readEnvelope(root, id);
     const args = enqueueArgs(envelope);
-    const intent = intentOf(readAttempt(root, id));
+    const attempt = readAttempt(root, id);
+    const intent = intentOf(attempt);
     if (intent.seenRowAt !== null) return { outcome: 'queued', view: null };
     // the queue already refused this submission for good: it is decided again from the record, never sent again
     if (intent.refusal !== undefined) {
@@ -90,7 +91,13 @@ export function enqueueOnce({ root, id, generation, queue, ledgered = () => fals
     const acked = readEnqueueAck(root, id);
     if (acked?.ticketId && acked.ticketId !== id) return { outcome: DISPATCH_KEY_REFUSED, reason: `dispatch key ${args.dispatchKey} is already ticket ${acked.ticketId}; resubmit to adopt it`, exitCode: DISPATCH_KEY_REFUSED_EXIT, ticketId: acked.ticketId };
     if (crossedRestore(intent.attempts)) return { outcome: 'lost', reason: ENQUEUE_CROSSED_RESTORE };
-    if (pastRetention(intent.attempts, now(), rowRetentionMs)) return { outcome: 'lost', reason: ENQUEUE_PAST_RETENTION };
+    if (pastRetention(intent.attempts, now(), rowRetentionMs)) {
+      // PKG-708: a left ticket may sit unreconciled past the retention while its row still lives: the queue is asked before it is called lost, and nothing is sent again
+      const row = attempt?.leaveRequested === true ? await queue.get(id) : null;
+      if (row == null) return { outcome: 'lost', reason: ENQUEUE_PAST_RETENTION };
+      await persistIntent({ root, id, generation }, (current) => ({ ...current, seenRowAt: new Date(now()).toISOString() }));
+      return { outcome: 'queued', view: row };
+    }
     // nothing has been sent, so a cancel that has arrived ends the ticket here and no row is ever created; checked under the lock, before the intent is recorded
     // settled here, still under the lock that proved nothing was sent, so no other stepper can record an intent between the proof and the decision
     if (intent.attempts.length === 0 && cancelRequested()) return { outcome: CANCELLED_BEFORE_ENQUEUE, settled: await settleCancelled() };

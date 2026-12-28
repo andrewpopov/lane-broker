@@ -988,7 +988,7 @@ async function dispatchRemoteAttempt(root, enriched, globalCfg, abortSignal, reb
   };
   if (!rebind) {
     // BRAIN-321: a retried `--id` submission is the same ticket: dedup BEFORE any probe or dispatch, under the attempt's lock.
-    const created = await createAttempt(root, enriched.id, { runner: null, resources: enriched.resources, logPath: enriched.logPath, cwd: enriched.cwd, key: enriched.key, ...(enriched.clientId ? { refuseIf: () => existingTicket(root, enriched.id) } : {}) });
+    const created = await createAttempt(root, enriched.id, { runner: null, resources: enriched.resources, logPath: enriched.logPath, cwd: enriched.cwd, key: enriched.key, leaveRequested: enriched.leave === true, ...(enriched.clientId ? { refuseIf: () => existingTicket(root, enriched.id) } : {}) });
     if (created.existing) process.exit(DUPLICATE_SUBMISSION_EXIT);
   }
 
@@ -1330,7 +1330,7 @@ async function dispatchRemoteAttempt(root, enriched, globalCfg, abortSignal, reb
     } catch (err) {
       return prepareFailed(ctx, err);
     }
-    const outcome = await runPullTicket({ ...ctx, prepare: undefined });
+    const outcome = await runPullTicket({ ...ctx, prepare: undefined, leaveWhenQueued: enriched.leave === true });
     const exitCode = pullExitCode(outcome);
     // a keyed enqueue the queue refused inserted nothing: it settled as a published decision, whose reason is the caller's explanation
     if (outcome.decision?.reason === DISPATCH_KEY_REFUSED_REASON) process.stderr.write(`lane run: ${outcome.decision.detail}\n`);
@@ -1348,9 +1348,9 @@ async function dispatchRemoteAttempt(root, enriched, globalCfg, abortSignal, reb
       }
       return fallbackOrRefuse(null, outcome.reason ?? 'withdrawn from the pull queue', { neverStarted: true, noRunner: true, retryable: true });
     }
-    process.stderr.write(`lane-broker supervisor: could not settle pull ticket ${enriched.id} (${outcome.outcome})\n`);
+    if (outcome.outcome !== 'left') process.stderr.write(`lane-broker supervisor: could not settle pull ticket ${enriched.id} (${outcome.outcome})\n`);
     await finishOutput();
-    process.exit(1);
+    process.exit(outcome.outcome === 'left' ? 0 : 1);
     return { fallback: false };
   }
 

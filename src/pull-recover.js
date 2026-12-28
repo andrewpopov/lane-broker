@@ -9,13 +9,15 @@ const RECONCILE_STEP_PASSES = 3;
 export const OWED_CANCEL_PHASE_MS = 30_000;
 const SETTLED_STATE = { finished: 'adopted', cancelled: 'cancelled', lost: 'lost' };
 
-function reconcileOutcome(step) {
+function reconcileOutcome(step, attempt) {
   if (step.state === 'settled') {
     return step.already ? { settled: true, state: 'already-settled' } : { settled: true, state: SETTLED_STATE[step.decision.kind], exit: step.decision.exit };
   }
   if (step.state === 'unresolved') return { settled: false, state: 'ambiguous', reason: step.reason };
   if (step.state === 'stale' || step.state === 'gone' || step.state === 'withdrawn' || step.state === 'local') return { settled: false, state: 'skipped', reason: `pull ticket is ${step.state}` };
-  return { settled: false, state: 'running', reason: `step ${step.state}` };
+  // PKG-708: the sweep keeps a left ticket the queue still holds out of its errors, so it needs the step itself
+  const leaving = attempt?.leaveRequested === true ? { step: step.state, rowSeen: step.rowSeen === true } : {};
+  return { settled: false, state: 'running', reason: `step ${step.state}`, ...leaving };
 }
 
 const MIN_STEP_MS = 250;
@@ -40,7 +42,7 @@ export async function reconcilePullAttempt(attempt, ctxFor, { deadlineAt } = {})
       step = await stepWithin(ctxFor(attempt), deadlineAt);
       if (step === null || step.state !== 'waiting') break;
     }
-    return step === null ? TIMED_OUT : reconcileOutcome(step);
+    return step === null ? TIMED_OUT : reconcileOutcome(step, attempt);
   } catch (err) {
     if (isTransientError(err)) return { settled: false, state: 'unreachable', reason: err.message };
     throw err;
