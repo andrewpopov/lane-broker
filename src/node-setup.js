@@ -9,6 +9,7 @@ import { AgentConfigError, loadAgentConfig } from './agent/config.js';
 import { denyEntryProblem } from './agent/facts.js';
 import { ConfigError, loadEffectiveGlobalConfig } from './config.js';
 import { isPlainObject } from './config-overlays.js';
+import { paths } from './state.js';
 import { aliasOf, hostKeyState, keyPathOf, knownHostsOf, planSshBlock, repoBlock, sshConfigOf, withPinnedHost } from './ssh-hosts.js';
 
 export const UNSET = '-';
@@ -107,10 +108,10 @@ function settleFile({ file, text, apply, r, label, kept }) {
   return r.say(`wrote: ${label} ${file}`);
 }
 
-function brokerConfigProblem(brokerHome) {
+function brokerConfigProblem(brokerHome, candidate) {
   const file = path.join(brokerHome, 'config.json');
   try {
-    const { config } = loadEffectiveGlobalConfig({ home: brokerHome, readOnly: true });
+    const config = candidate ?? loadEffectiveGlobalConfig({ home: brokerHome, readOnly: true }).config;
     if (config.remoteBlobCache !== true) throw new ConfigError('"remoteBlobCache" must be true: the agent runs a pulled snapshot only from the blob cache');
     return { config };
   } catch (err) {
@@ -119,7 +120,7 @@ function brokerConfigProblem(brokerHome) {
   }
 }
 
-function agentConfigStep({ args, home, apply, r }) {
+function agentConfigStep({ args, home, apply, r, brokerPlan }) {
   const set = ['laneQueueUrl', 'runnerName', 'rustfsEndpoint'].filter((name) => args[name] !== UNSET);
   if (set.length === 0 && args.firstWork === KEEP) return r.say('skipped: agent config, no queue-url, runner-name or rustfs-endpoint given (a hand-written config stays)');
   const unset = ['laneQueueUrl', 'runnerName', 'rustfsEndpoint'].filter((name) => args[name] === UNSET);
@@ -140,7 +141,8 @@ function agentConfigStep({ args, home, apply, r }) {
   if (existing === null || typeof existing !== 'object' || Array.isArray(existing)) return r.problem(`refused: agent config ${file} is not a JSON object; it is not changed`);
   const brokerHome = existing.brokerHome ?? path.join(home, '.config', 'lane-broker');
   if (typeof brokerHome !== 'string' || !path.isAbsolute(brokerHome)) return r.problem(`refused: agent config ${file}: "brokerHome" must be an absolute path; it is not changed`);
-  const broker = brokerConfigProblem(brokerHome);
+  if (brokerPlan === undefined) return undefined;
+  const broker = brokerConfigProblem(brokerHome, brokerPlan.config);
   if (broker.problem !== undefined) return r.problem(broker.problem);
   const brokerConfig = broker.config;
   const deny = denyOf(args.deny);
@@ -190,13 +192,17 @@ const showValue = (value) => (value === undefined ? 'unset' : JSON.stringify(val
 // node lowers it here. lanePull.budgetEnforce and lanePull.budgetFallback: whether bosun's grant bounds this machine's tests, and the limit while it has none.
 function brokerConfigStep({ args, home, apply, r }) {
   const given = { memoryReserveBytes: memoryReserveOf(args.memoryReserveBytes), budgetEnforce: budgetEnforceOf(args.budgetEnforce), budgetFallback: budgetFallbackOf(args.budgetFallback) };
-  if (Object.values(given).every((value) => value.keep)) return r.say('skipped: broker config, no memoryReserveBytes, budgetEnforce or budgetFallback given (the broker config stays)');
+  if (Object.values(given).every((value) => value.keep)) {
+    r.say('skipped: broker config, no memoryReserveBytes, budgetEnforce or budgetFallback given (the broker config stays)');
+    return {};
+  }
   const refusals = Object.values(given).filter((value) => value.problem !== undefined);
   for (const { problem } of refusals) r.problem(problem);
   if (refusals.length > 0) return undefined;
   const bytes = given.memoryReserveBytes.value;
   const agentFile = path.join(home, '.config', 'lane-agent', 'config.json');
   let brokerHome = path.join(home, '.config', 'lane-broker');
+  let stateDir = process.env.LANE_BROKER_STATE || path.join(home, '.cache', 'lane-broker');
   const agentText = readText(agentFile);
   if (agentText !== null) {
     let held;
@@ -208,10 +214,13 @@ function brokerConfigStep({ args, home, apply, r }) {
     if (held === null || typeof held !== 'object' || Array.isArray(held)) return r.problem(`refused: agent config ${agentFile} is not a JSON object, so the broker home is unknown; it is not changed`);
     if (held.brokerHome !== undefined && (typeof held.brokerHome !== 'string' || !path.isAbsolute(held.brokerHome))) return r.problem(`refused: agent config ${agentFile}: "brokerHome" must be an absolute path; it is not changed`);
     brokerHome = held.brokerHome ?? brokerHome;
+    if (typeof held.stateDir === 'string' && path.isAbsolute(held.stateDir)) stateDir = held.stateDir;
   }
   const file = path.join(brokerHome, 'config.json');
   if (fs.lstatSync(file, { throwIfNoEntry: false })?.isSymbolicLink()) return r.problem(`refused: broker config ${file} is a symlink; it is not changed`);
   const heldText = readText(file);
+  const marker = paths(stateDir).classesConfigured;
+  if (heldText === null && fs.existsSync(marker)) return r.problem(`refused: broker config ${file} is missing and ${marker} records a previously configured classes policy; restore the config before applying changes`);
   let existing = {};
   try {
     existing = heldText === null ? {} : JSON.parse(heldText);
@@ -231,9 +240,12 @@ function brokerConfigStep({ args, home, apply, r }) {
   if (desired.lanePull?.budgetEnforce === true && desired.lanePull.budgetFallback?.cpuCores === undefined) {
     return r.problem(`refused: broker config ${file} would say "lanePull.budgetEnforce": true without "lanePull.budgetFallback.cpuCores", so no safe limit holds while bosun's grant is missing; give budgetFallback with cpuCores, or budgetEnforce "false"; it is not changed`);
   }
+  let config;
   try {
     // The candidate under the real overlays, read-only: no state outside the broker file changes before (or without) the write.
-    const { config, sources } = loadEffectiveGlobalConfig({ home: brokerHome, candidateText: jsonText(desired) });
+    const effective = loadEffectiveGlobalConfig({ home: brokerHome, candidateText: jsonText(desired) });
+    const { sources } = effective;
+    config = effective.config;
     if (!given.memoryReserveBytes.keep && !['config.json', 'default'].includes(sources.memoryReserveBytes) && config.memoryReserveBytes !== bytes) return r.problem(`refused: ${sources.memoryReserveBytes} in ${brokerHome} sets memoryReserveBytes ${config.memoryReserveBytes}, which overrides config.json at claim time; change or remove it, or give ${config.memoryReserveBytes}`);
   } catch (err) {
     if (!(err instanceof ConfigError)) throw err;
@@ -246,17 +258,17 @@ function brokerConfigStep({ args, home, apply, r }) {
   ].filter(([, , value]) => !value.keep);
   if (isDeepStrictEqual(existing, desired)) {
     for (const [name, read] of managed) r.ok(`${name} ${showValue(read(desired))} in ${file}`);
-    return undefined;
+    return { config };
   }
   const changed = managed.filter(([, read]) => !isDeepStrictEqual(read(existing), read(desired)));
   if (!apply) {
     for (const [name, read] of changed) r.problem(`drift: ${name} in ${file} is ${showValue(read(existing))}, want ${showValue(read(desired))}; --apply writes it`);
-    return undefined;
+    return { config };
   }
   fs.mkdirSync(brokerHome, { recursive: true, mode: 0o700 });
   writeFileAtomic(file, jsonText(desired), heldText === null ? 0o600 : modeOf(file));
   for (const [name, read] of changed) r.say(`wrote: ${name} ${showValue(read(desired))} in ${file}`);
-  return undefined;
+  return { config };
 }
 
 function sshStep({ args, home, apply, r }) {
@@ -320,7 +332,9 @@ export function runNodeSetup(args, { home = os.homedir(), out = (line) => proces
   const apply = args.mode === 'apply';
   const r = reporter(out, err);
   prereqsStep({ args, r, run });
-  for (const step of [agentConfigStep, brokerConfigStep, sshStep]) step({ args, home, apply, r });
+  const brokerPlan = brokerConfigStep({ args, home, apply, r });
+  agentConfigStep({ args, home, apply, r, brokerPlan });
+  sshStep({ args, home, apply, r });
   return r.state.problems === 0 ? 0 : 1;
 }
 

@@ -5,7 +5,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { CORE_SCHEMA, load } from 'js-yaml';
 import { makeTmpDir } from './helpers/tmp.js';
-import { loadAgentConfig } from '../src/agent/config.js';
+import { loadAgentConfig as loadAgentConfigFile } from '../src/agent/config.js';
+import { loadEffectiveGlobalConfig, loadGlobalConfig } from '../src/config.js';
 import { KEEP, UNSET, parseNodeSetupArgs, runNodeSetup } from '../src/node-setup.js';
 import { GITHUB_KNOWN_HOST } from '../src/ssh-hosts.js';
 
@@ -31,6 +32,12 @@ const setup = (home, { mode = 'apply', ...params } = {}, deps = {}) => {
   return { code, out: out.join('\n'), err: err.join('\n') };
 };
 const configFile = (home) => path.join(home, '.config', 'lane-agent', 'config.json');
+// Load fixture agent configs against their sibling broker directory, even on a runner with classes configured.
+const loadAgentConfig = ({ file, uid }) => {
+  const home = path.join(path.dirname(file), '..', 'lane-broker');
+  const { config: brokerConfig } = loadEffectiveGlobalConfig({ home, readOnly: true });
+  return loadAgentConfigFile({ file, uid, brokerConfig });
+};
 const stamp = (file) => { const { ino, mtimeMs } = fs.statSync(file); return `${ino}:${mtimeMs}`; };
 const sshConfig = (home) => fs.readFileSync(path.join(home, '.ssh', 'config'), 'utf8');
 
@@ -647,4 +654,52 @@ test('PKG-774: checking a candidate or a dry run leaves a classes marker in the 
     if (held === null) fs.rmSync(marker, { force: true });
     else fs.writeFileSync(marker, held);
   }
+});
+
+test('PKG-774: a missing broker config with a classes marker stays missing and fenced after reload', () => {
+  const home = newHome();
+  const stateDir = path.join(home, 'agent-state');
+  const marker = path.join(stateDir, 'classes-configured');
+  fs.mkdirSync(stateDir);
+  fs.writeFileSync(marker, 'planted\n');
+  fs.writeFileSync(configFile(home), JSON.stringify({ stateDir }), { mode: 0o600 });
+  const { code, err } = setup(home, { budgetEnforce: 'false' });
+  assert.equal(code, 1);
+  assert.match(err, /classes-configured.*previously configured classes policy/);
+  assert.equal(fs.existsSync(brokerConfigFile(home)), false);
+
+  const previous = process.env.LANE_BROKER_STATE;
+  try {
+    process.env.LANE_BROKER_STATE = stateDir;
+    const config = loadGlobalConfig({ home: path.dirname(brokerConfigFile(home)) });
+    assert.match(config.classesInvalid, /classes block was in force/);
+    assert.equal(fs.readFileSync(marker, 'utf8'), 'planted\n');
+  } finally {
+    if (previous === undefined) delete process.env.LANE_BROKER_STATE;
+    else process.env.LANE_BROKER_STATE = previous;
+  }
+});
+
+test('PKG-774: repairing an invalid budget fallback provisions the agent in one apply', () => {
+  const home = newHome();
+  writeBroker(home, { lanePull: { budgetEnforce: true, budgetFallback: { cpuCores: 0.1 } } });
+  const params = { ...PARAMS, budgetFallback: FALLBACK };
+  const check = setup(home, { ...params, mode: 'check' });
+  assert.equal(check.code, 1);
+  assert.match(check.err, /drift: agent config/);
+  assert.doesNotMatch(check.err, /refused:/);
+  assert.equal(readBroker(home).lanePull.budgetFallback.cpuCores, 0.1);
+  assert.equal(fs.existsSync(configFile(home)), false);
+
+  const applied = setup(home, params);
+  assert.equal(applied.code, 0, applied.err);
+  assert.deepEqual(readBroker(home).lanePull.budgetFallback, JSON.parse(FALLBACK));
+  assert.equal(JSON.parse(fs.readFileSync(configFile(home), 'utf8')).runnerName, PARAMS.runnerName);
+
+  const brokerStamp = stamp(brokerConfigFile(home));
+  fs.unlinkSync(configFile(home)); // Simulate stopping after the broker write.
+  const resumed = setup(home, params);
+  assert.equal(resumed.code, 0, resumed.err);
+  assert.equal(stamp(brokerConfigFile(home)), brokerStamp);
+  assert.equal(JSON.parse(fs.readFileSync(configFile(home), 'utf8')).runnerName, PARAMS.runnerName);
 });
