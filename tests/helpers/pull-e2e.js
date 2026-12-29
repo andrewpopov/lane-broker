@@ -27,7 +27,7 @@ async function until(fn, what, { timeoutMs = 40_000 } = {}) {
 }
 
 // a real `lane run` supervisor whose queue connections land on the harness database and whose object store is an in-process stub
-export async function pullE2E(t, w, { load, pullRunner = true, pushRunner = false, localPaused = false, ssh, globalExtra = {}, lanePull = {}, queueFail = '', queueFailCode = '', queueStall = '', queueFailGate = '' } = {}) {
+export async function pullE2E(t, w, { load, pullRunner = true, pushRunner = false, localPaused = false, ssh, globalExtra = {}, lanePull = {}, queueFail = '', queueFailCode = '', queueFailIn = '', queueStall = '', queueFailGate = '' } = {}) {
   const stub = await startS3Stub();
   t.after(() => stub.close());
   const secrets = makeTmpDir('pull-e2e-secrets-', t);
@@ -61,6 +61,7 @@ export async function pullE2E(t, w, { load, pullRunner = true, pushRunner = fals
     LANE_TEST_QUEUE_FAIL: queueFail,
     LANE_TEST_QUEUE_FAIL_CODE: queueFailCode,
     LANE_TEST_QUEUE_FAIL_GATE: queueFailGate,
+    LANE_TEST_QUEUE_FAIL_IN: queueFailIn,
     LANE_TEST_QUEUE_STALL: queueStall,
     LANE_TEST_QUEUE_FAILED: failed,
     LANE_TEST_EXIT_LOG: exits,
@@ -79,6 +80,7 @@ export async function pullE2E(t, w, { load, pullRunner = true, pushRunner = fals
     supervisorExits: () => (fs.existsSync(exits) ? fs.readFileSync(exits, 'utf8').split('\n').filter((line) => line.includes('supervisor.js')).map((line) => Number(line.split(' ').at(-1))) : []),
     unpauseLocal: () => fs.rmSync(pause, { force: true }),
     injectedFailures: (name) => (fs.existsSync(failed) ? fs.readFileSync(failed, 'utf8').split('\n').filter((line) => line === name).length : 0),
+    stalledQueryLimits: () => (fs.existsSync(failed) ? [...fs.readFileSync(failed, 'utf8').matchAll(/^stalled (.+)$/gmu)].map((match) => Number(match[1])) : []),
     queueCalls: () => queueConnectTimes().length,
     queueConnectTimes,
     lane,

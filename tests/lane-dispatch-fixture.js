@@ -1,4 +1,3 @@
-import fs from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { applyDatabaseAcls } from '../src/lane-db.js';
 import { PgCluster, roleNames, gid } from './lane-db-harness.js';
@@ -105,85 +104,6 @@ export async function setNow(world, iso) {
     world.cluster.clients.delete(client);
     world.connections.delete(login);
   }
-}
-
-/** Puts the world's queue back to schema version 6 (the 2fcebb0 functions.sql, a copy of the last release's): no 007, 008 or 009 columns, none of their function signatures. */
-export async function downgradeToV6(world) {
-  await downgradeToV8(world);
-  const su = await world.su();
-  await su.query('ALTER TABLE lane_dispatch.tickets DROP COLUMN avoid_tags, DROP COLUMN requires');
-  await su.query('ALTER TABLE lane_dispatch.cluster DROP COLUMN avoid_grace_s');
-  await su.query('DELETE FROM lane.schema_version WHERE version IN (7, 8)');
-  await su.query(fs.readFileSync(new URL('./fixtures/lane-v6-functions.sql', import.meta.url), 'utf8'));
-  await su.query('DROP FUNCTION lane_dispatch.ld_enqueue(uuid, text, text, text, jsonb, jsonb, jsonb, text[], real, bigint, int, int, boolean, text, real, text[], text[])');
-  await su.query('DROP FUNCTION lane_dispatch.ld_enqueue_fenced(text, uuid, text, text, text, jsonb, jsonb, jsonb, text[], real, bigint, int, int, boolean, text, real, text[], text[])');
-  await su.query('DROP FUNCTION lane_dispatch.ld_claim(uuid, real, bigint, text[], text[])');
-  await su.query('DROP FUNCTION lane_dispatch.ld_needed_tools()');
-}
-
-/** Puts the world's queue back to schema version 8 (the 7a8fe38 functions.sql): no 009 columns, none of the 009 function signatures. */
-export async function downgradeToV8(world) {
-  await downgradeToV9(world);
-  const su = await world.su();
-  await su.query('ALTER TABLE lane_dispatch.tickets DROP COLUMN min_cpu_cores, DROP COLUMN claimed_cpu_cores');
-  await su.query('ALTER TABLE lane_dispatch.cluster DROP COLUMN elastic_floor_after_s');
-  await su.query('DELETE FROM lane.schema_version WHERE version = 9');
-  await su.query(fs.readFileSync(new URL('./fixtures/lane-v8-functions.sql', import.meta.url), 'utf8'));
-  await su.query('DROP FUNCTION lane_dispatch.ld_enqueue(uuid, text, text, text, jsonb, jsonb, jsonb, text[], real, bigint, int, int, boolean, text, real, text[], text[], real)');
-  await su.query('DROP FUNCTION lane_dispatch.ld_enqueue_fenced(text, uuid, text, text, text, jsonb, jsonb, jsonb, text[], real, bigint, int, int, boolean, text, real, text[], text[], real)');
-  await su.query('DROP FUNCTION lane_dispatch.ld_claim(uuid, real, bigint, text[], text[], real, bigint)');
-  await su.query('DROP FUNCTION lane_dispatch.claim_need(real, real, interval, interval)');
-}
-
-/** Puts the world's queue back to schema version 14 (origin/main's functions.sql before PKG-439): no placement functions, arities, view columns or table columns, so migration 015 applies to it again. */
-export async function downgradeToV14(world) {
-  const su = await world.su();
-  await su.query('DROP VIEW lane.pull_tickets, lane.pull_principals');
-  await su.query(`DROP FUNCTION lane_dispatch.ld_placeable(text, text[], text, text, text[]), lane_dispatch.ld_placeable_detail(text, text[], text, text, text[]), lane_dispatch.ld_ticket_by_key(text, jsonb),
-    lane_dispatch.ld_known_hosts(), lane_dispatch.ld_set_platform(text, text), lane_dispatch.scarcity(text[], text, text, text[]), lane_dispatch.placeable_hosts(text[], text, text, text[]),
-    lane_dispatch.placeable_on(text, text[], text, text), lane_dispatch.unplaceable_reason(text, text[], text, text, text[]),
-    lane_dispatch.canonical_class(text), lane_dispatch.canonical_host(text), lane_dispatch.canonical_hosts(text[]), lane_dispatch.host_pins(text[]),
-    lane_dispatch.same_placement(text, text[], text[], text, text[], text[]), lane_dispatch.known_host(text), lane_dispatch.check_placement_hosts(text[]),
-    lane_dispatch.replay_view(uuid, text, text, text[], text[]), lane_dispatch.held_view(uuid, text, text, text[], text[])`);
-  await su.query('DROP FUNCTION lane_dispatch.ld_enqueue(uuid, text, text, text, jsonb, jsonb, jsonb, text[], real, bigint, int, int, boolean, text, real, text[], text[], real, text, text, text[])');
-  await su.query('DROP FUNCTION lane_dispatch.ld_enqueue_fenced(text, uuid, text, text, text, jsonb, jsonb, jsonb, text[], real, bigint, int, int, boolean, text, real, text[], text[], real, text, text, text[])');
-  await su.query('ALTER TABLE lane_dispatch.tickets DROP COLUMN capability_class, DROP COLUMN class_platform, DROP COLUMN avoid_hosts');
-  await su.query('ALTER TABLE lane_dispatch.principals DROP COLUMN platform');
-  await su.query('ALTER TABLE lane_dispatch.runners DROP COLUMN facts, DROP COLUMN unmet, DROP COLUMN deny, DROP COLUMN facts_at');
-  await su.query(`DROP FUNCTION lane_dispatch.ld_claimable_count(), lane_dispatch.ld_placeable_detail(text, text[], text, text, text[], real),
-    lane_dispatch.scarcity(text[], text, text, text[], real), lane_dispatch.placeable_hosts(text[], text, text, text[], real),
-    lane_dispatch.unplaceable_reason(text, text[], text, text, text[], real)`);
-  await su.query('ALTER TABLE lane_dispatch.runners DROP COLUMN budget_cpu, DROP COLUMN budget_mem, DROP COLUMN budget_at, DROP COLUMN IF EXISTS drain_until, DROP COLUMN IF EXISTS drain_reason, DROP COLUMN IF EXISTS drain_by, DROP COLUMN IF EXISTS drained_at');
-  await su.query('DELETE FROM lane.schema_version WHERE version IN (15, 16, 17)');
-  await su.query(fs.readFileSync(new URL('./fixtures/lane-v14-functions.sql', import.meta.url), 'utf8'));
-}
-
-/** Puts the world's queue back to schema version 12 (origin/main's functions.sql before 013): no repo_mode, no guard trigger, no audit view, no 013 function signatures. */
-export async function downgradeToV12(world) {
-  await downgradeToV14(world);
-  const su = await world.su();
-  await su.query('DROP VIEW lane.pull_repo_audit, lane.pull_principals');
-  await su.query('DROP TRIGGER principals_repo_guard ON lane_dispatch.principals');
-  await su.query('DROP FUNCTION lane_dispatch.principals_repo_guard(), lane_dispatch.ticket_repo(jsonb), lane_dispatch.eligible(text[], text, text[], text[], text), lane_dispatch.scarcity(text[], text)');
-  await su.query('DROP FUNCTION lane_dispatch.ld_placeable(text, text[], text), lane_dispatch.ld_placeable_detail(text, text[], text), lane_dispatch.ld_set_principal(text, text, text, text[], text[], int, text), lane_dispatch.ld_set_repo_mode(text, text)');
-  await su.query('DROP INDEX lane_dispatch.tickets_terminal_recent');
-  await su.query('ALTER TABLE lane_dispatch.principals DROP COLUMN repo_mode');
-  await su.query('DELETE FROM lane.schema_version WHERE version = 13');
-  await su.query(fs.readFileSync(new URL('./fixtures/lane-v12-functions.sql', import.meta.url), 'utf8'));
-}
-
-/** Puts the world's queue back to schema version 9 (the 9e7487f functions.sql, BRAIN-1099): no 010 function signatures. */
-export async function downgradeToV9(world) {
-  await downgradeToV12(world);
-  const su = await world.su();
-  // PKG-438 (migration 014): the dispatch-key enqueues and lookup go; the column and its index stay, which a v9 function never reads
-  await su.query('DROP FUNCTION lane_dispatch.ld_enqueue(uuid, text, text, text, jsonb, jsonb, jsonb, text[], real, bigint, int, int, boolean, text, real, text[], text[], real, text)');
-  await su.query('DROP FUNCTION lane_dispatch.ld_enqueue_fenced(text, uuid, text, text, text, jsonb, jsonb, jsonb, text[], real, bigint, int, int, boolean, text, real, text[], text[], real, text)');
-  await su.query('DROP FUNCTION lane_dispatch.ld_ticket_by_key(text)');
-  await su.query('DELETE FROM lane.schema_version WHERE version = 10');
-  await su.query('DROP FUNCTION lane_dispatch.ld_claim(uuid, real, bigint, text[], text[], real, bigint, real, real)');
-  await su.query('DROP FUNCTION lane_dispatch.ticket_weight(jsonb, real)');
-  await su.query(fs.readFileSync(new URL('./fixtures/lane-v9-functions.sql', import.meta.url), 'utf8'));
 }
 
 /** A restore, as far as the queue can tell: the recorded timeline no longer matches the cluster's. */

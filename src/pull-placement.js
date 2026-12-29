@@ -112,8 +112,7 @@ export async function shadowedAlias(services, aliasesApplied, options = QUEUE_PR
   try {
     known = await services.queue.knownHosts(options);
   } catch (err) {
-    const refusal = placementRefusal(err);
-    return refusal === null ? { route: 'legacy', reason: `pull dispatch unavailable: ld_known_hosts failed: ${err.message}` } : { route: 'refuse', ...refusal };
+    return { route: 'legacy', reason: `pull dispatch unavailable: ld_known_hosts failed: ${err.message}` };
   }
   const shadow = aliasesApplied.find((alias) => known.includes(alias));
   return shadow === undefined ? null : { route: 'refuse', exitCode: PLACEMENT_USAGE_EXIT, reason: `hostAliases key "${shadow}" is itself a runner id the queue knows; an alias must never map one real runner to another` };

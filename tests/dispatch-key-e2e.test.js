@@ -8,7 +8,7 @@ import { paths, readJsonSafe } from '../src/state.js';
 import { assertCanaryFails, realSrc } from './helpers/mutant-module.js';
 import { pullE2E } from './helpers/pull-e2e.js';
 import { pgSkipOption } from './lane-db-harness.js';
-import { startDispatchCluster, World, logins, enqueue, downgradeToV9 } from './lane-dispatch-fixture.js';
+import { startDispatchCluster, World, logins, enqueue } from './lane-dispatch-fixture.js';
 import { laneRun, scaledMs } from './helpers.js';
 
 /** PKG-438: `lane run --dispatch-key` through a real supervisor against a disposable queue. */
@@ -182,21 +182,11 @@ const SCENARIOS = {
     assert.deepEqual(fx.supervisorExits(), [], 'no supervisor was started');
   },
 
-  'a queue that predates the dispatch key refuses a keyed run 76 and never enqueues it unkeyed': async (load, w, t) => {
-    await downgradeToV9(w);
-    const fx = await pullE2E(t, w, { load, localPaused: true });
-    const res = await fx.run(['true'], keyed);
-    assert.equal(res.code, 76, res.stderr);
-    assert.match(res.stderr, /dispatch key needs the pull queue with this version/);
-    assert.match(res.stderr, /dispatch key lookup failed/, 'the lookup against the old queue is not fatal');
-    assert.equal(await ticketCount(w), 0, 'nothing was enqueued without its key');
-  },
 };
 
 const run = (from, to) => ['run.js', [from, to]];
 const keyedEnqueue = (from, to) => ['keyed-enqueue.js', [from, to]];
 const supervisor = (from, to) => ['supervisor.js', [from, to]];
-const pullEnqueue = (from, to) => ['pull-enqueue.js', [from, to]];
 const UNSEEN = 'a key the queue holds for a ticket this machine never submitted ends 73 with its id, state and host printed, and writes, polls and starts nothing';
 const ADOPTED = 'a finished ticket this machine never submitted, with a different checkout here, ends 73 naming its state and host: the original result is not re-validated, cached or re-run';
 const REMOTE_LOSER = 'a caller, detached or foreground, that loses the key to a ticket another machine submitted exits 73 with that holder printed (id, state, host), and prints no id of its own';
@@ -218,7 +208,6 @@ const CANARIES = [
   ['a keyed run that would run locally is refused 76 "dispatch key needs the pull queue" and nothing runs or queues', ...supervisor('    if (isPullOnly(enriched)) return refusePullOnly(reason);', '    if (false) return refusePullOnly(reason);')],
   ['a keyed run a push runner would take is refused 76 and the runner is never used', ...supervisor("if (enriched.dispatchKey && route.route !== 'pull')", 'if (false)')],
   ['a keyed run with pull dispatch off is refused 76 before a supervisor starts', ...run('if (!remoteEligible || !pullConfigured(globalCfg)) {', 'if (false) {')],
-  ['a queue that predates the dispatch key refuses a keyed run 76 and never enqueues it unkeyed', ...pullEnqueue('const refusal = (args.placed === true ? placementRefusal(err) : null) ?? (args.dispatchKey === undefined ? null : dispatchKeyRefusal(err));', 'const refusal = null;')],
 ];
 
 describe('dispatch keys through a real supervisor', { skip: pgSkipOption, timeout: scaledMs(1_200_000) }, () => {

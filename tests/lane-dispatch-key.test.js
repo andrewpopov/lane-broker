@@ -1,11 +1,11 @@
 // @requires pg
 import { describe, test, before, after, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
-import { createQueueClient, QueueError } from '../src/queue-client.js';
+import { createQueueClient } from '../src/queue-client.js';
 import { assertCanaryFails } from './helpers/mutant-module.js';
 import { harnessClient } from './helpers/queue-fixture.js';
 import { pgSkipOption } from './lane-db-harness.js';
-import { startDispatchCluster, World, logins, call, enqueue, claim, start, finish, tid, downgradeToV9, waitBlocked } from './lane-dispatch-fixture.js';
+import { startDispatchCluster, World, logins, call, enqueue, claim, start, finish, tid, waitBlocked } from './lane-dispatch-fixture.js';
 
 /** PKG-438: a caller-supplied dispatch key makes a submission idempotent; the SQL contract, then the queue client's side of it. */
 
@@ -165,18 +165,9 @@ const GUARDS = {
     assert.equal((await w.ticket(tid(1))).dispatch_key, KEY);
   },
 
-  'against a queue without the dispatch key signature a keyed enqueue is refused with the missing function, never sent without its key, and an unkeyed one still enqueues': async (w, t, createClient) => {
-    await downgradeToV9(w);
-    const { queue } = harnessClient(t, w, { createClient });
-    const ref = await queue.queueRef();
-    await assert.rejects(queue.enqueueFenced(enqueueArgs(tid(1), ref, { dispatchKey: KEY })), (err) => err instanceof QueueError && err.code === '42883' && /ld_enqueue_fenced/.test(err.message));
-    assert.equal(await rowCount(w), 0, 'nothing was enqueued without the key');
-    await assert.doesNotReject(queue.enqueueFenced(enqueueArgs(tid(2), ref)));
-    assert.equal(await rowCount(w), 1);
-  },
 };
 
-const SQL_GUARDS = Object.keys(GUARDS).filter((name) => !name.startsWith('enqueueFenced') && !name.startsWith('against a queue'));
+const SQL_GUARDS = Object.keys(GUARDS).filter((name) => !name.startsWith('enqueueFenced'));
 
 const SQL_CANARIES = [
   ['a duplicate submit with the same key returns the same ticket, also when the second call carries a different id', "WHERE t.dispatch_key = p_dispatch_key AND t.state <> 'withdrawn';", "WHERE false AND t.dispatch_key = p_dispatch_key AND t.state <> 'withdrawn';"],
@@ -196,8 +187,7 @@ const SQL_CANARIES = [
 ];
 
 const CLIENT_CANARIES = [
-  ['enqueueFenced carries the key, answers a second id with the first ticket, and ticketByKey finds it', ['        : dispatchKey !== undefined ?', '        : false ?']],
-  ['against a queue without the dispatch key signature a keyed enqueue is refused with the missing function, never sent without its key, and an unkeyed one still enqueues', ['        : dispatchKey !== undefined ?', '        : false ?']],
+  ['enqueueFenced carries the key, answers a second id with the first ticket, and ticketByKey finds it', ['dispatchKey ?? null', 'null']],
 ];
 
 describe('dispatch keys on a disposable Postgres', { skip: pgSkipOption, timeout: 900000 }, () => {

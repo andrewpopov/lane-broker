@@ -16,11 +16,10 @@ const MAX_ATTEMPTS = 6;
 const BACKOFF_BASE_MS = 100;
 const BACKOFF_CAP_MS = 2_000;
 const TOO_MANY_CONNECTIONS = '53300';
-// a database from before the 3-argument ld_placeable has only the 2-argument one
 const UNDEFINED_FUNCTION = '42883';
 // a 53300 happens before anything is sent, so every call retries it; a guard kill may follow a commit, so only idempotent calls retry that
 
-// SQL parameter types in order (a call sends as many as it has arguments, so a call that names none of the trailing defaults runs against an older schema); `idempotent` says whether a call that may already have committed can be sent again
+// SQL parameter types in order (a call sends as many as it has arguments); `idempotent` says whether a call that may already have committed can be sent again
 /** Closes the connection, but never past the caller's deadline: a peer that stalls during shutdown is cut off, and the row already received is still returned. */
 async function endWithin(client, deadlineAt) {
   if (deadlineAt === undefined) return client.end();
@@ -150,33 +149,17 @@ export function createQueueClient({
     }
   }
 
-  async function withTwoArgFallback(name, repoKey, requiresTags, repoName, options) {
-    try {
-      return await invoke(name, [repoKey, requiresTags, repoName ?? null], options);
-    } catch (err) {
-      if (err.code !== UNDEFINED_FUNCTION) throw err;
-      return invoke(name, [repoKey, requiresTags], options);
-    }
-  }
-
   const placedCall = (name, repoKey, requiresTags, repoName, options, placement) => (placement?.constrained
     ? invoke(name, [repoKey, requiresTags, repoName ?? null, placement.classPlatform, placement.avoidHosts], options)
-    : withTwoArgFallback(name, repoKey, requiresTags, repoName, options));
+    : invoke(name, [repoKey, requiresTags, repoName ?? null], options));
 
   return {
         queueRef: (options) => invoke('ld_queue_ref', [], options),
 
-        enqueueFenced: ({ expectRef, id, repoKey, lane, laneKey, binding, header, snapshot, requiresTags, avoidTags = [], requires = [], cpuCores, minCpuCores, memoryBytes, priority = 0, minProtocol = 1, dispatchKey, capabilityClass, avoidHosts = [], placed: namedPlaced = false }) => {
-      // only a lane that sets avoidTags (007), requires (008), an elastic floor (009), a dispatch key (014) or a placement (015) needs the longer function, so every other enqueue still works against an older queue
-      // a dispatch key or a placement is never trimmed off: the long form carries it, and a queue without it answers 42883, which the caller turns into a refusal
+        enqueueFenced: ({ expectRef, id, repoKey, lane, laneKey, binding, header, snapshot, requiresTags, avoidTags = [], requires = [], cpuCores, minCpuCores, memoryBytes, priority = 0, minProtocol = 1, dispatchKey, capabilityClass, avoidHosts = [] }) => {
       const elastic = Number.isFinite(minCpuCores) && minCpuCores < cpuCores;
-      const placed = namedPlaced || capabilityClass !== undefined || avoidHosts.length > 0;
-      const trailing = placed ? [true, null, null, avoidTags, requires, elastic ? minCpuCores : null, dispatchKey ?? null, capabilityClass ?? null, avoidHosts]
-        : dispatchKey !== undefined ? [true, null, null, avoidTags, requires, elastic ? minCpuCores : null, dispatchKey]
-        : elastic ? [true, null, null, avoidTags, requires, minCpuCores]
-        : requires.length > 0 ? [true, null, null, avoidTags, requires]
-        : avoidTags.length > 0 ? [true, null, null, avoidTags] : [];
-      return invoke('ld_enqueue_fenced', [expectRef, id, repoKey, lane, laneKey, binding, header, snapshot, requiresTags, cpuCores, memoryBytes, priority, minProtocol, ...trailing]);
+      return invoke('ld_enqueue_fenced', [expectRef, id, repoKey, lane, laneKey, binding, header, snapshot, requiresTags, cpuCores, memoryBytes, priority, minProtocol,
+        true, null, null, avoidTags, requires, elastic ? minCpuCores : null, dispatchKey ?? null, capabilityClass ?? null, avoidHosts]);
     },
 
         /** The caller's own live ticket under `dispatchKey`, or null. With a `placement` ({capabilityClass, avoidHosts}) or the `pinTags` (host: tags) of a pin the queue refuses (LK423) a holder placed otherwise. */
@@ -195,7 +178,7 @@ export function createQueueClient({
 
         cancel: (id) => invoke('ld_cancel', [id]),
 
-        /** `placement` is a resolvedPlacement: the longer call carries the class platform and avoided hosts; an unconstrained ticket keeps the three-argument call, which an older queue answers too. */
+        /** `placement` is a resolvedPlacement: the longer call carries the class platform and avoided hosts; an unconstrained ticket keeps the three-argument call. */
         placeable: (repoKey, requiresTags, repoName, options, placement) => placedCall('ld_placeable', repoKey, requiresTags, repoName, options, placement),
 
         placeableDetail: async (repoKey, requiresTags, repoName, options, placement, cpuCores) => {

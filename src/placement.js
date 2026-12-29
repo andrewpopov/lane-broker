@@ -9,10 +9,8 @@ export const PLACEMENT_REFUSED_EXIT = 76;
 export const PLACEMENT_USAGE_EXIT = 64;
 export const PLACEMENT_UNREACHABLE_EXIT = 75;
 
-const UNDEFINED_FUNCTION_SQLSTATE = '42883';
 export const UNKNOWN_HOST_SQLSTATE = 'LK422';
 export const PLACEMENT_MISMATCH_SQLSTATE = 'LK423';
-export const QUEUE_TOO_OLD_REASON = 'queue too old for placement constraints (it predates migration 015)';
 
 export class PlacementUsageError extends Error {}
 
@@ -93,9 +91,8 @@ export const hostPinTags = (requiresTags) => sortedUnique(requiresTags.filter((t
 
 export const placementArgument = (placement, pinTags = []) => ({ capability_class: placement?.capabilityClass ?? null, avoid_hosts: placement?.avoidHosts ?? [], pin_tags: pinTags });
 
-// 42883 is a queue without the placement signatures (arguments are never trimmed to fit it), LK422 an unknown host, LK423 a key or id held with other placement
+// LK422 is an unknown host, LK423 a key or id held with other placement
 export function placementRefusal(err) {
-  if (err?.code === UNDEFINED_FUNCTION_SQLSTATE) return { reason: QUEUE_TOO_OLD_REASON, exitCode: PLACEMENT_REFUSED_EXIT };
   if (err?.code === UNKNOWN_HOST_SQLSTATE || err?.code === PLACEMENT_MISMATCH_SQLSTATE) return { reason: err.cause?.message ?? err.message, exitCode: PLACEMENT_REFUSED_EXIT };
   return null;
 }

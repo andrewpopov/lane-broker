@@ -146,26 +146,26 @@ const SCENARIOS = {
     assert.equal(['capabilityClass', 'avoidHosts'].some((key) => key in plain), false);
   },
 
-  'a keyed submission pinned to a runner sends the long form, so a queue that cannot compare the pin refuses it 76 instead of adopting a holder unverified; an unkeyed pin is unchanged': async (load) => {
+  'a keyed submission pinned to a runner is a placed send, so a pin the queue refuses ends it 76; an unkeyed pin is unchanged': async (load) => {
     const { enqueueArgs, enqueueOnce, DISPATCH_KEY_REFUSED } = await load('pull-enqueue.js');
     assert.equal(enqueueArgs({ ...FIELDS, snapshot: SNAPSHOT, requiresTags: ['host:a'], dispatchKey: 'train:r:1:1', pinCompare: true }).placed, true);
-    assert.equal('placed' in enqueueArgs({ ...FIELDS, snapshot: SNAPSHOT, requiresTags: ['host:a'], dispatchKey: 'train:r:1:1' }), false, 'a v2 keyed and pinned envelope (written before pinCompare) is sent with the PKG-438 arity, never the long form');
+    assert.equal('placed' in enqueueArgs({ ...FIELDS, snapshot: SNAPSHOT, requiresTags: ['host:a'], dispatchKey: 'train:r:1:1' }), false, 'a v2 keyed and pinned envelope (written before pinCompare) is not a placed send');
     assert.equal('placed' in enqueueArgs({ ...FIELDS, snapshot: SNAPSHOT, requiresTags: ['host:a'] }), false);
     assert.equal('placed' in enqueueArgs({ ...FIELDS, snapshot: SNAPSHOT, requiresTags: ['browser'], dispatchKey: 'train:r:1:1' }), false);
     const { state, generation } = await prepared(load, { requiresTags: ['host:a'], dispatchKey: 'train:r:1:1', pinCompare: true });
-    const refused = await enqueueOnce({ root: state, id: ID, generation, queue: scripted(sqlstate('42883')) });
+    const refused = await enqueueOnce({ root: state, id: ID, generation, queue: scripted(wrapped('LK423', 'held with another pin')) });
     assert.deepEqual([refused.outcome, refused.exitCode], [DISPATCH_KEY_REFUSED, 76]);
   },
 
-  'a queue that does not know placement, an unknown host and a placement mismatch each end a placed submission 76 before anything is queued, unkeyed too, and a replay decides again without sending': async (load) => {
+  'an unknown host and a placement mismatch each end a placed submission 76 before anything is queued, unkeyed too, and a replay decides again without sending': async (load) => {
     const { enqueueOnce, DISPATCH_KEY_REFUSED } = await load('pull-enqueue.js');
-    for (const [error, reason] of [[sqlstate('42883'), /predates migration 015/], [wrapped('LK422', 'unknown host evo-x3'), /unknown host evo-x3/], [wrapped('LK423', 'ticket x already exists with different placement'), /different placement/]]) {
+    for (const [error, reason] of [[wrapped('LK422', 'unknown host evo-x3'), /unknown host evo-x3/], [wrapped('LK423', 'ticket x already exists with different placement'), /different placement/]]) {
       const { state, generation } = await prepared(load, { placementRequest: PLACEMENT });
       const queue = scripted(error, { id: ID, state: 'queued' });
       const refused = await enqueueOnce({ root: state, id: ID, generation, queue });
       assert.deepEqual([refused.outcome, refused.exitCode], [DISPATCH_KEY_REFUSED, 76]);
       assert.match(refused.reason, reason);
-      assert.equal(queue.calls.sends[0].capabilityClass, 'linux+browser', 'the placement was in the send: it is never trimmed to fit an older queue');
+      assert.equal(queue.calls.sends[0].capabilityClass, 'linux+browser', 'the placement was in the send');
       const replay = await enqueueOnce({ root: state, id: ID, generation, queue });
       assert.deepEqual([replay.outcome, replay.exitCode, replay.reason], [DISPATCH_KEY_REFUSED, 76, refused.reason]);
       assert.equal(queue.calls.sends.length, 1, 'nothing was sent again');
@@ -178,7 +178,7 @@ const SCENARIOS = {
     await assert.rejects(enqueueOnce({ root: state, id: ID, generation, queue: scripted(sqlstate('42883')) }), (err) => err.code === '42883');
   },
 
-  'the queue client never trims a placement off the enqueue: either one sends the long form, an unconstrained one the short form': async (load, t) => {
+  'the queue client sends every enqueue in full, the placement included': async (load, t) => {
     const { createQueueClient: create } = await load('queue-client.js');
     const { sent, queue } = (() => {
       const record = [];
@@ -189,7 +189,7 @@ const SCENARIOS = {
     await queue.enqueueFenced(base);
     await queue.enqueueFenced({ ...base, avoidHosts: ['mac'] });
     await queue.enqueueFenced({ ...base, capabilityClass: 'linux', dispatchKey: 'train:r:1:1' });
-    assert.deepEqual(sent.map(({ values }) => values.length), [13, 22, 22]);
+    assert.deepEqual(sent.map(({ values }) => values.length), [22, 22, 22]);
     assert.deepEqual(sent[1].values.slice(13), [true, null, null, [], [], null, null, null, ['mac']]);
     assert.deepEqual(sent[2].values.slice(19), ['train:r:1:1', 'linux', []]);
     assert.match(sent[1].sql, /\$22::text\[\]\)/);
@@ -231,28 +231,23 @@ const SCENARIOS = {
     assert.equal((await route({ placeable: async () => 0 })).route, 'refuse');
     const unknown = await route({ placeable: async () => { throw wrapped('LK422', 'unknown host nobody'); } });
     assert.deepEqual([unknown.route, unknown.exitCode, /unknown host nobody/.test(unknown.reason)], ['refuse', 76, true]);
-    const old = await route({ placeable: async () => { throw sqlstate('42883'); } });
-    assert.deepEqual([old.route, old.exitCode, /predates migration 015/.test(old.reason)], ['refuse', 76, true]);
     const down = await route({ placeable: async () => { throw new Error('connect ECONNREFUSED'); } });
     assert.equal(down.route, 'legacy', 'pre-send: not a decision of the queue');
     const shadow = await route({ placeable: async () => 1, knownHosts: async () => ['a1', 'wintop'] }, { aliasesApplied: ['wintop'] });
     assert.deepEqual([shadow.route, shadow.exitCode], ['refuse', 64]);
     assert.equal((await route({ placeable: async () => 1, knownHosts: async () => ['a1'] }, { aliasesApplied: ['wintop'] })).route, 'pull');
-    assert.equal((await route({ placeable: async () => 1, knownHosts: async () => { throw sqlstate('42883'); } }, { aliasesApplied: ['wintop'] })).exitCode, 76);
     const unconstrained = await placeForPull({ ...base, placement: undefined, servicesFor: () => services({ placeable: async () => 1 }) });
     assert.equal(unconstrained.route, 'local', 'an unplaced ticket keeps the local route');
     const aliasedPin = (queue, tags = ['host:a1']) => placeForPull({ ...base, placement: undefined, requiresTags: tags, aliasesApplied: ['wintop'], servicesFor: () => services(queue) });
     assert.deepEqual([(await aliasedPin({ placeable: async () => 1, knownHosts: async () => ['a1', 'wintop'] })).exitCode], [64], 'an alias that shadows a runner is refused for a pin with no placement too');
-    assert.equal((await aliasedPin({ placeable: async () => 1, knownHosts: async () => { throw sqlstate('42883'); } })).exitCode, 76, 'and a queue that cannot check it refuses the pin');
     assert.equal((await aliasedPin({ placeable: async () => 1, knownHosts: async () => ['a1'] }, ['browser'])).route, 'local', 'an unpinned ticket is not held to the check');
     const pinned = await placeForPull({ ...base, placement: undefined, requiresTags: ['host:a1'], servicesFor: () => services({ placeable: async () => 1 }) });
     assert.equal(pinned.route, 'pull', 'a ticket pinned to a runner is queued, never run here, though this host could run it');
   },
 
-  'a v3 envelope must name a consistent placement: a platform with no class, a non-canonical class or list, or nothing at all is refused, and a placed envelope never selects the short enqueue': async (load, t) => {
+  'a v3 envelope must name a consistent placement: a platform with no class, a non-canonical class or list, or nothing at all is refused': async (load, t) => {
     const { createEnvelope } = await load('pull-envelope.js');
     const { isPlacementRecord } = await load('placement.js');
-    const { enqueueArgs } = await load('pull-enqueue.js');
     const good = { capabilityClass: 'linux+browser', classPlatform: 'linux', classTags: ['browser'], avoidHosts: ['a', 'b'] };
     assert.equal(isPlacementRecord(good), true);
     assert.equal(isPlacementRecord({ capabilityClass: null, classPlatform: null, classTags: [], avoidHosts: ['mac'] }), true, 'an avoid-only placement');
@@ -274,13 +269,6 @@ const SCENARIOS = {
       ensureStateDirs(root);
       await assert.rejects(createEnvelope(root, { ...FIELDS, placementRequest: record }), /not a placement/);
     }
-    const args = enqueueArgs({ ...FIELDS, snapshot: SNAPSHOT, placementRequest: good });
-    const { createQueueClient: create } = await load('queue-client.js');
-    const sent = [];
-    const connectClient = async () => ({ on() {}, connection: { stream: { destroy() {} } }, end: async () => {}, query: async (sql, values) => { sent.push(values); return { rows: [{ v: 'ok' }] }; } });
-    const queue = create({ url: QUEUE_URL, ...secretFiles(t), connectClient });
-    await queue.enqueueFenced({ expectRef: '1.0', ...args, capabilityClass: undefined, avoidHosts: [] });
-    assert.equal(sent[0].length, 22, 'the long form even when every named field is empty, because the envelope is placed');
   },
 
   'an unconstrained request adopts any holder and only a placed one needs the exact placement': async (load) => {
@@ -406,22 +394,21 @@ const SCENARIOS = {
 };
 
 const CANARIES = [
-  ['pull-enqueue.js', ['envelope.pinCompare === true ? { placed: true } : {}),', '{}),'], 'a keyed submission pinned to a runner sends the long form, so a queue that cannot compare the pin refuses it 76 instead of adopting a holder unverified; an unkeyed pin is unchanged', null],
+  ['pull-enqueue.js', ['envelope.pinCompare === true ? { placed: true } : {}),', '{}),'], 'a keyed submission pinned to a runner is a placed send, so a pin the queue refuses ends it 76; an unkeyed pin is unchanged', null],
   ['placement.js', ['avoid_hosts: placement?.avoidHosts ?? [], pin_tags: pinTags });', 'avoid_hosts: placement?.avoidHosts ?? [], pin_tags: [] });'], 'ld_placeable, ld_placeable_detail and ld_ticket_by_key keep their short calls for an unconstrained ticket and take the long ones for a placed one; knownHosts asks for no arguments', null],
   ['placement.js', ['export const isPullOnly = (ticket) => Boolean(ticket?.dispatchKey) || isPlaced(ticket);', 'export const isPullOnly = (ticket) => Boolean(ticket?.dispatchKey);'], 'samePlacement compares the two canonical values, a pin to a runner is pull-only too, and an owner view reads as the placement it carries', null],
   ['placement.js', ['isConstrained(ticket?.placementRequest) || isPinnedToHost(ticket?.remote?.requiresTags ?? []);', 'isConstrained(ticket?.placementRequest);'], 'samePlacement compares the two canonical values, a pin to a runner is pull-only too, and an owner view reads as the placement it carries', null],
   ['placement.js', ['if (contradiction !== undefined) throw new PlacementUsageError(', 'if (false) throw new PlacementUsageError('], 'a malformed host, a runner both pinned and avoided and an alias to a malformed id are usage errors', null],
   ['pull-placement.js', ['const constrained = placed || isPinnedToHost(requiresTags);', 'const constrained = placed;'], 'a placed ticket is never routed local or push: the queue decides, an alias that shadows a runner is refused 64, and an unreachable queue is not a refusal', null],
   ['pull-envelope.js', ['const versionOf = (envelope) => (envelope.placementRequest !== undefined || envelope.pinCompare === true ? PLACED_ENVELOPE_VERSION : envelope.dispatchKey === undefined ? ENVELOPE_VERSION : KEYED_ENVELOPE_VERSION);', 'const versionOf = (envelope) => (envelope.dispatchKey === undefined ? ENVELOPE_VERSION : KEYED_ENVELOPE_VERSION);'], 'an envelope that carries a placement is version 3, keyed or not, and a reader that accepts only 1 and 2 refuses it instead of enqueueing without it', null],
-  ['queue-client.js', ['const trailing = placed ? [true,', 'const trailing = false ? [true,'], 'the queue client never trims a placement off the enqueue: either one sends the long form, an unconstrained one the short form', null],
-  ['pull-enqueue.js', ['(args.placed === true ? placementRefusal(err) : null) ?? ', ''], 'a queue that does not know placement, an unknown host and a placement mismatch each end a placed submission 76 before anything is queued, unkeyed too, and a replay decides again without sending', null],
+  ['queue-client.js', ['capabilityClass ?? null, avoidHosts]', 'null, []]'], 'the queue client sends every enqueue in full, the placement included', null],
+  ['pull-enqueue.js', ['(args.placed === true ? placementRefusal(err) : null) ?? ', ''], 'an unknown host and a placement mismatch each end a placed submission 76 before anything is queued, unkeyed too, and a replay decides again without sending', null],
   ['pull-placement.js', ['if (constrained) return { route: \'pull\', services };', ''], 'a placed ticket is never routed local or push: the queue decides, an alias that shadows a runner is refused 64, and an unreachable queue is not a refusal', null],
   ['pull-placement.js', ['const shadow = aliasesApplied.find((alias) => known.includes(alias));', 'const shadow = undefined;'], 'a placed ticket is never routed local or push: the queue decides, an alias that shadows a runner is refused 64, and an unreachable queue is not a refusal', null],
   ['config.js', ['assert(!targets.has(alias),', 'assert(true,'], 'hostAliases is validated: a key must be lower-case, a value a runner id, and no key may be another alias value', null],
   ['keyed-enqueue.js', ['timedOut: true, ', ''], 'the detached wait of an unkeyed ticket that timed out hands back its id and says wait, never retry', null],
   ['placement.js', ['export const adoptsPlacement = (held, requested) => requested == null || samePlacement(held, requested);', 'export const adoptsPlacement = (held, requested) => samePlacement(held, requested);'], 'an unconstrained request adopts any holder and only a placed one needs the exact placement', null],
-  ['placement.js', ['&& hostsOk && constrained;', '&& hostsOk;'], 'a v3 envelope must name a consistent placement: a platform with no class, a non-canonical class or list, or nothing at all is refused, and a placed envelope never selects the short enqueue', null],
-  ['queue-client.js', ['const placed = namedPlaced || ', 'const placed = '], 'a v3 envelope must name a consistent placement: a platform with no class, a non-canonical class or list, or nothing at all is refused, and a placed envelope never selects the short enqueue', null],
+  ['placement.js', ['&& hostsOk && constrained;', '&& hostsOk;'], 'a v3 envelope must name a consistent placement: a platform with no class, a non-canonical class or list, or nothing at all is refused', null],
   ['keyed-enqueue.js', ['if (ended !== null && ended.code !== DUPLICATE_SUBMISSION_EXIT) return', 'if (ended !== null) return'], 'the detached wait of a duplicate supervisor (78) follows the original through its ack and a duplicate that never gets an answer times out 75', null],
   ['run-budget.js', ['return ms <= 0 ? { expired: true }', 'return ms < 0 ? { expired: true }'], 'one deadline bounds the alias probe, the key lookup, the teardown and the waits: each call gets the instant, a wait gets what is left read once, and none or 0 is no deadline', null],
   ['queue-client.js', ['if ((await Promise.race([client.end().then(() => \'ended\', () => \'ended\'), expired])) === \'expired\') client.connection?.stream?.destroy();', 'await client.end();'], 'a queue call under a deadline lets the query use what connecting left, and cuts off a peer that stalls during shutdown while still returning the row', null],
@@ -433,6 +420,6 @@ for (const [name, scenario] of Object.entries(SCENARIOS)) test(name, (t) => scen
 
 for (const [file, mutation, name] of CANARIES) {
   test(`canary (${file}): with "${mutation[0].slice(0, 60)}" mutated, "${name.slice(0, 70)}" fails`, async (t) => {
-    await assertCanaryFails(file, mutation, (load) => SCENARIOS[name](load, t), /^(Error: )?42883|^42883|QueueError|Query read timeout/);
+    await assertCanaryFails(file, mutation, (load) => SCENARIOS[name](load, t), /^(Error: )?42883|^42883|ld_enqueue_fenced failed|Query read timeout/);
   });
 }

@@ -7,7 +7,7 @@ import { after as afterAll, afterEach, before, describe, test } from 'node:test'
 import { assertCanaryFails, realSrc } from './helpers/mutant-module.js';
 import { pullE2E } from './helpers/pull-e2e.js';
 import { pgSkipOption } from './lane-db-harness.js';
-import { startDispatchCluster, World, downgradeToV14, claim } from './lane-dispatch-fixture.js';
+import { startDispatchCluster, World, claim } from './lane-dispatch-fixture.js';
 import { paths } from '../src/state.js';
 import { gitFixture, scaledMs, writeRepoConfig } from './helpers.js';
 
@@ -106,15 +106,6 @@ const SCENARIOS = {
     const res = await fx.run(fx.markLocalRun, onlyA2);
     assert.equal(res.code, 75, res.stderr);
     assert.match(res.stderr, /nothing was enqueued/);
-    await nothingRan(fx, w);
-  },
-
-  'a queue that predates migration 015 refuses a placed run 76 and never enqueues it without its placement': async (load, w, t) => {
-    await downgradeToV14(w);
-    const fx = await pullE2E(t, w, { load, localPaused: true });
-    const res = await fx.run(fx.markLocalRun, onlyA2);
-    assert.equal(res.code, 76, res.stderr);
-    assert.match(res.stderr, /queue too old for placement constraints/);
     await nothingRan(fx, w);
   },
 
@@ -228,7 +219,7 @@ const SCENARIOS = {
     t.after(() => fx.lane(['cancel', id]));
   },
 
-  'an alias probe that stalls is held to the --timeout budget, the key lookup after it gets only what is left, and a probe that answers 42883 adopts nothing': async (load, w, t) => {
+  'an alias probe that stalls is held to the --timeout budget': async (load, w, t) => {
     const aliased = { hostAliases: { 'a1-fleet': 'a1' } };
     const seed = await pullE2E(t, w, { load, localPaused: true });
     const held = await seed.lane(['run', '--repo', 'r', '--lane', 'default', '--detach', '--dispatch-key', 'train:r:12:1', ...onlyA2, '--', 'true']);
@@ -241,14 +232,20 @@ const SCENARIOS = {
     assert.equal(res.code, 75, res.stderr);
     assert.ok(elapsedMs < scaledMs(3000) + 6000, `the probe held the run for ${elapsedMs}ms against a 3 s budget`);
     assert.equal(await ticketCount(w), 1, 'nothing was submitted');
-    const old = await pullE2E(t, w, { load, localPaused: true, globalExtra: aliased, queueFail: 'ld_known_hosts', queueFailCode: '42883' });
-    const adopted = await old.lane(['run', '--repo', 'r', '--lane', 'default', '--dispatch-key', 'train:r:12:1', ...avoiding('a1-fleet', 'x'), '--', 'true']);
-    assert.equal(adopted.code, 76, `the held ticket was adopted without a successful alias check: ${adopted.stderr}`);
-    assert.doesNotMatch(adopted.stdout, new RegExp(held.stdout.trim()));
-    assert.equal(await ticketCount(w), 1);
+    assert.equal(stalled.queueCalls(), 1, 'the probe was not retried');
+    const [limitMs] = stalled.stalledQueryLimits();
+    assert.ok(limitMs > 0 && limitMs < 3000, `the probe was given ${limitMs} ms, not what was left of the 3 s budget`);
   },
 
-  'an alias probe that cannot reach the queue is 75 and submits nothing; against a queue too old for it the supervisor publishes the 76': async (load, w, t) => {
+  'the supervisor checks an applied alias again before it enqueues: a check it cannot make is 75 with nothing queued or run': async (load, w, t) => {
+    const fx = await pullE2E(t, w, { load, localPaused: true, globalExtra: { hostAliases: { 'a2-fleet': 'a2' } }, queueFail: 'ld_known_hosts', queueFailIn: 'supervisor.js' });
+    const res = await fx.run(fx.markLocalRun, ['--timeout', '20s', '--runner', 'a2-fleet']);
+    assert.equal(res.code, 75, res.stderr);
+    assert.match(res.stderr, /ld_known_hosts failed/);
+    await nothingRan(fx, w);
+  },
+
+  'an alias probe that cannot reach the queue is 75 and submits nothing': async (load, w, t) => {
     const aliased = { hostAliases: { 'a1-fleet': 'a1' } };
     const down = await pullE2E(t, w, { load, localPaused: true, globalExtra: aliased, queueFail: 'ld_known_hosts' });
     const refused = await down.run(down.markLocalRun, avoiding('a1-fleet', 'x'));
@@ -256,13 +253,6 @@ const SCENARIOS = {
     assert.match(refused.stderr, /nothing was submitted/);
     assert.deepEqual(down.supervisorExits(), []);
     await nothingRan(down, w);
-    await downgradeToV14(w);
-    const old = await pullE2E(t, w, { load, localPaused: true, globalExtra: aliased });
-    const res = await old.run(old.markLocalRun, ['--dispatch-key', 'train:r:8:1', ...avoiding('a1-fleet', 'x')]);
-    assert.equal(res.code, 76, res.stderr);
-    assert.match(res.stderr, /queue too old for placement constraints/);
-    await sleep(1000);
-    assert.deepEqual(old.supervisorExits(), [76], 'a supervisor published the refusal');
   },
 
   'a host alias that is itself a runner is refused before any adoption': async (load, w, t) => {
@@ -278,36 +268,11 @@ const SCENARIOS = {
     assert.equal(await ticketCount(w), 1);
   },
 
-  'a pin spelled by an alias on a queue that cannot check aliases is refused 76 with nothing queued or run, while a pin with no alias still queues there': async (load, w, t) => {
-    await downgradeToV14(w);
-    const fx = await pullE2E(t, w, { load, localPaused: true, globalExtra: { hostAliases: { x: 'a2' } } });
-    const res = await fx.run(fx.markLocalRun, ['--timeout', '3s', '--runner', 'x']);
-    assert.equal(res.code, 76, res.stderr);
-    await sleep(1000);
-    await nothingRan(fx, w);
-    const direct = await fx.lane(['run', '--repo', 'r', '--lane', 'default', '--detach', '--runner', 'a2', '--', 'true']);
-    assert.equal(direct.code, 0, direct.stderr);
-    await fx.enqueued();
-    assert.equal(await ticketCount(w), 1, 'a direct pin queues on that queue');
-    t.after(() => fx.lane(['cancel', direct.stdout.trim()]));
-  },
-
   'a snapshot that cannot be uploaded before anything is sent is an infra failure, exit 75, and queues nothing': async (load, w, t) => {
     const fx = await pullE2E(t, w, { load, localPaused: true, lanePull: { pollMs: 200, prepareBudgetMs: 3000 } });
     fx.stub.failMatching = (method, pathname) => (method === 'PUT' && pathname.includes('/streams/') ? 503 : 0);
     const res = await fx.run(fx.markLocalRun, onlyA2);
     assert.equal(res.code, 75, res.stderr);
-    await nothingRan(fx, w);
-  },
-
-  'a keyed placed run against a queue below migration 015 is refused 76 by a published supervisor refusal, not by an unrecorded early exit': async (load, w, t) => {
-    await downgradeToV14(w);
-    const fx = await pullE2E(t, w, { load, localPaused: true });
-    const res = await fx.run(fx.markLocalRun, ['--dispatch-key', 'train:r:6:1', ...onlyA2]);
-    assert.equal(res.code, 76, res.stderr);
-    assert.match(res.stderr, /queue too old for placement constraints/);
-    await sleep(1000);
-    assert.deepEqual(fx.supervisorExits(), [76], 'a supervisor published the refusal');
     await nothingRan(fx, w);
   },
 
@@ -341,29 +306,27 @@ const ADOPT = 'a dispatch key adopts only a ticket placed as asked: another plac
 const WITHDRAWN = 'a placed ticket nobody claims in time is withdrawn and refused 76: the committed withdrawal never runs it locally, though this machine is free';
 
 const SHADOW = 'a host alias that is itself a runner is refused before any adoption';
-const PROBE = 'an alias probe that cannot reach the queue is 75 and submits nothing; against a queue too old for it the supervisor publishes the 76';
+const BUDGET = 'an alias probe that stalls is held to the --timeout budget';
+const RECHECK = 'the supervisor checks an applied alias again before it enqueues: a check it cannot make is 75 with nothing queued or run';
+const PROBE = 'an alias probe that cannot reach the queue is 75 and submits nothing';
 const INFRA = 'a snapshot that cannot be uploaded before anything is sent is an infra failure, exit 75, and queues nothing';
-const OLDKEYED = 'a keyed placed run against a queue below migration 015 is refused 76 by a published supervisor refusal, not by an unrecorded early exit';
 const NOID = 'placement constraints cannot be combined with --id, in either order, before any network call or file write; a dispatch key is still allowed';
-const BUDGET = 'an alias probe that stalls is held to the --timeout budget, the key lookup after it gets only what is left, and a probe that answers 42883 adopts nothing';
 const HOSTPIN = '--target-host is --runner by another name, a host pin: both enqueue the same host: requires tag (alias-mapped), are never run here, run on the named runner, and keep the result cache that a placement skips';
-const PINALIAS = 'a pin spelled by an alias on a queue that cannot check aliases is refused 76 with nothing queued or run, while a pin with no alias still queues there';
 const CANARIES = [
   ['a pin whose rounded elastic CPU floor exceeds the runner budget is refused 76 before enqueue', ...run('cpuCores: resources.cpuCores, minCpuCores: resources.minCpuCores, options:', 'cpuCores: resources.minCpuCores ?? resources.cpuCores, options:')],
-  [PINALIAS, ...supervisor('aliasesApplied: enriched.aliasesApplied,', 'aliasesApplied: enriched.placementRequest?.aliasesApplied,')],
   [HOSTPIN, 'run-tags.js', ["if (flag === '--runner' || flag === '--target-host') {", "if (flag === '--runner') {"]],
   [NOID, ...run('if (ticketId !== undefined && (capabilityClass !== undefined', 'if (false && (capabilityClass !== undefined')],
-  [BUDGET, ...run('adoptionBlocked = shadowed !== null;', 'adoptionBlocked = false;')],
+  [BUDGET, ...run('await shadowCheck(globalCfg, aliasesApplied, { options: budget.limits(2_000, 3_000) });', 'await shadowCheck(globalCfg, aliasesApplied);')],
+  [RECHECK, ...supervisor('aliasesApplied: enriched.aliasesApplied,', 'aliasesApplied: [],')],
   [PROBE, ...run("if (shadowed?.route === 'legacy') {", 'if (false) {')],
   [SHADOW, ...run('if (aliasesApplied.length > 0 && pullConfigured(globalCfg)) {', 'if (false) {')],
   [INFRA, ...supervisor('    if (isPlaced(enriched)) return refusePullOnly(`${reason}; nothing was enqueued, retry`, { exitCode: PLACEMENT_UNREACHABLE_EXIT });', '')],
-  [OLDKEYED, ...run('!asksPlacement || err.code !== PLACEMENT_MISMATCH_SQLSTATE ? null : placementRefusal(err)', '!asksPlacement ? null : placementRefusal(err)')],
   [WITHDRAWN, ...supervisor('    if (isPullOnly(enriched)) return refusePullOnly(reason);', '    if (false) return refusePullOnly(reason);')],
   [MIXED, ...supervisor('const pullOnlyPlacement = isPlaced(enriched);', 'const pullOnlyPlacement = false;')],
   [UNREACHABLE, ...supervisor("if (pullOnlyPlacement && route.route !== 'pull') {", 'if (false) {')],
   [OFF, ...run('if (placement !== null && (!remoteEligible || !pullConfigured(globalCfg))) {', 'if (false) {')],
   [DETACHED, ...run('if (dispatchKey !== undefined || placement !== null) {', 'if (dispatchKey !== undefined) {')],
-  [CACHE, ...run('dispatchKey === undefined && placement === null && !adoptionBlocked) {', 'dispatchKey === undefined && !adoptionBlocked) {')],
+  [CACHE, ...run('dispatchKey === undefined && placement === null) {', 'dispatchKey === undefined) {')],
   [ADOPT, 'run.js', [
     ['      const refusal = !asksPlacement || err.code !== PLACEMENT_MISMATCH_SQLSTATE ? null : placementRefusal(err);', '      const refusal = null;'],
     ['    if (held !== null && !adoptsPlacement(placementKeyOfView(held), placement)) {', '    if (false) {'],

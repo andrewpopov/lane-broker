@@ -67,27 +67,18 @@ const SCENARIOS = {
     assert.equal('dispatchKey' in enqueueArgs({ ...FIELDS, snapshot: SNAPSHOT }), false);
   },
 
-  'a queue without the keyed signature refuses the submission 76 before anything is queued, and the refusal is recorded so a replay decides it again and never sends': async (load) => {
-    const { enqueueOnce, DISPATCH_KEY_REFUSED } = await load('pull-enqueue.js');
+  'a key another owner holds is refused 64, and the refusal is recorded so a replay decides it again and never sends': async (load) => {
+    const { enqueueOnce } = await load('pull-enqueue.js');
     const { state, generation } = await prepared(load, { dispatchKey: KEY });
-    const queue = scripted(missingFunction, { id: ID, state: 'queued' });
+    const queue = scripted(heldElsewhere, { id: ID, state: 'queued' });
     const refused = await enqueueOnce({ root: state, id: ID, generation, queue });
-    assert.deepEqual([refused.outcome, refused.exitCode], [DISPATCH_KEY_REFUSED, 76]);
-    assert.match(refused.reason, /dispatch key needs the pull queue/);
-    assert.equal(queue.calls.sends[0].dispatchKey, KEY, 'the key was in the send; it is never trimmed off');
+    assert.deepEqual([refused.outcome, refused.exitCode], ['dispatch-key-refused', 64]);
+    assert.equal(queue.calls.sends[0].dispatchKey, KEY);
     assert.deepEqual(await intentAnswers(load, state), ['refused']);
     // the supervisor died before it published: the recovery decides the same refusal from the record, even though this queue would now take the send
     const replay = await enqueueOnce({ root: state, id: ID, generation, queue });
-    assert.deepEqual([replay.outcome, replay.exitCode, replay.reason], [DISPATCH_KEY_REFUSED, 76, refused.reason]);
+    assert.deepEqual([replay.outcome, replay.exitCode, replay.reason], ['dispatch-key-refused', 64, refused.reason]);
     assert.equal(queue.calls.sends.length, 1, 'nothing was sent again');
-  },
-
-  'a key another owner holds is refused 64, a definite refusal': async (load) => {
-    const { enqueueOnce } = await load('pull-enqueue.js');
-    const { state, generation } = await prepared(load, { dispatchKey: KEY });
-    const refused = await enqueueOnce({ root: state, id: ID, generation, queue: scripted(heldElsewhere) });
-    assert.deepEqual([refused.outcome, refused.exitCode], ['dispatch-key-refused', 64]);
-    assert.deepEqual(await intentAnswers(load, state), ['refused']);
   },
 
   'an enqueue answered with another ticket is a retryable refusal naming it, so this id never shadows the held ticket': async (load) => {
@@ -246,8 +237,8 @@ const CANARIES = [
   ['a keyed envelope is version 2 and an unkeyed one version 1; a reader that checks for version 1, as every release before the key did, refuses the keyed one instead of enqueueing it without its key', 'pull-envelope.js', ["  if (envelope.v !== versionOf(envelope)) throw new Error(`pull envelope version ${envelope.v} does not match its dispatch key or placement`);\n", '']],
   ['the envelope round-trips a dispatch key, reads one written without it, and refuses an invalid one', 'pull-envelope.js', ["  if (envelope.dispatchKey !== undefined && !isDispatchKey(envelope.dispatchKey)) throw new Error('pull envelope dispatchKey is not a valid dispatch key');\n", '']],
   ['enqueueArgs sends the key when the envelope has one, and no key field when it has none', 'pull-enqueue.js', ["    ...(envelope.dispatchKey === undefined ? {} : { dispatchKey: envelope.dispatchKey }),\n", '']],
-  ['a queue without the keyed signature refuses the submission 76 before anything is queued, and the refusal is recorded so a replay decides it again and never sends', 'pull-enqueue.js', ["const refusal = (args.placed === true ? placementRefusal(err) : null) ?? (args.dispatchKey === undefined ? null : dispatchKeyRefusal(err));", 'const refusal = null;']],
-  ['a key another owner holds is refused 64, a definite refusal', 'dispatch-key.js', ["err?.code === DISPATCH_KEY_HELD_SQLSTATE", 'false']],
+  ['a key another owner holds is refused 64, and the refusal is recorded so a replay decides it again and never sends', 'pull-enqueue.js', ["const refusal = (args.placed === true ? placementRefusal(err) : null) ?? (args.dispatchKey === undefined ? null : dispatchKeyRefusal(err));", 'const refusal = null;']],
+  ['a key another owner holds is refused 64, and the refusal is recorded so a replay decides it again and never sends', 'dispatch-key.js', ["err?.code === DISPATCH_KEY_HELD_SQLSTATE", 'false']],
   ['an enqueue answered with another ticket is a retryable refusal naming it, so this id never shadows the held ticket', 'pull-enqueue.js', ['view.id !== undefined && view.id !== id', 'false']],
   ['a keyed enqueue answered with its own ticket is queued; an unkeyed one answered with a missing function throws it', 'pull-enqueue.js', ['if (refusal === null) throw err;', 'if (refusal === null) return refuse({ reason: String(err), exitCode: 76 });']],
 ];

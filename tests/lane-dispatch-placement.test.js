@@ -5,8 +5,7 @@ import { parseCli, policyMatchSql, roleSql } from '../ops/runner/runner-admin-li
 import { pgSkipOption } from './lane-db-harness.js';
 import fs from 'node:fs';
 import path from 'node:path';
-import { applyMigrations, LANE_SQL_DIR } from '../src/lane-db.js';
-import { startDispatchCluster, World, logins, call, enqueue, claim, finish, setNow, tid, waitBlocked, downgradeToV14 } from './lane-dispatch-fixture.js';
+import { startDispatchCluster, World, logins, call, enqueue, claim, finish, setNow, tid, waitBlocked } from './lane-dispatch-fixture.js';
 
 /** PKG-439: placement constraints (capability class, avoid_hosts) on the queue, enforced by ld_claim through one predicate. */
 
@@ -157,22 +156,6 @@ const GUARDS = {
     assert.deepEqual((await call(s1, 'ld_placeable_detail', 'repoA', ['host:x'], 'repoA', null, ['x'])).runners, [], 'a pinned runner that is also avoided is no one');
     assert.deepEqual(await call(s1, 'ld_placeable_detail', 'repoA', ['linux']), await call(s1, 'ld_placeable_detail', 'repoA', ['linux'], null, null, []), 'the two-argument form is the unconstrained one, scored as adhoc');
     await assert.rejects(call(s1, 'ld_placeable_detail', 'repoA', [], 'repoA', null, ['nobody']), code('LK422'));
-  },
-
-  'a queue downgraded to v14 has none of the 015 columns, and the migrations apply to it again': async (w) => {
-    const su = await w.su();
-    const placementColumns = async () => (await su.query("SELECT column_name FROM information_schema.columns WHERE table_schema = 'lane_dispatch' AND column_name IN ('platform', 'capability_class', 'class_platform', 'avoid_hosts') ORDER BY 1")).rows.map((r) => r.column_name);
-    assert.deepEqual(await placementColumns(), ['avoid_hosts', 'capability_class', 'class_platform', 'platform']);
-    await downgradeToV14(w);
-    await su.query('DROP TABLE lane_dispatch.receipts CASCADE');
-    await su.query('ALTER TABLE lane_dispatch.cluster DROP COLUMN focus_repos, DROP COLUMN focus_set_at, DROP COLUMN focus_ttl_s, DROP COLUMN focus_levels, DROP COLUMN focus_group_count, DROP COLUMN focus_low_hold_s, DROP COLUMN focus_off, DROP COLUMN reserve_run_s');
-    await su.query('DELETE FROM lane.schema_version WHERE version >= 18');
-    assert.deepEqual(await placementColumns(), [], 'a v14 schema has no placement column');
-    assert.deepEqual((await applyMigrations(su)).applied, REAL_MIGRATIONS.slice(14));
-    assert.deepEqual(await placementColumns(), ['avoid_hosts', 'capability_class', 'class_platform', 'platform']);
-    await call(await w.as(logins.admin), 'ld_set_platform', 'a1', 'linux');
-    await enqueue(await submit(w), tid(1), { capabilityClass: 'linux' });
-    assert.equal((await claimAs(w, logins.a1)).id, tid(1), 'the re-applied functions place again');
   },
 
   'a class or avoid placement never counts or lists a runner that repo authorization refuses, and a claim honours both': async (w) => {
@@ -468,7 +451,6 @@ const SQL_CANARIES = [
     'SET platform = p_platform WHERE host = p_host AND kind = \'agent\';', "SET platform = p_platform, max_claims = 1 WHERE host = p_host AND kind = 'agent';"],
 ];
 
-const REAL_MIGRATIONS = fs.readdirSync(path.join(LANE_SQL_DIR, 'migrations')).filter((f) => /^\d+-.*\.sql$/.test(f)).sort();
 
 describe('placement constraints on a disposable Postgres (PKG-439)', { skip: pgSkipOption, timeout: 900000 }, () => {
   let cluster;
