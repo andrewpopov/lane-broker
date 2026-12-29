@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { spawnSync } from 'node:child_process';
 import { logins, call, claim } from './lane-dispatch-fixture.js';
 import { agentPg } from './agent-harness.js';
 import { agentPaths } from '../src/agent/store.js';
@@ -11,6 +12,42 @@ import { recordingFetch, happens, scenarioSuite } from './agent-run-harness.js';
 const BIG = Buffer.alloc(20_000, 'b');
 const READS_BIG = `process.exit(require('fs').readFileSync('big.bin').length === ${BIG.length} ? 0 : 3)`;
 const oneOffer = () => { let given = false; return () => (given++ ? null : { freeCpu: 8, freeMem: 4e9 }); };
+
+async function inBoot(bootId, fn) {
+  const saved = process.env.LANE_BROKER_KERNEL_BOOT_ID;
+  process.env.LANE_BROKER_KERNEL_BOOT_ID = bootId;
+  try {
+    return await fn();
+  } finally {
+    if (saved === undefined) delete process.env.LANE_BROKER_KERNEL_BOOT_ID;
+    else process.env.LANE_BROKER_KERNEL_BOOT_ID = saved;
+  }
+}
+
+/**
+ * A run the last boot left RUNNING (enqueued in the broker, no result), recovered by a new agent and then swept by GC.
+ * `cancel` is a cancel the queue had already asked for.
+ */
+async function recoverThenSweep(w, rw, load, { cancel } = {}) {
+  await rw.submit();
+  const a1 = await w.as(logins.a1);
+  const claimed = await claim(a1);
+  assert.equal(await call(a1, 'ld_start', claimed.id, claimed.epoch, claimed.token), true);
+  const record = await seed(w, rw, load, (make) => ({ ...make(claimed), subphase: 'RUNNING', kernelBootId: 'a-boot-that-is-gone', runningSince: Date.now(), ...(cancel ? { cancel } : {}) }));
+  const dir = rw.ticketDir(record.execId);
+  const work = path.join(dir, 'work');
+  fs.mkdirSync(work, { recursive: true });
+  fs.writeFileSync(path.join(dir, 'remote-id'), randomUUID());
+  fs.writeFileSync(path.join(dir, 'publisher.json'), JSON.stringify({ pid: spawnSync(process.execPath, ['-e', '']).pid, start: null, kernelBootId: 'a-boot-that-is-gone' }));
+  const summary = await inBoot('this-boot', async () => {
+    const agent = await rw.agent({ load, figures: () => null });
+    await rw.untilGone(agent, record.execId);
+    assert.ok(agent.names().includes('ld_finish'), 'the recovery finished the claim');
+    const { gcRemoteTickets } = await load('gc.js');
+    return gcRemoteTickets({ remoteRoot: rw.root, brokerRoot: rw.ctx.state, retentionMs: 7 * 86_400_000 });
+  });
+  return { summary, workLeft: fs.existsSync(work) };
+}
 
 /** A record on disk for the next agent to adopt, written the way a crashed one would have left it. */
 async function seed(w, rw, load, make) {
@@ -68,6 +105,16 @@ const scenarios = {
     assert.deepEqual([final.state, final.result.kind, final.result.reason, final.result.neverStarted], ['finished', 'rejected', 'never-admitted', true]);
   },
 
+  'after a restart the recovery of a RUNNING execution leaves GC free to remove its work/': async (w, rw, load) => {
+    const { summary, workLeft } = await recoverThenSweep(w, rw, load);
+    assert.deepEqual([summary.work, workLeft], [1, false]);
+  },
+
+  'a cancel pending at the restart still writes its marker, and GC leaves the ticket alone': async (w, rw, load) => {
+    const { summary, workLeft } = await recoverThenSweep(w, rw, load, { cancel: { requested: true } });
+    assert.deepEqual([summary.work, summary.skippedLive, workLeft], [0, 1, true]);
+  },
+
   'KILLING ends when the boot id has changed, sends the queue nothing, and logs why': async (w, rw, load) => {
     const fake = { id: randomUUID(), epoch: 1, token: randomUUID(), repo_key: 'r', lane: 'l', lane_key: 'k', binding: {}, header: {}, snapshot: {} };
     const record = await seed(w, rw, load, (make) => ({ ...make(fake), subphase: 'KILLING', kernelBootId: 'a-boot-that-is-gone', killingSince: Date.now() }));
@@ -89,7 +136,9 @@ const EXEC = 'agent/execution.js';
 const canaries = [
   ['a spool that no longer hashes at STARTING sends the record back to FETCHING, and the stream is fetched again', EXEC, ['if (!intact) {', 'if (false) {']],
   ['SPAWNING recovery with a real result.json settles that result instead of declaring the publisher gone', EXEC, ["if (this.#resultExists(execId)) return this.#cas(execId, ['SPAWNING'], { subphase: 'SETTLING' });", '']],
-  ['KILLING ends when the boot id has changed, sends the queue nothing, and logs why', EXEC, ['const rebooted = Boolean(record.kernelBootId && bootNow && record.kernelBootId !== bootNow);', 'const rebooted = false;']],
+  ['KILLING ends when the boot id has changed, sends the queue nothing, and logs why', EXEC, ['const rebooted = startedInEarlierBoot(record);', 'const rebooted = false;']],
+  ['after a restart the recovery of a RUNNING execution leaves GC free to remove its work/', EXEC, ['startedInEarlierBoot(record) ? readLaneId(this.remoteRoot, record.execId) : null;', 'null;']],
+  ['a cancel pending at the restart still writes its marker, and GC leaves the ticket alone', EXEC, ['if (current.cancel?.requested && this.now()', 'if (false && this.now()']],
 ];
 
 scenarioSuite('agent recovery on a disposable Postgres', { scenarios, canaries });

@@ -8,7 +8,7 @@ import { childExitSafeFlags } from './node-exit-safe.js';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { pipeline } from 'node:stream/promises';
-import { atomicWriteFile, atomicWriteJson, ensureStateDirs, paths, processStartTime, readJsonSafe, readRemoteDrain, stateHome, writeCancelMarkerFile, writeWithdrawMarkerFile, syncWithdrawMarkers, isWithdrawn, isCancelled, assertNotMigrating, drainBlocksIntake, testDrainAt, testHoldAt, withLock, MigrationInProgressError, LockTimeoutError, isUuid, isExecutionId, readIfExists, executionIdOf, parseExecutionId, tombstonePath, RUNNER_SHUTDOWN_REASON, RUNNER_SHUTDOWN_UNPROVEN_REASON, DEAD_QUEUED_SUPERVISOR_REASON, kernelBootId } from './state.js';
+import { atomicWriteFile, atomicWriteJson, ensureStateDirs, paths, readJsonSafe, readRemoteDrain, stateHome, writeCancelMarkerFile, writeWithdrawMarkerFile, syncWithdrawMarkers, isWithdrawn, isCancelled, assertNotMigrating, drainBlocksIntake, testDrainAt, testHoldAt, withLock, MigrationInProgressError, LockTimeoutError, isUuid, isExecutionId, readIfExists, executionIdOf, parseExecutionId, tombstonePath, RUNNER_SHUTDOWN_REASON, RUNNER_SHUTDOWN_UNPROVEN_REASON, DEAD_QUEUED_SUPERVISOR_REASON, kernelBootId } from './state.js';
 import { checkRemoteDepsDirsOnDisk, manifestHashOf, scrubbedGitEnv, validateRemoteDeps, verifyManifestNoGit } from './remote-manifest.js';
 import { isValidDepsKeyFilesShape, isValidRemoteDepsShape, isValidRemoteSetupShape, isValidRemoteArtifactsShape, REMOTE_ARTIFACTS_ON, RUNNER_NAME_RE, DEADLINE_SOURCES, deadlineProblem, loadGlobalConfig, loadGlobalConfigOrError } from './config.js';
 import { advertisedCapabilities } from './capabilities.js';
@@ -30,6 +30,7 @@ import { readAttempt, listAttemptsStrict } from './attempts.js';
 import { listQueue, listQueueStrict, queueReadable, dequeueSync, HELD_STATES } from './scheduler.js';
 import { touchSimArmFor } from './sim-arm.js';
 import { createOwnedTmpDir, gcRemoteTickets, removeDetached, tmpEnv } from './gc.js';
+import { readPublisherRecord, writePublisherRecord } from './publisher-record.js';
 import { writeBrokerLog, cpuHeadroomCores } from './admission.js';
 import { measureHostCpuReadOnly } from './cpu.js';
 import { preemptibleCores } from './preemptible.js';
@@ -513,10 +514,7 @@ export async function remoteExecCommand({ root = defaultRemoteRoot(), stdin = pr
   process.on('SIGHUP', () => {});
   // BRAIN-339: recorded before anything slow (extraction, git init, preflight) so
   // `remote-result` can tell whether this process, the only publisher of result.json, is alive.
-  atomicWriteJson(path.join(ticketDir, 'publisher.json'), {
-    pid: process.pid,
-    start: processStartTime(process.pid),
-  });
+  writePublisherRecord(ticketDir);
 
   const fieldCheck = validateHeaderFields(header);
   if (!fieldCheck.ok) {
@@ -1016,7 +1014,7 @@ export async function remoteProbeCommand({ root = defaultRemoteRoot(), measure, 
  * since nothing would publish. Never throws, never creates directories.
  */
 export function remoteTicketState(ticketDir, brokerRoot) {
-  const publisher = readJsonSafe(path.join(ticketDir, 'publisher.json'));
+  const publisher = readPublisherRecord(ticketDir);
   if (!publisher) return 'gone';
   if (!isSupervisorAlive({ supervisorPid: publisher.pid, supervisorStart: publisher.start })) return 'gone';
   let laneId = null;

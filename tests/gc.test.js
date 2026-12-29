@@ -51,12 +51,14 @@ function deadPid() {
  * A ticket directory as `remote-exec` leaves it. `publisher`: 'alive' (this test process), 'dead', or 'none'.
  * `laneId` is the broker-side ticket it enqueued (written as `remote-id`).
  */
-function makeTicket(remoteRoot, { id = crypto.randomUUID(), publisher = 'dead', result = true, laneId, work = true, tmp = false, tmpOwner, ageMs = 0 } = {}) {
+function makeTicket(remoteRoot, { id = crypto.randomUUID(), publisher = 'dead', publisherBoot, result = true, laneId, work = true, tmp = false, tmpOwner, ageMs = 0 } = {}) {
   const dir = path.join(remoteRoot, 'tickets', id);
   fs.mkdirSync(dir, { recursive: true });
   if (publisher !== 'none') {
     const pid = publisher === 'alive' ? process.pid : deadPid();
-    fs.writeFileSync(path.join(dir, 'publisher.json'), JSON.stringify({ pid, start: publisher === 'alive' ? processStartTime(pid) : null }));
+    const record = { pid, start: publisher === 'alive' ? processStartTime(pid) : null };
+    if (publisherBoot !== undefined) record.kernelBootId = publisherBoot; // PKG-759: the publisher's kernel boot
+    fs.writeFileSync(path.join(dir, 'publisher.json'), JSON.stringify(record));
   }
   if (result) fs.writeFileSync(path.join(dir, 'result.json'), JSON.stringify({ protocol: 1, kind: 'completed', exit: 0 }));
   if (laneId) fs.writeFileSync(path.join(dir, 'remote-id'), laneId);
@@ -97,6 +99,87 @@ test('a ticket without a terminal result is not touched while young, even with a
   const t = makeTicket(remoteRoot, { result: false });
   await gc(remoteRoot, state);
   assert.ok(fs.existsSync(t.workDir));
+});
+
+// ---- PKG-759: a ticket killed by a restart ----
+
+const THIS_BOOT = 'boot-now-0000';
+const EARLIER_BOOT = 'boot-before-1111';
+
+/** Runs `fn` with this process's kernel boot id set to THIS_BOOT, restoring the previous value after. */
+async function inBoot(fn) {
+  const saved = process.env.LANE_BROKER_KERNEL_BOOT_ID;
+  process.env.LANE_BROKER_KERNEL_BOOT_ID = THIS_BOOT;
+  try {
+    return await fn();
+  } finally {
+    if (saved === undefined) delete process.env.LANE_BROKER_KERNEL_BOOT_ID;
+    else process.env.LANE_BROKER_KERNEL_BOOT_ID = saved;
+  }
+}
+
+test('PKG-759: no result, publisher of an earlier boot, no lease or queue entry: work/ and tmp dir go, the ticket and its records stay', async () => {
+  const { state, remoteRoot } = setup();
+  const t = makeTicket(remoteRoot, { result: false, publisherBoot: EARLIER_BOOT, laneId: crypto.randomUUID(), tmp: true });
+  const summary = await inBoot(() => gc(remoteRoot, state));
+  assert.equal(summary.work, 1);
+  assert.equal(summary.tickets, 0);
+  assert.equal(fs.existsSync(t.workDir), false, 'work/ is gone');
+  assert.equal(fs.existsSync(t.tmpDir), false, 'the tmp dir is gone');
+  assert.ok(fs.existsSync(t.dir), 'the ticket dir stays until the retention');
+  assert.ok(fs.existsSync(path.join(t.dir, 'publisher.json')), 'publisher.json stays');
+  assert.ok(fs.existsSync(path.join(t.dir, 'remote-id')), 'remote-id stays');
+});
+
+test('PKG-759: no result, a dead publisher of this boot: work/ stays', async () => {
+  const { state, remoteRoot } = setup();
+  const t = makeTicket(remoteRoot, { result: false, publisherBoot: THIS_BOOT });
+  const summary = await inBoot(() => gc(remoteRoot, state));
+  assert.equal(summary.work, 0);
+  assert.ok(fs.existsSync(t.workDir));
+});
+
+test('PKG-759: no result, a publisher.json without kernelBootId: work/ stays', async () => {
+  const { state, remoteRoot } = setup();
+  const t = makeTicket(remoteRoot, { result: false });
+  const summary = await inBoot(() => gc(remoteRoot, state));
+  assert.equal(summary.work, 0);
+  assert.ok(fs.existsSync(t.workDir));
+});
+
+for (const [why, hold] of Object.entries({
+  leased: async (state, laneId) => writeLease(state, { ...ticketOf(laneId), supervisorPid: process.pid }),
+  queued: async (state, laneId) => enqueue(state, ticketOf(laneId)),
+})) {
+  test(`PKG-759: no result, a publisher of an earlier boot, but its remote-id is ${why}: work/ stays`, async () => {
+    const { state, remoteRoot } = setup();
+    const laneId = crypto.randomUUID();
+    await hold(state, laneId);
+    const t = makeTicket(remoteRoot, { result: false, publisherBoot: EARLIER_BOOT, laneId });
+    const summary = await inBoot(() => gc(remoteRoot, state));
+    assert.equal(summary.work, 0);
+    assert.equal(summary.skippedLive, 1);
+    assert.ok(fs.existsSync(t.workDir));
+  });
+}
+
+test('PKG-759: a tmp dir whose marker answers EACCES keeps its record, and a later sweep removes it', async (t) => {
+  const { state, remoteRoot } = setup();
+  const ticket = makeTicket(remoteRoot, { tmp: true });
+  const marker = path.join(ticket.tmpDir, TMP_OWNER_FILE);
+  const lstat = fs.lstatSync;
+  const denied = t.mock.method(fs, 'lstatSync', (file, options) => {
+    if (file === marker) throw Object.assign(new Error('EACCES'), { code: 'EACCES' });
+    return lstat(file, options);
+  });
+  const first = await gc(remoteRoot, state);
+  denied.mock.restore();
+  assert.deepEqual([first.work, first.tmpSkipped], [1, 1]);
+  assert.equal(fs.existsSync(ticket.workDir), false);
+  assert.ok(fs.existsSync(path.join(ticket.dir, 'tmp-dir')), 'the record stays');
+  await gc(remoteRoot, state);
+  assert.equal(fs.existsSync(ticket.tmpDir), false, 'the later sweep found it');
+  assert.equal(fs.existsSync(path.join(ticket.dir, 'tmp-dir')), false);
 });
 
 test('--dry-run reports what it would do and removes nothing', async () => {
