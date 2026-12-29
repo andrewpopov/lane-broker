@@ -74,7 +74,29 @@ function emptyDepsDir() {
   return dir;
 }
 
-const LISTED_RUNS_HERE = 'a listed lane, not marked remote, runs here with every runner down';
+/** PKG-775: node source that SIGKILLs the supervisor of this test's own lease `id`, waits until it is gone, then writes `done`. */
+const killSupervisorScript = (state, id, done) => `const fs = require('fs');
+let pid;
+try { pid = JSON.parse(fs.readFileSync(${JSON.stringify(path.join(paths(state).leases, `${id}.json`))}, 'utf8')).supervisorPid; } catch { process.exit(0); }
+const alive = () => { try { process.kill(pid, 0); return true; } catch { return false; } };
+if (alive()) process.kill(pid, 'SIGKILL');
+for (const until = Date.now() + 30000; alive(); ) { if (Date.now() > until) process.exit(9); Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20); }
+fs.writeFileSync(${JSON.stringify(done)}, 'gone');`;
+
+/** A `git` first on PATH that ends lease `id` while the last origin hop (`hop`) is looked up for the command's own check. */
+function gitEndingLeaseAt(ctx, id, prep, hop, done) {
+  const bin = tmpDir('local-lanes-git');
+  const realPath = ctx.env.PATH ?? process.env.PATH;
+  fs.writeFileSync(path.join(hop, 'end-the-lease-here'), '');
+  fs.writeFileSync(path.join(bin, 'kill.js'), killSupervisorScript(ctx.state, id, done));
+  fs.writeFileSync(path.join(bin, 'git'), `#!/bin/sh
+if [ "$1" = -C ] && [ -e "$2/end-the-lease-here" ] && [ "$(cat '${path.join(prep, 'phase')}' 2>/dev/null)" = command ]; then '${process.execPath}' '${path.join(bin, 'kill.js')}'; fi
+PATH='${realPath}' exec git "$@"
+`, { mode: 0o755 });
+  return { ...ctx.env, PATH: `${bin}${path.delimiter}${realPath}` };
+}
+
+const LISTED_RUNS_HERE ='a listed lane, not marked remote, runs here with every runner down';
 const OTHER_ORIGIN = 'the same lane name in a repo with another origin, or with none, does not run here';
 const MARKER_AND_ENV = 'the marker file, and separately LANE_BROKER_LOCAL_EXECUTION=refused, refuse the listed lane too';
 const WRONG_LISTS = 'a wrong localLanes value warns naming the key, keeps localExecution refused and lets no lane run here';
@@ -84,6 +106,8 @@ const FALLBACK_WITH_SETUP = 'a listed lane marked remote with setup steps, its r
 
 const ADMITTED_ONLY = "remote-pipeline runs a listed lane only for that live lease's own preparation dir and repository, whatever pipeline.json says";
 const SPACED_LANE = 'a listed lane whose name holds spaces runs here, and does not clear the rest of the list';
+const LEASE_ENDS_IN_SETUP = "PKG-775: a listed lane's pipeline whose setup step ends the lease's supervisor never starts its command: 69";
+const LEASE_ENDS_IN_LOOKUP = "PKG-775: a supervisor that exits while the command's own check looks up the repository leaves the command unstarted: 69";
 
 const SCENARIOS = {
   [ADMITTED_ONLY]: async (src) => {
@@ -115,6 +139,44 @@ const SCENARIOS = {
       await release();
     }
     await refused('a lease that ended', pipeline(prep, ORIGIN, { localLane: KEEP }));
+  },
+
+  [LEASE_ENDS_IN_SETUP]: async (src) => {
+    const { listLeases } = await src('lease.js');
+    const { localPrepDir } = await src('local-eligibility.js');
+    const ctx = host();
+    const release = await hold(src, ctx, 'keep');
+    try {
+      const [{ id }] = listLeases(ctx.state);
+      const [gone, commandRan] = [markerPath(), markerPath()];
+      const payload = { workDir: withOrigin(tmpDir('local-lanes-work'), ORIGIN), remoteSetup: [['node', '-e', killSupervisorScript(ctx.state, id, gone)]], argv: writer(commandRan) };
+      const res = await lane(src, ctx, ['remote-pipeline', pipelineDir(payload, localPrepDir(ctx.state, id))]);
+      assert.equal(fs.existsSync(gone), true, `the setup step ended the supervisor: ${res.stderr}`);
+      assert.deepEqual([res.code, fs.existsSync(commandRan)], [69, false], res.stderr);
+    } finally {
+      await release();
+    }
+  },
+
+  [LEASE_ENDS_IN_LOOKUP]: async (src) => {
+    const { listLeases } = await src('lease.js');
+    const { localPrepDir } = await src('local-eligibility.js');
+    const ctx = host();
+    const release = await hold(src, ctx, 'keep');
+    try {
+      const [{ id }] = listLeases(ctx.state);
+      const prep = localPrepDir(ctx.state, id);
+      // the work dir's origin is a local checkout whose own origin is acme/app: that checkout's lookup is the last one
+      const hop = withOrigin(tmpDir('local-lanes-hop'), ORIGIN);
+      const [gone, commandRan] = [markerPath(), markerPath()];
+      const env = gitEndingLeaseAt(ctx, id, prep, hop, gone);
+      const payload = { workDir: withOrigin(tmpDir('local-lanes-work'), hop), argv: writer(commandRan) };
+      const res = await lane(src, ctx, ['remote-pipeline', pipelineDir(payload, prep)], env);
+      assert.equal(fs.existsSync(gone), true, `the last lookup ended the supervisor: ${res.stderr}`);
+      assert.deepEqual([res.code, fs.existsSync(commandRan)], [69, false], res.stderr);
+    } finally {
+      await release();
+    }
   },
 
   [SPACED_LANE]: async (src) => {
@@ -162,7 +224,8 @@ const SCENARIOS = {
 
   [WRONG_LISTS]: async (src) => {
     const ctx = host();
-    for (const wrong of [['default'], ['adhoc/default'], 'x', ['keep']]) {
+    // PKG-775: an owner or repository repoName can never return sets the whole list aside, KEEP with it
+    for (const wrong of [['default'], ['adhoc/default'], 'x', ['keep'], [KEEP, '*/app/other'], [KEEP, '../app/other'], [KEEP, 'Acme/app/other']]) {
       configure(ctx, { localExecution: 'refused', localLanes: wrong });
       const marker = markerPath();
       const res = await run(src, ctx, 'keep', markerCmd(marker, 0));
@@ -328,10 +391,14 @@ const CANARIES = [
   ['localLane is stored only when the list is not empty', QUEUED_BEFORE_SWITCH, 'run.js', ['    ...(localLane ? { localLane } : {}),\n', '    ...(localLane && globalCfg.localLanes.length > 0 ? { localLane } : {}),\n']],
   ['ADHOC_REPO is not excluded', ADHOC_LANE, 'run-deadline.js', ['repo === ADHOC_REPO ? null : ', '']],
   ['the lease drops localLane', FALLBACK_WITH_SETUP, 'lease.js', ['    ...(ticket.localLane ? { localLane: ticket.localLane } : {}),\n', '']],
-  ['the pipeline trusts pipeline.json', ADMITTED_ONLY, 'remote-pipeline.js', ['const localLane = admittedLocalLane(ticketDir, workDir);', 'const { localLane } = payload;']],
+  ['the pipeline trusts pipeline.json', ADMITTED_ONLY, 'remote-pipeline.js', ['const admittedLane = () => admittedLocalLane(ticketDir, workDir);', 'const admittedLane = () => payload.localLane;']],
   ['any directory named by a lease id is accepted', ADMITTED_ONLY, 'local-eligibility.js', ['  if (path.resolve(ticketDir) !== path.resolve(localPrepDir(root, id))) return undefined;\n', '']],
-  ['any repository is accepted', ADMITTED_ONLY, 'local-eligibility.js', ["return localLaneOf(workDir, localLane.split('/').slice(2).join('/')) === localLane ? localLane : undefined;", 'return localLane;']],
+  ['any repository is accepted', ADMITTED_ONLY, 'local-eligibility.js', ["  if (localLaneOf(workDir, localLane.split('/').slice(2).join('/')) !== localLane) return undefined;\n", '']],
   ['a lane name may not hold spaces', SPACED_LANE, 'run-deadline.js', ['\\/[^]+$/;', '\\/\\S+$/;']],
+  ['the exception is asked once, at the start', LEASE_ENDS_IN_SETUP, 'remote-pipeline.js', ['const admittedLane = () => admittedLocalLane(ticketDir, workDir);', 'const admittedOnce = admittedLocalLane(ticketDir, workDir);\n  const admittedLane = () => admittedOnce;']],
+  ['the lease is not asked again after the repository lookup', LEASE_ENDS_IN_LOOKUP, 'local-eligibility.js', ['return again?.supervisorPid === lease.supervisorPid && again.localLane === localLane ? localLane : undefined;', 'return localLane;']],
+  ['the owner and repository keep the old pattern', WRONG_LISTS, 'run-deadline.js', ["isRepoName(LOCAL_LANE_RE.exec(key)?.[1] ?? '')", 'LOCAL_LANE_RE.test(key)']],
+  ['the name check applies to the lane part too', SPACED_LANE, 'run-deadline.js', ["isRepoName(LOCAL_LANE_RE.exec(key)?.[1] ?? '')", "isRepoName(LOCAL_LANE_RE.exec(key)?.[1] ?? '') && isRepoName(key.split('/').slice(1).join('/'))"]],
 ];
 
 for (const [fault, name, file, mutation] of CANARIES) {

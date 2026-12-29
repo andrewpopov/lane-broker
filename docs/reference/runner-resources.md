@@ -116,9 +116,15 @@ never listed, whatever the list says.
   waited may move here. Every ticket carries its key, with the list empty or not, so a ticket queued before the host switched to
   `refused` follows the list after it.
 - The hidden `lane remote-pipeline` (a local run's deps and setup) takes the exception from the live lease whose preparation
-  directory it was given, and only in a checkout of that lane's repository; `pipeline.json` cannot name a lane.
+  directory it was given, and only in a checkout of that lane's repository; `pipeline.json` cannot name a lane. It asks again before
+  each phase and each step it starts, and once more after the repository lookup, so when the supervisor dies during setup the
+  command does not start (`69`); a step already running is not stopped. On a host that does not refuse local runs it never asks,
+  and a pipeline still outlives a killed supervisor there. The exception guards against mistakes, not against the account's owner:
+  whoever starts `lane remote-pipeline` by hand with a running test's preparation directory could equally edit the list.
 - A wrong value (not a list of `<owner>/<repo>/<lane>` strings, such as `["default"]` or `"x"`) never opens the host: it is set
   aside as `[]` with the warning `"localLanes" must list "<owner>/<repo>/<lane>"; ignored`, and `localExecution` stays as written.
+  The owner and repository must be lower case, as the repo name is written (`acme/app`, not `Acme/app`, `*/app` or `../app`); any
+  other name sets the whole list aside the same way. The lane part stays free text.
 - `lane status` prints `local execution: refused, except <lanes>` (JSON: `localLanes` beside `localExecution`), during a queue
   outage it still reports the outage for the listed lanes, `lane capabilities --json` leaves out `dispatch-only/1`, and
   `lane doctor --dispatch-only` fails `local-execution-refused` with `this host still runs <lanes> itself (localLanes)`.
