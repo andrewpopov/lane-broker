@@ -275,7 +275,9 @@ bring the old list back.
 - **Order.** A runner claims priority 9 first, then group 1, group 2 and so on; the usual queue order holds inside each
   group. Repos in no group come with the last group, so an empty last group stands for "everything else". With only one
   group, that group goes before every other repo. Running and claimed tests are never touched, and an empty list leaves
-  the order as it was.
+  the order as it was. While a list is in force, a test that has waited 3 h
+  (`starve_horizon_s`; never one with `ages = false`) ranks with the first group and can be kept room for like one; the
+  low-hold rule below still applies to a low inside that group.
 - **Low hold.** While the list is in force with `low_hold_s` above 0, a waiting low test (priority 0-3) sorts after
   every other test of its group until it has waited that long, then takes its usual place. A ticket that does not age
   stays behind. A low test makes no runner hold cores back, at any age.

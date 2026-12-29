@@ -26,6 +26,17 @@ BEGIN
   RETURN CASE WHEN strpos(v_work, '/') = 0 AND v_work = ANY (p_focus) THEN v_work ELSE lane_dispatch.ticket_repo(p_header) END;
 END $$;
 
+-- BRAIN-5953: ld_claim's first order term. While a list is in force, a test whose credited wait has reached starve_horizon_s ranks with the first group.
+CREATE OR REPLACE FUNCTION lane_dispatch.claim_rank(p_priority int, p_header jsonb, p_ages boolean, p_created_at timestamptz, p_now timestamptz, p_focus text[], p_levels int[], p_groups int) RETURNS int
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, lane_dispatch, pg_temp AS $$
+DECLARE v_rank int := lane_dispatch.focus_rank(p_priority, lane_dispatch.focus_name(p_header, p_focus), p_focus, p_levels, p_groups);
+BEGIN
+  IF cardinality(p_focus) > 0 AND p_ages AND extract(epoch FROM p_now - p_created_at) >= lane_dispatch.starve_horizon_s() THEN
+    RETURN greatest(v_rank, p_groups - 1, 1);
+  END IF;
+  RETURN v_rank;
+END $$;
+
 -- Replaces the whole list with ordered groups, [["a/b","c/d"],["e/f"]], first group first; only the last may be empty. Changes nothing while the list is switched off.
 -- An entry is a repo name or a work key (PKG-752); 023 allowed 64 entries, this definition replaces it with 4000.
 CREATE OR REPLACE FUNCTION lane_dispatch.ld_set_focus_groups(p_groups jsonb, p_low_hold_s int DEFAULT 0) RETURNS jsonb
@@ -61,9 +72,9 @@ BEGIN
   IF EXISTS (SELECT 1 FROM pg_proc f WHERE f.pronamespace = 'lane_dispatch'::regnamespace AND f.proname = 'ld_claim' AND f.prosrc NOT LIKE '%focus_levels%') THEN
     RAISE EXCEPTION 'the installed ld_claim does not read focus_levels, so focus groups would do nothing: apply the sql/lane function files first (applyMigrations)' USING ERRCODE = '55000';
   END IF;
-  -- an older release's functions.sql, applied over this file, reads the groups but ranks by repo alone
+  -- an older release's functions.sql, applied over this file, reads the groups but may rank by repo alone
   IF EXISTS (SELECT 1 FROM unnest(v_repos) AS g(repo) WHERE strpos(g.repo, '/') = 0)
-     AND EXISTS (SELECT 1 FROM pg_proc f WHERE f.pronamespace = 'lane_dispatch'::regnamespace AND f.proname = 'ld_claim' AND f.prosrc NOT LIKE '%focus_name(%') THEN
+     AND EXISTS (SELECT 1 FROM pg_proc f WHERE f.pronamespace = 'lane_dispatch'::regnamespace AND f.proname = 'ld_claim' AND f.prosrc NOT LIKE '%claim_rank(%' AND f.prosrc NOT LIKE '%focus_name(%') THEN
     RAISE EXCEPTION 'the installed ld_claim does not read work keys, so those entries would do nothing: apply the sql/lane function files first (applyMigrations)' USING ERRCODE = '55000';
   END IF;
   UPDATE lane_dispatch.cluster SET focus_repos = v_repos, focus_levels = v_levels, focus_group_count = v_count, focus_low_hold_s = p_low_hold_s, focus_set_at = lane_dispatch.now()
@@ -75,7 +86,8 @@ END $$;
 ALTER FUNCTION lane_dispatch.focus_rank(int, text, text[]) OWNER TO lane_definer;
 ALTER FUNCTION lane_dispatch.focus_rank(int, text, text[], int[], int) OWNER TO lane_definer;
 ALTER FUNCTION lane_dispatch.focus_name(jsonb, text[]) OWNER TO lane_definer;
+ALTER FUNCTION lane_dispatch.claim_rank(int, jsonb, boolean, timestamptz, timestamptz, text[], int[], int) OWNER TO lane_definer;
 ALTER FUNCTION lane_dispatch.ld_set_focus_groups(jsonb, int) OWNER TO lane_definer;
 REVOKE ALL ON FUNCTION lane_dispatch.focus_rank(int, text, text[]), lane_dispatch.focus_rank(int, text, text[], int[], int), lane_dispatch.focus_name(jsonb, text[]),
-  lane_dispatch.ld_set_focus_groups(jsonb, int) FROM PUBLIC;
+  lane_dispatch.claim_rank(int, jsonb, boolean, timestamptz, timestamptz, text[], int[], int), lane_dispatch.ld_set_focus_groups(jsonb, int) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION lane_dispatch.ld_set_focus_groups(jsonb, int) TO lane_admin;

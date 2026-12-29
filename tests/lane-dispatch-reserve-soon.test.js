@@ -376,7 +376,7 @@ const GUARDS = {
 
 const HOOK = ' AND lane_dispatch.head_fits_soon(v_me.host, v_now, v_head.id, v_head.need, v_head.memory_bytes, v_head.weight, p_free_cpu, p_free_mem, p_capacity_cpu, p_capacity_mem, p_free_weight, p_weight_limit)';
 const OLD = 'coalesce(t.started_at, t.status_changed_at) <= p_now - make_interval(secs => v_run_s) AS old';
-const CLAIM_ORDER = '   ORDER BY lane_dispatch.focus_rank(t.priority, lane_dispatch.focus_name(t.header, v_focus), v_focus, v_levels, v_groups) DESC,';
+const CLAIM_ORDER = '   ORDER BY lane_dispatch.claim_rank(t.priority, t.header, t.ages, t.created_at, v_now, v_focus, v_levels, v_groups) DESC,';
 const CPU_SOON = 'greatest(p_free_cpu + v_room.young_cpu, p_capacity_cpu - v_room.old_cpu)';
 const ROOM = "IF v_short = '' THEN RETURN true; END IF;";
 const LIMIT = 'IF v_run_s = 0 OR v_created <= p_now - make_interval(secs => 12.0 * v_run_s) THEN RETURN true; END IF;';
@@ -388,7 +388,7 @@ const RAISE = "  RAISE LOG 'reserve-soon: runner % does not wait for head %: no 
 const CANARIES = [
   [WINTOP, HOOK, ''],
   [WINTOP_YOUNG, OLD, 'true AS old'],
-  [AFTER_RUN, CLAIM_ORDER, '   ORDER BY t.memory_bytes, lane_dispatch.focus_rank(t.priority, lane_dispatch.focus_name(t.header, v_focus), v_focus, v_levels, v_groups) DESC,'],
+  [AFTER_RUN, CLAIM_ORDER, '   ORDER BY t.memory_bytes, lane_dispatch.claim_rank(t.priority, t.header, t.ages, t.created_at, v_now, v_focus, v_levels, v_groups) DESC,'],
   [TWO_YOUNG, OLD, 'true AS old'],
   [ALL_THREE, OLD, 'false AS old'],
   [YOUNG_TEST_OLD_SIM, CPU_SOON, '(p_capacity_cpu - v_room.old_cpu)'],
