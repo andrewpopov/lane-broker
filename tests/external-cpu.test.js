@@ -2,7 +2,7 @@ import test from 'node:test';
 import fs from 'node:fs';
 import assert from 'node:assert/strict';
 import { freshEnv, writeGlobalConfig } from './helpers.js';
-import { topExternalCpu, readCommands, windowExternalCores, recordExternalDenial } from '../src/external-cpu.js';
+import { topExternalCpu, readCommands, windowExternalCores, recordExternalDenial, programOf, describeProcesses } from '../src/external-cpu.js';
 import { sampleHostCpu } from '../src/cpu.js';
 import { enqueue, tryStart } from '../src/scheduler.js';
 import { collectStatus, renderStatusText } from '../src/status.js';
@@ -27,39 +27,168 @@ const COMMANDS = new Map([
   [900, 'cc1plus big.cc'],
 ]);
 const readCmds = (pids) => new Map(pids.filter((p) => COMMANDS.has(p)).map((p) => [p, COMMANDS.get(p)]));
-const cwdOf = (pid) => (pid === 101 ? '/work/tree' : undefined);
+const describe = (rows) => new Map(rows.filter((r) => r.pid === 101).map((r) => [r.pid, { program: 'xargs', cwd: '/work/tree' }]));
 
 /** The incident: zsh -> xargs -> timeout -> node --test with 4 workers at ~100% each, 1s window. */
 const incidentRows = () => [row(1, 0, 0), row(100, 1, 0), row(101, 100, 0), row(102, 101, 0), row(103, 102, 0.1), row(104, 103, 1), row(105, 103, 1), row(106, 103, 1), row(107, 103, 1)];
 const procWindow = (rows) => ({ rows, windowMs: 1000 });
 
-test('an unlaned 4-worker tree is one entry: summed cores, topmost non-shell ancestor, its cwd', () => {
-  const top = topExternalCpu({ procWindow: procWindow(incidentRows()), readCmds, cwdOf });
-  assert.deepEqual(top, [{ pid: 101, cores: 4.1, cmd: 'xargs -P4 -n1 node --test', cwd: '/work/tree' }]);
+test('an unlaned 4-worker tree is one entry: summed cores, topmost non-shell ancestor, its description', () => {
+  const top = topExternalCpu({ procWindow: procWindow(incidentRows()), readCmds, describe });
+  assert.deepEqual(top, [{ pid: 101, cores: 4.1, program: 'xargs', cwd: '/work/tree' }]);
 });
 
 test('lease-owned processes are excluded, however much CPU they burn', () => {
   const rows = [...incidentRows(), row(500, 1, 0, 500), row(501, 500, 3, 500)];
   const lease = { id: 'lease-1', childPgid: 500, supervisorPid: 499, descendants: [] };
-  const top = topExternalCpu({ procWindow: procWindow(rows), heldLeases: [lease], readCmds, cwdOf, readMarkers: () => new Map() });
+  const top = topExternalCpu({ procWindow: procWindow(rows), heldLeases: [lease], readCmds, describe, readMarkers: () => new Map() });
   assert.deepEqual(top.map((t) => t.pid), [101]);
   assert.ok(!top.some((t) => t.pid === 500 || t.pid === 501));
 });
 
 test('a lease whose tree is not known yet makes the answer null, not a guess', () => {
   const lease = { id: 'lease-1', childPgid: null };
-  assert.equal(topExternalCpu({ procWindow: procWindow(incidentRows()), heldLeases: [lease], readCmds, cwdOf }), null);
+  assert.equal(topExternalCpu({ procWindow: procWindow(incidentRows()), heldLeases: [lease], readCmds, describe }), null);
 });
 
 test('ranks by cores, caps at the limit, skips kernel threads and this process', () => {
   const rows = [row(2, 0, 9), row(3, 2, 9), row(1, 0, 0), row(900, 1, 2), row(77, 1, 5), row(104, 1, 1), row(105, 1, 0.5)];
-  const top = topExternalCpu({ procWindow: procWindow(rows), readCmds, cwdOf, selfPid: 77, limit: 2 });
+  const top = topExternalCpu({ procWindow: procWindow(rows), readCmds, describe, selfPid: 77, limit: 2 });
   assert.deepEqual(top.map((t) => [t.pid, t.cores]), [[900, 2], [104, 1]]);
 });
 
 test('readCommands: macOS path parses one ps listing', () => {
   const exec = (cmd, args) => (args.includes('-p') ? ' 101 xargs -P4\n 103 node --test\n' : '');
   assert.deepEqual([...readCommands([101, 103], { platform: 'darwin', exec })], [[101, 'xargs -P4'], [103, 'node --test']]);
+});
+
+// ---- PKG-769: who it is, never a command line ----
+
+const SECRET = 'abc123';
+
+test('programOf never returns an argument', () => {
+  const cases = [
+    { exe: 'npm', args: ['npm', 'exec', 'x', `TOKEN=${SECRET}`] },
+    { exe: 'node', args: ['node', 'server', '--token', `${SECRET}.js`] },
+    { exe: 'node', args: ['node', `--token=${SECRET}`, '/x/run.mjs'] },
+    { exe: 'node', args: [`TOKEN=${SECRET}`, 'server'] },
+    { exe: 'python3', args: ['python3', '-c', `print("${SECRET}")`] },
+    { exe: 'curl', args: ['curl', '-H', SECRET] },
+    { exe: 'node' },
+  ];
+  for (const c of cases) {
+    const got = programOf(c);
+    assert.ok(!String(got).includes(SECRET), `${JSON.stringify(c)} gave ${got}`);
+    assert.equal(got, c.exe, `${JSON.stringify(c)} names the executable alone`);
+  }
+  assert.equal(programOf({}), undefined, 'no executable read: no program');
+});
+
+test('programOf names the script right after the interpreter', () => {
+  assert.equal(programOf({ exe: 'node', args: ['node', '/x/vitest.mjs', 'run'] }), 'node vitest.mjs');
+  assert.equal(programOf({ exe: '/usr/bin/python3.12', args: ['python3', 'tools/build.py'] }), 'python3.12 build.py');
+  assert.equal(programOf({ exe: 'cc1plus', args: ['cc1plus', 'big.sh'] }), 'cc1plus', 'not an interpreter: no script');
+  assert.equal(programOf({ exe: 'x'.repeat(60) }).length, 40);
+});
+
+const MAC_PS = ' 4711 Mon Dec  7 09:21:17 2026 tester           node\n';
+const SAMPLED_MAC = 'Mon Dec 7 09:21:17 2026';
+
+test('macOS: no script name', () => {
+  const calls = [];
+  const exec = (cmd, args, options) => {
+    calls.push({ cmd, args, options });
+    return MAC_PS;
+  };
+  const got = describeProcesses([{ pid: 4711, token: SAMPLED_MAC }], { platform: 'darwin', exec });
+  assert.deepEqual(got.get(4711), { program: 'node', user: 'tester', startedAt: '2026-12-07T09:21:17.000Z' });
+  assert.equal(calls.length, 1);
+  const format = calls[0].args[calls[0].args.indexOf('-o') + 1];
+  assert.doesNotMatch(format, /command|args/);
+  assert.equal(calls[0].options.env.TZ, 'UTC0');
+});
+
+/** A /proc stand-in: `files` for readFileSync, `links` for readlinkSync; anything else is unreadable. */
+function fakeProc({ files = {}, links = {} }) {
+  const gone = () => Object.assign(new Error('EACCES'), { code: 'EACCES' });
+  return {
+    readFileSync: (p) => {
+      if (!(p in files)) throw gone();
+      return files[p];
+    },
+    readlinkSync: (p) => {
+      if (!(p in links)) throw gone();
+      return links[p];
+    },
+  };
+}
+const statText = (pid, ticks) => `${pid} (node) S 1 ${pid} ${pid} 0 -1 0 0 0 0 0 10 5 0 0 20 0 1 0 ${ticks} 0 0`;
+const linuxProc = (pid, cmdline, ticks = 4711) =>
+  fakeProc({ files: { [`/proc/${pid}/cmdline`]: cmdline, [`/proc/${pid}/stat`]: statText(pid, ticks) }, links: { [`/proc/${pid}/exe`]: '/usr/bin/node', [`/proc/${pid}/cwd`]: '/work/tree' } });
+const LINUX_PS = (pid) => ` ${pid} Mon Dec  7 09:21:17 2026 tester\n`;
+
+test('Linux: one argument with a space gives no script', () => {
+  const fsApi = linuxProc(300, `node\0/work/${SECRET}.js notes\0`);
+  const got = describeProcesses([{ pid: 300, token: '4711' }], { platform: 'linux', exec: () => LINUX_PS(300), fsApi });
+  assert.deepEqual(got.get(300), { program: 'node', user: 'tester', startedAt: '2026-12-07T09:21:17.000Z', cwd: '/work/tree' });
+  assert.ok(!JSON.stringify([...got]).includes(SECRET));
+  const script = describeProcesses([{ pid: 300, token: '4711' }], { platform: 'linux', exec: () => LINUX_PS(300), fsApi: linuxProc(300, 'node\0/x/vitest.mjs\0run\0') });
+  assert.equal(script.get(300).program, 'node vitest.mjs', 'control: real arguments name the script');
+});
+
+test('a process number with a new owner gets no name', () => {
+  const fsApi = linuxProc(300, 'node\0/x/vitest.mjs\0');
+  const linux = (token) => describeProcesses([{ pid: 300, token }], { platform: 'linux', exec: () => LINUX_PS(300), fsApi });
+  assert.equal(linux('4711').get(300)?.program, 'node vitest.mjs');
+  assert.equal(linux('4712').has(300), false);
+  const mac = (token) => describeProcesses([{ pid: 4711, token }], { platform: 'darwin', exec: () => MAC_PS });
+  assert.equal(mac(SAMPLED_MAC).get(4711)?.program, 'node');
+  assert.equal(mac('Mon Dec 7 09:21:18 2026').has(4711), false);
+});
+
+test('account and start come from ps', () => {
+  const prev = process.env.TZ;
+  process.env.TZ = 'America/Los_Angeles';
+  try {
+    const mac = describeProcesses([{ pid: 4711, token: SAMPLED_MAC }], { platform: 'darwin', exec: () => MAC_PS });
+    assert.equal(mac.get(4711).startedAt, '2026-12-07T09:21:17.000Z');
+    const linux = describeProcesses([{ pid: 300, token: '4711' }], { platform: 'linux', exec: () => LINUX_PS(300), fsApi: linuxProc(300, 'node\0') });
+    assert.equal(linux.get(300).startedAt, '2026-12-07T09:21:17.000Z');
+    assert.equal(linux.get(300).user, 'tester');
+  } finally {
+    if (prev === undefined) delete process.env.TZ;
+    else process.env.TZ = prev;
+  }
+});
+
+test('a failed ps keeps the row', () => {
+  const fail = () => {
+    throw new Error('ps timed out');
+  };
+  const fsApi = linuxProc(101, 'node\0/x/vitest.mjs\0', 't101');
+  const top = topExternalCpu({ procWindow: procWindow(incidentRows()), readCmds, describe: (rows) => describeProcesses(rows, { platform: 'linux', exec: fail, fsApi }) });
+  assert.deepEqual(top, [{ pid: 101, cores: 4.1, program: 'node vitest.mjs', cwd: '/work/tree' }]);
+  assert.equal(describeProcesses([{ pid: 4711, token: SAMPLED_MAC }], { platform: 'darwin', exec: fail }).size, 0);
+  const unreadable = describeProcesses([{ pid: 300, token: '4711' }], { platform: 'linux', exec: () => LINUX_PS(300), fsApi: fakeProc({ files: { '/proc/300/stat': statText(300, 4711) } }) });
+  assert.deepEqual(unreadable.get(300), { user: 'tester', startedAt: '2026-12-07T09:21:17.000Z' }, 'another account: program and folder left out, the rest stays');
+});
+
+test('only the rows shown are described', () => {
+  const rows = [row(1, 0, 0), ...[901, 902, 903, 904, 905, 906, 907].map((pid, i) => row(pid, 1, 1 + i))];
+  const calls = [];
+  const top = topExternalCpu({
+    procWindow: procWindow(rows),
+    readCmds,
+    describe: (shown) => {
+      calls.push(shown);
+      return new Map(shown.map((r) => [r.pid, { user: 'tester' }]));
+    },
+  });
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].length, 5);
+  assert.deepEqual(calls[0].map((r) => r.pid), top.map((t) => t.pid));
+  assert.deepEqual(calls[0].map((r) => r.token), top.map((t) => `t${t.pid}`), 'the sampled rows, with their tokens');
+  assert.ok(top.every((t) => t.user === 'tester'));
 });
 
 // ---- starvation record and status ----
@@ -142,26 +271,51 @@ test('a starved record that stopped being refreshed is not reported', async () =
   await withEnv(home, state, async () => assert.equal((await collectStatus()).externalCpu.starvedSinceMs, null));
 });
 
-test('status --json shape: externalCpu {busyCores, top[{pid,cores,cmd,cwd?}], starvedSinceMs} and the text block', async () => {
-  const { home, state } = freshEnv();
+const writeTwoTreeSample = (state) =>
   atomicWriteJson(paths(state).cpuSample, {
     at: Date.now(),
     cpus: [],
-    lastValid: { hostBusyCores: 12, cores: 10, at: Date.now(), procWindow: { rows: [{ ...row(1, 0, 0) }, { ...row(4242, 1, 6) }, { ...row(4243, 4242, 6) }], windowMs: 1000 } },
+    lastValid: { hostBusyCores: 12, cores: 10, at: Date.now(), procWindow: { rows: [row(1, 0, 0), row(4242, 1, 6), row(4243, 4242, 6), row(4250, 1, 2)], windowMs: 1000 } },
   });
+
+test('status --json shape: externalCpu {busyCores, top[{pid,cores,program?,user?,startedAt?,cwd?}], starvedSinceMs} and the text block', async () => {
+  const { home, state } = freshEnv();
+  writeTwoTreeSample(state);
+  const startedAt = '2026-12-07T09:21:17.000Z';
+  const describeExternal = () => new Map([[4242, { program: 'node vitest.mjs', user: 'tester', startedAt, cwd: '/work/tree' }], [4250, { user: 'tester' }]]);
   await withEnv(home, state, async () => {
-    const status = await collectStatus();
-    const ex = JSON.parse(JSON.stringify(status)).externalCpu;
+    const status = await collectStatus({ describeExternal });
+    const json = JSON.stringify(status, null, 2);
+    const ex = JSON.parse(json).externalCpu;
     assert.equal(ex.busyCores, 12);
     assert.equal(ex.starvedSinceMs, null);
-    assert.equal(ex.top.length, 1);
-    assert.equal(ex.top[0].pid, 4242);
-    assert.equal(ex.top[0].cores, 12);
-    assert.equal(typeof ex.top[0].cmd, 'string');
+    assert.deepEqual(ex.top, [
+      { pid: 4242, cores: 12, program: 'node vitest.mjs', user: 'tester', startedAt, cwd: '/work/tree' },
+      { pid: 4250, cores: 2, user: 'tester' },
+    ]);
+    assert.ok(!json.includes('"cmd"'), 'no command line field');
+    const block = json.slice(json.indexOf('"externalCpu"'));
+    assert.ok(block.indexOf('"busyCores"') < block.indexOf('"top"'), 'busyCores is written before top (zirkbot reads it up to the first })');
     const text = renderStatusText(status);
     assert.match(text, /external CPU: 12\.00 busy cores outside any lease, top process trees:/);
-    assert.match(text, /12\.00 cores  pid 4242/);
+    assert.match(text, /\n {2}12\.00 cores {2}pid 4242 {2}node vitest\.mjs {2}\(tester, since (\d{4}-\d\d-\d\d )?\d\d:\d\d, cwd \/work\/tree\)\n/);
+    assert.match(text, /\n {2}2\.00 cores {2}pid 4250 {2}\(tester\)\n/, 'an unknown part is left out');
+    const externalLines = text.split('\n').filter((l) => /pid 42(42|50)/.test(l));
+    assert.equal(externalLines.length, 2);
+    for (const l of externalLines) assert.doesNotMatch(l, /unknown|undefined|null|\?/);
     assert.doesNotMatch(text, /starved/);
+  });
+});
+
+test('a caller that did not ask gets numbers only', async () => {
+  const { home, state } = freshEnv();
+  writeTwoTreeSample(state);
+  await withEnv(home, state, async () => {
+    const { top } = (await collectStatus()).externalCpu;
+    assert.deepEqual(top, [
+      { pid: 4242, cores: 12 },
+      { pid: 4250, cores: 2 },
+    ]);
   });
 });
 

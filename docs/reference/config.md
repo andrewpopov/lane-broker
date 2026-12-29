@@ -357,7 +357,7 @@ are used, `lane status` names the culprit instead of leaving you to trace `ps`:
 
 ```
 external CPU: 12.00 busy cores outside any lease, top process trees:
-  4.10 cores  pid 4821  xargs -P4 -n1 node --test  (cwd /work/tree)
+  4.10 cores  pid 4821  node vitest.mjs  (tester, since 17:39, cwd /work/tree)
 admission starved by external CPU for 3h12m
 ```
 
@@ -368,9 +368,17 @@ not init/launchd, a shell or a terminal (so `zsh -> xargs -> timeout -> node
 supervisors, the status process and kernel threads are excluded; if a held lease's
 tree is not known yet the list is empty rather than guessed. It reads the
 per-process window the CPU sampler already stores (`cpu-sample.json`), so status
-runs no extra scan, plus one command lookup for the few pids shown. `cwd` appears on
-Linux only (`/proc/<pid>/cwd`); on macOS `lsof` costs seconds, so it is omitted. The
-window is as old as the last admission poll, so an idle broker shows an old picture.
+runs no extra scan, plus one `ps` for the few pids shown. Each entry names the
+program, its account and when it started (local time, with the date in front when
+it is not today). The program is the executable as the system names it; on Linux,
+when it is an interpreter (`node`, `python3`, `bash`, ...) the script right after
+it is added by file name (`node vitest.mjs`). On macOS `ps` joins the arguments
+with spaces, so it shows the interpreter alone. Command lines are never printed or
+returned: they can hold keys. A pid whose process changed since the sample is not
+described, and a part that cannot be read (another account's `/proc/<pid>/exe`) is
+left out, never guessed; the row stays. `cwd` appears on Linux only
+(`/proc/<pid>/cwd`); on macOS `lsof` costs seconds, so it is omitted. The window is
+as old as the last admission poll, so an idle broker shows an old picture.
 
 `admission starved by external CPU for <duration>` appears while admission denials
 are `projected-over-budget` and external busy is at least 25% of the CPU budget. The
@@ -381,10 +389,11 @@ gone unrefreshed for `max(30s, 6 * sampleMs)`.
 `lane status --json` gives every queued and running entry `remoteOwner`: the submitter's ticket id when this broker is a
 runner holding a remote-exec ticket for someone else, otherwise `null`.
 
-`lane status --json` carries `externalCpu: { busyCores, top: [{ pid, cores, cmd,
-cwd? }], starvedSinceMs | null }` (`starvedSinceMs` is a duration in ms, like
-`noProgressSinceMs`). Exporting it as a metric and alerting on it is a zirkbot
-(ops/worker-stats) follow-up and not done here.
+`lane status --json` carries `externalCpu: { busyCores, top: [{ pid, cores,
+program?, user?, startedAt?, cwd? }], starvedSinceMs | null }` (`startedAt` is an
+ISO time in UTC; `starvedSinceMs` is a duration in ms, like `noProgressSinceMs`). A
+part that is not known is missing. `busyCores` stays before `top`: zirkbot's
+`probe.sh` reads it, and `starvedSinceMs`, from the JSON text.
 
 `settledDemandEnabled` (default `true`): once a lease is settled (admitted at
 least `settledDemandSettleMs`, default 120000, ago, with a fresh observation
