@@ -92,12 +92,29 @@ test('canary: a hook argv that does not name ${self} or ${node} fails the valida
 test('browsers is an overridable param, off by default, that setup passes on to the prerequisites script', () => {
   const { params, setup } = loadManifest();
   assert.deepEqual(params.browsers, { type: 'string', default: 'false', overridable: true });
-  assert.deepEqual(setup.argv.slice(3), ['--path', '${param:runnerPath}', '--browsers', '${param:browsers}', '--queue-url', '${param:laneQueueUrl}', '--runner-name', '${param:runnerName}', '--rustfs-endpoint', '${param:rustfsEndpoint}', '--repos', '${param:repos}', '--memory-reserve-bytes', '${param:memoryReserveBytes}', '--deny', '${param:deny}', '--first-work', '${param:firstWork}']);
+  assert.deepEqual(setup.argv.slice(3), ['--path', '${param:runnerPath}', '--browsers', '${param:browsers}', '--queue-url', '${param:laneQueueUrl}', '--runner-name', '${param:runnerName}', '--rustfs-endpoint', '${param:rustfsEndpoint}', '--repos', '${param:repos}', '--memory-reserve-bytes', '${param:memoryReserveBytes}', '--cpu-reserve-cores', '${param:cpuReserveCores}', '--deny', '${param:deny}', '--first-work', '${param:firstWork}']);
+});
+
+test('PKG-586 cpuReserveCores: revision 5 declares it, setup expands "12" after the memory reserve, and both help surfaces name the flag', () => {
+  const manifest = loadManifest();
+  assert.equal(manifest.version, 5);
+  assert.deepEqual(manifest.params.cpuReserveCores, { type: 'string', default: '-', overridable: true });
+  const params = { ...Object.fromEntries(Object.entries(manifest.params).map(([name, param]) => [name, param.default])), cpuReserveCores: '12' };
+  const argv = manifest.setup.argv.map((arg) => expandSelf(arg, root, process.execPath, params));
+  const at = argv.indexOf('--cpu-reserve-cores');
+  assert.deepEqual(argv.slice(at - 2, at + 2), ['--memory-reserve-bytes', '-', '--cpu-reserve-cores', '12']);
+  const lane = (...args) => spawnSync(process.execPath, [path.join(root, 'bin', 'lane.js'), ...args], { encoding: 'utf8', env: { PATH: '/usr/bin:/bin' } });
+  const help = lane('--help');
+  assert.equal(help.status, 0);
+  assert.match(help.stdout, /lane node-setup .*--cpu-reserve-cores <n>/);
+  const bad = lane('node-setup', '--apply', '--cpu-reserve-cores');
+  assert.equal(bad.status, 2);
+  assert.match(bad.stderr, /usage: lane node-setup .*\[--cpu-reserve-cores <n>\]/);
 });
 
 test('L-1/L-4: the agent config and the repo read keys are overridable string params, unset by default, all handed to setup', () => {
   const { params, setup } = loadManifest();
-  for (const name of ['laneQueueUrl', 'runnerName', 'rustfsEndpoint', 'repos', 'memoryReserveBytes', 'deny']) {
+  for (const name of ['laneQueueUrl', 'runnerName', 'rustfsEndpoint', 'repos', 'memoryReserveBytes', 'cpuReserveCores', 'deny']) {
     assert.deepEqual(params[name], { type: 'string', default: '-', overridable: true }, name);
     assert.ok(setup.argv.includes(`\${param:${name}}`), `setup passes ${name}`);
   }

@@ -13,15 +13,15 @@ import { aliasOf, hostKeyState, keyPathOf, knownHostsOf, planSshBlock, repoBlock
 export const UNSET = '-';
 // Not "-", which removes `firstWork`, and not "", which bosun refuses as a param default.
 export const KEEP = 'keep';
-const USAGE = 'usage: lane node-setup (--check | --dry-run | --apply) [--queue-url <url>] [--runner-name <host>] [--rustfs-endpoint <url>] [--repos <a,b=alias>] [--memory-reserve-bytes <n>] [--deny <a,b>] [--first-work <json>|-|keep] [--path <dirs>] [--browsers true|false]';
+const USAGE = 'usage: lane node-setup (--check | --dry-run | --apply) [--queue-url <url>] [--runner-name <host>] [--rustfs-endpoint <url>] [--repos <a,b=alias>] [--memory-reserve-bytes <n>] [--cpu-reserve-cores <n>] [--deny <a,b>] [--first-work <json>|-|keep] [--path <dirs>] [--browsers true|false]';
 const SLOT_FILES = [['agent-password', 'password'], ['ca', 'ca.pem'], ['rustfs-env', 'rustfs.env']];
 const REPO_SLOT = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 const ALIAS = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 const PREREQS = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'bosun', 'runner-prereqs.sh');
-const FLAGS = { '--queue-url': 'laneQueueUrl', '--runner-name': 'runnerName', '--rustfs-endpoint': 'rustfsEndpoint', '--repos': 'repos', '--memory-reserve-bytes': 'memoryReserveBytes', '--deny': 'deny', '--first-work': 'firstWork', '--path': 'path', '--browsers': 'browsers' };
+const FLAGS = { '--queue-url': 'laneQueueUrl', '--runner-name': 'runnerName', '--rustfs-endpoint': 'rustfsEndpoint', '--repos': 'repos', '--memory-reserve-bytes': 'memoryReserveBytes', '--cpu-reserve-cores': 'cpuReserveCores', '--deny': 'deny', '--first-work': 'firstWork', '--path': 'path', '--browsers': 'browsers' };
 
 export function parseNodeSetupArgs(argv) {
-  const args = { mode: null, laneQueueUrl: UNSET, runnerName: UNSET, rustfsEndpoint: UNSET, repos: UNSET, memoryReserveBytes: UNSET, deny: UNSET, firstWork: KEEP, path: null, browsers: null };
+  const args = { mode: null, laneQueueUrl: UNSET, runnerName: UNSET, rustfsEndpoint: UNSET, repos: UNSET, memoryReserveBytes: UNSET, cpuReserveCores: UNSET, deny: UNSET, firstWork: KEEP, path: null, browsers: null };
   for (let i = 0; i < argv.length; i += 1) {
     const flag = argv[i];
     if (flag === '--check' || flag === '--dry-run') args.mode = 'check';
@@ -106,10 +106,10 @@ function settleFile({ file, text, apply, r, label, kept }) {
   return r.say(`wrote: ${label} ${file}`);
 }
 
-function brokerConfigProblem(brokerHome) {
+function brokerConfigProblem(brokerHome, readOnly) {
   const file = path.join(brokerHome, 'config.json');
   try {
-    const { config } = loadEffectiveGlobalConfig({ home: brokerHome });
+    const { config } = loadEffectiveGlobalConfig({ home: brokerHome, readOnly });
     if (config.remoteBlobCache !== true) throw new ConfigError('"remoteBlobCache" must be true: the agent runs a pulled snapshot only from the blob cache');
     return { config };
   } catch (err) {
@@ -139,7 +139,7 @@ function agentConfigStep({ args, home, apply, r }) {
   if (existing === null || typeof existing !== 'object' || Array.isArray(existing)) return r.problem(`refused: agent config ${file} is not a JSON object; it is not changed`);
   const brokerHome = existing.brokerHome ?? path.join(home, '.config', 'lane-broker');
   if (typeof brokerHome !== 'string' || !path.isAbsolute(brokerHome)) return r.problem(`refused: agent config ${file}: "brokerHome" must be an absolute path; it is not changed`);
-  const broker = brokerConfigProblem(brokerHome);
+  const broker = brokerConfigProblem(brokerHome, !apply);
   if (broker.problem !== undefined) return r.problem(broker.problem);
   const brokerConfig = broker.config;
   const deny = denyOf(args.deny);
@@ -153,11 +153,22 @@ function agentConfigStep({ args, home, apply, r }) {
   return settleFile({ file, text: jsonText(desired), apply, r, label: 'agent config', kept: (held) => isDeepStrictEqual(JSON.parse(held), desired) });
 }
 
-// The agent's claim figures subtract the broker config's memoryReserveBytes; under bosun the budget already holds the system reserve, so a small node lowers it here.
-function memoryReserveStep({ args, home, apply, r }) {
-  if (args.memoryReserveBytes === UNSET) return r.say('skipped: memoryReserveBytes, not given (the broker config stays)');
-  if (!/^(0|[1-9]\d*)$/.test(args.memoryReserveBytes) || !Number.isSafeInteger(Number(args.memoryReserveBytes))) return r.problem(`refused: memoryReserveBytes ${JSON.stringify(args.memoryReserveBytes)} must be a non-negative integer number of bytes, or "${UNSET}"`);
-  const bytes = Number(args.memoryReserveBytes);
+const RESERVES = {
+  memoryReserveBytes: { valid: (v) => /^(0|[1-9]\d*)$/.test(v) && Number.isSafeInteger(Number(v)), what: 'a non-negative integer number of bytes' },
+  cpuReserveCores: { valid: (v) => /^(0|[1-9]\d*)(\.\d+)?$/.test(v) && Number.isFinite(Number(v)), what: 'a finite non-negative decimal number of cores' },
+};
+
+// The agent's claim figures subtract the broker config's memoryReserveBytes, its CPU budget cpuReserveCores; under bosun the budget already holds the system reserve, so a node sets them here.
+// Every given reserve is validated first and all are written in one go, or none is. A managed CPU reserve also holds the file to mode 0600, owned by this account.
+function brokerReservesStep({ args, home, apply, r }) {
+  const given = Object.keys(RESERVES).filter((name) => args[name] !== UNSET);
+  if (given.length === 0) return r.say('skipped: memoryReserveBytes and cpuReserveCores, not given (the broker config stays)');
+  const bad = given.filter((name) => !RESERVES[name].valid(args[name]));
+  for (const name of bad) r.problem(`refused: ${name} ${JSON.stringify(args[name])} must be ${RESERVES[name].what}, or "${UNSET}"`);
+  if (bad.length > 0) return undefined;
+  const want = Object.fromEntries(given.map((name) => [name, Number(args[name])]));
+  const strict = given.includes('cpuReserveCores');
+  const uid = process.getuid();
   const agentFile = path.join(home, '.config', 'lane-agent', 'config.json');
   let brokerHome = path.join(home, '.config', 'lane-broker');
   const agentText = readText(agentFile);
@@ -173,8 +184,16 @@ function memoryReserveStep({ args, home, apply, r }) {
     brokerHome = held.brokerHome ?? brokerHome;
   }
   const file = path.join(brokerHome, 'config.json');
-  if (fs.lstatSync(file, { throwIfNoEntry: false })?.isSymbolicLink()) return r.problem(`refused: broker config ${file} is a symlink; it is not changed`);
-  const heldText = readText(file);
+  const st = fs.lstatSync(file, { throwIfNoEntry: false });
+  if (st?.isSymbolicLink()) return r.problem(`refused: broker config ${file} is a symlink; it is not changed`);
+  const foreign = strict && st !== undefined && st.uid !== uid;
+  if (foreign && !apply) return r.problem(`drift: broker config ${file} is owned by uid ${st.uid}, not ${uid}; --apply rewrites it`);
+  let heldText;
+  try {
+    heldText = readText(file);
+  } catch (err) {
+    return r.problem(`refused: broker config ${file} is unreadable (${err.code ?? err.message}); it is not changed`);
+  }
   let existing = {};
   try {
     existing = heldText === null ? {} : JSON.parse(heldText);
@@ -183,17 +202,23 @@ function memoryReserveStep({ args, home, apply, r }) {
   }
   if (existing === null || typeof existing !== 'object' || Array.isArray(existing)) return r.problem(`refused: broker config ${file} is not a JSON object; it is not changed`);
   try {
-    const { config, sources } = loadEffectiveGlobalConfig({ home: brokerHome });
-    if (!['config.json', 'default'].includes(sources.memoryReserveBytes) && config.memoryReserveBytes !== bytes) return r.problem(`refused: ${sources.memoryReserveBytes} in ${brokerHome} sets memoryReserveBytes ${config.memoryReserveBytes}, which overrides config.json at claim time; change or remove it, or give ${config.memoryReserveBytes}`);
+    const { config, sources } = loadEffectiveGlobalConfig({ home: brokerHome, readOnly: !apply });
+    // A config.json written here would clear the fence of a classes block that was in force when the file vanished.
+    if (heldText === null && config.classesInvalid !== undefined) return r.problem(`refused: broker config ${file} is absent while the class policy is unknown (${config.classesInvalid}); it is not created`);
+    const clashes = given.filter((name) => !['config.json', 'default'].includes(sources[name]) && config[name] !== want[name]);
+    for (const name of clashes) r.problem(`refused: ${sources[name]} in ${brokerHome} sets ${name} ${config[name]}, which overrides config.json at claim time; change or remove it, or give ${config[name]}`);
+    if (clashes.length > 0) return undefined;
   } catch (err) {
     if (!(err instanceof ConfigError)) throw err;
     return r.problem(`refused: broker config ${file}: ${err.message}; it is not changed`);
   }
-  if (existing.memoryReserveBytes === bytes) return r.ok(`memoryReserveBytes ${bytes} in ${file}`);
-  if (!apply) return r.problem(`drift: memoryReserveBytes in ${file} is ${existing.memoryReserveBytes ?? 'unset'}, want ${bytes}; --apply writes it`);
+  const pairs = given.map((name) => `${name} ${want[name]}`).join(', ');
+  const loose = strict && st !== undefined && (st.mode & 0o777) !== 0o600;
+  if (given.every((name) => existing[name] === want[name]) && !loose && !foreign) return r.ok(`${pairs} in ${file}`);
+  if (!apply) return r.problem(`drift: ${given.map((name) => `${name} is ${existing[name] ?? 'unset'}`).join(', ')}${loose ? `, mode is ${(st.mode & 0o777).toString(8)}` : ''} in ${file}, want ${pairs}${strict ? ' at mode 0600' : ''}; --apply writes it`);
   fs.mkdirSync(brokerHome, { recursive: true, mode: 0o700 });
-  writeFileAtomic(file, jsonText({ ...existing, memoryReserveBytes: bytes }), heldText === null ? 0o600 : modeOf(file));
-  return r.say(`wrote: memoryReserveBytes ${bytes} in ${file}`);
+  writeFileAtomic(file, jsonText({ ...existing, ...want }), strict || heldText === null ? 0o600 : modeOf(file));
+  return r.say(`wrote: ${pairs} in ${file}`);
 }
 
 function sshStep({ args, home, apply, r }) {
@@ -257,7 +282,7 @@ export function runNodeSetup(args, { home = os.homedir(), out = (line) => proces
   const apply = args.mode === 'apply';
   const r = reporter(out, err);
   prereqsStep({ args, r, run });
-  for (const step of [agentConfigStep, memoryReserveStep, sshStep]) step({ args, home, apply, r });
+  for (const step of [agentConfigStep, brokerReservesStep, sshStep]) step({ args, home, apply, r });
   return r.state.problems === 0 ? 0 : 1;
 }
 

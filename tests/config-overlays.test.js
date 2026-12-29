@@ -453,3 +453,21 @@ test('live reload, device gates: the agent reads deviceGates through loadGlobalC
   writeOverlay(env.home, '50-bosun.json', { deviceGates: { thermal: { maxPressureLevel: 3 } } });
   assert.equal(loadGlobalConfig({ home: env.home }).deviceGates.thermal.maxPressureLevel, 3);
 });
+
+test('PKG-586: readOnly reads the classes fence but never creates or removes it; the default load still moves it', () => inEnv(freshEnv(), () => {
+  const home = process.env.LANE_BROKER_HOME;
+  const fence = paths(stateHome()).classesConfigured;
+  const classes = { mode: 'active', test: { reserveCores: 0 }, sim: { capCores: 4, maxTickets: 8, capMemoryBytes: 2 ** 36 } };
+  writeGlobalConfig(home, { version: 1, classes });
+  assert.equal(loadEffectiveGlobalConfig({ home, readOnly: true }).config.classes.mode, 'active');
+  assert.equal(fs.existsSync(fence), false, 'a read-only load of a classes block writes no fence');
+  loadEffectiveGlobalConfig({ home });
+  assert.equal(fs.existsSync(fence), true, 'the default load records the fence');
+  fs.rmSync(path.join(home, 'config.json'));
+  assert.match(loadEffectiveGlobalConfig({ home, readOnly: true }).config.classesInvalid, /classes block was in force/, 'the fence is still read');
+  writeGlobalConfig(home, { version: 1 });
+  loadEffectiveGlobalConfig({ home, readOnly: true });
+  assert.equal(fs.existsSync(fence), true, 'a read-only load without classes keeps the fence');
+  loadEffectiveGlobalConfig({ home });
+  assert.equal(fs.existsSync(fence), false, 'the default load clears it');
+}));

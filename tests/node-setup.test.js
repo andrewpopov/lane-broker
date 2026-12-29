@@ -26,7 +26,7 @@ const addRepoKey = (home, repo) => fs.writeFileSync(path.join(home, '.ssh', `${r
 const setup = (home, { mode = 'apply', ...params } = {}, deps = {}) => {
   const out = [];
   const err = [];
-  const args = { mode, laneQueueUrl: UNSET, runnerName: UNSET, rustfsEndpoint: UNSET, repos: UNSET, memoryReserveBytes: UNSET, deny: UNSET, firstWork: KEEP, path: null, browsers: null, ...params };
+  const args = { mode, laneQueueUrl: UNSET, runnerName: UNSET, rustfsEndpoint: UNSET, repos: UNSET, memoryReserveBytes: UNSET, cpuReserveCores: UNSET, deny: UNSET, firstWork: KEEP, path: null, browsers: null, ...params };
   const code = runNodeSetup(args, { home, out: (line) => out.push(line), err: (line) => err.push(line), run: () => 0, uid: 1000, ...deps });
   return { code, out: out.join('\n'), err: err.join('\n') };
 };
@@ -400,6 +400,145 @@ test('memoryReserveBytes: an unreadable agent config or a relative brokerHome is
   assert.equal(setup(home, { memoryReserveBytes: '1' }).code, 0);
   assert.equal(JSON.parse(fs.readFileSync(brokerConfigFile(home), 'utf8')).memoryReserveBytes, 1);
 });
+
+const writeBroker = (home, body, mode = 0o600) => {
+  fs.mkdirSync(path.dirname(brokerConfigFile(home)), { recursive: true });
+  fs.writeFileSync(brokerConfigFile(home), typeof body === 'string' ? body : JSON.stringify(body), { mode });
+};
+const brokerText = (home) => fs.readFileSync(brokerConfigFile(home), 'utf8');
+
+test('PKG-586 cpuReserveCores: "12" writes numeric 12, 0600 and ours; a second apply and checks change nothing; omission writes nothing', () => {
+  assert.equal(parseNodeSetupArgs(['--apply', '--cpu-reserve-cores', '12']).cpuReserveCores, '12');
+  assert.equal(parseNodeSetupArgs(['--apply']).cpuReserveCores, UNSET);
+  const home = newHome();
+  for (const cpuReserveCores of [undefined, UNSET]) assert.equal(setup(home, cpuReserveCores ? { cpuReserveCores } : {}).code, 0);
+  assert.equal(fs.existsSync(brokerConfigFile(home)), false);
+  assert.equal(setup(home, { mode: 'check', cpuReserveCores: '12' }).code, 1);
+  const first = setup(home, { cpuReserveCores: '12' });
+  assert.equal(first.code, 0, first.err);
+  assert.match(first.out, /wrote: cpuReserveCores 12 in /);
+  const st = fs.statSync(brokerConfigFile(home));
+  assert.deepEqual([JSON.parse(brokerText(home)), st.mode & 0o777, st.uid], [{ cpuReserveCores: 12 }, 0o600, process.getuid()]);
+  const before = stamp(brokerConfigFile(home));
+  const again = setup(home, { cpuReserveCores: '12' });
+  assert.equal(again.code, 0, again.err);
+  assert.doesNotMatch(again.out, /wrote:/);
+  assert.equal(setup(home, { mode: 'check', cpuReserveCores: '12' }).code, 0);
+  assert.equal(stamp(brokerConfigFile(home)), before);
+  assert.equal(setup(home, { memoryReserveBytes: '1' }).code, 0);
+  assert.deepEqual(JSON.parse(brokerText(home)), { cpuReserveCores: 12, memoryReserveBytes: 1 }, 'a memory-only update keeps the CPU reserve');
+});
+
+test('PKG-586 cpuReserveCores: 0 and fractions persist; a bad CPU or memory value refuses both reserves by name and writes nothing', () => {
+  const home = newHome();
+  for (const [value, want] of [['0', 0], ['1.5', 1.5]]) {
+    assert.equal(setup(home, { cpuReserveCores: value }).code, 0, value);
+    assert.equal(JSON.parse(brokerText(home)).cpuReserveCores, want);
+  }
+  const held = brokerText(home);
+  for (const [cpu, memory, name] of [...['-1', '', ' ', 'abc', 'NaN', 'Infinity', '9'.repeat(400)].map((v) => [v, UNSET, 'cpuReserveCores']), ['x', '1', 'cpuReserveCores'], ['2', '1.5', 'memoryReserveBytes']]) {
+    const { code, err } = setup(home, { cpuReserveCores: cpu, memoryReserveBytes: memory });
+    assert.equal(code, 1, cpu);
+    assert.match(err, new RegExp(`refused: ${name} `), cpu);
+    assert.equal(brokerText(home), held, cpu);
+  }
+});
+
+test('PKG-586 reserves: both merge under an absolute custom brokerHome, keeping other keys and leaving the default path alone', () => {
+  const home = newHome();
+  const custom = path.join(home, 'custom-broker');
+  fs.writeFileSync(configFile(home), JSON.stringify({ brokerHome: custom }), { mode: 0o600 });
+  fs.mkdirSync(custom);
+  fs.writeFileSync(path.join(custom, 'config.json'), JSON.stringify({ capacity: 3 }), { mode: 0o600 });
+  const { code, err } = setup(home, { cpuReserveCores: '12', memoryReserveBytes: '536870912' });
+  assert.equal(code, 0, err);
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(custom, 'config.json'), 'utf8')), { capacity: 3, cpuReserveCores: 12, memoryReserveBytes: 536870912 });
+  assert.equal(fs.existsSync(path.dirname(brokerConfigFile(home))), false);
+});
+
+test('PKG-586 reserves: a conflicting overlay refuses the whole update by file and key; an equal one is fine', () => {
+  const home = newHome();
+  const overlay = path.join(path.dirname(brokerConfigFile(home)), 'config.d', 'local.json');
+  fs.mkdirSync(path.dirname(overlay), { recursive: true });
+  for (const body of [{ cpuReserveCores: 4 }, { memoryReserveBytes: 4096 }]) {
+    fs.writeFileSync(overlay, JSON.stringify(body));
+    const { code, err } = setup(home, { cpuReserveCores: '12', memoryReserveBytes: '1' });
+    assert.equal(code, 1);
+    assert.match(err, new RegExp(`refused: .*local\\.json.* sets ${Object.keys(body)[0]} `));
+    assert.equal(fs.existsSync(brokerConfigFile(home)), false);
+  }
+  fs.writeFileSync(overlay, JSON.stringify({ cpuReserveCores: 12 }));
+  assert.equal(setup(home, { cpuReserveCores: '12', memoryReserveBytes: '1' }).code, 0);
+});
+
+test('PKG-586 reserves: malformed or non-object broker JSON, a symlink, and a bad agent config are refused unchanged', () => {
+  for (const [body, why] of [['{ nope', /not a JSON object/], ['[1]', /not a JSON object/], ['link', /is a symlink/]]) {
+    const home = newHome();
+    if (body === 'link') {
+      writeBroker(home, {});
+      fs.renameSync(brokerConfigFile(home), `${brokerConfigFile(home)}.real`);
+      fs.symlinkSync(`${brokerConfigFile(home)}.real`, brokerConfigFile(home));
+    } else writeBroker(home, body);
+    const held = brokerText(home);
+    assert.match(setup(home, { cpuReserveCores: '12' }).err, why);
+    assert.equal(brokerText(home), held);
+  }
+  const home = newHome();
+  for (const agent of ['{ nope', JSON.stringify({ brokerHome: 'relative' })]) {
+    fs.writeFileSync(configFile(home), agent, { mode: 0o600 });
+    assert.match(setup(home, { cpuReserveCores: '12' }).err, /refused: agent config/);
+  }
+  assert.equal(fs.existsSync(brokerConfigFile(home)), false);
+});
+
+test('PKG-586 cpuReserveCores: a loose mode or foreign owner is drift even at the right value; apply repairs what it can read and refuses EACCES', (t) => {
+  const home = newHome();
+  writeBroker(home, { cpuReserveCores: 12 }, 0o644);
+  const loose = setup(home, { mode: 'check', cpuReserveCores: '12' });
+  assert.deepEqual([loose.code, /drift: .*mode is 644/.test(loose.err)], [1, true], loose.err);
+  assert.equal(setup(home, { cpuReserveCores: '12' }).code, 0);
+  assert.equal(fs.statSync(brokerConfigFile(home)).mode & 0o777, 0o600);
+  const file = brokerConfigFile(home);
+  const { lstatSync, readFileSync } = fs;
+  t.mock.method(fs, 'lstatSync', (p, o) => { const s = lstatSync.call(fs, p, o); return p === file && s ? Object.assign(Object.create(Object.getPrototypeOf(s)), s, { uid: s.uid + 1 }) : s; });
+  assert.match(setup(home, { mode: 'check', cpuReserveCores: '12' }).err, /drift: broker config .* owned by uid/);
+  assert.match(setup(home, { cpuReserveCores: '12' }).out, /wrote: cpuReserveCores 12/, 'a readable foreign file is replaced by ours');
+  t.mock.method(fs, 'readFileSync', (p, o) => { if (p === file) throw Object.assign(new Error('denied'), { code: 'EACCES' }); return readFileSync.call(fs, p, o); });
+  const before = stamp(file);
+  const denied = setup(home, { cpuReserveCores: '12' });
+  assert.equal(denied.code, 1);
+  assert.match(denied.err, /refused: broker config .* unreadable \(EACCES\)/);
+  t.mock.restoreAll();
+  assert.equal(stamp(file), before);
+});
+
+const withState = (fn) => {
+  const prev = process.env.LANE_BROKER_STATE;
+  process.env.LANE_BROKER_STATE = makeTmpDir('node-setup-state-');
+  try { return fn(path.join(process.env.LANE_BROKER_STATE, 'classes-configured')); } finally { if (prev === undefined) delete process.env.LANE_BROKER_STATE; else process.env.LANE_BROKER_STATE = prev; }
+};
+const CLASSES = { mode: 'active', test: { reserveCores: 0 }, sim: { capCores: 4, maxTickets: 8, capMemoryBytes: 2 ** 36 } };
+
+test('PKG-586 reserves: check and dry-run never move the classes fence; apply refuses to create config.json over a held fence', () => withState((fence) => {
+  const home = newHome();
+  const agent = ['--queue-url', QUEUE_URL, '--runner-name', 'wintop', '--rustfs-endpoint', 'http://pitelite:9000'];
+  for (const [body, held] of [[{ version: 1, classes: CLASSES }, false], [{ version: 1 }, true]]) {
+    writeBroker(home, body);
+    if (held) fs.writeFileSync(fence, 'held\n');
+    const before = stamp(brokerConfigFile(home));
+    for (const argv of [['--check'], ['--dry-run'], ['--check', ...agent], ['--dry-run', ...agent]]) {
+      setup(home, parseNodeSetupArgs([...argv, '--cpu-reserve-cores', '12']));
+      assert.equal(fs.existsSync(fence), held, argv.join(' '));
+      assert.equal(stamp(brokerConfigFile(home)), before, argv.join(' '));
+    }
+  }
+  fs.rmSync(brokerConfigFile(home));
+  const { code, err } = setup(home, { cpuReserveCores: '12' });
+  assert.equal(code, 1);
+  assert.match(err, /refused: broker config .* is absent while the class policy is unknown/);
+  assert.equal(fs.existsSync(brokerConfigFile(home)), false);
+  assert.equal(fs.readFileSync(fence, 'utf8'), 'held\n');
+}));
 
 test('BRAIN-2082 deny: the flag parses, the entries are written to the agent config as an array the agent loads, idempotently, and "-" removes them', () => {
   assert.equal(parseNodeSetupArgs(['--apply', '--deny', 'repo:andrewpopov/durvivors']).deny, 'repo:andrewpopov/durvivors');
