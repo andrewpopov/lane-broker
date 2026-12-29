@@ -8,6 +8,10 @@ reference restates it as of the installed 0.34.0.** Its release commits
 (`lane-broker <version> (...)`) are the other release-by-release source; this
 changelog keeps the fleet-specific incidents and install notes that are not there.
 
+## 0.158.1
+
+- `localLanes`: a test whose lane is added to the list while it waits in the pull queue now runs here when its wait ends; a local run's pipeline asks for its lease's exception before every phase, so a supervisor that dies during setup leaves the command unstarted; and a list naming an owner or repository that cannot exist (upper case, `*`, `..`) is set aside with the existing warning. (#461)
+
 ## 0.158.0
 
 - With `lanePull.budgetEnforce` true, bosun's grant alone bounds the processors a machine offers for tests, up as well as down: `cpuAdmissionPercent` and `cpuReserveCores` no longer limit them. With no grant or no bosun the `budgetFallback` applies, never the whole machine, and the demand and fallback follow the supervisors' capacity. Nothing changes while `budgetEnforce` is false, its default. (#460)
