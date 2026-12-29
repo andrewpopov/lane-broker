@@ -9,7 +9,7 @@ import { makeTmpDir } from './helpers/tmp.js';
 import { PACKAGE_FILE, jobKey } from '../src/job-packages.js';
 import { openJob } from '../src/job-state.js';
 import { jobCommand } from '../src/job.js';
-import { POLL_MS, READ_GIVE_UP_MS, RETRY_MS, childSubmitter, cleanCheck, runJob, submitArgs } from '../src/job-run.js';
+import { POLL_MS, READ_GIVE_UP_MS, RETRY_MS, SUBMIT_TRIES, childSubmitter, cleanCheck, runJob, submitArgs } from '../src/job-run.js';
 import { buildResult } from '../src/remote-runner.js';
 import { infraEvidence } from '../src/cpu-limit.js';
 import { DEADLINE_EXCEEDED_REASON } from '../src/reasons.js';
@@ -669,7 +669,7 @@ test('Ctrl-C ends the command while a lookup, a submission or a read has not ans
     const job = opened(fixture(t));
     const queue = new MemQueue(t, job, () => null);
     const controller = new AbortController();
-    let held = false;
+    let submits = 0;
     const hang = () => {
       setImmediate(() => controller.abort());
       return never();
@@ -678,7 +678,7 @@ test('Ctrl-C ends the command while a lookup, a submission or a read has not ans
       signal: controller.signal,
       ...(stuck === 'lookup' ? { lookup: hang } : {}),
       ...(stuck === 'submit' ? { sub: { submit: hang } } : {}),
-      ...(stuck === 'holder' ? { sub: { submit: async () => ({ code: (held = true) && 73, stdout: '', stderr: '' }) }, lookup: async () => (held ? hang() : null) } : {}),
+      ...(stuck === 'holder' ? { sub: { submit: async () => ({ code: (submits += 1) && 73, stdout: '', stderr: '' }) }, lookup: async () => (submits === SUBMIT_TRIES ? hang() : null) } : {}),
       ...(stuck === 'read' ? { getById: hang } : {}),
     });
     assert.equal(run.exitCode, 130, stuck);
