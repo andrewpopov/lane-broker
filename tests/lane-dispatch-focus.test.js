@@ -72,14 +72,15 @@ async function headHoldsByKey(w) {
   assert.deepEqual(await take(w, tight), { status: 'none', reserved_for: tid(2) });
 }
 
-/** BRAIN-5953: from starve_horizon_s (3 h) an off-list test ranks with the first group; priority 9 still goes before it. */
-async function starvedRanksFirst(w) {
+/** BRAIN-5953: from starve_horizon_s (3 h) an off-list test ranks with the first group; priority 9 still goes before it, and a test that does not age is not lifted. */
+async function starvedRanksFirst(w, groups = [[FOCUS], [G2], []]) {
   await openRepoMode(w, logins.a1);
   await setNow(w, at(0));
-  await setFocus(w);
+  await setGroups(w, groups);
   await add(w, 175, 99);
   assert.equal((await take(w, { cpu: 12, capacity: 12 })).id, tid(99));
   await add(w, 0, 1, { priority: 4, cpu: 8 });
+  await add(w, 0, 5, { priority: 4, ages: false });
   await add(w, 179, 2, { repoName: FOCUS, priority: 4 });
   assert.equal(await run(w, { cpu: 12 }), tid(2), 'just under 3 h it loses to a fresh focus test');
   await add(w, 180, 3, { repoName: FOCUS, priority: 4 });
@@ -87,6 +88,7 @@ async function starvedRanksFirst(w) {
   await add(w, 180, 4, { priority: 9 });
   assert.equal(await run(w, tight), tid(4), 'priority 9 goes first');
   assert.equal(await run(w, { cpu: 12 }), tid(1), 'at 3 h it is claimed before the focus test');
+  assert.equal(await run(w, { cpu: 12 }), tid(3), 'a test that does not age stays behind the focus test');
 }
 
 /** 4000 entries are taken and 4001 refused, by lane_admin only. */
@@ -448,7 +450,10 @@ describe('focus repos are claimed first (PKG-702) on a disposable Postgres', { s
 
   test('the head reservation ranks by the work key too', async () => headHoldsByKey(await World.create(cluster)));
 
-  test('a test that has waited 3 h ranks with the first focus group (BRAIN-5953)', async () => starvedRanksFirst(await World.create(cluster)));
+  test('a test that has waited 3 h ranks with the first focus group (BRAIN-5953)', async () => {
+    await starvedRanksFirst(await World.create(cluster));
+    await starvedRanksFirst(await World.create(cluster), [[FOCUS]]);
+  });
 
   test('4000 entries are taken, a claim then succeeds under the agent login\'s statement timeout, and 4001 are refused', async () => {
     const w = await World.create(cluster);
@@ -483,6 +488,8 @@ describe('focus repos are claimed first (PKG-702) on a disposable Postgres', { s
     ['focus_rank given the repo only', ['THEN v_work ELSE', 'THEN lane_dispatch.ticket_repo(p_header) ELSE'], keyRanksFirst],
     ['the head query ranking by the repo', ['lane_dispatch.claim_rank(t.priority, t.header, t.ages, t.created_at, v_now, v_focus, v_levels, v_groups) AS focus_rank, lane_dispatch.claim_need', 'lane_dispatch.focus_rank(t.priority, lane_dispatch.ticket_repo(t.header), v_focus, v_levels, v_groups) AS focus_rank, lane_dispatch.claim_need'], headHoldsByKey],
     ['no lift for a starved test', ['RETURN greatest(v_rank, p_groups - 1, 1);', 'RETURN v_rank;'], starvedRanksFirst],
+    ['the lift stopping at the last group', ['greatest(v_rank, p_groups - 1, 1)', 'greatest(v_rank, 1)'], starvedRanksFirst],
+    ['the lift given to a test that does not age', ['> 0 AND p_ages AND extract', '> 0 AND extract'], starvedRanksFirst],
     ['the limit kept at 64', ['cardinality(v_repos) > 4000', 'cardinality(v_repos) > 64'], setterContract],
     ['ld_set_focus_groups granted to a submit login after the ownership loop', ['GRANT EXECUTE ON FUNCTION lane_dispatch.ld_set_focus_groups(jsonb, int) TO lane_admin;', 'GRANT EXECUTE ON FUNCTION lane_dispatch.ld_set_focus_groups(jsonb, int) TO lane_admin, lane_submit;'], setterContract],
   ]) {
