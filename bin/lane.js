@@ -560,8 +560,12 @@ async function main() {
     }
     case 'doctor':
       return (await doctorCommand(rest)).exitCode;
-    case 'job':
-      return (await jobCommand(rest[0], rest.slice(1))).exitCode;
+    case 'job': {
+      const { exitCode } = await jobCommand(rest[0], rest.slice(1));
+      // PKG-718: Ctrl-C leaves a queue read or a child behind; their handles must not keep the command running
+      if (exitCode === 130) process.stderr.write('', () => process.exit(exitCode));
+      return exitCode;
+    }
     case 'drain-hook': {
       const { drainHookCommand } = await import('../src/agent/drain-hook.js');
       return (await drainHookCommand(rest, { remoteRoot: parseRootFlag(rest) || defaultRemoteRoot() })).exitCode;

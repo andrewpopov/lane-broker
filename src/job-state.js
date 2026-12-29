@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
+import { mayStillRun } from './agent/execution.js';
 import { ConfigError, resolveTicketConfig } from './config.js';
 import { JobUsageError, MAX_ATTEMPT, PACKAGE_FILE, jobKey, loadJob as realLoadJob } from './job-packages.js';
 import { classifyPullTerminal } from './pull-ticket.js';
@@ -169,6 +170,14 @@ export function verdictOf(row, opened) {
   if (decision.exit === 124 || decision.exit === 130 || decision.exit >= 128) return verdict('cut', end);
   if (NON_VERDICT_EXITS.has(decision.exit) || !(decision.exit >= 1)) return verdict('lost', end);
   return verdict('red', end);
+}
+
+/** PKG-718: whether a settled row's run may still be going, for lack of proof of a stop. A `release-cap` loss never started. */
+export function stopUnconfirmed({ state, result }) {
+  if (state === 'lost') return result?.reason !== 'release-cap';
+  if (!TERMINAL_STATES.has(state) || state === 'withdrawn' || result == null) return false;
+  if (result.kind === 'cancelled') return result.cancelConfirmed !== true || result.source === 'operator';
+  return mayStillRun(result);
 }
 
 /** 0 when every package's highest attempt is green, 1 when any is red, else 75. */

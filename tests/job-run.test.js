@@ -2,13 +2,14 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import net from 'node:net';
 import path from 'node:path';
-import { freshEnv, gitFixture, laneRun, writeGlobalConfig, writeRepoConfig } from './helpers.js';
+import { freshEnv, gitFixture, laneRun, laneSpawn, scaledMs, writeGlobalConfig, writeRepoConfig } from './helpers.js';
 import { makeTmpDir } from './helpers/tmp.js';
 import { PACKAGE_FILE, jobKey } from '../src/job-packages.js';
 import { openJob } from '../src/job-state.js';
 import { jobCommand } from '../src/job.js';
-import { POLL_MS, RETRY_MS, childSubmitter, cleanCheck, runJob, submitArgs } from '../src/job-run.js';
+import { POLL_MS, READ_GIVE_UP_MS, RETRY_MS, childSubmitter, cleanCheck, runJob, submitArgs } from '../src/job-run.js';
 import { buildResult } from '../src/remote-runner.js';
 import { infraEvidence } from '../src/cpu-limit.js';
 import { DEADLINE_EXCEEDED_REASON } from '../src/reasons.js';
@@ -33,7 +34,7 @@ const jobDef = (overrides = {}) => ({
 });
 const partsDef = (parts) => ({ lane: 'job-deep', limitMinutes: 15, command: ['sh', 'scripts/gate.sh'], parts });
 
-function fixture(t, { def = jobDef(), lane = RUN_LANE, files = ['tests/a.test.js', 'tests/b.test.js', 'tests/sub/c.test.js', 'src/x.js'] } = {}) {
+function fixture(t, { def = jobDef(), lane = RUN_LANE, laneName = 'job-deep', files = ['tests/a.test.js', 'tests/b.test.js', 'tests/sub/c.test.js', 'src/x.js'] } = {}) {
   const root = path.join(makeTmpDir('job-run-', t), 'repo');
   fs.mkdirSync(root);
   gitFixture(['init', '-q'], root);
@@ -41,7 +42,7 @@ function fixture(t, { def = jobDef(), lane = RUN_LANE, files = ['tests/a.test.js
     fs.mkdirSync(path.dirname(path.join(root, file)), { recursive: true });
     fs.writeFileSync(path.join(root, file), `// ${file}\n`);
   }
-  writeRepoConfig(root, { version: 1, lanes: { 'job-deep': lane } });
+  writeRepoConfig(root, { version: 1, lanes: { [laneName]: lane } });
   fs.writeFileSync(path.join(root, PACKAGE_FILE), JSON.stringify({ version: 1, inventory: ['tests/**/*.test.js'], jobs: { deep: def } }));
   gitFixture(['add', '-A'], root);
   gitFixture(['commit', '-q', '-m', 'fixture'], root);
@@ -172,12 +173,13 @@ function submitter(queue, answers = []) {
 
 const tick = () => new Promise((resolve) => setImmediate(resolve));
 
-async function runOnce(job, queue, { sub = submitter(queue), isClean = () => ({ ok: true }), clock = { t: 0 }, limit = HOUR, signal, getById } = {}) {
+async function runOnce(job, queue, { sub = submitter(queue), isClean = () => ({ ok: true }), clock = { t: 0 }, limit = HOUR, signal, getById, lookup, setTimer } = {}) {
   const out = new Sink();
   const err = new Sink();
   const result = await runJob({
     opened: job,
-    lookup: (key) => queue.ticketByKey(key),
+    lookup: lookup ?? ((key) => queue.ticketByKey(key)),
+    ...(setTimer ? { setTimer: setTimer(clock) } : {}),
     getById: getById ?? ((id) => queue.get(id)),
     submit: sub.submit,
     isClean,
@@ -634,4 +636,125 @@ test('a package found green is not followed, and the poll waits between reads', 
   const run = await runOnce(job, queue);
   assert.equal(run.exitCode, 0, run.err);
   assert.equal(run.clock.t, POLL_MS);
+});
+
+// ---- an execution that may still be running, Ctrl-C, deadlines ----
+
+const ENDS = {
+  'lost by the reaper': { state: 'lost', result: () => ({ kind: 'lost', reason: 'runner-lost', author: 'queue' }), held: true },
+  'cancel not confirmed by the runner': { state: 'cancelled', result: (done) => ({ ...done, kind: 'cancelled', cancelConfirmed: false }), held: true },
+  'cancelled by an operator': { state: 'cancelled', result: () => ({ kind: 'cancelled', author: 'queue', source: 'operator' }), held: true },
+  'publisher gone': { state: 'finished', result: (done) => ({ ...done, kind: 'unfinished', reason: 'publisher-gone' }), held: true },
+  'cancel confirmed': { state: 'cancelled', result: (done) => ({ ...done, kind: 'cancelled', cancelConfirmed: true }), held: false },
+  'lost at the release cap, never started': { state: 'lost', result: () => ({ kind: 'lost', reason: 'release-cap', author: 'queue' }), held: false },
+};
+
+test('an attempt that ended without a confirmed stop is not submitted again; one proven stopped is', async (t) => {
+  for (const [name, end] of Object.entries(ENDS)) {
+    const job = opened(fixture(t));
+    const queue = new MemQueue(t, job);
+    const id = queue.seed(keyOf(job, 'top', 1), { state: 'running' });
+    Object.assign(queue.tickets.get(id), { state: end.state, result: end.result(queue.resultFor(id)) });
+    const run = await runOnce(job, queue);
+    assert.deepEqual(queue.keys('top'), end.held ? [1] : [1, 2], name);
+    assert.equal(run.exitCode, end.held ? 75 : 0, `${name}: ${run.err}`);
+    assert.equal(/may still be running/.test(run.err), end.held, `${name}: ${run.err}`);
+  }
+});
+
+const never = () => new Promise(() => {});
+
+test('Ctrl-C ends the command while a lookup, a submission or a read has not answered', { timeout: scaledMs(20_000) }, async (t) => {
+  for (const stuck of ['lookup', 'submit', 'read']) {
+    const job = opened(fixture(t));
+    const queue = new MemQueue(t, job, () => null);
+    const controller = new AbortController();
+    const hang = () => {
+      setImmediate(() => controller.abort());
+      return never();
+    };
+    const run = await runOnce(job, queue, {
+      signal: controller.signal,
+      ...(stuck === 'lookup' ? { lookup: hang } : {}),
+      ...(stuck === 'submit' ? { sub: { submit: hang } } : {}),
+      ...(stuck === 'read' ? { getById: hang } : {}),
+    });
+    assert.equal(run.exitCode, 130, stuck);
+    assert.match(run.err, /no ticket was cancelled/, stuck);
+    assert.equal(/may have been submitted/.test(run.err), stuck === 'submit', `${stuck}: ${run.err}`);
+  }
+});
+
+test('a read that does not answer is cut at what is left of the ten minutes', { timeout: scaledMs(20_000) }, async (t) => {
+  const job = opened(fixture(t));
+  const queue = new MemQueue(t, job);
+  const clock = { t: 0 };
+  const setTimer = (c) => (ms, fire) => {
+    const at = c.t + ms;
+    const handle = setImmediate(() => {
+      c.t = Math.max(c.t, at);
+      fire();
+    });
+    return () => clearImmediate(handle);
+  };
+  let reads = 0;
+  const getById = async () => {
+    reads += 1;
+    if (reads > 2) return never();
+    clock.t = 9 * MINUTE;
+    throw new Error('connection reset');
+  };
+  const run = await runOnce(job, queue, { clock, getById, setTimer });
+  assert.equal(run.exitCode, 75, run.err);
+  assert.match(run.err, /has not answered/);
+  assert.equal(clock.t, READ_GIVE_UP_MS);
+});
+
+test('an unconfirmed submission is reported as maybe submitted, a usage refusal as not submitted', async (t) => {
+  for (const [code, maybe] of [[75, true], [76, true], [1, true], [64, false]]) {
+    const job = opened(fixture(t));
+    const queue = new MemQueue(t, job);
+    const failing = { code, stdout: '', stderr: '' };
+    const run = await runOnce(job, queue, { sub: submitter(queue, [failing, failing, failing]) });
+    assert.equal(/may have been submitted/.test(run.err), maybe, `${code}: ${run.err}`);
+    assert.equal(/package top and the ones after it were not submitted/.test(run.err), !maybe, `${code}: ${run.err}`);
+  }
+});
+
+test('a lane named -- is refused before anything is submitted: it would end the flags of the child', (t) => {
+  const root = fixture(t, { def: jobDef({ lane: '--' }), laneName: '--' });
+  const result = openJob({ root, job: 'deep', globalCfg: GLOBAL });
+  assert.equal(result.exitCode, 64);
+  assert.match(result.problems.join('\n'), /not "--"/);
+});
+
+test('through the real bin/lane.js, Ctrl-C ends the process while the queue does not answer', { timeout: scaledMs(60_000) }, async (t) => {
+  const root = fixture(t);
+  const socketDir = makeTmpDir('q-', t);
+  const sockets = [];
+  const server = net.createServer((socket) => sockets.push(socket));
+  await new Promise((resolve) => server.listen(path.join(socketDir, '.s.PGSQL.5432'), resolve));
+  t.after(() => {
+    for (const socket of sockets) socket.destroy();
+    server.close();
+  });
+  const fx = freshEnv();
+  const credentialsEnvFile = path.join(fx.base, 's3.env');
+  fs.writeFileSync(credentialsEnvFile, 'AWS_ACCESS_KEY_ID=a\nAWS_SECRET_ACCESS_KEY=b\n', { mode: 0o600 });
+  writeGlobalConfig(fx.home, {
+    ...GLOBAL,
+    laneQueueUrl: `postgres://lane@${encodeURIComponent(socketDir)}/lane_queue`,
+    lanePull: { rustfs: { endpoint: 'http://127.0.0.1:9', credentialsEnvFile } },
+  });
+  const child = laneSpawn(['job', 'run', '--job', 'deep'], { env: fx.env, cwd: root });
+  t.after(() => child.kill('SIGKILL'));
+  let stderr = '';
+  child.stdout.resume();
+  child.stderr.on('data', (chunk) => { stderr += chunk; });
+  const exited = new Promise((resolve) => child.on('close', resolve));
+  await Promise.race([new Promise((resolve) => server.once('connection', resolve)), exited.then((code) => assert.fail(`ended ${code} before it reached the queue: ${stderr}`))]);
+  const sentAt = Date.now();
+  child.kill('SIGINT');
+  assert.equal(await exited, 130, stderr);
+  assert.ok(Date.now() - sentAt < scaledMs(10_000), `took ${Date.now() - sentAt} ms`);
 });

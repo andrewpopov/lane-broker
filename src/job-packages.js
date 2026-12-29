@@ -139,7 +139,7 @@ function schemaProblems(job, def, prefix) {
 function jobProblems(job, def) {
   const where = `job "${job}"`;
   const problems = [];
-  if (typeof def.lane !== 'string' || def.lane === '') problems.push(`${where}: lane must be a lane name`);
+  if (typeof def.lane !== 'string' || def.lane === '' || def.lane === '--') problems.push(`${where}: lane must be a lane name, not "--" (that ends the flags of \`lane run\`)`);
   if (def.inventory !== undefined && !isPatternList(def.inventory)) problems.push(`${where}: inventory must be a non-empty array of patterns`);
   const parts = def.parts !== undefined;
   problems.push(...limitProblems(where, def.limitMinutes, def.slow), ...commandProblems(where, def.command, parts));
