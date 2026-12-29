@@ -144,6 +144,9 @@ own timeout (186 s on the throttled zirkbot runner); a suite that needs longer s
 pull-dispatch suites do. `npm run test:heavy` does not go through `test-run.sh` and keeps its own per-suite timeouts.
 Waits in tests are bounded by events (an idle agent, a sample taken) or by bounds far from the budget under test, never
 by a sleep that assumes the host got somewhere: PR CI shards run on runners 3x slower than a dev machine.
+Inside a break-it test (`assertCanaryFails`, `tests/helpers/mutant-module.js`) every `waitFor`, `until` and `within` gives up after
+5 s times the time scale (`waitBudget` in `tests/helpers/canary-budget.js`, PKG-778), since a wait that never comes true proves the guard as well then as after its full limit; outside one no limit changes.
+A setup wait inside a canary whose timeout would end the scenario at an earlier step than the guard's own assertion keeps its full limit through `outsideBudget`.
 
 The scale, perf and soak tests live in `tests/heavy/` and run with `npm run test:heavy`, not
 `npm test`: claim latency at 60,000 queued jobs, the Postgres lock-order soak and the 8×200 mutex

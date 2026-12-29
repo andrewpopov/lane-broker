@@ -10,13 +10,14 @@ import { createS3Client } from '../../src/s3-client.js';
 import { startS3Stub, STUB_CREDS, STUB_REGION } from './s3-stub.js';
 import { StubRunner } from './stub-runner.js';
 import { makeTmpDir } from './tmp.js';
+import { waitBudget } from './canary-budget.js';
 
 const PRELOAD = fileURLToPath(new URL('./queue-redirect-preload.js', import.meta.url));
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 export const PULL_RUNNER = { name: 'pullbox', ssh: 'pullbox', shell: 'sh -c', transport: 'pull' };
 
 async function until(fn, what, { timeoutMs = 40_000 } = {}) {
-  const deadline = Date.now() + scaledMs(timeoutMs);
+  const deadline = Date.now() + scaledMs(waitBudget(timeoutMs));
   let lastError = null;
   for (;;) {
     const value = await fn().catch((err) => { lastError = err; return null; });

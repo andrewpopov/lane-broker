@@ -10,6 +10,7 @@ import { pullE2E } from './helpers/pull-e2e.js';
 import { pgSkipOption } from './lane-db-harness.js';
 import { startDispatchCluster, World, logins, enqueue } from './lane-dispatch-fixture.js';
 import { laneRun, scaledMs } from './helpers.js';
+import { waitBudget } from './helpers/canary-budget.js';
 
 /** PKG-438: `lane run --dispatch-key` through a real supervisor against a disposable queue. */
 
@@ -18,7 +19,7 @@ const keyed = ['--dispatch-key', KEY];
 const ticketCount = async (w) => (await (await w.su()).query('SELECT count(*)::int AS n FROM lane_dispatch.tickets')).rows[0].n;
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 async function until(fn, timeoutMs = 60_000) {
-  for (const deadline = Date.now() + scaledMs(timeoutMs); !(await fn()); await sleep(100)) if (Date.now() > deadline) assert.fail('timed out waiting');
+  for (const deadline = Date.now() + scaledMs(waitBudget(timeoutMs)); !(await fn()); await sleep(100)) if (Date.now() > deadline) assert.fail('timed out waiting');
 }
 
 const SCENARIOS = {

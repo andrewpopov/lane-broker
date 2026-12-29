@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { makeTmpDir } from './helpers/tmp.js';
+import { outsideBudget } from './helpers/canary-budget.js';
 import { recordingFetch, happens, scenarioSuite } from './agent-run-harness.js';
 import { agentPaths } from '../src/agent/store.js';
 import { sha256Hex } from '../src/s3-presign.js';
@@ -68,7 +69,8 @@ const scenarios = {
     };
     const ticket = await rw.submit({ code: 'process.exit(0)' });
     agent = await rw.agent({ load, timing: { uploadRetryMs: 1500 } });
-    await happens('the first output PUT reaches the store and hangs', () => atFirstPut !== undefined, 60_000);
+    // setup, not the guard: kept off the canary budget (PKG-778) so a slow start can never pass a canary as this assertion
+    await outsideBudget(() => happens('the first output PUT reaches the store and hangs', () => atFirstPut !== undefined, 60_000));
     assert.ok(atFirstPut.some((r) => r.subphase === 'SETTLING' && typeof r.uploadSince === 'number'), 'uploadSince is persisted while the first PUT hangs');
     await happens('the ticket finishes with uploadError within the budget', async () => (await w.ticket(ticket.id)).state === 'finished', 1500 + 3000);
     assert.ok((await w.ticket(ticket.id)).result.uploadError);

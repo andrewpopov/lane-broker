@@ -11,7 +11,8 @@ import { pgSkipOption } from './lane-db-harness.js';
 import { startDispatchCluster, World } from './lane-dispatch-fixture.js';
 import { assertCanaryFails, realSrc } from './helpers/mutant-module.js';
 import { pullE2E } from './helpers/pull-e2e.js';
-import { gitFixture, scaledMs } from './helpers.js';
+import { gitFixture, scaledMs, timeScale } from './helpers.js';
+import { unscaledWaitBudget, waitBudget } from './helpers/canary-budget.js';
 
 /**
  * BRAIN-1036 R7: the placement hook and the settle mapping, through the shipped caller path. `lane run` spawns a real supervisor
@@ -22,7 +23,7 @@ import { gitFixture, scaledMs } from './helpers.js';
 const PACKAGE_VERSION = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 async function until(fn, timeoutMs = 60_000, detail = () => '') {
-  for (const deadline = Date.now() + scaledMs(timeoutMs); !(await fn()); await sleep(100)) if (Date.now() > deadline) assert.fail(`timed out waiting for the ticket state ${detail()}`);
+  for (const deadline = Date.now() + scaledMs(waitBudget(timeoutMs)); !(await fn()); await sleep(100)) if (Date.now() > deadline) assert.fail(`timed out waiting for the ticket state ${detail()}`);
 }
 const DISPATCH_ONLY = { localExecution: 'refused' };
 const supervisorExit = async (fx) => {
@@ -63,7 +64,11 @@ async function recoveredLikeLive(load, w, t, settle) {
   assert.match(fs.readFileSync(customLog, 'utf8'), /recovered output/);
 }
 
-const within = (promise, ms, what) => Promise.race([promise, sleep(ms).then(() => assert.fail(`${what} did not happen within ${ms}ms`))]);
+// unscaled outside a canary, as before; inside one the 5 s cap is scaled, so a slow machine still gets longer there
+const within = (promise, ms, what) => {
+  const limit = unscaledWaitBudget(ms, timeScale());
+  return Promise.race([promise, sleep(limit).then(() => assert.fail(`${what} did not happen within ${limit}ms`))]);
+};
 
 const LISTED_WHILE_QUEUED = 'PKG-775: on a refused host a lane added to localLanes while its test waits in a healthy pull queue runs here when the queued timeout ends';
 const OTHER_LISTED_WHILE_QUEUED = 'PKG-775: on a refused host another lane of the same repository added to localLanes while the test waits leaves it refused, 76, and it never runs here';

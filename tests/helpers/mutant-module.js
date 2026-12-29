@@ -4,6 +4,7 @@ import path from 'node:path';
 import { createRequire } from 'node:module';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { makeTmpDir } from './tmp.js';
+import { inCanary } from './canary-budget.js';
 
 /**
  * Imports `file` with one text mutation applied: a canary that runs a scenario against code with its guard removed.
@@ -54,7 +55,7 @@ export async function assertCanaryFails(file, mutation, run, expected = null, as
   const removed = Array.isArray(mutation[0]) ? mutation[0][0] : mutation[0];
   const load = await mutateSrcTree(file, mutation);
   let failure;
-  await run(load).catch((err) => { failure = err; });
+  await inCanary(() => run(load)).catch((err) => { failure = err; });
   assert.ok(failure, `with "${removed}" removed from ${file} the scenario still passed, so it proves nothing`);
   const named = failure.code === 'ERR_ASSERTION' || (expected !== null && expected.test(String(failure.message)));
   assert.ok(named, `with "${removed}" removed from ${file} the scenario failed, but not on an assertion or ${expected}: ${failure.stack}`);
