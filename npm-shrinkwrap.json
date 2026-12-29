@@ -1,12 +1,12 @@
 {
   "name": "@andrewpopov/lane-broker",
-  "version": "0.155.1",
+  "version": "0.156.0",
   "lockfileVersion": 3,
   "requires": true,
   "packages": {
     "": {
       "name": "@andrewpopov/lane-broker",
-      "version": "0.155.1",
+      "version": "0.156.0",
       "license": "MIT",
       "dependencies": {
         "@andrewpopov/bosun": "1.16.6",
