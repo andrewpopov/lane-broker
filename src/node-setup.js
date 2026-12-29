@@ -8,20 +8,21 @@ import { writeFileAtomic } from '@andrewpopov/bosun/module';
 import { AgentConfigError, loadAgentConfig } from './agent/config.js';
 import { denyEntryProblem } from './agent/facts.js';
 import { ConfigError, loadEffectiveGlobalConfig } from './config.js';
+import { isPlainObject } from './config-overlays.js';
 import { aliasOf, hostKeyState, keyPathOf, knownHostsOf, planSshBlock, repoBlock, sshConfigOf, withPinnedHost } from './ssh-hosts.js';
 
 export const UNSET = '-';
 // Not "-", which removes `firstWork`, and not "", which bosun refuses as a param default.
 export const KEEP = 'keep';
-const USAGE = 'usage: lane node-setup (--check | --dry-run | --apply) [--queue-url <url>] [--runner-name <host>] [--rustfs-endpoint <url>] [--repos <a,b=alias>] [--memory-reserve-bytes <n>] [--deny <a,b>] [--first-work <json>|-|keep] [--path <dirs>] [--browsers true|false]';
+const USAGE = 'usage: lane node-setup (--check | --dry-run | --apply) [--queue-url <url>] [--runner-name <host>] [--rustfs-endpoint <url>] [--repos <a,b=alias>] [--memory-reserve-bytes <n>] [--budget-enforce true|false|-] [--budget-fallback <json>|-] [--deny <a,b>] [--first-work <json>|-|keep] [--path <dirs>] [--browsers true|false]';
 const SLOT_FILES = [['agent-password', 'password'], ['ca', 'ca.pem'], ['rustfs-env', 'rustfs.env']];
 const REPO_SLOT = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 const ALIAS = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 const PREREQS = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'bosun', 'runner-prereqs.sh');
-const FLAGS = { '--queue-url': 'laneQueueUrl', '--runner-name': 'runnerName', '--rustfs-endpoint': 'rustfsEndpoint', '--repos': 'repos', '--memory-reserve-bytes': 'memoryReserveBytes', '--deny': 'deny', '--first-work': 'firstWork', '--path': 'path', '--browsers': 'browsers' };
+const FLAGS = { '--queue-url': 'laneQueueUrl', '--runner-name': 'runnerName', '--rustfs-endpoint': 'rustfsEndpoint', '--repos': 'repos', '--memory-reserve-bytes': 'memoryReserveBytes', '--budget-enforce': 'budgetEnforce', '--budget-fallback': 'budgetFallback', '--deny': 'deny', '--first-work': 'firstWork', '--path': 'path', '--browsers': 'browsers' };
 
 export function parseNodeSetupArgs(argv) {
-  const args = { mode: null, laneQueueUrl: UNSET, runnerName: UNSET, rustfsEndpoint: UNSET, repos: UNSET, memoryReserveBytes: UNSET, deny: UNSET, firstWork: KEEP, path: null, browsers: null };
+  const args = { mode: null, laneQueueUrl: UNSET, runnerName: UNSET, rustfsEndpoint: UNSET, repos: UNSET, memoryReserveBytes: UNSET, budgetEnforce: UNSET, budgetFallback: UNSET, deny: UNSET, firstWork: KEEP, path: null, browsers: null };
   for (let i = 0; i < argv.length; i += 1) {
     const flag = argv[i];
     if (flag === '--check' || flag === '--dry-run') args.mode = 'check';
@@ -109,7 +110,7 @@ function settleFile({ file, text, apply, r, label, kept }) {
 function brokerConfigProblem(brokerHome) {
   const file = path.join(brokerHome, 'config.json');
   try {
-    const { config } = loadEffectiveGlobalConfig({ home: brokerHome });
+    const { config } = loadEffectiveGlobalConfig({ home: brokerHome, readOnly: true });
     if (config.remoteBlobCache !== true) throw new ConfigError('"remoteBlobCache" must be true: the agent runs a pulled snapshot only from the blob cache');
     return { config };
   } catch (err) {
@@ -153,11 +154,47 @@ function agentConfigStep({ args, home, apply, r }) {
   return settleFile({ file, text: jsonText(desired), apply, r, label: 'agent config', kept: (held) => isDeepStrictEqual(JSON.parse(held), desired) });
 }
 
-// The agent's claim figures subtract the broker config's memoryReserveBytes; under bosun the budget already holds the system reserve, so a small node lowers it here.
-function memoryReserveStep({ args, home, apply, r }) {
-  if (args.memoryReserveBytes === UNSET) return r.say('skipped: memoryReserveBytes, not given (the broker config stays)');
-  if (!/^(0|[1-9]\d*)$/.test(args.memoryReserveBytes) || !Number.isSafeInteger(Number(args.memoryReserveBytes))) return r.problem(`refused: memoryReserveBytes ${JSON.stringify(args.memoryReserveBytes)} must be a non-negative integer number of bytes, or "${UNSET}"`);
-  const bytes = Number(args.memoryReserveBytes);
+/** The `memoryReserveBytes` param: `keep` for "-", else the bytes or a problem. */
+function memoryReserveOf(param) {
+  if (param === UNSET) return { keep: true };
+  if (!/^(0|[1-9]\d*)$/.test(param) || !Number.isSafeInteger(Number(param))) return { problem: `refused: memoryReserveBytes ${JSON.stringify(param)} must be a non-negative integer number of bytes, or "${UNSET}"` };
+  return { value: Number(param) };
+}
+
+/** PKG-774: the `budgetEnforce` param: exactly "true" or "false", "-" keeps the file's value, every other text is refused. */
+function budgetEnforceOf(param) {
+  if (param === UNSET) return { keep: true };
+  if (param === 'true' || param === 'false') return { value: param === 'true' };
+  return { problem: `refused: budgetEnforce ${JSON.stringify(param)} must be "true", "false" or "${UNSET}"; the broker config is not changed` };
+}
+
+/** PKG-774: the `budgetFallback` param: a JSON object of positive `cpuCores` and `memoryBytes`, which replaces the file's whole; "-" keeps the file's. */
+function budgetFallbackOf(param) {
+  if (param === UNSET) return { keep: true };
+  const refused = `refused: budgetFallback ${JSON.stringify(param)} must be a JSON object such as {"cpuCores":2.5,"memoryBytes":4294967296}, each figure a positive number, or "${UNSET}"; the broker config is not changed`;
+  let value;
+  try {
+    value = JSON.parse(param);
+  } catch {
+    return { problem: refused };
+  }
+  if (!isPlainObject(value)) return { problem: refused };
+  const good = Object.entries(value).every(([key, figure]) => ['cpuCores', 'memoryBytes'].includes(key) && typeof figure === 'number' && Number.isFinite(figure) && figure > 0);
+  return good ? { value } : { problem: refused };
+}
+
+const showValue = (value) => (value === undefined ? 'unset' : JSON.stringify(value));
+
+// The broker config's three managed values, read once, checked together and written once or not at all (PKG-774), so one refused value leaves the
+// whole file as it was. memoryReserveBytes: the agent's claim figures subtract it; under bosun the budget already holds the system reserve, so a small
+// node lowers it here. lanePull.budgetEnforce and lanePull.budgetFallback: whether bosun's grant bounds this machine's tests, and the limit while it has none.
+function brokerConfigStep({ args, home, apply, r }) {
+  const given = { memoryReserveBytes: memoryReserveOf(args.memoryReserveBytes), budgetEnforce: budgetEnforceOf(args.budgetEnforce), budgetFallback: budgetFallbackOf(args.budgetFallback) };
+  if (Object.values(given).every((value) => value.keep)) return r.say('skipped: broker config, no memoryReserveBytes, budgetEnforce or budgetFallback given (the broker config stays)');
+  const refusals = Object.values(given).filter((value) => value.problem !== undefined);
+  for (const { problem } of refusals) r.problem(problem);
+  if (refusals.length > 0) return undefined;
+  const bytes = given.memoryReserveBytes.value;
   const agentFile = path.join(home, '.config', 'lane-agent', 'config.json');
   let brokerHome = path.join(home, '.config', 'lane-broker');
   const agentText = readText(agentFile);
@@ -182,18 +219,44 @@ function memoryReserveStep({ args, home, apply, r }) {
     existing = null;
   }
   if (existing === null || typeof existing !== 'object' || Array.isArray(existing)) return r.problem(`refused: broker config ${file} is not a JSON object; it is not changed`);
+  const budgetGiven = !given.budgetEnforce.keep || !given.budgetFallback.keep;
+  if (budgetGiven && existing.lanePull !== undefined && !isPlainObject(existing.lanePull)) return r.problem(`refused: broker config ${file}: "lanePull" is not an object; it is not changed`);
+  const desired = { ...existing, ...(given.memoryReserveBytes.keep ? {} : { memoryReserveBytes: bytes }) };
+  if (budgetGiven) {
+    desired.lanePull = { ...existing.lanePull };
+    if (!given.budgetEnforce.keep) desired.lanePull.budgetEnforce = given.budgetEnforce.value;
+    if (!given.budgetFallback.keep) desired.lanePull.budgetFallback = given.budgetFallback.value;
+  }
+  // Checked on the result, whichever value is given: an enforced machine with no fallback processors has no safe limit while bosun's grant is missing.
+  if (desired.lanePull?.budgetEnforce === true && desired.lanePull.budgetFallback?.cpuCores === undefined) {
+    return r.problem(`refused: broker config ${file} would say "lanePull.budgetEnforce": true without "lanePull.budgetFallback.cpuCores", so no safe limit holds while bosun's grant is missing; give budgetFallback with cpuCores, or budgetEnforce "false"; it is not changed`);
+  }
   try {
-    const { config, sources } = loadEffectiveGlobalConfig({ home: brokerHome });
-    if (!['config.json', 'default'].includes(sources.memoryReserveBytes) && config.memoryReserveBytes !== bytes) return r.problem(`refused: ${sources.memoryReserveBytes} in ${brokerHome} sets memoryReserveBytes ${config.memoryReserveBytes}, which overrides config.json at claim time; change or remove it, or give ${config.memoryReserveBytes}`);
+    // The candidate under the real overlays, read-only: no state outside the broker file changes before (or without) the write.
+    const { config, sources } = loadEffectiveGlobalConfig({ home: brokerHome, candidateText: jsonText(desired) });
+    if (!given.memoryReserveBytes.keep && !['config.json', 'default'].includes(sources.memoryReserveBytes) && config.memoryReserveBytes !== bytes) return r.problem(`refused: ${sources.memoryReserveBytes} in ${brokerHome} sets memoryReserveBytes ${config.memoryReserveBytes}, which overrides config.json at claim time; change or remove it, or give ${config.memoryReserveBytes}`);
   } catch (err) {
     if (!(err instanceof ConfigError)) throw err;
     return r.problem(`refused: broker config ${file}: ${err.message}; it is not changed`);
   }
-  if (existing.memoryReserveBytes === bytes) return r.ok(`memoryReserveBytes ${bytes} in ${file}`);
-  if (!apply) return r.problem(`drift: memoryReserveBytes in ${file} is ${existing.memoryReserveBytes ?? 'unset'}, want ${bytes}; --apply writes it`);
+  const managed = [
+    ['memoryReserveBytes', (cfg) => cfg.memoryReserveBytes, given.memoryReserveBytes],
+    ['lanePull.budgetEnforce', (cfg) => cfg.lanePull?.budgetEnforce, given.budgetEnforce],
+    ['lanePull.budgetFallback', (cfg) => cfg.lanePull?.budgetFallback, given.budgetFallback],
+  ].filter(([, , value]) => !value.keep);
+  if (isDeepStrictEqual(existing, desired)) {
+    for (const [name, read] of managed) r.ok(`${name} ${showValue(read(desired))} in ${file}`);
+    return undefined;
+  }
+  const changed = managed.filter(([, read]) => !isDeepStrictEqual(read(existing), read(desired)));
+  if (!apply) {
+    for (const [name, read] of changed) r.problem(`drift: ${name} in ${file} is ${showValue(read(existing))}, want ${showValue(read(desired))}; --apply writes it`);
+    return undefined;
+  }
   fs.mkdirSync(brokerHome, { recursive: true, mode: 0o700 });
-  writeFileAtomic(file, jsonText({ ...existing, memoryReserveBytes: bytes }), heldText === null ? 0o600 : modeOf(file));
-  return r.say(`wrote: memoryReserveBytes ${bytes} in ${file}`);
+  writeFileAtomic(file, jsonText(desired), heldText === null ? 0o600 : modeOf(file));
+  for (const [name, read] of changed) r.say(`wrote: ${name} ${showValue(read(desired))} in ${file}`);
+  return undefined;
 }
 
 function sshStep({ args, home, apply, r }) {
@@ -257,7 +320,7 @@ export function runNodeSetup(args, { home = os.homedir(), out = (line) => proces
   const apply = args.mode === 'apply';
   const r = reporter(out, err);
   prereqsStep({ args, r, run });
-  for (const step of [agentConfigStep, memoryReserveStep, sshStep]) step({ args, home, apply, r });
+  for (const step of [agentConfigStep, brokerConfigStep, sshStep]) step({ args, home, apply, r });
   return r.state.problems === 0 ? 0 : 1;
 }
 

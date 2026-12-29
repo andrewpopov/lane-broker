@@ -1,7 +1,7 @@
 schema: 1
 contract: 1
 name: lane
-version: 4
+version: 5
 kind: service
 platforms: [darwin, linux]
 compat:
@@ -16,10 +16,12 @@ params:
   rustfsEndpoint: { type: string, default: "-", overridable: true }
   repos: { type: string, default: "-", overridable: true }
   memoryReserveBytes: { type: string, default: "-", overridable: true }
+  budgetEnforce: { type: string, default: "-", overridable: true }
+  budgetFallback: { type: string, default: "-", overridable: true }
   deny: { type: string, default: "-", overridable: true }
   firstWork: { type: string, default: "keep", overridable: true }
 setup:
-  argv: ["${node}", "${self}/bin/lane.js", node-setup, --path, "${param:runnerPath}", --browsers, "${param:browsers}", --queue-url, "${param:laneQueueUrl}", --runner-name, "${param:runnerName}", --rustfs-endpoint, "${param:rustfsEndpoint}", --repos, "${param:repos}", --memory-reserve-bytes, "${param:memoryReserveBytes}", --deny, "${param:deny}", --first-work, "${param:firstWork}"]
+  argv: ["${node}", "${self}/bin/lane.js", node-setup, --path, "${param:runnerPath}", --browsers, "${param:browsers}", --queue-url, "${param:laneQueueUrl}", --runner-name, "${param:runnerName}", --rustfs-endpoint, "${param:rustfsEndpoint}", --repos, "${param:repos}", --memory-reserve-bytes, "${param:memoryReserveBytes}", --budget-enforce, "${param:budgetEnforce}", --budget-fallback, "${param:budgetFallback}", --deny, "${param:deny}", --first-work, "${param:firstWork}"]
   timeoutSeconds: 1800
 requires:
   - { phase: install, userManager: true }
