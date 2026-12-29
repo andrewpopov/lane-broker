@@ -784,6 +784,48 @@ describe('focus repos are claimed first (PKG-702) on a disposable Postgres', { s
     await setterContract(w);
   });
 
+  test('the setter accepts nine groups but rejects limits and larger lists with the older ld_claim', async () => {
+    const w = await World.create(cluster);
+    const su = await w.su();
+    const { rows: [{ def }] } = await su.query("SELECT pg_get_functiondef(oid) AS def FROM pg_proc WHERE pronamespace = 'lane_dispatch'::regnamespace AND proname = 'ld_claim'");
+    // Restore the old claim's focus handling while leaving the new setter installed.
+    await su.query(def
+      .replace('        v_limits jsonb; v_full text[]; v_under text[];\n', '')
+      .replace("  PERFORM pg_advisory_xact_lock_shared(hashtext('lane_focus_config'));\n", '')
+      .replace(",\n         CASE WHEN l.live THEN c.focus_limits ELSE '[]' END INTO", '\n    INTO')
+      .replace('v_low_hold, v_limits', 'v_low_hold')
+      .replace('  SELECT b.o_full, b.o_under INTO v_full, v_under FROM lane_dispatch.focus_bounds(v_focus, v_levels, v_groups, v_limits) b;\n', '')
+      .replaceAll(MAX_LINE, '')
+      .replaceAll('v_groups, v_under)', 'v_groups)'));
+
+    const nineGroups = FORTY.slice(0, 9);
+    const tenGroups = FORTY.slice(0, 10);
+    const limits = [{ max: 1 }];
+    const incompatible = { code: '55000', message: /installed ld_claim does not support focus limits or more than nine groups/ };
+    const before = await setGroups(w, nineGroups);
+    assert.deepEqual(before.groups, nineGroups);
+    await assert.rejects(setLimits(w, [[G1]], limits), incompatible);
+    await assert.rejects(setLimits(w, [[G1]], [{ target: 1 }]), incompatible);
+    await assert.rejects(setGroups(w, tenGroups), incompatible);
+    const after = await focusOf(w);
+    assert.deepEqual([after.groups, after.limits, after.set_at], [before.groups, before.limits, before.set_at]);
+
+    await applyMigrations(su);
+    assert.deepEqual((await setGroups(w, tenGroups)).groups, tenGroups);
+    assert.deepEqual((await setLimits(w, [[G1]], limits)).limits, limits);
+  });
+
+  test('duplicate names from ld_set_focus count a claimed ticket once', async () => {
+    const w = await World.create(cluster);
+    await openRepoMode(w, logins.a1);
+    await add(w, 0, 1, { repoName: G1 });
+    assert.equal((await take(w)).id, tid(1));
+    const focus = await setFocus(w, ['Acme/One', G1]);
+    assert.deepEqual(focus.repos, [G1, G1]);
+    assert.deepEqual(focus.running, [1]);
+    assert.deepEqual((await focusOf(w)).running, [1]);
+  });
+
   test('the function files apply in one transaction: an error in functions-focus.sql undoes functions.sql too', async () => {
     const w = await World.create(cluster);
     const su = await w.su();

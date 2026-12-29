@@ -61,7 +61,7 @@ END $$;
 CREATE OR REPLACE FUNCTION lane_dispatch.focus_counted(p_focus text[], p_levels int[]) RETURNS TABLE (o_name text, o_level int)
 LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path = pg_catalog, lane_dispatch, pg_temp AS $$
 BEGIN
-  RETURN QUERY SELECT e.name, e.level
+  RETURN QUERY SELECT DISTINCT e.name, e.level
     FROM (SELECT x.name, x.level, bool_or(strpos(x.name, '/') = 0) OVER (PARTITION BY x.level) AS keyed
             FROM unnest(p_focus, p_levels) AS x(name, level) WHERE x.name IS NOT NULL AND x.level IS NOT NULL) e
    WHERE strpos(e.name, '/') = 0 OR NOT e.keyed;
@@ -195,6 +195,12 @@ BEGIN
   IF EXISTS (SELECT 1 FROM unnest(v_repos) AS g(repo) WHERE strpos(g.repo, '/') = 0)
      AND EXISTS (SELECT 1 FROM pg_proc f WHERE f.pronamespace = 'lane_dispatch'::regnamespace AND f.proname = 'ld_claim' AND f.prosrc NOT LIKE '%claim_rank(%' AND f.prosrc NOT LIKE '%focus_name(%') THEN
     RAISE EXCEPTION 'the installed ld_claim does not read work keys, so those entries would do nothing: apply the sql/lane function files first (applyMigrations)' USING ERRCODE = '55000';
+  END IF;
+  -- The previous ld_claim ignores limits and its rank of 10 for urgent is unsafe with larger lists.
+  IF (v_count > 9 OR v_limits <> '[]'::jsonb)
+     AND EXISTS (SELECT 1 FROM pg_proc f WHERE f.pronamespace = 'lane_dispatch'::regnamespace AND f.proname = 'ld_claim'
+                   AND (f.prosrc NOT LIKE '%focus_limits%' OR f.prosrc NOT LIKE '%focus_bounds(%' OR f.prosrc !~ 'claim_rank\([^)]*, v_under\)')) THEN
+    RAISE EXCEPTION 'the installed ld_claim does not support focus limits or more than nine groups: apply the sql/lane function files first (applyMigrations)' USING ERRCODE = '55000';
   END IF;
   UPDATE lane_dispatch.cluster SET focus_repos = v_repos, focus_levels = v_levels, focus_group_count = v_count, focus_low_hold_s = p_low_hold_s, focus_limits = v_limits,
          focus_set_at = lane_dispatch.now()
