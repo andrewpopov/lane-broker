@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
+import { execFileSync } from 'node:child_process';
 import { laneRun, laneSpawn, writeRepoConfig, gitFixture, waitFor } from './helpers.js';
 import { setup, tmpDir, markerCmd, recordingCmd, linesOf, hasLease, T } from './remote-harness.js';
 import { paths } from '../src/state.js';
@@ -83,6 +84,38 @@ const ADHOC_LANE = 'a repo without an origin whose lane is named app/keep does n
 const FALLBACK_WITH_SETUP = 'a listed lane marked remote with setup steps, its runner down, falls back and runs setup and command here';
 
 const ADMITTED_ONLY = "remote-pipeline runs a listed lane only for that live lease's own preparation dir and repository, whatever pipeline.json says";
+const LEASE_ENDS_IN_SETUP = "a listed lane's pipeline whose setup step kills its lease's supervisor never starts the command: exit 69";
+const LEASE_ENDS_IN_LOOKUP = "a listed lane's pipeline whose supervisor dies during the origin lookup just before the command never starts it: exit 69";
+
+/** Kills `pid` and returns once it is gone (or a zombie), as `isPidAlive` sees it; exits 1 after 30 s. Written per test, run as `node <file> <pid>`. */
+const KILL_AND_WAIT = `const fs = require('fs');
+const pid = Number(process.argv[2]);
+const gone = () => { try { process.kill(pid, 0); } catch { return true; } try { return /\\) Z /.test(fs.readFileSync('/proc/' + pid + '/stat', 'utf8')); } catch { return true; } };
+process.kill(pid, 'SIGKILL');
+const until = Date.now() + 30000;
+while (!gone()) { if (Date.now() > until) process.exit(1); Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50); }
+`;
+const killAndWaitFile = () => {
+  const file = path.join(tmpDir('local-lanes-kill'), 'kill-and-wait.js');
+  fs.writeFileSync(file, KILL_AND_WAIT);
+  return file;
+};
+const REAL_GIT = execFileSync('which', ['git'], { encoding: 'utf8' }).trim();
+
+/** The env of a `lane remote-pipeline` whose `git` kills `pid` during its origin lookup in `workDir` once `prep` reached the command phase. */
+function slowLookupEnv(ctx, pid, prep, workDir) {
+  const bin = tmpDir('local-lanes-git');
+  const q = (s) => `'${s.replaceAll("'", "'\\''")}'`;
+  fs.writeFileSync(path.join(bin, 'git'), [
+    '#!/bin/sh',
+    `if [ "$1" = -C ] && [ "$2" = ${q(workDir)} ] && [ "$3" = config ] && [ "$(cat ${q(path.join(prep, 'phase'))} 2>/dev/null)" = command ]; then`,
+    `  ${q(process.execPath)} ${q(killAndWaitFile())} ${pid}`,
+    'fi',
+    `exec ${q(REAL_GIT)} "$@"`,
+    '',
+  ].join('\n'), { mode: 0o755 });
+  return { ...ctx.env, PATH: `${bin}${path.delimiter}${ctx.env.PATH ?? process.env.PATH}` };
+}
 const SPACED_LANE = 'a listed lane whose name holds spaces runs here, and does not clear the rest of the list';
 
 const SCENARIOS = {
@@ -115,6 +148,42 @@ const SCENARIOS = {
       await release();
     }
     await refused('a lease that ended', pipeline(prep, ORIGIN, { localLane: KEEP }));
+  },
+
+  [LEASE_ENDS_IN_SETUP]: async (src) => {
+    const { listLeases } = await src('lease.js');
+    const { localPrepDir } = await src('local-eligibility.js');
+    const ctx = host();
+    const release = await hold(src, ctx, 'keep');
+    try {
+      const [{ id, supervisorPid }] = listLeases(ctx.state);
+      const marker = markerPath();
+      const payload = { workDir: withOrigin(tmpDir('local-lanes-work'), ORIGIN), remoteSetup: [[process.execPath, killAndWaitFile(), String(supervisorPid)]], argv: writer(marker) };
+      const res = await lane(src, ctx, ['remote-pipeline', pipelineDir(payload, localPrepDir(ctx.state, id))]);
+      assert.equal(res.code, 69, res.stderr);
+      ranNowhere(marker, 'the command');
+    } finally {
+      await release();
+    }
+  },
+
+  [LEASE_ENDS_IN_LOOKUP]: async (src) => {
+    const { listLeases } = await src('lease.js');
+    const { localPrepDir } = await src('local-eligibility.js');
+    const ctx = host();
+    const release = await hold(src, ctx, 'keep');
+    try {
+      const [{ id, supervisorPid }] = listLeases(ctx.state);
+      const prep = localPrepDir(ctx.state, id);
+      const marker = markerPath();
+      const workDir = withOrigin(tmpDir('local-lanes-work'), ORIGIN);
+      fs.rmSync(path.join(prep, 'phase'), { force: true }); // only the lookup right before the spawn may kill
+      const res = await lane(src, ctx, ['remote-pipeline', pipelineDir({ workDir, argv: writer(marker) }, prep)], slowLookupEnv(ctx, supervisorPid, prep, workDir));
+      assert.equal(res.code, 69, res.stderr);
+      ranNowhere(marker, 'the command');
+    } finally {
+      await release();
+    }
   },
 
   [SPACED_LANE]: async (src) => {
@@ -162,7 +231,7 @@ const SCENARIOS = {
 
   [WRONG_LISTS]: async (src) => {
     const ctx = host();
-    for (const wrong of [['default'], ['adhoc/default'], 'x', ['keep']]) {
+    for (const wrong of [['default'], ['adhoc/default'], 'x', ['keep'], [KEEP, '*/app/other'], [KEEP, '../app/other'], [KEEP, 'Acme/app/other']]) {
       configure(ctx, { localExecution: 'refused', localLanes: wrong });
       const marker = markerPath();
       const res = await run(src, ctx, 'keep', markerCmd(marker, 0));
@@ -328,10 +397,14 @@ const CANARIES = [
   ['localLane is stored only when the list is not empty', QUEUED_BEFORE_SWITCH, 'run.js', ['    ...(localLane ? { localLane } : {}),\n', '    ...(localLane && globalCfg.localLanes.length > 0 ? { localLane } : {}),\n']],
   ['ADHOC_REPO is not excluded', ADHOC_LANE, 'run-deadline.js', ['repo === ADHOC_REPO ? null : ', '']],
   ['the lease drops localLane', FALLBACK_WITH_SETUP, 'lease.js', ['    ...(ticket.localLane ? { localLane: ticket.localLane } : {}),\n', '']],
-  ['the pipeline trusts pipeline.json', ADMITTED_ONLY, 'remote-pipeline.js', ['const localLane = admittedLocalLane(ticketDir, workDir);', 'const { localLane } = payload;']],
+  ['the pipeline trusts pipeline.json', ADMITTED_ONLY, 'remote-pipeline.js', ['const admittedLane = () => admittedLocalLane(ticketDir, workDir);', 'const admittedLane = () => payload.localLane;']],
   ['any directory named by a lease id is accepted', ADMITTED_ONLY, 'local-eligibility.js', ['  if (path.resolve(ticketDir) !== path.resolve(localPrepDir(root, id))) return undefined;\n', '']],
-  ['any repository is accepted', ADMITTED_ONLY, 'local-eligibility.js', ["return localLaneOf(workDir, localLane.split('/').slice(2).join('/')) === localLane ? localLane : undefined;", 'return localLane;']],
+  ['any repository is accepted', ADMITTED_ONLY, 'local-eligibility.js', ["  if (localLaneOf(workDir, localLane.split('/').slice(2).join('/')) !== localLane) return undefined;\n", '']],
+  ['the exception is asked once, at the start', LEASE_ENDS_IN_SETUP, 'remote-pipeline.js', ['const admittedLane = () => admittedLocalLane(ticketDir, workDir);', 'const once = admittedLocalLane(ticketDir, workDir);\n  const admittedLane = () => once;']],
+  ['the lease is not asked again after the origin lookup', LEASE_ENDS_IN_LOOKUP, 'local-eligibility.js', ['  return liveLease(root, id).lease?.localLane === localLane ? localLane : undefined;', '  return localLane;']],
   ['a lane name may not hold spaces', SPACED_LANE, 'run-deadline.js', ['\\/[^]+$/;', '\\/\\S+$/;']],
+  ['the lane part must be a repo-name segment too', SPACED_LANE, 'run-deadline.js', ["isRepoName(LOCAL_LANE_RE.exec(key)?.[1] ?? '')", "isRepoName(LOCAL_LANE_RE.exec(key)?.[1] ?? '') && key.split('/').slice(2).every((part) => isRepoName(`x/${part}`))"]],
+  ['the old pattern for the owner and repo', WRONG_LISTS, 'run-deadline.js', ["isRepoName(LOCAL_LANE_RE.exec(key)?.[1] ?? '')", "/^[^/\\s]+\\/[^/\\s]+\\/[^]+$/.test(key)"]],
 ];
 
 for (const [fault, name, file, mutation] of CANARIES) {

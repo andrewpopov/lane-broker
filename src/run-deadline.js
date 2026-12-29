@@ -1,6 +1,6 @@
 import { stripVTControlCharacters } from 'node:util';
 import { formatWindow } from './no-progress.js';
-import { ADHOC_REPO, originUrlOf, repoName } from './repo-name.js';
+import { ADHOC_REPO, isRepoName, originUrlOf, repoName } from './repo-name.js';
 
 const TAIL_BYTES = 4096;
 const LAST_OUTPUT_MAX = 300;
@@ -21,10 +21,11 @@ export function localLaneOf(root, lane) {
   return repo === ADHOC_REPO ? null : `${repo}/${lane}`;
 }
 
-const LOCAL_LANE_RE = /^[^/\s]+\/[^/\s]+\/[^]+$/; // a lane name is any text, spaces and slashes included
+const LOCAL_LANE_RE = /^([^/]+\/[^/]+)\/[^]+$/; // a lane name is any text, spaces and slashes included
 
-/** PKG-505: whether a `localLanes` value lists `<owner>/<repo>/<lane>`. config.js sets a wrong one aside, never throws: a ConfigError loads the defaults, where local execution is allowed. */
-export const isLocalLanesList = (value) => Array.isArray(value) && value.every((key) => typeof key === 'string' && LOCAL_LANE_RE.test(key));
+/** PKG-505: whether a `localLanes` value lists `<owner>/<repo>/<lane>`. config.js sets a wrong one aside, never throws: a ConfigError loads the defaults, where local execution is allowed.
+ *  PKG-775: the owner and repo are a name `repoName` can return (lower case), else the key can never match. */
+export const isLocalLanesList = (value) => Array.isArray(value) && value.every((key) => typeof key === 'string' && isRepoName(LOCAL_LANE_RE.exec(key)?.[1] ?? ''));
 
 export const deadlineMessage = (deadlineMs, lastOutput) => `lane run: still running after ${formatWindow(deadlineMs)} — killed (run deadline); last output: ${lastOutput || '(none)'}\n`;
 

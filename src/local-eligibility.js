@@ -11,13 +11,14 @@ import { stateHome } from './state.js';
 export const localPrepDir = (root, id) => path.join(root, 'local-prep', id);
 
 /** PKG-505: the `localLanes` key a pipeline may run under. pipeline.json is never believed: the key is the live lease's own, only for that
- *  lease's preparation dir and a work dir of that key's repository. */
+ *  lease's preparation dir and a work dir of that key's repository. PKG-775: the origin lookup can take seconds per hop, so the lease is asked again after it. */
 export function admittedLocalLane(ticketDir, workDir, root = stateHome()) {
   const id = path.basename(ticketDir);
   if (path.resolve(ticketDir) !== path.resolve(localPrepDir(root, id))) return undefined;
   const localLane = liveLease(root, id).lease?.localLane;
   if (!localLane) return undefined;
-  return localLaneOf(workDir, localLane.split('/').slice(2).join('/')) === localLane ? localLane : undefined;
+  if (localLaneOf(workDir, localLane.split('/').slice(2).join('/')) !== localLane) return undefined;
+  return liveLease(root, id).lease?.localLane === localLane ? localLane : undefined;
 }
 
 /** Why this machine can never run the ticket (a refusal result), or null: a `localRefused` lane without --allow-local-sim,

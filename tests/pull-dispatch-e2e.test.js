@@ -65,6 +65,21 @@ async function recoveredLikeLive(load, w, t, settle) {
 
 const within = (promise, ms, what) => Promise.race([promise, sleep(ms).then(() => assert.fail(`${what} did not happen within ${ms}ms`))]);
 
+const LISTED_WHILE_QUEUED = 'PKG-775: on a refused host a lane added to localLanes while its ticket waits in a healthy pull queue runs here when its queued timeout ends';
+const OTHER_LISTED_WHILE_QUEUED = 'PKG-775: on a refused host another lane of the same repo added to localLanes while the ticket waits leaves it refused, 76, and it never runs here';
+
+/** A refused host with an empty list whose ticket (repo popovlabs/towerpower, lane default) is in the pull queue; then `listed` is put on the list. */
+async function queuedOnRefusedHost(load, w, t, listed) {
+  const fx = await pullE2E(t, w, { load, globalExtra: { ...DISPATCH_ONLY, localLanes: [] }, lanePull: { queuedTimeoutMs: 5000 } });
+  gitFixture(['remote', 'add', 'origin', 'git@github-personal:PopovLabs/TowerPower.git'], fx.repoDir);
+  const id = await fx.detach(fx.markLocalRun);
+  await fx.enqueued();
+  const file = path.join(fx.home, 'config.json');
+  fs.writeFileSync(file, JSON.stringify({ ...JSON.parse(fs.readFileSync(file, 'utf8')), localLanes: [listed] }));
+  await until(async () => (await fx.ticket(id))?.state === 'withdrawn');
+  return { fx, id };
+}
+
 const SCENARIOS = {
   'a queue that stays unreachable ends `lane run` 75 with a ledgered queue-unreachable result at once, and a later sweep sends the cancel the row is owed': async (load, w, t) => {
     const fx = await pullE2E(t, w, { load, localPaused: true, queueFail: 'ld_get', lanePull: { pollMs: 100, queueUnreachableAfterMs: 1500 } });
@@ -162,6 +177,21 @@ const SCENARIOS = {
     const res = await fx.run();
     assert.equal(res.code, 76, res.stderr);
     assert.equal((await fx.ticket(await fx.enqueued())).state, 'withdrawn');
+  },
+
+  [LISTED_WHILE_QUEUED]: async (load, w, t) => {
+    const { fx, id } = await queuedOnRefusedHost(load, w, t, 'popovlabs/towerpower/default');
+    const waited = await fx.wait(id);
+    assert.equal(waited.code, 0, waited.stderr);
+    assert.equal(fx.ranLocally(), true, 'the listed test ran here once its wait ended');
+  },
+
+  [OTHER_LISTED_WHILE_QUEUED]: async (load, w, t) => {
+    const { fx, id } = await queuedOnRefusedHost(load, w, t, 'popovlabs/towerpower/other');
+    const waited = await fx.wait(id);
+    assert.equal(waited.code, 76, waited.stderr);
+    assert.match(`${waited.stderr}${resultOf(fx, id)?.error ?? ''}`, /localExecution is refused on this host \(dispatch-only\)/);
+    assert.equal(fx.ranLocally(), false, 'an unlisted lane never runs here');
   },
 
   'a ticket nobody claims within its queued timeout is withdrawn and, where this host may run it, runs locally': async (load, w, t) => {
@@ -368,6 +398,8 @@ const CANARIES = [
   ['T32: no eligible principal on a dispatch-only host is a retryable refusal, exit 76, and nothing is enqueued', ...supervisor('`${skippedSummary()}; ${route.reason}`, { rebindable: true, noRunner: true, retryable: true }', '`${skippedSummary()}; ${route.reason}`, { rebindable: true, noRunner: true, retryable: false }')],
   ['a pull-only host whose placement probe keeps failing refuses 76 saying pull dispatch is unavailable, not that no runners are configured (BRAIN-1275)', ...supervisor("    if (route.reason && route.route === 'legacy' && pushRunners(globalCfg).length === 0) {", "    if (false) {")],
   ['T32: a withdraw the queue committed on a dispatch-only host is a retryable refusal, exit 76', ...supervisor("'withdrawn from the pull queue', { neverStarted: true, noRunner: true, retryable: true }", "'withdrawn from the pull queue', { neverStarted: true, noRunner: true, retryable: false }")],
+  [LISTED_WHILE_QUEUED, ...supervisor('const dispatchOnly = isDispatchOnly((globalCfg = reloadGlobalConfig(globalCfg)), enriched.localLane);', 'const dispatchOnly = isDispatchOnly(globalCfg, enriched.localLane);')],
+  [OTHER_LISTED_WHILE_QUEUED, 'config.js', ['cfg.localLanes.includes(localLane)', "cfg.localLanes.some((key) => key.split('/').slice(0, 2).join('/') === localLane.split('/').slice(0, 2).join('/'))"]],
   ['a ticket nobody claims within its queued timeout is withdrawn and, where this host may run it, runs locally', ...pullTicket('return queuedTooLong(run, attempt) ? expireQueued(run, attempt) :', 'return false ? expireQueued(run, attempt) :')],
   ['T2: while the queue has not committed the withdraw the command never runs locally and the supervisor keeps waiting', ...pullTicket("if (!(await withdrawLocked(run)).proof) return { state: 'queued', next: run.cfg.pollMs };", 'if (false) return { state: \'queued\', next: run.cfg.pollMs };')],
   ['T14: with pull switched off a pull runner is never consulted: no queue connection, no object request (the push flow itself is pinned by the pull-push-golden recording)', ...placement("if (!pullConfigured(cfg)) return { route: 'legacy' };", '')],
