@@ -1127,7 +1127,7 @@ export async function runCommand({
       return { exitCode: 1 };
     }
     // PKG-438: a keyed caller is told an id only once the queue has answered the enqueue, and the id is the one the queue holds for the key
-    // PKG-439: so is a placed one, whose refusal (an unknown host, a queue too old) must reach the caller as an exit, not as an id
+    // PKG-439: so is a placed one, whose refusal (an unknown host, a key held elsewhere) must reach the caller as an exit, not as an id
     let printedId = id;
     if (dispatchKey !== undefined || placement !== null) {
       const answer = await awaitKeyedEnqueue({ root, id, resultPath, supervisorEnded, keyed: dispatchKey !== undefined, timeoutMs: budget.bounded ? Math.max(0, budget.left()) : undefined });

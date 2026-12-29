@@ -131,6 +131,25 @@ describe('lane schema versioning', { skip: pgSkipOption, timeout: 120000 }, () =
     assert.deepEqual(rows.map((r) => r.n), [9]);
   });
 
+  test('a runner connection held across a table migration and the functions re-apply keeps claiming', async () => {
+    const c = await emptyDb();
+    await applyMigrations(c);
+    const { rows: [{ db }] } = await c.query('SELECT current_database() AS db');
+    await c.query("DO $do$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'lane_mig_agent') THEN CREATE ROLE lane_mig_agent LOGIN IN ROLE lane_agent; END IF; END $do$");
+    await c.query("SELECT lane_dispatch.ld_set_principal('lane_mig_agent', 'agent', 'mig1', '{linux}', '{repoZ}', 1)");
+    await c.query(`INSERT INTO lane_dispatch.tickets (id, owner, repo_key, lane, lane_key, binding, header, snapshot, cpu_cores, memory_bytes, incarnation)
+      VALUES ('00000000-0000-0000-0000-000000000001', 'lane_mig_submit', 'repoZ', 'test', 'lk1', '{}', '{"cmd": ["true"]}', '{}', 1, 1000, 0)`);
+    const held = await cluster.client(db, 'lane_mig_agent');
+    await held.query("SELECT lane_dispatch.ld_register('t', 1, NULL)");
+    const claimOnce = async (free) => (await held.query('SELECT lane_dispatch.ld_claim(gen_random_uuid(), $1::real, 1e9::bigint, \'{}\'::text[]) AS v', [free])).rows[0].v;
+    assert.deepEqual(await claimOnce(0.5), { status: 'none' }, 'the ticket does not fit, and the claim plan is now cached in this session');
+
+    const next = `${String(REAL_MIGRATIONS.length + 1).padStart(3, '0')}-held.sql`;
+    const dir = fixtureDir({ [next]: 'ALTER TABLE lane_dispatch.tickets ADD COLUMN held_probe int;' });
+    assert.deepEqual((await applyMigrations(c, { dir })).applied, [next]);
+    assert.equal((await claimOnce(8)).id, '00000000-0000-0000-0000-000000000001');
+  });
+
   test('migration 016 adds the runner facts to a queue running 015: an existing runner keeps its row with no facts and an empty deny, and ld_report_facts exists once', async () => {
     const c = await emptyDb();
     const dir = fixtureDir();
