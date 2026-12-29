@@ -65,6 +65,22 @@ async function recoveredLikeLive(load, w, t, settle) {
 
 const within = (promise, ms, what) => Promise.race([promise, sleep(ms).then(() => assert.fail(`${what} did not happen within ${ms}ms`))]);
 
+const LISTED_WHILE_QUEUED = 'PKG-775: on a refused host a lane added to localLanes while its test waits in a healthy pull queue runs here when the queued timeout ends';
+const OTHER_LISTED_WHILE_QUEUED = 'PKG-775: on a refused host another lane of the same repository added to localLanes while the test waits leaves it refused, 76, and it never runs here';
+
+/** PKG-775: a refused host's test in a checkout of acme/app waits out `queuedTimeoutMs` in a healthy queue; `listed` goes on localLanes once it is queued. */
+async function listedWhileQueued(load, w, t, listed) {
+  const fx = await pullE2E(t, w, { load, globalExtra: { ...DISPATCH_ONLY, localLanes: [] }, lanePull: { queuedTimeoutMs: 1500 } });
+  gitFixture(['remote', 'add', 'origin', 'https://github.com/acme/app.git'], fx.repoDir);
+  const running = fx.run(fx.markLocalRun);
+  const id = await fx.enqueued();
+  const file = path.join(fx.home, 'config.json');
+  fs.writeFileSync(file, JSON.stringify({ ...JSON.parse(fs.readFileSync(file, 'utf8')), localLanes: [listed] }));
+  const res = await running;
+  assert.equal((await fx.ticket(id)).state, 'withdrawn', 'nobody claimed it, so its wait ended in a withdraw');
+  return { res, ran: fx.ranLocally() };
+}
+
 const SCENARIOS = {
   'a queue that stays unreachable ends `lane run` 75 with a ledgered queue-unreachable result at once, and a later sweep sends the cancel the row is owed': async (load, w, t) => {
     const fx = await pullE2E(t, w, { load, localPaused: true, queueFail: 'ld_get', lanePull: { pollMs: 100, queueUnreachableAfterMs: 1500 } });
@@ -162,6 +178,19 @@ const SCENARIOS = {
     const res = await fx.run();
     assert.equal(res.code, 76, res.stderr);
     assert.equal((await fx.ticket(await fx.enqueued())).state, 'withdrawn');
+  },
+
+  [LISTED_WHILE_QUEUED]: async (load, w, t) => {
+    const { res, ran } = await listedWhileQueued(load, w, t, 'acme/app/default');
+    assert.equal(res.code, 0, res.stderr);
+    assert.equal(ran, true, 'the test ran on this host once its wait ended');
+  },
+
+  [OTHER_LISTED_WHILE_QUEUED]: async (load, w, t) => {
+    const { res, ran } = await listedWhileQueued(load, w, t, 'acme/app/other');
+    assert.equal(res.code, 76, res.stderr);
+    assert.match(res.stderr, /localExecution is refused on this host \(dispatch-only\)/);
+    assert.equal(ran, false, 'an unlisted lane never runs here');
   },
 
   'a ticket nobody claims within its queued timeout is withdrawn and, where this host may run it, runs locally': async (load, w, t) => {
@@ -368,6 +397,10 @@ const CANARIES = [
   ['T32: no eligible principal on a dispatch-only host is a retryable refusal, exit 76, and nothing is enqueued', ...supervisor('`${skippedSummary()}; ${route.reason}`, { rebindable: true, noRunner: true, retryable: true }', '`${skippedSummary()}; ${route.reason}`, { rebindable: true, noRunner: true, retryable: false }')],
   ['a pull-only host whose placement probe keeps failing refuses 76 saying pull dispatch is unavailable, not that no runners are configured (BRAIN-1275)', ...supervisor("    if (route.reason && route.route === 'legacy' && pushRunners(globalCfg).length === 0) {", "    if (false) {")],
   ['T32: a withdraw the queue committed on a dispatch-only host is a retryable refusal, exit 76', ...supervisor("'withdrawn from the pull queue', { neverStarted: true, noRunner: true, retryable: true }", "'withdrawn from the pull queue', { neverStarted: true, noRunner: true, retryable: false }")],
+  // PKG-775: the configuration read before the wait is used, so the lane added since is not seen
+  [LISTED_WHILE_QUEUED, ...supervisor('const dispatchOnly = isDispatchOnly((globalCfg = reloadGlobalConfig(globalCfg, { onError: (err) => recordConfigReloadError(root, err) })), enriched.localLane);', 'const dispatchOnly = isDispatchOnly(globalCfg, enriched.localLane);')],
+  // PKG-775: the list is matched on the repository alone, so every lane of acme/app counts as listed
+  [OTHER_LISTED_WHILE_QUEUED, 'config.js', ['cfg.localLanes.includes(localLane)', "cfg.localLanes.some((key) => key.split('/').slice(0, 2).join('/') === localLane.split('/').slice(0, 2).join('/'))"]],
   ['a ticket nobody claims within its queued timeout is withdrawn and, where this host may run it, runs locally', ...pullTicket('return queuedTooLong(run, attempt) ? expireQueued(run, attempt) :', 'return false ? expireQueued(run, attempt) :')],
   ['T2: while the queue has not committed the withdraw the command never runs locally and the supervisor keeps waiting', ...pullTicket("if (!(await withdrawLocked(run)).proof) return { state: 'queued', next: run.cfg.pollMs };", 'if (false) return { state: \'queued\', next: run.cfg.pollMs };')],
   ['T14: with pull switched off a pull runner is never consulted: no queue connection, no object request (the push flow itself is pinned by the pull-push-golden recording)', ...placement("if (!pullConfigured(cfg)) return { route: 'legacy' };", '')],

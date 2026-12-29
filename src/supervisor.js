@@ -1113,7 +1113,7 @@ async function dispatchRemoteAttempt(root, enriched, globalCfg, abortSignal, reb
       throw new Error(`lane-broker supervisor: could not fall back to local for ${enriched.id} (attempt record missing)`);
     }
 
-    const dispatchOnly = isDispatchOnly(globalCfg, enriched.localLane);
+    const dispatchOnly = isDispatchOnly((globalCfg = reloadGlobalConfig(globalCfg, { onError: (err) => recordConfigReloadError(root, err) })), enriched.localLane);
     const pullFallback = pullFallbackNow();
     const fallbackIneligibility = () => localIneligibilityOf(enriched, globalCfg, cpuLimit, { pullFallback });
     const refusedHere = dispatchOnly || (!pullFallback && locallyRefusedNow(enriched, globalCfg));

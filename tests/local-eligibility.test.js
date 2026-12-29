@@ -40,7 +40,7 @@ test('a listed lane is locally eligible on a refused host and keeps its queue ti
 
 test('isLocalLanesList accepts only a list of <owner>/<repo>/<lane>, the lane part free to hold slashes and spaces', () => {
   for (const good of [[], [KEEP], ['popovlabs/rouge/sim', 'pla_wow/donkr/field-console'], ['acme/app/e2e/smoke'], ['acme/app/Unit Tests']]) assert.equal(isLocalLanesList(good), true, JSON.stringify(good));
-  for (const bad of ['x', null, {}, ['default'], ['adhoc/default'], ['acme//keep'], ['acme/app/'], ['ac me/app/keep'], [7]]) assert.equal(isLocalLanesList(bad), false, JSON.stringify(bad));
+  for (const bad of ['x', null, {}, ['default'], ['adhoc/default'], ['acme//keep'], ['acme/app/'], ['ac me/app/keep'], [7], ['*/app/keep'], ['../app/keep'], ['Acme/app/keep'], ['acme/A_pp/keep']]) assert.equal(isLocalLanesList(bad), false, JSON.stringify(bad));
 });
 
 test('activeLocalLanes: the list on a refused host, empty when the host allows local runs, and empty under the marker or the env variable', (t) => {

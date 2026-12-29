@@ -8,6 +8,7 @@ import { paths } from '../src/state.js';
 import { recordQueueCall } from '../src/queue-health.js';
 import { locallyRefusedNow, localWindowAllowing } from '../src/resources.js';
 import { setup as remoteSetup, tmpDir, markerCmd, detachAndWait, resultOf } from './remote-harness.js';
+import { assertCanaryFails, realSrc } from './helpers/mutant-module.js';
 
 /**
  * BRAIN-320: a `localRefused` lane (rouge's `sim`) that is ALSO
@@ -480,6 +481,40 @@ test('BRAIN-769: a SIGKILLed supervisor whose pipeline lives on still keeps a se
   assert.equal((await laneRun(['wait', b.stdout.trim(), '--timeout', '120s'], { env: ctx.env })).code, 0);
   assert.deepEqual(fs.readFileSync(events, 'utf8').split('\n').filter(Boolean), ['setup', 'start', 'end', 'setup', 'start', 'end']);
 });
+
+/** PKG-775: on a host that allows local runs the pipeline never needs the lease, so one whose setup step SIGKILLs the supervisor (the one
+ *  lease in this test's own state) still runs its command. The dead supervisor publishes nothing: the pipeline's own phases.json and the
+ *  command's marker are what is observed. */
+async function allowedHostPipelineOutlivesSupervisor(load) {
+  const dir = tmpDir('pkg775-allowed');
+  const [killer, gone, ran] = ['kill.js', 'gone', 'ran'].map((name) => path.join(dir, name));
+  const ctx = setupPrep({ remoteSetup: [['node', killer]] });
+  const leases = paths(ctx.state).leases;
+  fs.writeFileSync(killer, `const fs = require('fs');
+const [file] = fs.readdirSync(${JSON.stringify(leases)}).filter((n) => n.endsWith('.json'));
+const pid = JSON.parse(fs.readFileSync(require('path').join(${JSON.stringify(leases)}, file), 'utf8')).supervisorPid;
+const alive = () => { try { process.kill(pid, 0); return true; } catch { return false; } };
+process.kill(pid, 'SIGKILL');
+for (const until = Date.now() + 30000; alive(); ) { if (Date.now() > until) process.exit(9); Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20); }
+fs.writeFileSync(${JSON.stringify(gone)}, 'gone');`);
+  const cmd = ['node', '-e', `require('fs').writeFileSync(${JSON.stringify(ran)}, 'ran')`];
+  const started = await laneRun(['run', '--repo', 'r', '--lane', 'e2e', '--detach', '--', ...cmd], { env: ctx.env, cwd: ctx.repoDir, bin: load.laneBin });
+  assert.equal(started.code, 0, started.stderr);
+  const phases = path.join(ctx.state, 'local-prep', started.stdout.trim(), 'phases.json');
+  await waitFor(() => fs.existsSync(phases), { timeoutMs: 60000 });
+  assert.equal(fs.existsSync(gone), true, 'the setup step ended the supervisor');
+  assert.equal(fs.existsSync(ran), true, 'the command started after its supervisor died');
+  assert.equal(typeof JSON.parse(fs.readFileSync(phases, 'utf8')).commandMs, 'number', 'the pipeline reached its command stage');
+}
+
+test('PKG-775: on a host that allows local runs a pipeline whose supervisor dies during setup still runs its command (BRAIN-769)', () => allowedHostPipelineOutlivesSupervisor(realSrc));
+
+test('canary: with a live lease required on every host, the pipeline whose supervisor died during setup never runs its command', () =>
+  assertCanaryFails('remote-pipeline.js', [
+    ["import { admittedLocalLane } from './local-eligibility.js';\n", "import { admittedLocalLane } from './local-eligibility.js';\nimport { liveLease } from './lease.js';\nimport { stateHome } from './state.js';\n"],
+    ['const admittedLane = () => admittedLocalLane(ticketDir, workDir);', 'const admittedLane = () => (liveLease(stateHome(), path.basename(ticketDir)).lease ? admittedLocalLane(ticketDir, workDir) : null);'],
+    ['if (isDispatchOnly(cfg) && isDispatchOnly(cfg, admittedLane()))', 'if (isDispatchOnly(cfg, admittedLane()) || admittedLane() === null)'],
+  ], allowedHostPipelineOutlivesSupervisor));
 
 test('BRAIN-769: a tree-lock wait past localTreeLockWaitMs exits 77, removes the prep dir and releases the lease', async () => {
   const events = path.join(tmpDir('marker'), 'events.log');
