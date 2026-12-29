@@ -8,7 +8,7 @@ import { resolvePriority } from '../src/config.js';
 import { LANE_SQL_DIR, applyMigrations } from '../src/lane-db.js';
 import { pullQueuePriority } from '../src/priority.js';
 import { pgSkipOption } from './lane-db-harness.js';
-import { startDispatchCluster, World, logins, call, enqueue, claim, finish, openRepoMode, setNow, tid } from './lane-dispatch-fixture.js';
+import { startDispatchCluster, World, logins, call, enqueue, claim, finish, openRepoMode, setNow, holdLock, tid } from './lane-dispatch-fixture.js';
 
 const T0 = Date.parse('2030-01-01T00:00:00Z');
 const at = (minutes) => new Date(T0 + minutes * 60_000).toISOString();
@@ -38,7 +38,7 @@ const tight = { cpu: 6, capacity: 12 };
 const HOLD = 6 * 3600;
 const G1 = 'acme/one';
 const G2 = 'acme/two';
-const setGroups = async (w, groups, hold = 0) => call(await w.as(logins.admin), 'ld_set_focus_groups', JSON.stringify(groups), hold);
+const setGroups = async (w, groups, hold = 0, limits) => call(await w.as(logins.admin), 'ld_set_focus_groups', JSON.stringify(groups), hold, ...(limits === undefined ? [] : [JSON.stringify(limits)]));
 const setOff = async (w, off) => call(await w.as(logins.admin), 'ld_focus_off', off);
 const focusOf = async (w) => call(await w.as(logins.s1), 'ld_focus');
 /** The ids a1 gets, claiming and finishing until the queue has nothing for it. */
@@ -80,6 +80,305 @@ async function setterContract(w) {
   for (const login of [logins.s1, logins.a1]) {
     await assert.rejects(call(await w.as(login), 'ld_set_focus_groups', '[["pkg-1"]]', 0), /permission denied/, login);
   }
+}
+
+// PKG-753: a target and a maximum of running tests per group.
+const UNDER = 'cardinality(v_under) > 0 AND coalesce(lane_dispatch.focus_group(t.header, v_focus, v_levels) = ANY (v_under), false)';
+const SETTER_GRANT = 'GRANT EXECUTE ON FUNCTION lane_dispatch.ld_set_focus_groups(jsonb, int, jsonb) TO lane_admin;';
+const FORTY = Array.from({ length: 40 }, (_, i) => [`acme/g${i}`]);
+const FIRST_UNDER = [{ target: 1 }, ...Array(39).fill(null)];
+const LIMITED = [[G1], []];
+const MAX1 = [{ max: 1 }, null];
+const claimAs = async (w, login, opts) => claim(await w.as(login), opts);
+const pidOf = async (client) => (await client.query('SELECT pg_backend_pid() AS pid')).rows[0].pid;
+/** A call left running: `done` turns true once it has returned or failed. */
+function pending(promise) {
+  const state = { done: false };
+  state.promise = promise.finally(() => { state.done = true; });
+  state.promise.catch(() => {});
+  return state;
+}
+/** Resolves once backend `pid` waits for an advisory lock (an ungranted row in pg_locks); throws when its call returned first, or after about 1.5 s. */
+async function advisoryWait(w, pid, settled) {
+  const su = await w.su();
+  for (let i = 0; i < 60 && !settled(); i++) {
+    const { rows } = await su.query("SELECT 1 FROM pg_locks WHERE pid = $1 AND locktype = 'advisory' AND NOT granted", [pid]);
+    if (rows.length) return;
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  throw new Error(`backend ${pid} did not wait for an advisory lock`);
+}
+/** Two waiting tests of group 1 (G1), with a1 in open mode, at minute 1. */
+async function twoWaiting(w, groups = LIMITED, limits) {
+  await openRepoMode(w, logins.a1);
+  await setNow(w, at(0));
+  await setGroups(w, groups, 0, limits);
+  await add(w, 1, 1, { repoName: G1 });
+  await add(w, 1, 2, { repoName: G1 });
+}
+
+/** A group of repos only, at max 1: its next test waits until one finishes or its lease lapses. */
+async function maxHolds(w) {
+  await twoWaiting(w, LIMITED, MAX1);
+  const first = await take(w);
+  assert.equal(first.id, tid(1));
+  assert.deepEqual(await take(w), { status: 'none' }, 'the group is at its max');
+  await finish(await w.as(logins.a1), first);
+  assert.equal((await take(w)).id, tid(2), 'a finish makes room');
+  await add(w, 2, 3, { repoName: G1 });
+  assert.deepEqual(await take(w), { status: 'none' });
+  await setNow(w, at(10));
+  await (await w.su()).query('UPDATE lane_dispatch.cluster SET last_tick = $1', [new Date(T0 + 10 * 60_000 - 5000).toISOString()]);
+  assert.equal((await call(await w.as(logins.admin), 'ld_reap')).requeued, 1);
+  assert.equal((await take(w)).id, tid(3), 'a lapsed lease makes room');
+}
+
+/** A full group's waiting head holds no cores back from a test of a lower group. */
+async function fullHeadHoldsNothing(w) {
+  await busy(w);
+  await setGroups(w, LIMITED, 0, MAX1);
+  await add(w, 1, 1, { repoName: G1 });
+  assert.equal((await claimAs(w, logins.a2)).id, tid(1));
+  await add(w, 2, 2, { repoName: G1, cpu: 8 });
+  await add(w, 3, 3);
+  assert.equal((await take(w, tight)).id, tid(3));
+}
+
+/** In a group that lists a work key, a test of its repo without the key ranks there but never counts, and a test with no repo is never held. */
+async function repoOnlyCountsNowhere(w) {
+  await openRepoMode(w, logins.a1);
+  await setNow(w, at(0));
+  await setGroups(w, [[KEY, G1], []], 0, MAX1);
+  await add(w, 1, 1, { repoName: G1, work: KEY });
+  assert.equal((await claimAs(w, logins.a2)).id, tid(1));
+  await add(w, 2, 2, { repoName: G1, work: KEY });
+  await add(w, 3, 3, { repoName: G1 });
+  await add(w, 4, 4, { repoName: null });
+  assert.deepEqual(await drain(w), [tid(3), tid(4)]);
+}
+
+/** A group under its target goes before the first group; at its target the group order is back. */
+async function targetGoesFirst(w) {
+  await openRepoMode(w, logins.a1);
+  await setNow(w, at(0));
+  await setGroups(w, [[G1], [G2], []], 0, [null, { target: 1 }, null]);
+  await add(w, 1, 1, { repoName: G1 });
+  await add(w, 2, 2, { repoName: G2 });
+  await add(w, 3, 3, { repoName: G2 });
+  assert.equal((await take(w)).id, tid(2), 'the group under its target first');
+  assert.equal((await take(w)).id, tid(1), 'at its target the group order is back');
+}
+
+/** 40 groups, the first under its target: an urgent test is claimed first. */
+async function urgentBeatsForty(w) {
+  await openRepoMode(w, logins.a1);
+  await setNow(w, at(0));
+  assert.equal((await setGroups(w, FORTY, 0, FIRST_UNDER)).groups.length, 40);
+  await add(w, 1, 1, { repoName: 'acme/g0', priority: 7 });
+  await add(w, 2, 2, { priority: 9 });
+  assert.equal((await take(w)).id, tid(2));
+}
+
+/** The same list: a waiting urgent head of the first group holds back a test of that group. */
+async function urgentHeadHolds(w) {
+  await busy(w);
+  await setGroups(w, FORTY, 0, FIRST_UNDER);
+  await add(w, 1, 1, { repoName: 'acme/g0', priority: 9, cpu: 8 });
+  await add(w, 2, 2, { repoName: 'acme/g0' });
+  assert.deepEqual(await take(w, tight), { status: 'none', reserved_for: tid(1) });
+}
+
+/** The same list: the first group's waiting head does not hold back a waiting urgent test. */
+async function groupHeadYieldsToUrgent(w) {
+  await busy(w);
+  await setGroups(w, FORTY, 0, FIRST_UNDER);
+  await add(w, 1, 1, { repoName: 'acme/g0', cpu: 8 });
+  await add(w, 2, 2, { priority: 9 });
+  assert.equal((await take(w, tight)).id, tid(2));
+}
+
+/** Urgent passes a max and counts in `running`. */
+async function urgentPassesMax(w) {
+  await openRepoMode(w, logins.a1);
+  await setNow(w, at(0));
+  await setGroups(w, LIMITED, 0, MAX1);
+  await add(w, 1, 1, { repoName: G1 });
+  assert.equal((await claimAs(w, logins.a2)).id, tid(1));
+  await add(w, 2, 2, { repoName: G1 });
+  await add(w, 3, 3, { repoName: G1, priority: 9 });
+  assert.equal((await take(w)).id, tid(3));
+  assert.deepEqual(await take(w), { status: 'none' }, 'the other test of the full group waits');
+  assert.deepEqual((await focusOf(w)).running, [2, 0], 'the urgent test counts');
+}
+
+/** Max 1 and two agents: the second claim waits for the count lock while the first is open, then counts it and gets none. */
+async function maxRace(w) {
+  await twoWaiting(w, LIMITED, MAX1);
+  const a = await w.as(logins.a1);
+  const b = await w.as(logins.a2);
+  const bPid = await pidOf(b);
+  await a.query('BEGIN');
+  try {
+    assert.equal((await claim(a)).id, tid(1));
+    const second = pending(claim(b));
+    await advisoryWait(w, bPid, () => second.done);
+    await a.query('COMMIT');
+    assert.deepEqual(await second.promise, { status: 'none' }, 'the second claim counted the first');
+  } finally {
+    await a.query('ROLLBACK').catch(() => {});
+  }
+}
+
+/** A max set while a claim is open waits for that claim, and the next claim obeys it. */
+async function setterWaitsForClaim(w) {
+  await twoWaiting(w);
+  const a = await w.as(logins.a1);
+  const adminPid = await pidOf(await w.as(logins.admin));
+  await a.query('BEGIN');
+  try {
+    assert.equal((await claim(a)).id, tid(1));
+    const change = pending(setGroups(w, LIMITED, 0, MAX1));
+    await advisoryWait(w, adminPid, () => change.done);
+    await a.query('COMMIT');
+    assert.deepEqual((await change.promise).limits, MAX1);
+  } finally {
+    await a.query('ROLLBACK').catch(() => {});
+  }
+  assert.deepEqual(await claimAs(w, logins.a2), { status: 'none' });
+}
+
+/** A claim that starts while a change to max 1 is open waits for it, then obeys it. */
+async function claimWaitsForChange(w) {
+  await twoWaiting(w);
+  assert.equal((await claimAs(w, logins.a2)).id, tid(1));
+  const admin = await w.as(logins.admin);
+  const a = await w.as(logins.a1);
+  const aPid = await pidOf(a);
+  await admin.query('BEGIN');
+  try {
+    await setGroups(w, LIMITED, 0, MAX1);
+    const got = pending(claim(a));
+    await advisoryWait(w, aPid, () => got.done);
+    await admin.query('COMMIT');
+    assert.deepEqual(await got.promise, { status: 'none' }, 'the claim read the change it waited for');
+  } finally {
+    await admin.query('ROLLBACK').catch(() => {});
+  }
+}
+
+/** With a target but no max, a second claim does not wait for an open first one. */
+async function noMaxNoWait(w) {
+  await twoWaiting(w, LIMITED, [{ target: 5 }, null]);
+  const a = await w.as(logins.a1);
+  await a.query('BEGIN');
+  try {
+    assert.equal((await claim(a)).id, tid(1));
+    assert.equal((await claimAs(w, logins.a2)).id, tid(2), 'the second claim did not wait for the first');
+    await a.query('COMMIT');
+  } finally {
+    await a.query('ROLLBACK').catch(() => {});
+  }
+}
+
+/** Max 1 set while 3 run: all 3 keep running, and no new claim until fewer than 1 runs. */
+async function lowerMaxStopsNothing(w) {
+  await openRepoMode(w, logins.a1);
+  await setNow(w, at(0));
+  await setGroups(w, LIMITED);
+  for (const n of [1, 2, 3, 4]) await add(w, 1, n, { repoName: G1 });
+  const held = [[logins.a1, await take(w)], [logins.a1, await take(w)], [logins.a2, await claimAs(w, logins.a2)]];
+  assert.deepEqual(held.map(([, c]) => c.id), [tid(1), tid(2), tid(3)]);
+  await setGroups(w, LIMITED, 0, MAX1);
+  for (const [, c] of held) assert.equal((await w.ticket(c.id)).state, 'claimed', 'a lower max stops nothing that runs');
+  assert.deepEqual((await focusOf(w)).running, [3, 0]);
+  for (const [login, c] of held) {
+    assert.deepEqual(await claimAs(w, logins.x), { status: 'none' });
+    await finish(await w.as(login), c);
+  }
+  assert.equal((await claimAs(w, logins.x)).id, tid(4));
+}
+
+/** One and two arguments set no limits; ld_set_focus and ld_focus_off(true) clear them. */
+async function settersClearLimits(w) {
+  const groups = [[G1], [G2]];
+  const limits = [{ max: 1 }, { target: 2, max: 3 }];
+  assert.deepEqual((await setGroups(w, groups, 0, limits)).limits, limits);
+  assert.deepEqual((await call(await w.as(logins.admin), 'ld_set_focus_groups', JSON.stringify(groups))).limits, [null, null], 'one argument');
+  await setGroups(w, groups, 0, limits);
+  assert.deepEqual((await setGroups(w, groups, HOLD)).limits, [null, null], 'two arguments');
+  await setGroups(w, groups, 0, limits);
+  assert.deepEqual((await setFocus(w)).limits, [null], 'ld_set_focus');
+  await setGroups(w, groups, 0, limits);
+  const off = await setOff(w, true);
+  assert.deepEqual([off.limits, off.running], [[], []]);
+  assert.deepEqual((await (await w.su()).query('SELECT focus_limits FROM lane_dispatch.cluster')).rows[0].focus_limits, []);
+}
+
+/** Limits of the wrong length, max 0, target -1, 1.5 and an unknown key are refused and change nothing. */
+async function badLimitsRefused(w) {
+  const groups = [[G1], [G2]];
+  await setGroups(w, groups, 0, [{ max: 2 }, null]);
+  for (const [limits, label] of [[[{ max: 1 }], 'wrong length'], [[{ max: 0 }, null], 'max 0'], [[{ target: -1 }, null], 'target -1'],
+    [[{ max: 1.5 }, null], '1.5'], [[{ max: 1, min: 1 }, null], 'unknown key']]) {
+    await assert.rejects(setGroups(w, groups, 0, limits), (err) => err.code === '22023' && /focus limits/.test(err.message), label);
+  }
+  assert.deepEqual((await focusOf(w)).limits, [{ max: 2 }, null], 'a refused change changed nothing');
+}
+
+/** A lapsed list has no limits: its max holds nothing, and a claim takes no count lock. */
+async function lapsedHasNoLimits(w) {
+  await twoWaiting(w, LIMITED, MAX1);
+  assert.equal((await take(w)).id, tid(1));
+  await setNow(w, at(361));
+  assert.equal((await focusOf(w)).active, false);
+  const lock = await holdLock(w, "SELECT pg_advisory_xact_lock(hashtext('lane_focus_count'))");
+  try {
+    assert.equal((await take(w)).id, tid(2), 'no max, and no wait for the count lock');
+  } finally {
+    await lock.release();
+  }
+}
+
+/** ld_focus() gives limits and running in group order; a submitter may read it and may not set the list. */
+async function readerContract(w) {
+  await openRepoMode(w, logins.a1);
+  await setNow(w, at(0));
+  await setGroups(w, [[G1], [G2], []], 0, [{ max: 2 }, { target: 1 }, null]);
+  await add(w, 1, 1, { repoName: G2 });
+  await add(w, 1, 2, { repoName: G1 });
+  await take(w);
+  await take(w);
+  const focus = await focusOf(w);
+  assert.deepEqual([focus.limits, focus.running], [[{ max: 2 }, { target: 1 }, null], [1, 1, 0]]);
+  for (const login of [logins.s1, logins.a1, logins.reader]) {
+    await assert.rejects(call(await w.as(login), 'ld_set_focus_groups', '[["a/b"]]', 0, '[]'), /permission denied/, login);
+  }
+}
+
+/** The runbook's rollback: off, then in one transaction drop the three-argument setter and apply the two-argument statement, then on and two groups. */
+async function rollBack(w, { drop = true } = {}) {
+  await setGroups(w, [[G1], [G2]], 0, MAX1);
+  await setOff(w, true);
+  // the two-argument statement and its grants, as the previous release defines them (migration 023's text; PKG-752 only raised the entry limit)
+  const m023 = fs.readFileSync(path.join(LANE_SQL_DIR, 'migrations', '023-focus-groups.sql'), 'utf8');
+  const grant = 'GRANT EXECUTE ON FUNCTION lane_dispatch.ld_set_focus_groups(jsonb, int) TO lane_admin;';
+  const previous = m023.slice(m023.indexOf('CREATE OR REPLACE FUNCTION lane_dispatch.ld_set_focus_groups('), m023.indexOf(grant) + grant.length);
+  assert.match(previous, /^CREATE OR REPLACE FUNCTION[\s\S]*TO lane_admin;$/);
+  const su = await w.su();
+  await su.query('BEGIN');
+  try {
+    if (drop) await su.query('DROP FUNCTION lane_dispatch.ld_set_focus_groups(jsonb, int, jsonb)');
+    await su.query(previous);
+    await su.query('ALTER FUNCTION lane_dispatch.ld_set_focus_groups(jsonb, int) OWNER TO lane_definer');
+    await su.query('COMMIT');
+  } catch (err) {
+    await su.query('ROLLBACK');
+    throw err;
+  }
+  assert.equal((await setOff(w, false)).off, false);
+  await call(await w.as(logins.admin), 'ld_set_focus_groups', JSON.stringify([[G1], [G2]]), 0);
+  const focus = await focusOf(w);
+  assert.deepEqual([focus.groups, focus.limits], [[[G1], [G2]], [null, null]]);
 }
 
 test('--priority urgent is queue priority 9', () => {
@@ -355,7 +654,7 @@ describe('focus repos are claimed first (PKG-702) on a disposable Postgres', { s
       [[[G1], [], [G2]], /only the last/],
       [[[G1], G2], /arrays of repo names/],
       [[], /arrays of repo names/],
-      [Array.from({ length: 10 }, (_, i) => [`acme/r${i}`]), /arrays of repo names/],
+      [Array.from({ length: 41 }, (_, i) => [`acme/r${i}`]), /1 to 40 arrays of repo names/],
       [[Array.from({ length: 4001 }, (_, i) => `acme/r${i}`)], /at most 4000/],
     ]) await assert.rejects(setGroups(w, groups), message, JSON.stringify(groups).slice(0, 80));
     await assert.rejects(setGroups(w, [[G2]], -1), /low hold/);
@@ -364,6 +663,7 @@ describe('focus repos are claimed first (PKG-702) on a disposable Postgres', { s
       await assert.rejects(call(await w.as(login), 'ld_focus_off', true), /permission denied/, login);
     }
     assert.deepEqual((await focusOf(w)).groups, [[G1]]);
+    assert.equal((await setGroups(w, FORTY)).groups.length, 40, '40 groups are taken (PKG-753)');
   });
 
   test('a low about to be claimed is not held back by an aged test of a later group', async () => {
@@ -462,9 +762,9 @@ describe('focus repos are claimed first (PKG-702) on a disposable Postgres', { s
 
   for (const [what, mutate, scenario] of [
     ['focus_rank given the repo only', ['THEN v_work ELSE', 'THEN lane_dispatch.ticket_repo(p_header) ELSE'], keyRanksFirst],
-    ['the head query ranking by the repo', ['lane_dispatch.focus_name(t.header, v_focus), v_focus, v_levels, v_groups) AS focus_rank, lane_dispatch.claim_need', 'lane_dispatch.ticket_repo(t.header), v_focus, v_levels, v_groups) AS focus_rank, lane_dispatch.claim_need'], headHoldsByKey],
+    ['the head query ranking by the repo', [`lane_dispatch.focus_name(t.header, v_focus), v_focus, v_levels, v_groups, ${UNDER}) AS focus_rank, lane_dispatch.claim_need`, `lane_dispatch.ticket_repo(t.header), v_focus, v_levels, v_groups, ${UNDER}) AS focus_rank, lane_dispatch.claim_need`], headHoldsByKey],
     ['the limit kept at 64', ['cardinality(v_repos) > 4000', 'cardinality(v_repos) > 64'], setterContract],
-    ['ld_set_focus_groups granted to a submit login after the ownership loop', ['GRANT EXECUTE ON FUNCTION lane_dispatch.ld_set_focus_groups(jsonb, int) TO lane_admin;', 'GRANT EXECUTE ON FUNCTION lane_dispatch.ld_set_focus_groups(jsonb, int) TO lane_admin, lane_submit;'], setterContract],
+    ['ld_set_focus_groups granted to a submit login after the ownership loop', [SETTER_GRANT, SETTER_GRANT.replace('TO lane_admin;', 'TO lane_admin, lane_submit;')], setterContract],
   ]) {
     test(`canary: with ${what}, its test fails`, async (t) => {
       const mutated = await World.create(cluster, { mutate });
@@ -474,4 +774,86 @@ describe('focus repos are claimed first (PKG-702) on a disposable Postgres', { s
       t.diagnostic(`failed as expected: ${String(failure.message).split('\n')[0]}`);
     });
   }
+});
+
+const LIMIT_GUARDS = {
+  'a group of repos at its max is not claimed; after a finish it is, and after a lapsed lease it is': maxHolds,
+  'a full group\'s waiting head holds nothing back': fullHeadHoldsNothing,
+  'a test of a listed repo without the work key, or with no repo, is claimed while the group with keys is full': repoOnlyCountsNowhere,
+  'a group below its target goes before the first group; at its target the group order is back': targetGoesFirst,
+  '40 groups, the first below its target: an urgent test is claimed first': urgentBeatsForty,
+  'the same list: a waiting urgent head holds back a test of the first group': urgentHeadHolds,
+  'the same list: the first group\'s waiting head does not hold back a waiting urgent test': groupHeadYieldsToUrgent,
+  'urgent passes a max and counts in running': urgentPassesMax,
+  'max 1 and two agents claiming at once: the second waits for the count lock, then gets none': maxRace,
+  'a max set while a claim is open waits for it, and the next claim obeys it': setterWaitsForClaim,
+  'a claim while a change to max 1 is open waits for it, then obeys it': claimWaitsForChange,
+  'with no max set, a second claim does not wait for an open first one': noMaxNoWait,
+  'max 1 set while 3 run: all 3 keep running, and no new claim until fewer than 1 runs': lowerMaxStopsNothing,
+  'calls with one and two arguments set no limits; ld_set_focus and ld_focus_off(true) clear them': settersClearLimits,
+  'limits of the wrong length, max 0, target -1, 1.5 and an unknown key are refused': badLimitsRefused,
+  'a lapsed list has no limits and takes no count lock': lapsedHasNoLimits,
+  'ld_focus() gives limits and running in group order; a submitter may read it and may not set': readerContract,
+  'the rollback to the two-argument setter: off, the drop and the previous statement in one transaction, on, two groups set': rollBack,
+};
+
+const CLAIM_FILTER = "     AND (t.priority >= 9 OR cardinality(v_full) = 0 OR NOT coalesce(lane_dispatch.focus_group(t.header, v_focus, v_levels) = ANY (v_full), false))\n";
+const HEAD_FIT = '     AND lane_dispatch.claim_need(t.cpu_cores, t.min_cpu_cores, v_now - t.created_at, v_floor_after) <= p_capacity_cpu';
+const AT_MAX = "v_running[g.level] >= (p_limits->(g.level - 1)->>'max')::numeric";
+const URGENT = 'CASE WHEN p_priority >= 9 THEN 100 ELSE';
+const LIMIT_CANARIES = [
+  ['ignore max', maxHolds, [AT_MAX, 'false']],
+  ['count work keys only', maxHolds, ['v_level := p_levels[array_position(p_focus, lower(lane_dispatch.ticket_repo(p_header)))];', 'v_level := NULL;']],
+  ['add the condition to the first query only', fullHeadHoldsNothing, [CLAIM_FILTER + HEAD_FIT, HEAD_FIT]],
+  ['count repo matches in a group with work keys', repoOnlyCountsNowhere,
+    ["IF v_level IS NULL OR EXISTS (SELECT 1 FROM generate_subscripts(p_focus, 1) AS i WHERE p_levels[i] = v_level AND strpos(p_focus[i], '/') = 0) THEN RETURN NULL; END IF;", 'IF v_level IS NULL THEN RETURN NULL; END IF;']],
+  ['order by group only', targetGoesFirst, ['+ CASE WHEN p_is_under THEN 40 ELSE 0 END', '+ 0']],
+  ['give urgent 10 in the new form', urgentBeatsForty, ['WHEN p_priority >= 9 THEN 100', 'WHEN p_priority >= 9 THEN 10']],
+  ['give urgent 10 in the new form', groupHeadYieldsToUrgent, ['WHEN p_priority >= 9 THEN 100', 'WHEN p_priority >= 9 THEN 10']],
+  ['boost before the urgent check', urgentHeadHolds, [URGENT, `CASE WHEN p_is_under THEN 40 + lane_dispatch.focus_rank(p_priority, p_repo_name, p_focus, p_levels, p_groups) WHEN p_priority >= 9 THEN 100 ELSE`]],
+  ['hold urgent at a max', urgentPassesMax, ['     AND (t.priority >= 9 OR cardinality(v_full) = 0 OR', '     AND (cardinality(v_full) = 0 OR']],
+  ['leave out lane_focus_count', maxRace, ["    PERFORM pg_advisory_xact_lock(hashtext('lane_focus_count'));\n", '']],
+  ['take no lock in the setter', setterWaitsForClaim,
+    ["  PERFORM pg_advisory_xact_lock(hashtext('lane_focus_config'));\n  IF (SELECT c.focus_off FROM lane_dispatch.cluster c WHERE c.id = 1) THEN RETURN lane_dispatch.ld_focus(); END IF;\n  IF jsonb_typeof(p_groups)",
+      "  IF (SELECT c.focus_off FROM lane_dispatch.cluster c WHERE c.id = 1) THEN RETURN lane_dispatch.ld_focus(); END IF;\n  IF jsonb_typeof(p_groups)"]],
+  ['leave out the shared lock', claimWaitsForChange, ["  PERFORM pg_advisory_xact_lock_shared(hashtext('lane_focus_config'));\n", '']],
+  ['always take lane_focus_count', noMaxNoWait, ["IF EXISTS (SELECT 1 FROM jsonb_array_elements(p_limits) AS l(v) WHERE l.v ? 'max') THEN", 'IF true THEN']],
+  ['count with >', lowerMaxStopsNothing, [AT_MAX, AT_MAX.replace('>=', '>')]],
+  ['require p_limits', settersClearLimits, ["p_limits jsonb DEFAULT '[]'", 'p_limits jsonb DEFAULT NULL']],
+  ['keep old limits in ld_set_focus_groups', settersClearLimits, ['focus_limits = p_limits, focus_set_at', 'focus_set_at']],
+  ['keep old limits in ld_set_focus', settersClearLimits, ["focus_low_hold_s = 0, focus_limits = '[]', focus_set_at", 'focus_low_hold_s = 0, focus_set_at']],
+  ['keep old limits in ld_focus_off', settersClearLimits, ["focus_low_hold_s = 0, focus_limits = '[]' WHERE id = 1;", 'focus_low_hold_s = 0 WHERE id = 1;']],
+  ['skip the limits check', badLimitsRefused, ['IF v_bad_limits THEN', 'IF false THEN']],
+  // the settings query already empties the list when it lapses, so reading focus_limits alone would change nothing: the fault is a live test that ignores the age
+  ['use a lapsed list and its limits', lapsedHasNoLimits, ['cardinality(c.focus_repos) > 0 AND c.focus_set_at > v_now - make_interval(secs => c.focus_ttl_s) AS live', 'cardinality(c.focus_repos) > 0 AS live']],
+  // the ownership loop revokes PUBLIC from every function, so a dropped revoke exposes nothing: the fault is an explicit grant after it
+  ['grant the setter to a submit login', readerContract, [SETTER_GRANT, SETTER_GRANT.replace('TO lane_admin;', 'TO lane_admin, lane_submit;')]],
+];
+
+describe('a target and a maximum of running tests per focus group (PKG-753) on a disposable Postgres', { skip: pgSkipOption, timeout: 900000 }, () => {
+  let cluster;
+  before(async () => { cluster = await startDispatchCluster(); });
+  after(async () => { await cluster?.closeClients(); cluster?.stop(); });
+  afterEach(() => cluster.closeClients());
+
+  for (const [name, scenario] of Object.entries(LIMIT_GUARDS)) {
+    test(name, async () => scenario(await World.create(cluster)));
+  }
+
+  for (const [fault, scenario, mutate] of LIMIT_CANARIES) {
+    test(`canary: with the fault "${fault}" planted, "${scenario.name}" fails`, async (t) => {
+      const mutated = await World.create(cluster, { mutate });
+      let failure;
+      await scenario(mutated).catch((err) => { failure = err; });
+      assert.ok(failure, 'the test still passed with the fault planted, so it proves nothing');
+      t.diagnostic(`failed as expected: ${String(failure.message).split('\n')[0]}`);
+    });
+  }
+
+  test('canary: with the drop of the three-argument setter left out of the rollback, the two-argument call fails', async (t) => {
+    let failure;
+    await rollBack(await World.create(cluster), { drop: false }).catch((err) => { failure = err; });
+    assert.ok(failure, 'the rollback still passed without the drop, so the runbook step proves nothing');
+    t.diagnostic(`failed as expected: ${String(failure.message).split('\n')[0]}`);
+  });
 });

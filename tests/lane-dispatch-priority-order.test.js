@@ -107,7 +107,7 @@ const CANARIES = [
   [HOLD, "      RETURN jsonb_build_object('status', 'none', 'reserved_for', v_head.id);", ''],
   [STARVED, 'RETURN 10800;', 'RETURN 360000;'],
   [OLDEST, 'v_age) >= 1.99', 'v_age) >= 2.0'],
-  [RELEASE, 'WHEN p_priority >= 9 THEN 10', 'WHEN p_priority >= 9 THEN -1'],
+  [RELEASE, 'WHEN p_priority >= 9 THEN 100','WHEN p_priority >= 9 THEN -1'],
   [HIGH_FIFO, 'RETURN 600;', 'RETURN 360000;'],
   [HIGH_FRESH, 'RETURN 600;', 'RETURN 0;'],
   [HIGH_FIFO_AT_10, 'RETURN 600;', 'RETURN 660;'],

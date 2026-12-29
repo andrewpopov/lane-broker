@@ -308,3 +308,15 @@ It prints `{ version: 10, applied: [...] }` and is safe to repeat.
 ## Runner blocks (migrations 019 and 020)
 
 `019-runner-drain.sql` adds `runners.drain_until`, which `ld_claim` reads: a runner whose value is in the future gets no new ticket. `020-block-tests.sql` adds `drain_reason`, `drain_by` and `drained_at`, adds `ld_set_drain(host, interval, reason, by)` (a NULL interval stores `infinity`) and `ld_clear_drain(host)`, and keeps the two-argument `ld_set_drain` (NULL lifts; a duration records the caller's login as `by`). The setter raises until `functions.sql` has installed an `ld_claim` that reads `drain_until`. All are for `lane_admin` only; `ld_runner_drains` (`lane_submit`, `lane_admin`) also returns `reason`, `by` and `since`. Neither touches a role. `lane runner block-tests` needs 020. To undo, run `lane runner allow-tests` on every blocked host; the columns can stay.
+
+## Focus group limits (migration 025)
+
+`025-focus-limits.sql` adds `cluster.focus_limits jsonb NOT NULL DEFAULT '[]'` and widens `cluster_focus_group_count_check` from 1-9 to 1-40 groups. It changes only the table and touches no role. The functions are in `functions-focus.sql`: the three-argument `ld_set_focus_groups(groups, low_hold_s, limits)` (it drops the two-argument form first, or a two-argument call would fit both), `focus_group`, `focus_running`, `focus_room` and the six-argument `focus_rank`, and, moved there from migrations 021 and 023, `ld_focus`, `ld_set_focus` and `ld_focus_off` with their grants. The rules are in [priority](../reference/priority.md) (*Limits*). Apply 025 and the function files together with `applyMigrations`, as `lane_migrate`, after a dry run on a restored copy. That write to the live queue needs the owner's yes.
+
+**Rollback.** Migrations have no way down, and an older checkout refuses a newer schema. So the revert PR keeps `025-focus-limits.sql` (the column and the wider check stay). It also keeps `ld_focus`, `ld_set_focus` and `ld_focus_off` in `functions-focus.sql` with the bodies and grants of 023, because no migration will run to bring them back. Then, on the live queue, with the owner's yes:
+
+1. `SELECT lane_dispatch.ld_focus_off(true);` clears the groups and limits. Nothing is held any more.
+2. In one transaction: `DROP FUNCTION lane_dispatch.ld_set_focus_groups(jsonb, int, jsonb);` and apply the reverted function files. They bring back the two-argument form and its grant (PKG-752). Without the drop, a two-argument call fits both forms and fails.
+3. Check that `lane_admin` can call `ld_set_focus_groups(groups, 0)`, then `SELECT lane_dispatch.ld_focus_off(false);`. The next run of the publisher sets the list again.
+
+`tests/lane-dispatch-focus.test.js` runs these steps on a disposable database, sets two groups as `lane_admin` afterwards, and fails when the drop is left out.
