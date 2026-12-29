@@ -5,7 +5,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { CORE_SCHEMA, load } from 'js-yaml';
 import { makeTmpDir } from './helpers/tmp.js';
-import { loadAgentConfig } from '../src/agent/config.js';
+import { loadAgentConfig as loadAgentConfigFile } from '../src/agent/config.js';
+import { loadEffectiveGlobalConfig, loadGlobalConfig } from '../src/config.js';
 import { KEEP, UNSET, parseNodeSetupArgs, runNodeSetup } from '../src/node-setup.js';
 import { GITHUB_KNOWN_HOST } from '../src/ssh-hosts.js';
 
@@ -26,11 +27,17 @@ const addRepoKey = (home, repo) => fs.writeFileSync(path.join(home, '.ssh', `${r
 const setup = (home, { mode = 'apply', ...params } = {}, deps = {}) => {
   const out = [];
   const err = [];
-  const args = { mode, laneQueueUrl: UNSET, runnerName: UNSET, rustfsEndpoint: UNSET, repos: UNSET, memoryReserveBytes: UNSET, deny: UNSET, firstWork: KEEP, path: null, browsers: null, ...params };
+  const args = { mode, laneQueueUrl: UNSET, runnerName: UNSET, rustfsEndpoint: UNSET, repos: UNSET, memoryReserveBytes: UNSET, budgetEnforce: UNSET, budgetFallback: UNSET, deny: UNSET, firstWork: KEEP, path: null, browsers: null, ...params };
   const code = runNodeSetup(args, { home, out: (line) => out.push(line), err: (line) => err.push(line), run: () => 0, uid: 1000, ...deps });
   return { code, out: out.join('\n'), err: err.join('\n') };
 };
 const configFile = (home) => path.join(home, '.config', 'lane-agent', 'config.json');
+// Load fixture agent configs against their sibling broker directory, even on a runner with classes configured.
+const loadAgentConfig = ({ file, uid }) => {
+  const home = path.join(path.dirname(file), '..', 'lane-broker');
+  const { config: brokerConfig } = loadEffectiveGlobalConfig({ home, readOnly: true });
+  return loadAgentConfigFile({ file, uid, brokerConfig });
+};
 const stamp = (file) => { const { ino, mtimeMs } = fs.statSync(file); return `${ino}:${mtimeMs}`; };
 const sshConfig = (home) => fs.readFileSync(path.join(home, '.ssh', 'config'), 'utf8');
 
@@ -322,7 +329,7 @@ test('bosun appends --apply or --dry-run to the default params: every value stay
   for (const [flag, mode] of [['--apply', 'apply'], ['--dry-run', 'check']]) {
     const args = parseNodeSetupArgs([...defaults, flag]);
     assert.equal(args?.mode, mode);
-    assert.deepEqual([args.laneQueueUrl, args.runnerName, args.rustfsEndpoint, args.repos, args.memoryReserveBytes, args.deny], [UNSET, UNSET, UNSET, UNSET, UNSET, UNSET]);
+    assert.deepEqual([args.laneQueueUrl, args.runnerName, args.rustfsEndpoint, args.repos, args.memoryReserveBytes, args.budgetEnforce, args.budgetFallback, args.deny], [UNSET, UNSET, UNSET, UNSET, UNSET, UNSET, UNSET, UNSET]);
     assert.equal(args.firstWork, KEEP);
     assert.deepEqual([args.path, args.browsers], ['/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin', 'false']);
   }
@@ -490,4 +497,209 @@ test('PKG-646 firstWork: given without the three agent params, each missing one 
     assert.doesNotMatch(out, /skipped: agent config/);
     assert.equal(fs.existsSync(configFile(home)), false);
   }
+});
+
+// PKG-774: the broker file's three managed values are read once, checked together and written once or not at all.
+const FALLBACK = '{"cpuCores":2.5,"memoryBytes":4294967296}';
+const writeBroker = (home, value) => {
+  fs.mkdirSync(path.dirname(brokerConfigFile(home)), { recursive: true });
+  fs.writeFileSync(brokerConfigFile(home), typeof value === 'string' ? value : JSON.stringify(value), { mode: 0o600 });
+};
+const readBroker = (home) => JSON.parse(fs.readFileSync(brokerConfigFile(home), 'utf8'));
+const brokerText = (home) => fs.readFileSync(brokerConfigFile(home), 'utf8');
+const refusedUnchanged = (home, params, why, label) => {
+  const before = brokerText(home);
+  const { code, err } = setup(home, params);
+  assert.equal(code, 1, label);
+  assert.match(err, why, label);
+  assert.equal(brokerText(home), before, `${label}: the broker file is unchanged byte for byte`);
+};
+
+test('PKG-774 arguments: --budget-enforce and --budget-fallback parse, and without them both are "-"', () => {
+  const args = parseNodeSetupArgs(['--apply', '--budget-enforce', 'true', '--budget-fallback', '{"cpuCores":2.5}']);
+  assert.equal(args.budgetEnforce, 'true');
+  assert.equal(args.budgetFallback, '{"cpuCores":2.5}');
+  const bare = parseNodeSetupArgs(['--apply']);
+  assert.deepEqual([bare.budgetEnforce, bare.budgetFallback], [UNSET, UNSET]);
+});
+
+test('PKG-774: both keys are written; the other lanePull keys and the rest of the file stay', () => {
+  const home = newHome();
+  writeBroker(home, { capacity: 3, memoryReserveBytes: 7, lanePull: { pollMs: 5000, blobGc: false } });
+  const { code, out, err } = setup(home, { budgetEnforce: 'true', budgetFallback: FALLBACK });
+  assert.equal(code, 0, err);
+  assert.match(out, /wrote: lanePull\.budgetEnforce true/);
+  assert.match(out, /wrote: lanePull\.budgetFallback/);
+  assert.deepEqual(readBroker(home), { capacity: 3, memoryReserveBytes: 7, lanePull: { pollMs: 5000, blobGc: false, budgetEnforce: true, budgetFallback: { cpuCores: 2.5, memoryBytes: 4294967296 } } });
+});
+
+test('PKG-774: "true" with no fallback processors is refused and the file is unchanged', () => {
+  const home = newHome();
+  writeBroker(home, { capacity: 3 });
+  refusedUnchanged(home, { budgetEnforce: 'true' }, /refused: broker config .*"lanePull\.budgetEnforce": true without "lanePull\.budgetFallback\.cpuCores"/, 'no fallback');
+  writeBroker(home, { lanePull: { budgetFallback: { memoryBytes: 4294967296 } } });
+  refusedUnchanged(home, { budgetEnforce: 'true' }, /without "lanePull\.budgetFallback\.cpuCores"/, 'a fallback of memory only');
+  const absent = newHome();
+  assert.equal(setup(absent, { budgetEnforce: 'true' }).code, 1);
+  assert.equal(fs.existsSync(brokerConfigFile(absent)), false, 'no file is created');
+});
+
+test('PKG-774: "true" with the fallback already in the file is written', () => {
+  const home = newHome();
+  writeBroker(home, { lanePull: { budgetFallback: { cpuCores: 2 } } });
+  const { code, err } = setup(home, { budgetEnforce: 'true' });
+  assert.equal(code, 0, err);
+  assert.deepEqual(readBroker(home).lanePull, { budgetFallback: { cpuCores: 2 }, budgetEnforce: true });
+});
+
+test('PKG-774: on a file that says true, a new fallback with only memoryBytes is refused and the file is unchanged', () => {
+  const home = newHome();
+  writeBroker(home, { lanePull: { budgetEnforce: true, budgetFallback: { cpuCores: 2 } } });
+  refusedUnchanged(home, { budgetFallback: '{"memoryBytes":4294967296}' }, /without "lanePull\.budgetFallback\.cpuCores"/, 'a given fallback replaces the old one whole');
+});
+
+test('PKG-774: a new memory reserve together with "true" and no fallback processors is refused, the memory reserve included', () => {
+  const home = newHome();
+  writeBroker(home, { memoryReserveBytes: 1 });
+  refusedUnchanged(home, { memoryReserveBytes: '536870912', budgetEnforce: 'true' }, /without "lanePull\.budgetFallback\.cpuCores"/, 'combined');
+  assert.doesNotMatch(setup(home, { mode: 'check', memoryReserveBytes: '536870912', budgetEnforce: 'true' }).err, /drift:/);
+});
+
+test('PKG-774: the file says true without fallback processors and only a new memory reserve is given: refused, unchanged byte for byte', () => {
+  const home = newHome();
+  writeBroker(home, '{"memoryReserveBytes":1,"lanePull":{"budgetEnforce":true}}');
+  refusedUnchanged(home, { memoryReserveBytes: '536870912' }, /without "lanePull\.budgetFallback\.cpuCores"/, 'reserve only');
+});
+
+test('PKG-774: valid enforcement and fallback with a memory reserve a config.d overlay contradicts: refused, unchanged byte for byte', () => {
+  const home = newHome();
+  writeBroker(home, '{"capacity":3}');
+  const overlay = path.join(path.dirname(brokerConfigFile(home)), 'config.d', 'local.json');
+  fs.mkdirSync(path.dirname(overlay), { recursive: true });
+  fs.writeFileSync(overlay, JSON.stringify({ memoryReserveBytes: 4294967296 }));
+  refusedUnchanged(home, { memoryReserveBytes: '536870912', budgetEnforce: 'true', budgetFallback: FALLBACK }, /refused: .*local\.json.* sets memoryReserveBytes 4294967296/, 'overlay');
+});
+
+test('PKG-774: "false" turns off a file that says true', () => {
+  const home = newHome();
+  writeBroker(home, { lanePull: { budgetEnforce: true, budgetFallback: { cpuCores: 2 } } });
+  assert.equal(setup(home, { mode: 'check', budgetEnforce: 'false' }).code, 1);
+  const { code, err } = setup(home, { budgetEnforce: 'false' });
+  assert.equal(code, 0, err);
+  assert.deepEqual(readBroker(home).lanePull, { budgetEnforce: false, budgetFallback: { cpuCores: 2 } });
+});
+
+test('PKG-774: "-" for both leaves a file that says true unchanged, byte for byte', () => {
+  const home = newHome();
+  const text = '{"lanePull":{"budgetEnforce":true,"budgetFallback":{"cpuCores":2}}}';
+  writeBroker(home, text);
+  const before = stamp(brokerConfigFile(home));
+  const { code, out, err } = setup(home, { budgetEnforce: UNSET, budgetFallback: UNSET });
+  assert.equal(code, 0, err);
+  assert.match(out, /skipped: broker config/);
+  assert.equal(brokerText(home), text);
+  assert.equal(stamp(brokerConfigFile(home)), before);
+});
+
+test('PKG-774: a fallback that is no JSON object or has a figure that is not a positive number, and a budgetEnforce other than true or false, are refused', () => {
+  const home = newHome();
+  writeBroker(home, '{"lanePull":{"budgetEnforce":false}}');
+  for (const budgetFallback of ['{cpu', '[]', 'null', '2', '{"cpuCores":0}', '{"cpuCores":-1}', '{"cpuCores":"2"}', '{"memoryBytes":0}', '{"cores":2}']) {
+    refusedUnchanged(home, { budgetFallback }, /refused: budgetFallback/, budgetFallback);
+  }
+  refusedUnchanged(home, { budgetFallback: '{"cpuCores":0.1}' }, /refused: broker config .*budgetFallback\.cpuCores" must be a number of 0\.25 or more/, 'the loader judges the rest');
+  for (const budgetEnforce of ['yes', 'TRUE', '1', '', 'true ']) {
+    refusedUnchanged(home, { budgetEnforce, budgetFallback: FALLBACK }, /refused: budgetEnforce/, JSON.stringify(budgetEnforce));
+  }
+  refusedUnchanged(home, { memoryReserveBytes: '536870912', budgetEnforce: 'yes' }, /refused: budgetEnforce/, 'with a valid memory reserve');
+});
+
+test('PKG-774: without --apply nothing is written; --check names each drifted value', () => {
+  const home = newHome();
+  writeBroker(home, '{"capacity":3}');
+  const { code, err } = setup(home, { mode: 'check', budgetEnforce: 'true', budgetFallback: FALLBACK });
+  assert.equal(code, 1);
+  assert.match(err, /drift: lanePull\.budgetEnforce in .* is unset, want true/);
+  assert.match(err, /drift: lanePull\.budgetFallback in .* is unset, want \{"cpuCores":2\.5,"memoryBytes":4294967296\}/);
+  assert.equal(brokerText(home), '{"capacity":3}');
+});
+
+test('PKG-774: a second --apply with the same fallback and "true" is ok, keeps the time stamp, and --check finds no drift', () => {
+  const home = newHome();
+  assert.equal(setup(home, { budgetEnforce: 'true', budgetFallback: FALLBACK }).code, 0);
+  const before = stamp(brokerConfigFile(home));
+  const again = setup(home, { budgetEnforce: 'true', budgetFallback: '{ "cpuCores": 2.5, "memoryBytes": 4294967296 }' });
+  assert.equal(again.code, 0, again.err);
+  assert.doesNotMatch(again.out, /wrote:/);
+  assert.match(again.out, /ok: lanePull\.budgetFallback/);
+  assert.equal(setup(home, { mode: 'check', budgetEnforce: 'true', budgetFallback: FALLBACK }).code, 0);
+  assert.equal(stamp(brokerConfigFile(home)), before);
+});
+
+test('PKG-774: checking a candidate or a dry run leaves a classes marker in the state dir as it was', () => {
+  const marker = path.join(process.env.LANE_BROKER_STATE, 'classes-configured');
+  fs.mkdirSync(path.dirname(marker), { recursive: true });
+  const held = fs.existsSync(marker) ? fs.readFileSync(marker, 'utf8') : null;
+  fs.writeFileSync(marker, 'planted\n');
+  try {
+    const home = newHome();
+    writeBroker(home, '{"capacity":3}');
+    setup(home, { mode: 'check', budgetEnforce: 'false', memoryReserveBytes: '1' });
+    assert.equal(fs.readFileSync(marker, 'utf8'), 'planted\n', 'the broker step keeps the marker on a dry run');
+    setup(home, { budgetEnforce: 'true' });
+    assert.equal(fs.readFileSync(marker, 'utf8'), 'planted\n', 'a refused candidate keeps the marker');
+    setup(home, { ...PARAMS, mode: 'check' });
+    assert.equal(fs.readFileSync(marker, 'utf8'), 'planted\n', 'the agent config step keeps the marker on a dry run');
+  } finally {
+    if (held === null) fs.rmSync(marker, { force: true });
+    else fs.writeFileSync(marker, held);
+  }
+});
+
+test('PKG-774: a missing broker config with a classes marker stays missing and fenced after reload', () => {
+  const home = newHome();
+  const stateDir = path.join(home, 'agent-state');
+  const marker = path.join(stateDir, 'classes-configured');
+  fs.mkdirSync(stateDir);
+  fs.writeFileSync(marker, 'planted\n');
+  fs.writeFileSync(configFile(home), JSON.stringify({ stateDir }), { mode: 0o600 });
+  const { code, err } = setup(home, { budgetEnforce: 'false' });
+  assert.equal(code, 1);
+  assert.match(err, /classes-configured.*previously configured classes policy/);
+  assert.equal(fs.existsSync(brokerConfigFile(home)), false);
+
+  const previous = process.env.LANE_BROKER_STATE;
+  try {
+    process.env.LANE_BROKER_STATE = stateDir;
+    const config = loadGlobalConfig({ home: path.dirname(brokerConfigFile(home)) });
+    assert.match(config.classesInvalid, /classes block was in force/);
+    assert.equal(fs.readFileSync(marker, 'utf8'), 'planted\n');
+  } finally {
+    if (previous === undefined) delete process.env.LANE_BROKER_STATE;
+    else process.env.LANE_BROKER_STATE = previous;
+  }
+});
+
+test('PKG-774: repairing an invalid budget fallback provisions the agent in one apply', () => {
+  const home = newHome();
+  writeBroker(home, { lanePull: { budgetEnforce: true, budgetFallback: { cpuCores: 0.1 } } });
+  const params = { ...PARAMS, budgetFallback: FALLBACK };
+  const check = setup(home, { ...params, mode: 'check' });
+  assert.equal(check.code, 1);
+  assert.match(check.err, /drift: agent config/);
+  assert.doesNotMatch(check.err, /refused:/);
+  assert.equal(readBroker(home).lanePull.budgetFallback.cpuCores, 0.1);
+  assert.equal(fs.existsSync(configFile(home)), false);
+
+  const applied = setup(home, params);
+  assert.equal(applied.code, 0, applied.err);
+  assert.deepEqual(readBroker(home).lanePull.budgetFallback, JSON.parse(FALLBACK));
+  assert.equal(JSON.parse(fs.readFileSync(configFile(home), 'utf8')).runnerName, PARAMS.runnerName);
+
+  const brokerStamp = stamp(brokerConfigFile(home));
+  fs.unlinkSync(configFile(home)); // Simulate stopping after the broker write.
+  const resumed = setup(home, params);
+  assert.equal(resumed.code, 0, resumed.err);
+  assert.equal(stamp(brokerConfigFile(home)), brokerStamp);
+  assert.equal(JSON.parse(fs.readFileSync(configFile(home), 'utf8')).runnerName, PARAMS.runnerName);
 });

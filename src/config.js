@@ -1142,13 +1142,15 @@ function mergeNestedDefaults(cfg, parsed) {
 /**
  * The config in force at `now`: `warnings` holds `faults` (each overlay dropped whole, with why), then a notice per limit an active overlay sets with
  * no end (PKG-714). Only `faults` say a reload failed. `expires` maps each active overlay to its end, `expired` lists those whose end has passed.
+ * PKG-774: `candidateText` stands in for config.json's text, under the real overlays. `readOnly`, which a candidate implies, leaves the classes fence
+ * in the state dir alone, so a check of a file not yet written (or a dry run) changes no admission state.
  */
-export function loadEffectiveGlobalConfig({ home = brokerHome(), now = Date.now() } = {}) {
+export function loadEffectiveGlobalConfig({ home = brokerHome(), now = Date.now(), candidateText, readOnly = candidateText !== undefined } = {}) {
   const file = path.join(home, 'config.json');
   const layers = [];
   let missing = false;
   try {
-    layers.push({ source: 'config.json', file, parsed: parseConfigFile(file, fs.readFileSync(file, 'utf8')) });
+    layers.push({ source: 'config.json', file, parsed: parseConfigFile(file, candidateText ?? fs.readFileSync(file, 'utf8')) });
   } catch (err) {
     if (err instanceof ConfigError) throw err;
     // BRAIN-321: only a genuinely ABSENT file is "no config". An inaccessible one (EACCES, a parent dir we cannot enter, ...) leaves the
@@ -1198,7 +1200,7 @@ export function loadEffectiveGlobalConfig({ home = brokerHome(), now = Date.now(
   } else if (missing && classesFenceHeld()) {
     cfg.classesInvalid = `${file} is gone but a classes block was in force; restore it (or remove ${paths(stateHome()).classesConfigured})`;
   }
-  setClassesFence(cfg.classes !== undefined || cfg.classesInvalid !== undefined);
+  if (!readOnly) setClassesFence(cfg.classes !== undefined || cfg.classesInvalid !== undefined);
   if (!isLocalLanesList(cfg.localLanes)) {
     cfg.localLanes = [];
     faults.push(`${active.find((layer) => layer.source === keySource.localLanes).file}: "localLanes" must list "<owner>/<repo>/<lane>"; ignored`);
