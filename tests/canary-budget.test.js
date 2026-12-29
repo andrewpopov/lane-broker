@@ -1,16 +1,34 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { waitFor, timeScale } from './helpers.js';
+import fs from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { waitFor, scaledMs } from './helpers.js';
 import { CANARY_WAIT_MS, canaryOnlyScaledMs, inCanary, inCanaryNow, outsideCanaryBudget, waitBudget } from './helpers/canary-budget.js';
+import { manifestPath } from './helpers/tmp.js';
 
 const never = () => false;
 
-test('inside inCanary a waitFor with a 60 s limit that never comes true gives up in under 10 s (times the time scale)', { timeout: 60_000 }, async () => {
+test('inside inCanary a waitFor with a 60 s limit that never comes true gives up in under 10 s (times the time scale)', { timeout: scaledMs(60_000) }, async () => {
   const started = Date.now();
   await assert.rejects(inCanary(() => waitFor(never, { timeoutMs: 60_000, intervalMs: 50 })), /waitFor: timed out/);
   const took = Date.now() - started;
-  assert.ok(took < 10_000 * timeScale(), `gave up after ${took} ms`);
-  assert.ok(took >= CANARY_WAIT_MS, `waited the canary budget, not less (${took} ms)`);
+  assert.ok(took < scaledMs(10_000), `gave up after ${took} ms`);
+  assert.ok(took >= scaledMs(CANARY_WAIT_MS), `waited the scaled canary budget (${took} ms)`);
+});
+
+test('the hermetic-host preload retains the slow runner scale for canary waits and scrubs the environment', (t) => {
+  t.after(() => fs.rmSync(manifestPath(process.pid), { force: true }));
+  const preload = new URL('./helpers/hermetic-host.js', import.meta.url);
+  const helpers = new URL('./helpers.js', import.meta.url);
+  const budget = new URL('./helpers/canary-budget.js', import.meta.url);
+  execFileSync(process.execPath, ['--import', preload.href, '--input-type=module', '--eval', `
+    import assert from 'node:assert/strict';
+    import { freshEnv, scaledMs } from ${JSON.stringify(helpers.href)};
+    import { inCanary, waitBudget } from ${JSON.stringify(budget.href)};
+    assert.equal(process.env.LANE_BROKER_RUNNER_SPEED_FACTOR, undefined);
+    assert.equal(freshEnv().env.LANE_BROKER_RUNNER_SPEED_FACTOR, undefined);
+    assert.equal(inCanary(() => scaledMs(waitBudget(60_000))), 10_000);
+  `], { env: { ...process.env, LANE_BROKER_RUNNER_SPEED_FACTOR: '0.5', LANE_BROKER_TEST_TIME_SCALE: '' } });
 });
 
 test('outside a canary the limit is unchanged, also after a canary ended and while another one is still running', async () => {

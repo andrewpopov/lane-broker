@@ -7,6 +7,9 @@ import { waitBudget } from './helpers/canary-budget.js';
 
 export const BIN = fileURLToPath(new URL('../bin/lane.js', import.meta.url));
 
+// The hermetic-host preload imports this module before scrubbing the broker environment.
+const inheritedRunnerSpeed = process.env.LANE_BROKER_RUNNER_SPEED_FACTOR;
+
 let counter = 0;
 
 /** Fresh, isolated $LANE_BROKER_HOME / $LANE_BROKER_STATE for one test. */
@@ -257,7 +260,7 @@ export function sleep(ms) {
 
 /** Budget multiplier: LANE_BROKER_TEST_TIME_SCALE over LANE_BROKER_RUNNER_SPEED_FACTOR (higher = faster, valid in (0,4]). A fast runner never shrinks a budget. */
 export function timeScale(env = process.env) {
-  const speed = Number(env.LANE_BROKER_RUNNER_SPEED_FACTOR);
+  const speed = Number(env.LANE_BROKER_RUNNER_SPEED_FACTOR ?? (env === process.env ? inheritedRunnerSpeed : undefined));
   const override = Number(env.LANE_BROKER_TEST_TIME_SCALE);
   const speedDivisor = Number.isFinite(speed) && speed > 0 ? Math.min(speed, 1) : 1;
   const multiplier = Number.isFinite(override) && override > 0 ? override : 1;

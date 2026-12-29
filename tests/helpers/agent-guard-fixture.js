@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { realSrc } from './mutant-module.js';
+import { outsideCanaryBudget } from './canary-budget.js';
 import { SLEEP, happens } from '../agent-run-harness.js';
 import { paths, readJsonSafe } from '../../src/state.js';
 
@@ -30,8 +31,8 @@ export const groupAlive = (pgid) => { try { process.kill(-pgid, 0); return true;
 export async function runningLane(w, rw, load, { code = SLEEP, ...agentOptions } = {}) {
   const ticket = await rw.submit({ code });
   const agent = await rw.agent({ load, ...agentOptions });
-  const row = await rw.claimed(ticket);
+  const row = await outsideCanaryBudget(() => rw.claimed(ticket));
   const execId = rw.execId(row);
-  await happens('the lane is running', () => agent.core.table.get(execId)?.subphase === 'RUNNING' && leaseOf(rw)?.childPgid, PRECONDITION_MS);
+  await outsideCanaryBudget(() => happens('the lane is running', () => agent.core.table.get(execId)?.subphase === 'RUNNING' && leaseOf(rw)?.childPgid, PRECONDITION_MS));
   return { ticket, agent, row, execId, lease: leaseOf(rw) };
 }

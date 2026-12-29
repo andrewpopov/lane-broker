@@ -20,7 +20,7 @@ const scenarios = {
   'a pulled ticket runs end to end, and its outputs are PUT under the host prefix the queue and the runner both derive': async (w, rw, load) => {
     const ticket = await rw.submit({ code: "process.stdout.write('hello from the lane\\n')" });
     const agent = await rw.agent({ load });
-    const row = await rw.claimed(ticket);
+    const row = await outsideCanaryBudget(() => rw.claimed(ticket));
     const execId = rw.execId(row);
     await rw.untilGone(agent, execId);
     const final = await w.ticket(ticket.id);
@@ -80,7 +80,7 @@ const scenarios = {
     const fetchImpl = recordingFetch((url, init) => (init?.method === 'PUT' ? new Response('no', { status: 500 }) : undefined));
     const ticket = await rw.submit({ code: 'process.exit(0)' });
     const agent = await rw.agent({ load, fetchImpl, timing: { uploadRetryMs: 600 } });
-    const row = await rw.claimed(ticket);
+    const row = await outsideCanaryBudget(() => rw.claimed(ticket));
     await happens('the ticket is finished', async () => (await w.ticket(ticket.id)).state === 'finished', 30_000);
     const final = await w.ticket(ticket.id);
     assert.match(final.result.uploadError, /PUT lane-out\/a1\/.*answered 500/);
@@ -103,7 +103,7 @@ const scenarios = {
     rw.s3.hangMatching = (p) => p.startsWith('/lane-out/') && (hung = true);
     const ticket = await rw.submit({ code: 'process.exit(0)' });
     await rw.agent({ load, Driver: ShutdownDriver, timing: { uploadRetryMs: 600_000, shutdownUploadMs: 500 } });
-    await happens('the first output PUT hangs', () => hung, 60_000);
+    await outsideCanaryBudget(() => happens('the first output PUT hangs', () => hung, 60_000));
     await happens('the ticket finishes without waiting for uploadRetryMs', async () => (await w.ticket(ticket.id)).state === 'finished', 500 + 3000);
     const { result } = await w.ticket(ticket.id);
     assert.equal(result.reason, RUNNER_SHUTDOWN_REASON);
@@ -118,7 +118,7 @@ const canaries = [
   ['a pulled ticket runs end to end, and its outputs are PUT under the host prefix the queue and the runner both derive', UPLOAD, ['`${host}/${ticketId}/e${epoch}/${name}`', '`${ticketId}/e${epoch}/${name}`']],
   ['stored artifacts are spooled to a temp file and PUT under the same prefix, with their hash and size in the finish', UPLOAD, ['await put(\'artifacts\', artifactsFile)', 'await put(\'artifacts\', artifactsFile.replace(/spool$/, "none"))'], /ENOENT/],
   ['a log PUT that keeps failing finishes with uploadError once uploadRetryMs has passed, and still finishes the ticket', 'agent/execution.js', ['if (remainingMs() <= 0) uploadError = err.message;', 'if (false) uploadError = err.message;']],
-  ['a job stopped by a host shutdown is finished within shutdownUploadMs when its upload never answers', 'agent/execution.js', ['[RUNNER_SHUTDOWN_REASON, RUNNER_SHUTDOWN_UNPROVEN_REASON].includes(result.reason) ? this.timing.shutdownUploadMs : this.timing.uploadRetryMs', 'this.timing.uploadRetryMs']],
+  ['a job stopped by a host shutdown is finished within shutdownUploadMs when its upload never answers', 'agent/execution.js', ['[RUNNER_SHUTDOWN_REASON, RUNNER_SHUTDOWN_UNPROVEN_REASON].includes(result.reason) ? this.timing.shutdownUploadMs : this.timing.uploadRetryMs', 'this.timing.uploadRetryMs'], null, /^the ticket finishes without waiting for uploadRetryMs$/],
 ];
 
 scenarioSuite('agent outputs and uploads on a disposable Postgres', { scenarios, canaries });

@@ -2,7 +2,9 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { laneRun, laneSpawn, waitFor, sleep, scaledMs } from './helpers.js';
+import { ChildProcess } from 'node:child_process';
+import { freshEnv, laneRun, laneSpawn, waitFor, sleep, scaledMs } from './helpers.js';
+import { inCanary, outsideCanaryBudget, waitBudget } from './helpers/canary-budget.js';
 import { assertCanaryFails, realSrc } from './helpers/mutant-module.js';
 import { tmpDir, setup, resultOf, holdLaneLocally } from './remote-harness.js';
 import { readAttempt, remoteCancelExitDeadlineMs, remoteCancelDeadlineMs, cancelWaitMs, POST_ABORT_JOIN_MS, CANCELLING_LOCK_TIMEOUT_MS } from '../src/attempts.js';
@@ -257,14 +259,20 @@ test('a ticket rebound from the local queue to a runner exits within the deadlin
   }
 });
 
-async function foregroundRemoteRun(load, { env, repoDir }) {
+async function foregroundRemoteRun(load, { env, repoDir, state }) {
   const ranLog = path.join(tmpDir('ran'), 'ran.log');
   const body = `require('fs').appendFileSync(${JSON.stringify(ranLog)}, 'x'); setInterval(() => {}, 1000);`;
   const child = laneSpawn(['run', '--repo', 'r', '--lane', 'default', '--', 'node', '-e', body], { env, cwd: repoDir, bin: load.laneBin });
   const exited = new Promise((resolve) => child.on('close', (code) => resolve(code)));
   child.stdout.resume();
   child.stderr.resume();
-  await waitFor(() => fs.existsSync(ranLog), { timeoutMs: 30_000 });
+  try {
+    await outsideCanaryBudget(() => waitFor(() => fs.existsSync(ranLog), { timeoutMs: 30_000 }));
+  } catch (err) {
+    await cleanup(state, env, child);
+    await exited;
+    throw err;
+  }
   return { child, exited };
 }
 
@@ -275,10 +283,31 @@ async function cleanup(state, env, child) {
   for (const file of fs.existsSync(paths(state).attempts) ? fs.readdirSync(paths(state).attempts) : []) await reapOnFailure(state, file.replace('.json', ''), env);
 }
 
+test('foreground startup keeps its full budget and reaps the child on failure', T, async (t) => {
+  const { base: repoDir, state, env } = freshEnv();
+  const laneBin = path.join(repoDir, 'lane.cjs');
+  fs.writeFileSync(laneBin, 'setInterval(() => {}, 1000);');
+  const startupFailure = new Error('failed to read the startup marker');
+  const existsSync = fs.existsSync;
+  t.mock.method(fs, 'existsSync', (file) => {
+    if (typeof file === 'string' && path.basename(file) === 'ran.log') {
+      assert.equal(waitBudget(30_000), 30_000);
+      throw startupFailure;
+    }
+    return existsSync(file);
+  });
+  const spawn = t.mock.method(ChildProcess.prototype, 'spawn');
+  const startup = inCanary(() => foregroundRemoteRun({ laneBin }, { env, repoDir, state }));
+  const child = spawn.mock.calls[0].this;
+  t.after(() => child.kill('SIGKILL'));
+  await assert.rejects(startup, (err) => err === startupFailure);
+  assert.equal(child.signalCode, 'SIGKILL');
+});
+
 async function watchdogExit(load) {
   const base = setup();
   const { env, setMode, releaseHolder } = withCancelWrapper(base.env);
-  const { child, exited } = await foregroundRemoteRun(load, { env, repoDir: base.repoDir });
+  const { child, exited } = await foregroundRemoteRun(load, { ...base, env });
   try {
     setMode('hang-first');
     child.kill('SIGINT');
@@ -295,7 +324,7 @@ async function watchdogExit(load) {
 async function killedSupervisor(load) {
   const base = setup();
   const { env } = withCancelWrapper(base.env);
-  const { child, exited } = await foregroundRemoteRun(load, { env, repoDir: base.repoDir });
+  const { child, exited } = await foregroundRemoteRun(load, { ...base, env });
   try {
     const [file] = fs.readdirSync(paths(base.state).attempts);
     process.kill(readAttempt(base.state, file.replace('.json', '')).supervisor.pid, 'SIGKILL');

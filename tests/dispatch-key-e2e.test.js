@@ -9,8 +9,8 @@ import { assertCanaryFails, realSrc } from './helpers/mutant-module.js';
 import { pullE2E } from './helpers/pull-e2e.js';
 import { pgSkipOption } from './lane-db-harness.js';
 import { startDispatchCluster, World, logins, enqueue } from './lane-dispatch-fixture.js';
-import { laneRun, scaledMs } from './helpers.js';
-import { waitBudget } from './helpers/canary-budget.js';
+import { laneRun, scaledMs, timeScale } from './helpers.js';
+import { CANARY_WAIT_MS, canaryOnlyScaledMs, inCanary, outsideCanaryBudget, waitBudget } from './helpers/canary-budget.js';
 
 /** PKG-438: `lane run --dispatch-key` through a real supervisor against a disposable queue. */
 
@@ -22,13 +22,38 @@ async function until(fn, timeoutMs = 60_000) {
   for (const deadline = Date.now() + scaledMs(waitBudget(timeoutMs)); !(await fn()); await sleep(100)) if (Date.now() > deadline) assert.fail('timed out waiting');
 }
 
+async function secondDetachResult(second) {
+  let timer;
+  const limit = canaryOnlyScaledMs(30_000, timeScale());
+  const deadline = new Promise((resolve) => { timer = setTimeout(resolve, limit); });
+  try {
+    return await Promise.race([second, deadline.then(() => assert.fail('the second detach did not return: it started a second run instead of reporting the first'))]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+test('the second detach keeps its 30-second deadline outside a canary and uses the scaled canary budget inside', async (t) => {
+  const timers = t.mock.method(globalThis, 'setTimeout');
+  assert.equal(await secondDetachResult(Promise.resolve('returned')), 'returned');
+  assert.equal(timers.mock.calls[0].arguments[1], 30_000);
+  timers.mock.resetCalls();
+
+  const pending = inCanary(() => secondDetachResult(new Promise(() => {})));
+  const [expire, delay] = timers.mock.calls[0].arguments;
+  const rejection = assert.rejects(pending, /the second detach did not return/);
+  expire();
+  await rejection;
+  assert.equal(delay, Math.min(30_000, scaledMs(CANARY_WAIT_MS)));
+});
+
 const SCENARIOS = {
   'a key the queue holds for a ticket this machine knows is that ticket: a second detach prints its id and starts nothing': async (load, w, t) => {
     const fx = await pullE2E(t, w, { load, localPaused: true });
     const id = await fx.detach(['true'], keyed);
-    await fx.enqueued();
+    await outsideCanaryBudget(() => fx.enqueued());
     const second = fx.lane(['run', '--repo', 'r', '--lane', 'default', '--detach', ...keyed, '--', 'true']);
-    const again = await Promise.race([second, sleep(30_000).then(() => assert.fail('the second detach did not return: it started a second run instead of reporting the first'))]);
+    const again = await secondDetachResult(second);
     assert.equal(again.code, 0, again.stderr);
     assert.equal(again.stdout.trim(), id);
     assert.doesNotMatch(again.stderr, /detached/, 'no second detached run was started');
@@ -197,7 +222,7 @@ const FINISHED = 'once the keyed ticket finished a foreground run reports its ex
 
 const CANARIES = [
   [FINISHED, ...run('      return waitWithinBudget(held.id);', '      return { exitCode: 99 }; waitWithinBudget(held.id);')],
-  [DETACH, ...run('      if (detach) {\n        process.stdout.write(`${held.id}\\n`);', '      if (false) {\n        process.stdout.write(`${held.id}\\n`);')],
+  [DETACH, ...run('      if (detach) {\n        process.stdout.write(`${held.id}\\n`);', '      if (false) {\n        process.stdout.write(`${held.id}\\n`);'), /^the second detach did not return:/],
   [UNSEEN, ...run('      if (!heldLocally(probeRoot, held.id)) {', '      if (false) {')],
   [ADOPTED, ...run('      if (!heldLocally(probeRoot, held.id)) {', '      if (false) {')],
   [REMOTE_LOSER, ...keyedEnqueue('      return heldLocally(root, ack.ticketId) ? { id: ack.ticketId } : {', '      return true ? { id: ack.ticketId } : {')],
@@ -217,10 +242,10 @@ describe('dispatch keys through a real supervisor', { skip: pgSkipOption, timeou
   afterAll(async () => { await cluster?.closeClients(); cluster?.stop(); });
   afterEach(() => cluster.closeClients());
   for (const [name, scenario] of Object.entries(SCENARIOS)) test(name, { timeout: scaledMs(150_000) }, async (t) => scenario(realSrc, await World.create(cluster), t));
-  for (const [name, file, mutation] of CANARIES) {
+  for (const [name, file, mutation, assertionPattern] of CANARIES) {
     test(`canary: with "${mutation[0].trim().slice(0, 70)}" removed, "${name.slice(0, 60)}" fails`, { timeout: scaledMs(180_000) }, async (t) => {
       const world = await World.create(cluster);
-      const failure = await assertCanaryFails(file, mutation, (load) => SCENARIOS[name](load, world, t));
+      const failure = await assertCanaryFails(file, mutation, (load) => SCENARIOS[name](load, world, t), null, assertionPattern);
       t.diagnostic(`failed as expected: ${String(failure.message).split('\n')[0].slice(0, 160)}`);
     });
   }

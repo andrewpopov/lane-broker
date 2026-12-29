@@ -1,14 +1,44 @@
 // @requires pg
+import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { logins, call } from './lane-dispatch-fixture.js';
 import { makeTmpDir } from './helpers/tmp.js';
+import { CANARY_WAIT_MS, inCanary, waitBudget } from './helpers/canary-budget.js';
 import { happens, scenarioSuite } from './agent-run-harness.js';
 import { runningLane, PRECONDITION_MS } from './helpers/agent-guard-fixture.js';
 import { RUNNER_SHUTDOWN_REASON, paths, readJsonSafe } from '../src/state.js';
 
 const groupAlive = (pgid) => { try { process.kill(-pgid, 0); return true; } catch { return false; } };
+
+test('runningLane keeps the full claim and startup budgets inside a canary', async (t) => {
+  const state = makeTmpDir('running-lane-', t);
+  const { leases } = paths(state);
+  fs.mkdirSync(leases, { recursive: true });
+  fs.writeFileSync(path.join(leases, 'ticket.json'), JSON.stringify({ childPgid: 123 }));
+  const table = {
+    get() {
+      assert.equal(waitBudget(PRECONDITION_MS), PRECONDITION_MS);
+      return { subphase: 'RUNNING' };
+    },
+  };
+  const rw = {
+    ctx: { state },
+    submit: async () => ({ id: 'ticket' }),
+    agent: async () => ({ core: { table } }),
+    claimed: async (ticket) => {
+      assert.equal(waitBudget(PRECONDITION_MS), PRECONDITION_MS);
+      return ticket;
+    },
+    execId: (row) => row.id,
+  };
+  await inCanary(async () => {
+    const run = await runningLane(null, rw, null);
+    assert.equal(run.lease.childPgid, 123);
+    assert.equal(waitBudget(PRECONDITION_MS), CANARY_WAIT_MS);
+  });
+});
 
 const scenarios = {
   'a heartbeat answering fenced kills the lane and the record, and no ld_finish is ever sent': async (w, rw, load) => {
