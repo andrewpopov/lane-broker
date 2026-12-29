@@ -338,6 +338,7 @@ const LIVE_VALUES = {
   laneNice: [10, 15],
   priorityNice: [{ high: 5 }, { high: 2, low: 19 }],
   localExecution: ['allowed', 'refused'],
+  localLanes: [['acme/app/keep'], ['acme/app/other']],
   deviceGates: [{ thermal: { maxPressureLevel: 1 } }, { thermal: { maxPressureLevel: 2 } }],
   cpuLearning: ['off', 'on'],
 };
@@ -426,6 +427,22 @@ test('live reload, dispatch-only: localExecution flips a running supervisor to r
     writeOverlay(env.home, '50-bosun.json', { localExecution: 'refused' });
     cfg = reloadGlobalConfig(cfg);
     assert.equal(isDispatchOnly(cfg), true);
+  });
+});
+
+test('PKG-505 live reload: localLanes in an overlay lets a refused host run the listed lane; a wrong list is set aside with a warning and refused stays', () => {
+  const env = freshEnv();
+  writeGlobalConfig(env.home, { localExecution: 'refused' });
+  inEnv(env, () => {
+    let cfg = loadGlobalConfig();
+    assert.equal(isDispatchOnly(cfg, 'acme/app/keep'), true);
+    writeOverlay(env.home, '50-bosun.json', { localLanes: ['acme/app/keep'] });
+    cfg = reloadGlobalConfig(cfg);
+    assert.deepEqual([isDispatchOnly(cfg, 'acme/app/keep'), isDispatchOnly(cfg, 'acme/app/other'), isDispatchOnly(cfg)], [false, true, true]);
+    writeOverlay(env.home, '50-bosun.json', { localLanes: ['keep'] });
+    cfg = reloadGlobalConfig(cfg);
+    assert.deepEqual([cfg.localExecution, cfg.localLanes, isDispatchOnly(cfg, 'acme/app/keep')], ['refused', [], true]);
+    assert.match(cfg.overlayWarnings.join('\n'), /"localLanes" must list "<owner>\/<repo>\/<lane>"; ignored/);
   });
 });
 

@@ -49,9 +49,10 @@ class DispatchOnlyError extends Error {}
 /** BRAIN-769: a local run's own preparation (deps or setup) failed, so the command never ran: infrastructure, not a verdict on the command. */
 export const LOCAL_SETUP_FAILED_EXIT_CODE = 77;
 
-/** BRAIN-634: re-evaluated (fresh config read + marker + env) at every point this pipeline would execute something. */
-function assertLocalExecutionAllowed() {
-  if (isDispatchOnly(reloadGlobalConfig(undefined))) throw new DispatchOnlyError(dispatchOnlyRefusal('remote-pipeline').message.trim());
+/** BRAIN-634: re-evaluated (fresh config read + marker + env) at every point this pipeline would execute something. PKG-505: `localLane` is the
+ *  `localLanes` key a local run of this host carries in pipeline.json; a runner never gets one, so it applies its own policy. */
+function assertLocalExecutionAllowed(localLane) {
+  if (isDispatchOnly(reloadGlobalConfig(undefined), localLane)) throw new DispatchOnlyError(dispatchOnlyRefusal('remote-pipeline').message.trim());
 }
 
 const NPM_CONFIG_ENV_RE = /^npm_config_/i;
@@ -115,11 +116,11 @@ function buildDepsEnv(npmCacheDir, npmUserConfig, npmGlobalConfig) {
  * streams straight through, exactly like the plain-argv case did before
  * this slice.
  */
-function spawnPhaseChild(argv, cwd, env) {
+function spawnPhaseChild(argv, cwd, env, localLane) {
   return new Promise((resolve, reject) => {
     let child;
     try {
-      assertLocalExecutionAllowed();
+      assertLocalExecutionAllowed(localLane);
       child = spawn(argv[0], argv.slice(1), { cwd, env, stdio: 'inherit', detached: false });
     } catch (err) {
       if (err instanceof DispatchOnlyError) reject(err);
@@ -135,8 +136,8 @@ function spawnPhaseChild(argv, cwd, env) {
  *  single exit code per the pipeline's own rules: a spawn error is exit
  *  127 (after printing it to stderr), a signal is 128+signo, otherwise the
  *  child's own exit code (or 1 if somehow neither is set). */
-async function runPhaseCommand(argv, cwd, env) {
-  const r = await spawnPhaseChild(argv, cwd, env);
+async function runPhaseCommand(argv, cwd, env, localLane) {
+  const r = await spawnPhaseChild(argv, cwd, env, localLane);
   if (r.spawnError) {
     process.stderr.write(`lane remote-pipeline: failed to start "${argv[0]}": ${r.spawnError.message}\n`);
     return 127;
@@ -266,8 +267,8 @@ run({ path: process.cwd(), args: [], scriptShell: process.argv[3] || undefined, 
  * when npm's effective `ignore-scripts` is true (a miss would not have run them). False means "could not
  * replay": the caller installs instead.
  */
-async function replayRootScripts(cwd, scripts, depsEnv, npmConfig) {
-  assertLocalExecutionAllowed();
+async function replayRootScripts(cwd, scripts, depsEnv, npmConfig, localLane) {
+  assertLocalExecutionAllowed(localLane);
   if (npmConfig.ignoreScripts === 'true') return true;
   const events = allowlistedRootEvents(scripts);
   if (events.length === 0) return true;
@@ -277,7 +278,7 @@ async function replayRootScripts(cwd, scripts, depsEnv, npmConfig) {
   const runScriptModule = path.join(npmRoot, 'node_modules', '@npmcli', 'run-script');
   const shell = npmConfig.scriptShell === 'null' ? '' : npmConfig.scriptShell;
   for (const event of events) {
-    const code = await runPhaseCommand([process.execPath, '-e', REPLAY_RUN_SCRIPT, runScriptModule, event, shell], cwd, env);
+    const code = await runPhaseCommand([process.execPath, '-e', REPLAY_RUN_SCRIPT, runScriptModule, event, shell], cwd, env, localLane);
     if (code !== 0) return false;
   }
   return true;
@@ -299,7 +300,7 @@ async function publishAndEvict(depsCache, key, cwd, releaseLeases, relocation, k
 }
 
 /** Install one deps dir: from the store on a hit, else `npm ci` (then publish when that is safe). */
-async function installDepsDir({ dir, workDir, depsEnv, depsCache, releaseLeases, npmVersion, localTree }) {
+async function installDepsDir({ dir, workDir, depsEnv, depsCache, releaseLeases, npmVersion, localTree, localLane }) {
   const started = Date.now();
   const cwd = dir === '.' ? workDir : path.join(workDir, dir);
   const done = (outcome, fields = {}) => {
@@ -345,7 +346,7 @@ async function installDepsDir({ dir, workDir, depsEnv, depsCache, releaseLeases,
   const { key } = keyed;
 
   if (key && (await materializeHit(depsCache, key, cwd, releaseLeases, { workDir, depsEnv, workspaces: keyed.workspaces }))) {
-    if (await replayRootScripts(cwd, keyed.scripts, depsEnv, npmConfig)) return { exitCode: 0, record: done('hit', { key }) };
+    if (await replayRootScripts(cwd, keyed.scripts, depsEnv, npmConfig, localLane)) return { exitCode: 0, record: done('hit', { key }) };
     process.stderr.write('deps-cache replay of the root scripts failed, installing instead\n');
     fs.rmSync(path.join(cwd, 'node_modules'), { recursive: true, force: true });
     removeWorkspaceTrees(cwd, keyed.workspaces);
@@ -353,7 +354,7 @@ async function installDepsDir({ dir, workDir, depsEnv, depsCache, releaseLeases,
 
   const before = key ? snapshotInstallSurface(cwd, workDir, keyed.workspaces) : null;
   const configBefore = key ? readTextOrNull(path.join(workDir, '.git', 'config')) : null;
-  const exitCode = await runPhaseCommand(DEPS_INSTALL_ARGV, cwd, depsEnv);
+  const exitCode = await runPhaseCommand(DEPS_INSTALL_ARGV, cwd, depsEnv, localLane);
   if (!key) return { exitCode, record: done('skip', { reason: keyed.reason }) };
   if (exitCode !== 0) return { exitCode, record: done('miss', { key, published: false, reason: 'install failed' }) };
 
@@ -410,7 +411,7 @@ function aggregateDepsOutcome(records) {
  * The deps phase: every dir in order, stopping at the first failed install. Records
  * `<ticketDir>/deps.json` (outcome, wall ms, per-dir detail) for `remote-exec` to put in the result.
  */
-async function runDepsPhase({ ticketDir, workDir, remoteDeps, depsEnv, depsCache, releaseLeases, localTree }) {
+async function runDepsPhase({ ticketDir, workDir, remoteDeps, depsEnv, depsCache, releaseLeases, localTree, localLane }) {
   const phaseStart = Date.now();
   let npmVersionMemo;
   const npmVersion = () => {
@@ -420,7 +421,7 @@ async function runDepsPhase({ ticketDir, workDir, remoteDeps, depsEnv, depsCache
   const records = [];
   let exitCode = 0;
   for (const dir of remoteDeps) {
-    const r = await installDepsDir({ dir, workDir, depsEnv, depsCache, releaseLeases, npmVersion, localTree });
+    const r = await installDepsDir({ dir, workDir, depsEnv, depsCache, releaseLeases, npmVersion, localTree, localLane });
     records.push(r.record);
     if (r.exitCode !== 0) {
       exitCode = r.exitCode;
@@ -452,7 +453,7 @@ export async function remotePipelineCommand(ticketDir) {
 
 async function runPipeline(ticketDir, payload) {
   const localTree = payload.localTree === true;
-  const { workDir, relCwd, remoteDeps = [], remoteSetup = [], argv, npmCacheDir, npmUserConfig, depsCache } = payload;
+  const { workDir, relCwd, remoteDeps = [], remoteSetup = [], argv, npmCacheDir, npmUserConfig, depsCache, localLane } = payload;
   const npmGlobalConfig = path.join(path.dirname(npmUserConfig), 'npmrc-global');
   ensureNpmrcFile(npmUserConfig);
   ensureNpmrcFile(npmGlobalConfig);
@@ -476,31 +477,31 @@ async function runPipeline(ticketDir, payload) {
   };
   try {
     if (remoteDeps.length > 0) {
-      assertLocalExecutionAllowed();
+      assertLocalExecutionAllowed(localLane);
       writePhase(ticketDir, 'deps');
       startStage('depsMs');
       const depsEnv = buildDepsEnv(npmCacheDir, npmUserConfig, npmGlobalConfig);
-      const code = await runDepsPhase({ ticketDir, workDir, remoteDeps, depsEnv, depsCache, releaseLeases, localTree });
+      const code = await runDepsPhase({ ticketDir, workDir, remoteDeps, depsEnv, depsCache, releaseLeases, localTree, localLane });
       endStage();
       if (code !== 0) return localTree ? localSetupFailed('deps') : { exitCode: code };
     }
 
     if (remoteSetup.length > 0) {
-      assertLocalExecutionAllowed();
+      assertLocalExecutionAllowed(localLane);
       writePhase(ticketDir, 'setup');
       startStage('setupMs');
       for (const setupArgv of remoteSetup) {
-        const code = await runPhaseCommand(setupArgv, workDir, process.env);
+        const code = await runPhaseCommand(setupArgv, workDir, process.env, localLane);
         if (code !== 0) return localTree ? localSetupFailed('setup') : { exitCode: code };
       }
       endStage();
     }
 
-    assertLocalExecutionAllowed();
+    assertLocalExecutionAllowed(localLane);
     writePhase(ticketDir, 'command');
     startStage('commandMs');
     const cmdCwd = path.join(workDir, relCwd || '');
-    const code = await runPhaseCommand(argv, cmdCwd, process.env);
+    const code = await runPhaseCommand(argv, cmdCwd, process.env, localLane);
     return { exitCode: code };
   } catch (err) {
     if (localTree && !(err instanceof DispatchOnlyError) && (stage?.key === 'depsMs' || stage?.key === 'setupMs')) {

@@ -5,6 +5,7 @@ import { parse as parsePgConnectionString } from 'pg-connection-string';
 import { AGENT_CONFIG_DIR } from './agent/config.js';
 import { agentPaths } from './agent/store.js';
 import { brokerHome, isDispatchOnly, loadGlobalConfigOrError, LOCAL_EXECUTION_MARKER, pullConfigured, pullRunners } from './config.js';
+import { activeLocalLanes } from './local-eligibility.js';
 import { canonicalHostId } from './placement.js';
 import { pullServices } from './pull-services.js';
 import { QUEUE_PROBE } from './queue-client.js';
@@ -22,6 +23,8 @@ function localExecutionRefused(cfg) {
     ...(process.env.LANE_BROKER_LOCAL_EXECUTION === 'refused' ? ['LANE_BROKER_LOCAL_EXECUTION=refused'] : []),
     ...(fs.existsSync(path.join(brokerHome(), LOCAL_EXECUTION_MARKER)) ? [`marker ${path.join(brokerHome(), LOCAL_EXECUTION_MARKER)}`] : []),
   ];
+  const listed = activeLocalLanes(cfg); // PKG-505: a host that still runs listed lanes is not dispatch-only
+  if (listed.length > 0) return { ok: false, detail: `this host still runs ${listed.join(', ')} itself (localLanes)` };
   return isDispatchOnly(cfg)
     ? { ok: true, detail: sources.join(', ') }
     : { ok: false, detail: `this host would execute lanes itself: set "localExecution": "refused", or create ${path.join(brokerHome(), LOCAL_EXECUTION_MARKER)}` };

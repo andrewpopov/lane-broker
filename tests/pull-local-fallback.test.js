@@ -195,6 +195,9 @@ const SCENARIOS = {
     assert.equal(pullLocalFallbackEnabled(CFG, { pullLocalFallback: true }), true);
     assert.equal(pullLocalFallbackEnabled(CFG, { pullLocalFallback: false }), false, 'the lane opt-out holds');
     assert.equal(pullLocalFallbackEnabled({ ...CFG, localExecution: 'refused' }, {}), false, 'a dispatch-only host never falls back');
+    const listing = { ...CFG, localExecution: 'refused', localLanes: ['acme/app/keep'] };
+    assert.equal(pullLocalFallbackEnabled(listing, { localLane: 'acme/app/keep' }), true, 'PKG-505: a lane the refused host lists falls back');
+    assert.equal(pullLocalFallbackEnabled(listing, { localLane: 'acme/app/other' }), false, 'PKG-505: an unlisted lane does not');
     const { state } = freshEnv();
     assert.equal(localFallbackActive(state, CFG, {}), false, 'a reachable queue changes nothing');
     await recordQueueCall(state, false, T0);
@@ -204,7 +207,7 @@ const SCENARIOS = {
   },
 
   'a localRefused lane (and so an out-of-window e2e or train lane) is runnable here only under the fallback; a dispatch-only host stays refused': async (load) => {
-    const { localIneligibilityOf } = await load('supervisor.js');
+    const { localIneligibilityOf } = await load('local-eligibility.js');
     const ticket = { lane: 'sim', localRefused: true, allowLocalSim: false, resources: { cpuCores: 1, memoryBytes: 1_000_000 }, weight: 1 };
     assert.ok(localIneligibilityOf(ticket, DEFAULT_GLOBAL_CONFIG, null), 'refused as ever');
     assert.equal(localIneligibilityOf(ticket, DEFAULT_GLOBAL_CONFIG, null, { pullFallback: true }), null, 'run under the fallback');
@@ -226,8 +229,8 @@ const CANARIES = [
   ['a failed queue call invalidates a cached positive readiness verdict, and a negative verdict is reused for 30 s only while the host is marked down', 'pull-placement.js', ['Math.min(ttlMs, PULL_DOWN_NEGATIVE_TTL_MS)', 'ttlMs']],
   ['a store (S3) timeout never marks the queue down, while a queue transport failure does and a server error counts as an answer', 'queue-client.js', ["  if (err?.name !== 'QueueError' || tlsFailure(err)) return false;", '  if (tlsFailure(err)) return false;']],
   ['local fallback is off by default, on by the host key, off for a lane that opted out, and never on a dispatch-only host; it is active only while the queue is marked down', 'config.js', ['ticket?.pullLocalFallback !== false && ', '']],
-  ['local fallback is off by default, on by the host key, off for a lane that opted out, and never on a dispatch-only host; it is active only while the queue is marked down', 'config.js', [' && !isDispatchOnly(cfg);', ';']],
-  ['a localRefused lane (and so an out-of-window e2e or train lane) is runnable here only under the fallback; a dispatch-only host stays refused', 'supervisor.js', ['if (!pullFallback && locallyRefusedNow(enriched, globalCfg))', 'if (locallyRefusedNow(enriched, globalCfg))']],
+  ['local fallback is off by default, on by the host key, off for a lane that opted out, and never on a dispatch-only host; it is active only while the queue is marked down', 'config.js', [' && !isDispatchOnly(cfg, ticket?.localLane);', ';']],
+  ['a localRefused lane (and so an out-of-window e2e or train lane) is runnable here only under the fallback; a dispatch-only host stays refused', 'local-eligibility.js', ['if (!pullFallback && locallyRefusedNow(enriched, globalCfg))', 'if (locallyRefusedNow(enriched, globalCfg))']],
   ['the history row of a ticket that fell back from the pull queue says transport local and fallbackReason pull-unreachable', 'supervisor.js', ["    ...(fallbackReason === PULL_UNREACHABLE_REASON ? { transport: 'local', fallbackReason } : {}),\n", '']],
   ['queue health is written under a lock: a write waits for whoever holds it, so a stale read can never erase a failure', 'queue-health.js', ["  return withLock(root, () => apply(root, ok, now), { lockPath: queueHealthLock(root), group: 'broker', timeoutMs: LOCK_WAIT_MS });", '  return apply(root, ok, now);']],
   ['queue health records arriving out of order never move the newest failure back, and a success no newer than it does not start recovery', 'queue-health.js', ['lastFailureAt: Math.max(health.lastFailureAt ?? now, now)', 'lastFailureAt: now']],

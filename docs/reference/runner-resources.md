@@ -94,6 +94,39 @@ A ticket already queued locally when the setting is turned on is refused on its 
 if it was remote-eligible, else `69`). `lane capabilities --json` then lists `dispatch-only/1`, and `lane status`
 prints `local execution: refused`.
 
+#### Lanes this host still runs (`localLanes`, PKG-505)
+
+`"localLanes": ["<owner>/<repo>/<lane>", ...]` (default `[]`) names the lanes a `refused` host still runs itself. The key has the
+form `laneDeadlines` uses: the repo name comes from the checkout's `remote.origin.url`, lower case, and the lane is the resolved
+lane name, so the same lane name in another repo is not listed. A repo with no usable origin is never listed, whatever the list says.
+
+```json
+{ "localExecution": "refused", "localLanes": ["popovlabs/rouge/sim"] }
+```
+
+- A listed lane behaves on this host exactly as if `localExecution` were `"allowed"`: its repo's own settings decide between here
+  and a runner, `--local` works, a remote attempt may fall back here, and so may a pull-queue ticket during a queue outage.
+  Every other lane keeps the `refused` behaviour above, unchanged.
+- The marker file `local-execution-refused` and `LANE_BROKER_LOCAL_EXECUTION=refused` stay absolute: with either, the list has no
+  effect. With `"localExecution": "allowed"` the list has no effect either.
+- The list is read again at every place that asks whether a ticket may run here: a ticket waiting in the local queue follows the
+  list as it is when it would start, so taking a lane off the list refuses its waiting tests (`69`, or `76` if remote-eligible), and
+  a pull-queue ticket whose lane left the list stays on the queue instead of moving here. Every ticket carries its key, with the
+  list empty or not, so a ticket queued before the host switched to `refused` follows the list after it.
+- A wrong value (not a list of `<owner>/<repo>/<lane>` strings, such as `["default"]` or `"x"`) never opens the host: it is set
+  aside as `[]` with the warning `"localLanes" must list "<owner>/<repo>/<lane>"; ignored`, and `localExecution` stays as written.
+- `lane status` prints `local execution: refused, except <lanes>` (JSON: `localLanes` beside `localExecution`), during a queue
+  outage it still reports the outage for the listed lanes, `lane capabilities --json` leaves out `dispatch-only/1`, and
+  `lane doctor --dispatch-only` fails `local-execution-refused` with `this host still runs <lanes> itself (localLanes)`.
+
+**Two limits on one machine.** When the machine also runs a shared runner (a second broker, as on SkyBox), each broker sees the
+other only as foreign load; nothing makes them count each other. Keep the limits of both brokers together within what the machine
+can give to tests, and lower this broker's own limits to what its listed lanes need. A broker's processor limit is the smallest of
+its process's own limit, the machine's cores less `cpuReserveCores`, and `cpuAdmissionPercent` of the cores (`cpuBudgetCores`,
+`src/resources.js`); its memory limit is the machine's memory less `memoryReserveBytes`. `lane status` on each broker shows the
+result. These settings limit what each broker may start; they reserve nothing for the other. Whoever turns this on sets and checks
+both numbers.
+
 ### Dispatch-only node
 
 On a fleet node under a root bosun the dispatcher runs as `_fleet` and the lane agent as `_lanerunner`. `_fleet` submits every

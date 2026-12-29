@@ -11,6 +11,7 @@ import { stateHome } from './state.js';
 import { readSchedulerFence } from './fairness.js';
 import { loadGlobalConfig, DEFAULT_GLOBAL_CONFIG, isDispatchOnly } from './config.js';
 import { CLASSES_CAPABILITY, resolveClasses } from './classes.js';
+import { activeLocalLanes } from './local-eligibility.js';
 import { CPU_LIMIT_CAPABILITY, ENFORCED_LEASES_CAPABILITY, resolveCpuLimit, enforcementOf } from './cpu-limit.js';
 
 export const EXECUTION_CEILING_CAPABILITY = 'execution-cpu-ceiling/1';
@@ -108,7 +109,7 @@ export function capabilitiesCommand({ root = stateHome() } = {}) {
   const cpuLimit = resolveCpuLimit(cfg);
   const payload = {
     version: pkg.version,
-    capabilities: [...advertisedCapabilities(cfg, cpuLimit), ...(isDispatchOnly(cfg) ? [DISPATCH_ONLY_CAPABILITY] : [])],
+    capabilities: [...advertisedCapabilities(cfg, cpuLimit), ...(isDispatchOnly(cfg) && activeLocalLanes(cfg).length === 0 ? [DISPATCH_ONLY_CAPABILITY] : [])],
     schedulerMode: readSchedulerFence(root).status === 'valid' ? 'priority' : 'legacy',
     admissionMode: cfg.schedulerMode,
     classes: { mode, configHash, stateRoot, valid },

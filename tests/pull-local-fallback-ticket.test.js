@@ -99,6 +99,18 @@ SCENARIOS['PKG-401: a ticket stays put when the lane opted out, or this host can
   }
 };
 
+SCENARIOS['PKG-505: a lane taken off localLanes between the admission probe and the ticket lock stays on the queue and never moves to local'] = async (load, w, t) => {
+  const fx = await pullFixture(t, w, { load, cfg: { ...FALLBACK_CFG, queueUnreachableAfterMs: 300_000 } });
+  await fx.enqueue();
+  let listed = true;
+  const localFallback = { enabled: true, allowedNow: () => listed, couldAdmitNow: async () => { const admit = listed; listed = false; return admit; } };
+  const { outcome } = await fallbackRun(fx, { load, ctx: { localFallback } });
+  assert.deepEqual([outcome.outcome, outcome.decision?.reason], ['lost', 'queue-unreachable'], 'the queue attempt stayed until the queue was given up as usual');
+  assert.notEqual(readAttempt(fx.state, fx.id)?.executor, 'local', 'never moved to local');
+  assert.equal(readLedger(fx.state, fx.id).decision.reason, 'queue-unreachable', 'not queue-unreachable-local');
+  assert.equal(listed, false, 'the probe ran and the lane was taken off before the lock');
+};
+
 SCENARIOS['PKG-401: while the host is marked down the preparation budget is 60 s, not prepareBudgetMs, for a ticket that may fall back'] = async (load, w, t) => {
   const { recordQueueCall } = await load('queue-health.js');
   const fx = await pullFixture(t, w, { load, cfg: { prepareBudgetMs: 600_000 } });
@@ -114,6 +126,7 @@ const CANARIES = [
   ['PKG-401: a ticket last seen claimed or running keeps today\'s behaviour: it never moves to local and settles lost queue-unreachable', 'pull-ticket.js', ["lastRowState === 'queued' && ", '']],
   ['PKG-401: a ticket stays put when the lane opted out, or this host cannot admit it locally now, and settles lost queue-unreachable', 'pull-ticket.js', ['ctx.localFallback?.enabled === true && lastRowState', 'lastRowState']],
   ['PKG-401: a ticket stays put when the lane opted out, or this host cannot admit it locally now, and settles lost queue-unreachable', 'pull-ticket.js', [' && (await ctx.localFallback.couldAdmitNow())', '']],
+  ['PKG-505: a lane taken off localLanes between the admission probe and the ticket lock stays on the queue and never moves to local', 'pull-ticket.js', ['    if (ctx.localFallback?.allowedNow?.() === false) return null;\n', '']],
   ['PKG-401: while the host is marked down the preparation budget is 60 s, not prepareBudgetMs, for a ticket that may fall back', 'pull-ticket.js', ['Math.min(prepareBudgetMs, FALLBACK_PREPARE_BUDGET_MS)', 'prepareBudgetMs']],
   ['PKG-401: a ticket whose completion was already observed (a finished row still being downloaded) never falls back to local', 'pull-ticket.js', ["['queued', 'claimed', 'running', 'fetching', 'withdrawn', 'unresolved']", "['queued', 'claimed', 'running', 'withdrawn', 'unresolved']"]],
   ['PKG-401: a death between the move to local and the ledger entry leaves a local attempt with its cancel owed, and recovery publishes nothing for the pull attempt', 'pull-ticket.js', [

@@ -1,6 +1,6 @@
 import { stripVTControlCharacters } from 'node:util';
 import { formatWindow } from './no-progress.js';
-import { originUrlOf, repoName } from './repo-name.js';
+import { ADHOC_REPO, originUrlOf, repoName } from './repo-name.js';
 
 const TAIL_BYTES = 4096;
 const LAST_OUTPUT_MAX = 300;
@@ -8,10 +8,23 @@ const LAST_OUTPUT_MAX = 300;
 /** The host's `laneDeadlines` entry for `<repoName>/<lane>`, else null; `findRoot` is only called when the map names anything. */
 export function hostLaneDeadline(laneDeadlines, lane, findRoot) {
   if (Object.keys(laneDeadlines ?? {}).length === 0) return null;
-  const root = findRoot();
-  const key = `${repoName(originUrlOf(root), { baseDir: root })}/${lane}`;
+  const key = hostLaneKey(findRoot(), lane);
   return Object.hasOwn(laneDeadlines, key) ? laneDeadlines[key] : null;
 }
+
+/** The host's key for a lane, as `laneDeadlines` and `localLanes` name it: `<repoName>/<lane>`, the repo from `remote.origin.url`. */
+export const hostLaneKey = (root, lane) => `${repoName(originUrlOf(root), { baseDir: root })}/${lane}`;
+
+/** PKG-505: the `localLanes` key of a lane, or null in a repo without a usable origin: a lane name may hold slashes, so `adhoc/app/keep` would read as a listed key. */
+export function localLaneOf(root, lane) {
+  const repo = repoName(originUrlOf(root), { baseDir: root });
+  return repo === ADHOC_REPO ? null : `${repo}/${lane}`;
+}
+
+const LOCAL_LANE_RE = /^[^/\s]+\/[^/\s]+\/\S+$/;
+
+/** PKG-505: whether a `localLanes` value lists `<owner>/<repo>/<lane>`. config.js sets a wrong one aside, never throws: a ConfigError loads the defaults, where local execution is allowed. */
+export const isLocalLanesList = (value) => Array.isArray(value) && value.every((key) => typeof key === 'string' && LOCAL_LANE_RE.test(key));
 
 export const deadlineMessage = (deadlineMs, lastOutput) => `lane run: still running after ${formatWindow(deadlineMs)} — killed (run deadline); last output: ${lastOutput || '(none)'}\n`;
 
