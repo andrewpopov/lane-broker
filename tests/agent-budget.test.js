@@ -6,10 +6,10 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { MAX_USAGE_ROOTS, requestSocket } from '@andrewpopov/bosun/module';
 import { createFakeBudget } from '@andrewpopov/bosun/testing/budget';
-import { capByGrant, openBudgetShadow, rootsReader, standaloneBudget, USAGE_HEARTBEAT_MS } from '../src/agent/budget.js';
+import { capByGrant, fallbackBudget, openBudgetShadow, rootsReader, standaloneBudget, USAGE_HEARTBEAT_MS } from '../src/agent/budget.js';
 import { brokerConfigReader, claimCapacity, claimFigures, clampMem } from '../src/agent/claims.js';
 import { renderAgentMetrics } from '../src/agent/metrics.js';
-import { DEFAULT_GLOBAL_CONFIG } from '../src/config.js';
+import { CONFIG_OVERLAY_DIR, DEFAULT_GLOBAL_CONFIG } from '../src/config.js';
 import { executionIdOf } from '../src/state.js';
 import { waitFor, writeGlobalConfig } from './helpers.js';
 import { makeStubPg, sqlError } from './helpers/stub-pg.js';
@@ -220,7 +220,7 @@ test('the grant is enforced only while lanePull.budgetEnforce is set, and each s
   assert.deepEqual(logs.filter((line) => line.startsWith('budget: claims')), ['budget: claims capped by the bosun grant', 'budget: claims no longer capped by bosun']);
 });
 
-test('an unreadable budget under enforcement is logged and leaves the claim uncapped', async (t) => {
+test('an unreadable budget under enforcement is logged and answers null', async (t) => {
   const logs = [];
   const shadow = openBudgetShadow({ readConfig: () => CFG, host: () => { throw new Error('no host'); }, records: () => [], log: (line) => logs.push(line), env: {}, rootOptions: ROOTS });
   t.after(() => shadow.close());
@@ -258,11 +258,12 @@ async function grantHarness(t, { grant = true, bosun = true, readConfig = () => 
     return clock.now();
   };
   const logs = [];
-  const call = (socket, options) => (options.method === 'PUT' ? Promise.resolve({ status: 204 }) : requestSocket(socket, options));
+  const puts = [];
+  const call = (socket, options) => (options.method === 'PUT' ? (puts.push(options), Promise.resolve({ status: 204 })) : requestSocket(socket, options));
   const shadow = openBudgetShadow({ readConfig, host, records, log: (line) => logs.push(line), now, env, call, rootOptions: ROOTS });
   t.after(async () => { await shadow.close(); await fake?.close(); });
   if (grant) await waitFor(() => shadow.shadow()?.source === 'bosun');
-  return { shadow, clock, fake, logs, inNextClockRead: (fn) => { pending = fn; } };
+  return { shadow, clock, fake, logs, puts, inNextClockRead: (fn) => { pending = fn; } };
 }
 
 test('PKG-723 under bosun with the grant expired, an enforced offer is capped at the configured fallback, a decimal kept as it is', async (t) => {
@@ -275,18 +276,21 @@ test('PKG-723 under bosun with the grant expired, an enforced offer is capped at
 
 test('PKG-723 under bosun before any grant, with no budgetFallback, the fallback is half the standalone figures', async (t) => {
   const { shadow, logs } = await grantHarness(t, { grant: false });
-  const half = { cpu: STANDALONE.cpu.ceiling / 2, mem: clampMem(STANDALONE.mem.ceiling / 2) };
+  const enforced = standaloneBudget({ cfg: ENFORCE, host: HOST });
+  const half = { cpu: enforced.cpu.ceiling / 2, mem: clampMem(enforced.mem.ceiling / 2) };
   assert.ok(half.cpu < OFFER.freeCpu && half.mem < OFFER.budgetMem, 'the halved figures bind');
   const quarter = Math.floor(half.cpu * 4) / 4;
   assert.deepEqual(capped(shadow.cap(OFFER, ENFORCE)), { freeCpu: quarter, freeMem: Math.min(OFFER.freeMem, half.mem), budgetCpu: quarter, budgetMem: half.mem });
   assert.ok(logs.some((line) => line.startsWith('budget: no bosun grant') && line.endsWith('(default: half)')), logs.join('\n'));
 });
 
-test('PKG-723 with no bosun and enforcement on, or with enforcement off under bosun, the offer is unchanged and never overtaken, also after a config change', async (t) => {
+test('PKG-723 with no bosun and enforcement on the offer is capped at the fallback and a config change overtakes it; with enforcement off under bosun it is unchanged and never overtaken, also after a config change', async (t) => {
   const changed = (cfg) => () => ({ ...cfg, cpuAdmissionPercent: 37 });
   const none = await grantHarness(t, { bosun: false, grant: false });
-  assert.deepEqual(none.shadow.cap(OFFER, ENFORCE), OFFER);
-  assert.equal(none.shadow.overtaken(changed(ENFORCE)), false);
+  const fallback = capByGrant(OFFER, fallbackBudget(ENFORCE, () => standaloneBudget({ cfg: ENFORCE, host: HOST })));
+  assert.ok(fallback.freeCpu < OFFER.freeCpu, 'the fallback binds');
+  assert.deepEqual(none.shadow.cap(OFFER, ENFORCE), fallback);
+  assert.equal(none.shadow.overtaken(changed(ENFORCE)), true);
   const off = await grantHarness(t);
   assert.deepEqual(off.shadow.cap(OFFER, CFG), OFFER);
   assert.equal(off.shadow.overtaken(changed(CFG)), false);
@@ -360,7 +364,7 @@ test('PKG-723 a config file written again with the same content and another file
 test('PKG-723 a host that cannot be read at the offer overtakes it, nothing throws, and the send reads no host', async (t) => {
   let hostReads = 0;
   const { shadow } = await grantHarness(t, { host: () => { hostReads += 1; throw new Error('no host'); } });
-  assert.deepEqual(shadow.cap(OFFER, ENFORCE), OFFER);
+  assert.deepEqual(shadow.cap(OFFER, ENFORCE), { ...OFFER, freeCpu: 0, grantCapacityCpu: 0 });
   const before = hostReads;
   assert.equal(shadow.overtaken(() => ENFORCE), true);
   assert.equal(hostReads, before);
@@ -406,32 +410,130 @@ test('PKG-723 with no grant at the offer or the send, overtaken reads the config
   assert.equal(reads, 1);
 });
 
+// PKG-722: with enforcement on, bosun's grant alone bounds the processors a claim offers; the hand-set percent and reserve do not.
+
+const MACHINE = { cpuCores: 12, memoryBytes: 16 * GIB };
+const grantOf = (cpu) => ({ cpu: { free: cpu, ceiling: cpu }, mem: ROOMY.mem });
+const HEAD_RESERVE = { head_reserve: true };
+
+/** A real broker home with `config.json` holding `cfg` and, when given, `config.d/40-hand.json` holding `overlay`; answers the agent's live reader. */
+function brokerHomeReader(t, cfg, overlay) {
+  const home = makeTmpDir('lb-budget-home-', t);
+  writeGlobalConfig(home, { version: 1, ...cfg });
+  if (overlay) {
+    fs.mkdirSync(join(home, CONFIG_OVERLAY_DIR));
+    fs.writeFileSync(join(home, CONFIG_OVERLAY_DIR, '40-hand.json'), JSON.stringify(overlay));
+  }
+  const prior = process.env.LANE_BROKER_HOME;
+  process.env.LANE_BROKER_HOME = home;
+  t.after(() => { if (prior === undefined) delete process.env.LANE_BROKER_HOME; else process.env.LANE_BROKER_HOME = prior; });
+  return brokerConfigReader({ log: () => {} });
+}
+
+async function bosunMovesTheOffer(t, read) {
+  assert.equal(read().cpuAdmissionPercent, 40, 'the hand-set percent is in force');
+  const offers = [];
+  for (const cpu of [4, 10]) {
+    const { shadow } = await grantHarness(t, { budget: grantOf(cpu), host: () => MACHINE, readConfig: read });
+    const cfg = read();
+    const offered = shadow.cap(await claimFigures({ cfg, host: MACHINE }), cfg, MACHINE);
+    offers.push([offered.freeCpu, offered.budgetCpu, claimCapacity(offered, [], HEAD_RESERVE).cpu]);
+  }
+  assert.deepEqual(offers, [[4, 4, 4], [10, 10, 10]], 'bosun going from 4 to 10 processors moves the offer up as well as down');
+}
+
+test('PKG-722 enforced, with 40% in config.json on a machine of 12, a grant of 4 and then of 10 makes the offer 4 and then 10', async (t) => {
+  await bosunMovesTheOffer(t, brokerHomeReader(t, { cpuAdmissionPercent: 40, lanePull: { budgetEnforce: true } }));
+});
+
+test('PKG-722 enforced, with 40% set by a config.d overlay on a machine of 12, a grant of 4 and then of 10 makes the offer 4 and then 10', async (t) => {
+  await bosunMovesTheOffer(t, brokerHomeReader(t, { lanePull: { budgetEnforce: true } }, { cpuAdmissionPercent: 40, expiresAt: '2099-12-31T00:00:00Z' }));
+});
+
+test('PKG-722 the heartbeat of an enforced agent with 40% in config.json declares the whole machine of 12 as demand', async (t) => {
+  const read = brokerHomeReader(t, { cpuAdmissionPercent: 40, lanePull: { budgetEnforce: true } });
+  const { shadow, puts } = await grantHarness(t, { host: () => MACHINE, readConfig: read });
+  await shadow.heartbeat();
+  assert.equal(puts[0].body.demand.cpu, 12);
+});
+
+test('PKG-722 a configured fallback as large as the machine or larger is taken as half of it, with or without bosun; a smaller one as it is', async (t) => {
+  for (const bosun of [true, false]) {
+    for (const [cpuCores, expected] of [[12, 6], [16, 6], [2.5, 2.5]]) {
+      const cfg = { ...ENFORCE, lanePull: { ...ENFORCE.lanePull, budgetFallback: { cpuCores } } };
+      const { shadow } = await grantHarness(t, { bosun, grant: false, host: () => MACHINE });
+      const offered = shadow.cap(await claimFigures({ cfg, host: MACHINE }), cfg, MACHINE);
+      assert.deepEqual([offered.freeCpu, offered.budgetCpu], [expected, expected], `bosun ${bosun}, fallback ${cpuCores}`);
+    }
+  }
+});
+
+test('PKG-722 an enforced demand and default fallback follow the capacity the offer was measured at; with enforcement off the demand stays on the agent\'s own', async (t) => {
+  const own = { cpuCores: 2, hostCpuCores: 8, memoryBytes: 16 * GIB };
+  const supervisors = (cpuCores) => ({ cpuCores, memoryBytes: 16 * GIB });
+  let cfg = ENFORCE;
+  const h = await grantHarness(t, { grant: false, host: () => own, readConfig: () => cfg });
+  const demand = async () => {
+    h.clock.advance(USAGE_HEARTBEAT_MS);
+    await h.shadow.heartbeat();
+    return h.puts.at(-1).body.demand.cpu;
+  };
+  const offer = async (host) => h.shadow.cap(await claimFigures({ cfg, host }), cfg, host).freeCpu;
+  assert.deepEqual([await offer(supervisors(8)), await demand()], [4, 8]);
+  assert.deepEqual([await offer(supervisors(4)), await demand()], [2, 4], 'a later measurement replaces the first');
+  cfg = CFG;
+  const unenforced = standaloneBudget({ cfg: CFG, host: own }).cpu.ceiling;
+  assert.notEqual(unenforced, 8);
+  await offer(supervisors(8));
+  assert.equal(await demand(), unenforced, 'enforcement off: the demand is what it always was');
+});
+
+test('PKG-722 with no bosun and enforcement on, the offer is capped at the fallback and a lowered fallback overtakes it; an offer made with enforcement off is overtaken once it is on', async (t) => {
+  const { shadow } = await grantHarness(t, { bosun: false, grant: false });
+  const lowered = { ...WITH_FALLBACK, lanePull: { ...WITH_FALLBACK.lanePull, budgetFallback: { cpuCores: 1, memoryBytes: 4 * GIB } } };
+  assert.deepEqual(capped(shadow.cap(OFFER, WITH_FALLBACK)), { freeCpu: 2.5, freeMem: 4 * GIB, budgetCpu: 2.5, budgetMem: 4 * GIB });
+  assert.equal(shadow.overtaken(() => WITH_FALLBACK), false, 'nothing changed');
+  assert.equal(shadow.overtaken(() => lowered), true);
+  assert.deepEqual(shadow.cap(OFFER, CFG), OFFER, 'enforcement off: as before');
+  assert.equal(shadow.overtaken(() => CFG), false);
+  assert.equal(shadow.overtaken(() => WITH_FALLBACK), true, 'switched on before the send');
+});
+
+test('PKG-722 enforced, with no budget to be had, a claim offers no processors and claimCapacity gives 0', async (t) => {
+  const { shadow } = await grantHarness(t, { bosun: false, grant: false, host: () => { throw new Error('no host'); } });
+  const offered = shadow.cap(OFFER, ENFORCE);
+  assert.equal(offered.freeCpu, 0);
+  assert.equal(claimCapacity(offered, [], HEAD_RESERVE).cpu, 0);
+  assert.equal(shadow.overtaken(() => ENFORCE), true);
+});
+
 const AGENT_OFFER = { freeCpu: 5, freeMem: 8 * GIB, budgetCpu: 7 };
 const figuresOf = (args) => args.slice(1, 3);
 
 /** An agent under the fake bosun with a stub queue, `budgetEnforce` on and a fallback of 2.25 processors and 2 GiB. It claims once `start()` is called. */
-async function agentUnderBosun(t, { grant = true, answers = {}, tools = () => null } = {}) {
+async function agentUnderBosun(t, { grant = true, bosun = true, answers = {}, tools = () => null, figures = () => AGENT_OFFER, lanePull = { budgetEnforce: true, budgetFallback: { cpuCores: 2.25, memoryBytes: 2 * GIB } }, host = () => HOST, supervisorHost = () => HOST } = {}) {
   const { startAgent } = await realSrc('agent/run.js');
   const tmp = makeTmpDir('lb-budget-agent-', t);
   const home = join(tmp, 'home');
   fs.mkdirSync(home, { recursive: true });
-  writeGlobalConfig(home, { version: 1, lanePull: { budgetEnforce: true, budgetFallback: { cpuCores: 2.25, memoryBytes: 2 * GIB } } });
+  writeGlobalConfig(home, { version: 1, lanePull });
   const clock = scheduler();
   const socketPath = join(tmp, 'b.sock');
   const fake = grant ? await createFakeBudget({ socketPath, elastic: ['lane'], token: 'tok', timers: clock, budget: ROOMY }) : null;
   const logs = [];
   const stub = makeStubPg({ answers: { ld_claim: () => ({ status: 'none' }), ...answers } });
   let drained = true;
-  class Driver { adoptAll() {} adopt() {} poke() {} watchScope() {} scopeBlock() { return null; } async close() {} }
+  const puts = [];
+  class Driver { adoptAll() {} adopt() {} poke() {} watchScope() {} scopeBlock() { return null; } supervisorHost() { return supervisorHost(); } async close() {} }
   const prior = { LANE_BROKER_HOME: process.env.LANE_BROKER_HOME, LANE_BROKER_STATE: process.env.LANE_BROKER_STATE };
   const agent = await startAgent({
-    remoteRoot: join(tmp, 'remote'), version: 't', s3: {}, Driver, figures: () => AGENT_OFFER, tools, draining: () => drained, log: (line) => logs.push(line),
+    remoteRoot: join(tmp, 'remote'), version: 't', s3: {}, Driver, figures: figures ?? undefined, tools, draining: () => drained, log: (line) => logs.push(line),
     deviceSampler: async () => ({ thermal: {}, power: {}, memory: {}, load: {} }),
     config: { runnerName: 'a1', pollMs: 100, schedule: null, stopClaimingBeforeCloseMs: 0, brokerHome: home, stateDir: join(tmp, 'state'), pg: {} },
     coreOptions: { connect: stub.connect, backoff: { minMs: 5, maxMs: 20 } },
     budgetOptions: {
-      env: { BOSUN_SOCKET: socketPath, BOSUN_MODULE: 'lane', BOSUN_TOKEN: 'tok', BOSUN_INCARNATION: '7' }, host: () => HOST, now: clock.now, rootOptions: ROOTS,
-      call: (socket, options) => (options.method === 'PUT' ? Promise.resolve({ status: 204 }) : requestSocket(socket, options)),
+      env: bosun ? { BOSUN_SOCKET: socketPath, BOSUN_MODULE: 'lane', BOSUN_TOKEN: 'tok', BOSUN_INCARNATION: '7' } : {}, host, now: clock.now, rootOptions: ROOTS,
+      call: (socket, options) => (options.method === 'PUT' ? (puts.push(options), Promise.resolve({ status: 204 })) : requestSocket(socket, options)),
     },
   });
   t.after(async () => {
@@ -444,7 +546,7 @@ async function agentUnderBosun(t, { grant = true, answers = {}, tools = () => nu
   });
   if (grant) await waitFor(() => grantLogs(logs) > 0);
   const claims = () => stub.sqlLog.filter((c) => c.name === 'ld_claim').map((c) => c.args);
-  return { agent, fake, clock, logs, claims, start: () => { drained = false; } };
+  return { agent, fake, clock, logs, claims, puts, home, start: () => { drained = false; }, pause: () => { drained = true; } };
 }
 
 test('PKG-723 agent: when nothing changes, the first send carries the capped figures and a retry repeats them', async (t) => {
@@ -511,4 +613,53 @@ test('PKG-723 agent: a claim that starts between the offer and the send makes th
   const [first, next] = h.claims();
   assert.deepEqual(figuresOf(first), [-1, '-1']);
   assert.deepEqual(figuresOf(next), [1.75, String(2 * GIB)]);
+});
+
+test('PKG-722 agent: claims, the default fallback and the heartbeat demand follow the supervisors\' capacity, read once per offer, not the agent\'s own', async (t) => {
+  let cores = 8;
+  let reads = 0;
+  const h = await agentUnderBosun(t, {
+    grant: false, figures: null, lanePull: { budgetEnforce: true },
+    host: () => ({ cpuCores: 2, memoryBytes: 16 * GIB }),
+    supervisorHost: () => {
+      reads += 1;
+      return { cpuCores: cores, memoryBytes: 16 * GIB };
+    },
+  });
+  const sentCpu = () => h.claims().map((args) => args[1]);
+  const declares = async (cpu) => {
+    h.clock.advance(USAGE_HEARTBEAT_MS);
+    await waitFor(() => h.puts.some((put) => put.body.demand.cpu === cpu));
+  };
+  h.start();
+  await waitFor(() => h.claims().length >= 1);
+  h.pause();
+  await declares(8);
+  assert.deepEqual([...new Set(sentCpu())], [4], 'half of the 8 processors the supervisors see');
+  assert.equal(reads, h.claims().length, 'one reading per offer');
+  cores = 4;
+  const before = h.claims().length;
+  h.start();
+  await waitFor(() => h.claims().length > before);
+  h.pause();
+  await declares(4);
+  assert.deepEqual([...new Set(sentCpu().slice(before))], [2]);
+  assert.equal(reads, h.claims().length);
+});
+
+test('PKG-722 agent: with no bosun, enforcement switched on while the tools check runs makes the first send take nothing new, and the next is within the fallback', async (t) => {
+  const budgetFallback = { cpuCores: 2.25, memoryBytes: 2 * GIB };
+  let armed = true;
+  const h = await agentUnderBosun(t, { bosun: false, grant: false, lanePull: { budgetEnforce: false, budgetFallback }, tools: () => {
+    if (armed) {
+      armed = false;
+      writeGlobalConfig(h.home, { version: 1, lanePull: { budgetEnforce: true, budgetFallback } });
+    }
+    return null;
+  } });
+  h.start();
+  await waitFor(() => h.claims().length >= 2);
+  const [first, next] = h.claims();
+  assert.deepEqual(figuresOf(first), [-1, '-1']);
+  assert.deepEqual(figuresOf(next), [2.25, String(2 * GIB)]);
 });
