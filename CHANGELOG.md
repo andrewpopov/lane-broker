@@ -8,6 +8,10 @@ reference restates it as of the installed 0.34.0.** Its release commits
 (`lane-broker <version> (...)`) are the other release-by-release source; this
 changelog keeps the fleet-specific incidents and install notes that are not there.
 
+## 0.158.0
+
+- With `lanePull.budgetEnforce` true, bosun's grant alone bounds the processors a machine offers for tests, up as well as down: `cpuAdmissionPercent` and `cpuReserveCores` no longer limit them. With no grant or no bosun the `budgetFallback` applies, never the whole machine, and the demand and fallback follow the supervisors' capacity. Nothing changes while `budgetEnforce` is false, its default. (#460)
+
 ## 0.157.0
 
 - Pull queue: while a focus list is in force, a test that has waited 3 hours (`starve_horizon_s`) ranks with the first focus group, so an off-list test is no longer overtaken for as long as the focus repos keep submitting. (#455)
