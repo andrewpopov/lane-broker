@@ -8,6 +8,14 @@ reference restates it as of the installed 0.34.0.** Its release commits
 (`lane-broker <version> (...)`) are the other release-by-release source; this
 changelog keeps the fleet-specific incidents and install notes that are not there.
 
+## 0.154.0
+
+- `lane run --detach --leave --dispatch-key <key>` submits a test and leaves: it returns when the queue has the test, as `--detach --dispatch-key` does, and its supervisor then ends, so no process waits on the submitting machine. `lane reconcile`, `lane wait` and `lane cancel` settle the ticket later; `lane status` shows it as `[left]`, `--force-settle` and the sweep's age-out never end it, a queue outage leaves a submitted ticket unresolved instead of lost, and a late result never replaces a file changed since the submit. Advertised as `leave/1`.
+- The machine that runs a test now reserves its memory from that lane's own measured cgroup peaks there (1.15 x the highest of its last 50 passing runs in 14 days, at least 512 MiB, from 5 runs), lower or, where nobody else here has asked for the room, higher than declared. Placement and admission still use the declared memory. The event `memory-learned` shows declared, learned and granted; `rightSizeFromHistory: false` turns it off.
+- With `lanePull.budgetEnforce` on, a runner under bosun whose grant is missing or expired now claims within `lanePull.budgetFallback` (half its standalone figures by default) instead of its whole self, and a claim send whose offer was overtaken by a config or budget change takes nothing new.
+- The queue keeps room for a big waiting test only while that room can come free soon, so one long small test no longer keeps a runner idle; after 6 hours of waiting the room is kept whatever runs, and `reserve_run_s = 0` (migration 024) gives the old rule back.
+- Tests only: the remote test harness copies one git repository template per test file instead of running `git init` per fixture, the deadline-cancel and lease-key cases end on the event they wait for instead of a fixed sleep, and the `lane runner` usage errors are checked in process with two program starts.
+
 ## 0.153.0
 
 - The pull queue's focus list takes up to nine ordered groups (`ld_set_focus_groups`), can hold waiting low tests behind the rest of their group and keeps them from reserving cores, and has an off switch (`ld_focus_off`). Needs queue migration 023.

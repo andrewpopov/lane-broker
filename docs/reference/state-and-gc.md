@@ -36,7 +36,12 @@ What a run leaves behind is collected; what a live one owns never is. Everything
 
 - **Runner ticket GC** (global config `remoteTicketRetentionMs`, default 7 days; `remoteGcMaxTicketsPerRun`, default 10).
   Runs at the start of every `lane remote-exec` and from `lane gc`. A ticket's `work/` and tmp dir (recorded in its
-  `tmp-dir` file) are removed once it has a terminal `result.json`; the whole ticket directory is removed once it is older
+  `tmp-dir` file) are removed once it has a terminal `result.json`, or once its `publisher.json` names a kernel boot id
+  other than the current one (PKG-759: the test was killed by a restart and never wrote a result; a record without a boot
+  id, from an older runner, waits for the retention); the ticket directory and its records stay. The pull agent's recovery of a
+  run that was enqueued in an earlier boot writes no cancel marker (none would ever be cleared); a cancel the queue had
+  asked for still writes one and holds the ticket. A tmp dir whose owner marker cannot be verified keeps its `tmp-dir`
+  record when only `work/` is removed, so a later sweep retries. The whole ticket directory is removed once it is older
   than the retention. Either way only if all of these hold, checked under the broker lock: its `publisher.json` pid is
   dead, its broker ticket (`remote-id`) has no lease and no queue entry, no cancel/withdraw/expiry marker is pending for
   it, and its id has no tombstone. A marker stops holding a ticket once it is finished (`result.json` published) and past the
@@ -67,7 +72,8 @@ What a run leaves behind is collected; what a live one owns never is. Everything
   `start`); a runner's plain-id marker is never judged here. A dir is removed only if it is a real `lb-*` directory directly under
   the base (never a symlink), its marker names this broker's state root, its id has no lease (an ORPHANED one counts), queue entry
   or attempt record (read strictly: an unreadable record aborts the sweep), its supervisor is dead (a failed probe counts as alive)
-  and the marker is over an hour old. The `tmpDir` on a lease is display only and never trusted. Removal is a rename to
+  and the marker is over an hour old. A dir whose marker the sweep may not look at (another user's, `EACCES`) is skipped
+  and the sweep goes on to the dirs after it (PKG-759). The `tmpDir` on a lease is display only and never trusted. Removal is a rename to
   `lb-dead-*` inside the lock and a detached `rm` after it; an `lb-dead-*` dir (a name only the broker's own retire and sweep produce, after an ownership check) is removed on its name alone once the dir itself is over an hour old, read-only subtrees included. The supervisor retires its own dir even if the command deleted the marker; a marker that is present but names another root or id is refused.
 - **Threat model.** Accidental configuration (a symlinked directory, a stale recorded path, a custom log path) and ordinary
   concurrency between broker processes. A same-uid adversary swapping directories for symlinks during a sweep is out of scope:

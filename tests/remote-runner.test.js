@@ -1278,7 +1278,8 @@ test('remote-result state: no publisher.json (older runner) is gone', async () =
 });
 
 test('remote-exec writes publisher.json naming its own process and start time', async () => {
-  const { env } = freshShadowEnv();
+  const bootId = `pkg-759-boot-${crypto.randomUUID()}`;
+  const { env } = freshShadowEnv({ LANE_BROKER_KERNEL_BOOT_ID: bootId });
   const root = tmpDir('remote-exec-root');
   const { dir: src, entries } = makeSnapshotSource({ 'a.txt': 'hello' });
   const header = makeHeader();
@@ -1291,6 +1292,7 @@ test('remote-exec writes publisher.json naming its own process and start time', 
   assert.equal(publisher.pid, remoteExecPid);
   assert.equal(publisher.bootId, undefined);
   assert.equal(typeof publisher.start, 'string');
+  assert.equal(publisher.kernelBootId, bootId, 'PKG-759: the kernel boot the publisher ran in');
 });
 
 test('remote-result: a result.json that lands between the first read and the liveness check is returned, not gone', async () => {
