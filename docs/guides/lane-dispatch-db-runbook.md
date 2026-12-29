@@ -36,7 +36,7 @@ try { console.log(JSON.stringify(await applyMigrations(c))); } finally { await c
 ```
 
 It prints `{"version":N,"applied":[...]}`. A run with nothing new prints `"applied":[]` and only re-applies the function files, `functions.sql` and `functions-focus.sql`, in one transaction.
-Never apply `functions.sql` by itself with `psql`: its `ld_claim` needs `focus_name` from `functions-focus.sql`, and every claim would fail.
+Never apply `functions.sql` by itself with `psql`: its `ld_claim` needs `claim_rank` from `functions-focus.sql`, and every claim would fail.
 
 ## Cluster-level privileges
 
