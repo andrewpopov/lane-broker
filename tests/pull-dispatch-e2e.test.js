@@ -266,10 +266,11 @@ const SCENARIOS = {
   'a pull ticket carries the canonical repo name of the checkout\'s origin and the submitter\'s broker version in its header': async (load, w, t) => {
     const fx = await pullE2E(t, w, { load, localPaused: true });
     gitFixture(['remote', 'add', 'origin', 'git@github-personal:PopovLabs/TowerPower.git'], fx.repoDir);
+    gitFixture(['checkout', '-q', '-b', 'feat/pkg-752-x'], fx.repoDir);
     const running = fx.run();
     const id = await fx.enqueued();
     const { header } = await fx.ticket(id);
-    assert.deepEqual([header.repoName, header.brokerVersion], ['popovlabs/towerpower', PACKAGE_VERSION]);
+    assert.deepEqual([header.repoName, header.brokerVersion, header.work], ['popovlabs/towerpower', PACKAGE_VERSION, 'pkg-752']);
     await fx.run1();
     await running;
   },

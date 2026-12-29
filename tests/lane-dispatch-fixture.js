@@ -72,8 +72,8 @@ export async function call(client, name, ...args) {
 
 export const tid = gid;
 
-export const enqueue = (client, id, { repo = 'repoA', repoName = repo, laneKey = `lk-${id}`, tags = [], cpu = 1, mem = 1000, priority = 0, minProtocol = 1, ages = true, source = null, estRunS = null, avoidTags = [], requires = [], minCpu, weight, dispatchKey, capabilityClass, avoidHosts } = {}) =>
-  call(client, 'ld_enqueue', id, repo, 'test', laneKey, { protocol: 1 }, { cmd: ['true'], ...(repoName === null ? {} : { repoName }), ...(weight === undefined ? {} : { weight }) }, { key: 'snap', sha256: 'x' }, tags, cpu, mem, priority, minProtocol, ages, source, estRunS, avoidTags, requires,
+export const enqueue = (client, id, { repo = 'repoA', repoName = repo, laneKey = `lk-${id}`, tags = [], cpu = 1, mem = 1000, priority = 0, minProtocol = 1, ages = true, source = null, estRunS = null, avoidTags = [], requires = [], minCpu, weight, dispatchKey, capabilityClass, avoidHosts, work } = {}) =>
+  call(client, 'ld_enqueue', id, repo, 'test', laneKey, { protocol: 1 }, { cmd: ['true'], ...(repoName === null ? {} : { repoName }), ...(weight === undefined ? {} : { weight }), ...(work === undefined ? {} : { work }) }, { key: 'snap', sha256: 'x' }, tags, cpu, mem, priority, minProtocol, ages, source, estRunS, avoidTags, requires,
     ...(capabilityClass !== undefined || avoidHosts !== undefined ? [minCpu ?? null, dispatchKey ?? null, capabilityClass ?? null, avoidHosts ?? []]
       : dispatchKey !== undefined ? [minCpu ?? null, dispatchKey] : minCpu === undefined ? [] : [minCpu]));
 

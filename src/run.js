@@ -32,6 +32,7 @@ import { readHistoryRows } from './suggest.js';
 import { learnsMemory, rightSizedCpuCores } from './right-size.js';
 import { scrubbedGitEnv } from './remote-manifest.js';
 import { repoName, originUrlOf } from './repo-name.js';
+import { workKeyAt } from './work-key.js';
 import { hostLaneDeadline } from './run-deadline.js';
 import { isExclusive, oversizedWeight, oversizedWeightMessage, EXCLUSIVE_PURPOSES, exclusiveDeadlineProblem } from './exclusive.js';
 import { parseScrubCommandEnv, scrubCommandEnv, SCRUB_COMMAND_ENV_VAR } from './scrub-command-env.js';
@@ -509,6 +510,7 @@ export async function runCommand({
   const remoteWorktreeRoot = remoteWanted ? resolveWorktreeRoot(cwd) : null;
   const remoteEligible = remoteWanted && remoteWorktreeRoot !== null;
   const submitRepoName = remoteEligible ? repoName(originUrlOf(remoteWorktreeRoot), { baseDir: remoteWorktreeRoot }) : undefined;
+  const submitWork = remoteEligible ? workKeyAt(remoteWorktreeRoot) : undefined; // PKG-752: the branch may change before dispatch
   if (remoteEligible) {
     const hostOnly = hostOnlyPaths(cmd, { worktreeRoot: remoteWorktreeRoot, cwd });
     if (hostOnly.length > 0) {
@@ -1020,10 +1022,6 @@ export async function runCommand({
   // snapshotted). If the worktree root can't be resolved, this run is not
   // remote-eligible after all: fall through with no `remote` key, exactly
   // today's ticket shape (I6).
-  //
-  // The supervisor does not act on this field yet -- it always runs the
-  // ticket locally regardless of `runners`/`ticket.remote` until T3b-2 wires
-  // the remote-dispatch/fallback executor.
   if (remoteEligible) {
     // `remoteWorktreeRoot` is git's own realpath'd toplevel; resolve `cwd`
     // the same way before diffing them, or a symlinked tmp/mount point
@@ -1050,6 +1048,7 @@ export async function runCommand({
       repoKey: resolved.repoId,
       repoName: submitRepoName,
       weight,
+      work: submitWork,
       cpuCores: resources.cpuCores,
       ...(maxExecutionCpuCores !== undefined ? { maxExecutionCpuCores } : {}),
       maxConcurrent: resolved.maxConcurrent,

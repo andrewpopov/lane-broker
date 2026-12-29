@@ -3,7 +3,7 @@ import test from 'node:test';
 import { ensureStateDirs } from '../src/state.js';
 import { pullDispatchEnvelope } from '../src/pull-dispatch-envelope.js';
 import { pullQueuePriority } from '../src/priority.js';
-import { freshEnv } from './helpers.js';
+import { freshEnv, gitFixture } from './helpers.js';
 
 /** PKG-712: the envelope a pull dispatch prepares, built outside the supervisor. The end-to-end path is in pull-dispatch-e2e. */
 
@@ -48,4 +48,13 @@ test('a placed request records the canonical placement without its aliases; a ke
   const keyed = pullDispatchEnvelope(pinned);
   assert.equal(keyed.dispatchKey, 'train:repoA:7:2');
   assert.equal(keyed.pinCompare, true);
+});
+
+test('PKG-752: the header carries the work key read at submit, not the branch checked out at dispatch', () => {
+  const i = inputs();
+  gitFixture(['init', '-q'], i.enriched.remote.worktreeRoot);
+  gitFixture(['symbolic-ref', 'HEAD', 'refs/heads/feat/brain-9-other'], i.enriched.remote.worktreeRoot);
+  assert.equal('work' in pullDispatchEnvelope(i).header, false, 'none at submit');
+  i.enriched.remote.work = 'pkg-752';
+  assert.equal(pullDispatchEnvelope(i).header.work, 'pkg-752');
 });

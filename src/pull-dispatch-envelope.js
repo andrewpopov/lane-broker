@@ -32,6 +32,8 @@ export function pullDispatchEnvelope({ root, globalCfg, enriched, manifest, gene
     ...classTransport(enriched, resolveClasses(globalCfg, root)),
     priorityAccruedMs: waitedMs(enriched, effectiveNow(root)),
   }), enriched.remote.repoName), worktreeRoot);
+  // PKG-752: the work key, read at submit, ranks the test in a focus list that names it; a runner passes over the field
+  if (enriched.remote.work) header.work = enriched.remote.work;
   return {
     binding: { protocol: header.protocol, ticketId: enriched.id, generation: gen, manifestHash: manifest.manifestHash },
     header,
