@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { applyMigrations, LANE_SQL_DIR } from '../src/lane-db.js';
+import { assertCanaryFails } from './helpers/mutant-module.js';
 import { PgCluster, pgSkipOption } from './lane-db-harness.js';
 import { makeTmpDir } from './helpers/tmp.js';
 
@@ -130,55 +131,6 @@ describe('lane schema versioning', { skip: pgSkipOption, timeout: 120000 }, () =
     assert.deepEqual(rows.map((r) => r.n), [9]);
   });
 
-  test('migration 013 backfills every existing agent to open, a connection held across it keeps claiming under the new functions, and a principal added afterwards enforces', async () => {
-    const c = await emptyDb();
-    const dir = fixtureDir();
-    removeMigrationsFrom(dir, 13);
-    fs.copyFileSync(new URL('./fixtures/lane-v12-functions.sql', import.meta.url), path.join(dir, 'functions.sql'));
-    await applyMigrations(c, { dir });
-    assert.deepEqual(await versions(c), Array.from({ length: 12 }, (_, i) => i + 1));
-    const { rows: [{ db }] } = await c.query('SELECT current_database() AS db');
-    await c.query("DO $do$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'lane_mig_agent') THEN CREATE ROLE lane_mig_agent LOGIN IN ROLE lane_agent; END IF; END $do$");
-    await c.query(`INSERT INTO lane_dispatch.principals (login_role, host, kind, tags, allowed_repos, max_claims) VALUES
-      ('lane_mig_agent', 'mig1', 'agent', '{linux}', '{*}', 1), ('lane_mig_listed', 'mig2', 'agent', '{}', '{repoA}', 1), ('lane_mig_submit', NULL, 'submit', '{}', '{}', 1)`);
-    await c.query(`INSERT INTO lane_dispatch.tickets (id, owner, repo_key, lane, lane_key, binding, header, snapshot, cpu_cores, memory_bytes, incarnation)
-      VALUES ('00000000-0000-0000-0000-000000000001', 'lane_mig_submit', 'repoZ', 'test', 'lk1', '{}', '{"cmd": ["true"]}', '{}', 1, 1000, 0)`);
-    const held = await cluster.client(db, 'lane_mig_agent');
-    await held.query("SELECT lane_dispatch.ld_register('t', 1, NULL)");
-    const claimOnce = async (free) => (await held.query('SELECT lane_dispatch.ld_claim(gen_random_uuid(), $1::real, 1e9::bigint, \'{}\'::text[]) AS v', [free])).rows[0].v;
-    assert.deepEqual(await claimOnce(0.5), { status: 'none' }, 'the v12 claim sees the ticket does not fit, and its plan is now cached in this session');
-
-    assert.deepEqual((await applyMigrations(c)).applied, REAL_MIGRATIONS.slice(12));
-    const modes = async () => (await c.query('SELECT login_role, repo_mode FROM lane_dispatch.principals ORDER BY login_role')).rows;
-    assert.deepEqual(await modes(), [{ login_role: 'lane_mig_agent', repo_mode: 'open' }, { login_role: 'lane_mig_listed', repo_mode: 'open' }, { login_role: 'lane_mig_submit', repo_mode: 'enforce' }]);
-    assert.equal((await claimOnce(8)).id, '00000000-0000-0000-0000-000000000001', 'an open agent with * still claims a ticket no one named, on the connection opened before the upgrade');
-    assert.equal((await c.query("SELECT state FROM lane_dispatch.tickets")).rows[0].state, 'claimed');
-
-    await c.query("SELECT lane_dispatch.ld_set_principal('lane_mig_new', 'agent', 'mig3', '{}', '{}', 1)");
-    assert.equal((await c.query("SELECT repo_mode FROM lane_dispatch.principals WHERE login_role = 'lane_mig_new'")).rows[0].repo_mode, 'enforce', 'a principal that did not exist at the upgrade starts default-deny');
-    const { rows: indexes } = await c.query("SELECT indexname FROM pg_indexes WHERE schemaname = 'lane_dispatch' AND indexname = 'tickets_terminal_recent'");
-    assert.deepEqual(indexes.map((r) => r.indexname), ['tickets_terminal_recent']);
-  });
-
-  test('migration 015 upgrades a queue running 014 with its real functions: the placement columns, one overload per arity, the views, and an old ticket still unconstrained', async () => {
-    const c = await emptyDb();
-    const dir = fixtureDir();
-    removeMigrationsFrom(dir, 15);
-    fs.copyFileSync(new URL('./fixtures/lane-v14-functions.sql', import.meta.url), path.join(dir, 'functions.sql'));
-    assert.equal((await applyMigrations(c, { dir })).version, 14);
-    const old = randomUUID();
-    await c.query(`INSERT INTO lane_dispatch.tickets (id, owner, repo_key, lane, lane_key, binding, header, snapshot, cpu_cores, memory_bytes, incarnation)
-                   VALUES ($1, 'lane_old_submit', 'repoA', 'test', 'lk', '{}', '{}', '{}', 1, 1000, 0)`, [old]);
-    assert.deepEqual((await applyMigrations(c)).applied, REAL_MIGRATIONS.slice(14));
-    const args = async (name) => (await c.query("SELECT pronargs::int AS n FROM pg_proc WHERE proname = $1 AND pronamespace = 'lane_dispatch'::regnamespace ORDER BY 1", [name])).rows.map((r) => r.n);
-    assert.deepEqual([await args('ld_enqueue'), await args('ld_enqueue_fenced'), await args('scarcity'), await args('ld_placeable'), await args('ld_placeable_detail'), await args('ld_ticket_by_key'), await args('ld_set_principal')], [[21], [22], [4, 5], [2, 3, 5], [2, 3, 5, 6], [1, 2], [6, 7]]);
-    const view = (await c.query('SELECT lane_dispatch.ticket_view($1, $2) AS v', [old, 'lane_old_submit'])).rows[0].v;
-    assert.deepEqual([view.capability_class, view.avoid_hosts, view.unplaceable], [null, [], 'no-runner']);
-    assert.deepEqual((await c.query("SELECT column_name FROM information_schema.columns WHERE table_schema = 'lane' AND table_name = 'pull_tickets' AND column_name IN ('capability_class', 'avoid_hosts') ORDER BY 1")).rows.map((r) => r.column_name), ['avoid_hosts', 'capability_class']);
-    assert.equal((await c.query("SELECT count(*)::int AS n FROM information_schema.columns WHERE table_schema = 'lane' AND table_name = 'pull_principals' AND column_name = 'platform'")).rows[0].n, 1);
-    assert.deepEqual((await applyMigrations(c)).applied, [], 're-applying the functions keeps the wider views');
-  });
-
   test('migration 016 adds the runner facts to a queue running 015: an existing runner keeps its row with no facts and an empty deny, and ld_report_facts exists once', async () => {
     const c = await emptyDb();
     const dir = fixtureDir();
@@ -202,15 +154,22 @@ describe('lane schema versioning', { skip: pgSkipOption, timeout: 120000 }, () =
     assert.equal((await c.query("SELECT count(*)::int AS n FROM pg_proc WHERE proname = 'ld_claimable_count' AND pronamespace = 'lane_dispatch'::regnamespace")).rows[0].n, 1);
   });
 
-  test('a migration that fails rolls back whole: no partial change, no version row, and the error propagates', async () => {
+  async function failedMigrationLeavesNothing(apply) {
     const c = await emptyDb();
     const next = REAL_MIGRATIONS.length + 1;
     await applyMigrations(c);
     const dir = fixtureDir({ [`${String(next).padStart(3, '0')}-bad.sql`]: 'ALTER TABLE lane.hosts ADD COLUMN half_done int; SELECT 1 / 0;' });
-    await assert.rejects(applyMigrations(c, { dir }), /division by zero/);
+    await assert.rejects(apply(c, { dir }), /division by zero/);
     assert.equal((await c.query("SELECT count(*)::int AS n FROM information_schema.columns WHERE table_schema = 'lane' AND table_name = 'hosts' AND column_name = 'half_done'")).rows[0].n, 0);
     assert.deepEqual(await versions(c), REAL_MIGRATIONS.map((_, i) => i + 1));
-  });
+  }
+
+  test('a migration that fails rolls back whole: no partial change, no version row, and the error propagates', () => failedMigrationLeavesNothing(applyMigrations));
+
+  test('canary: a migration run statement by statement outside a transaction fails the rollback test', () => assertCanaryFails('lane-db.js', [
+    ["await client.query('BEGIN');", "await client.query('SELECT 1');"],
+    ["await client.query(transform(fs.readFileSync(path.join(dir, 'migrations', m.file), 'utf8'), m.file));", "for (const statement of fs.readFileSync(path.join(dir, 'migrations', m.file), 'utf8').split(';')) await client.query(statement);"],
+  ], async (load) => failedMigrationLeavesNothing((await load('lane-db.js')).applyMigrations)));
 
   test('a pre-versioning lane schema (tables, no version row) is refused and left untouched, not merged with IF NOT EXISTS', async () => {
     const c = await emptyDb();

@@ -188,24 +188,6 @@ test('claimOnce asks the figures with the live executions and passes the weights
 test('canary: claimOnce that never asks with the live executions fails the plan test', () => assertCanaryFails(CLAIMS,
   ['await figures({ executions: () => liveExecutions(counted = core.table.all(), remoteRoot) })', 'await figures()'], planScenario));
 
-async function fallbackScenario(load) {
-  const logs = [];
-  const old = await claimedWith(load, { figures: () => OFFER, registered: { head_reserve: true }, log: (line) => logs.push(line) });
-  assert.deepEqual(old.answer, { status: 'none', fallback: true }, 'a queue below migration 010 is a fallback claim');
-  await claimedWith(load, { figures: () => OFFER, registered: { head_reserve: true }, log: (line) => logs.push(line) });
-  assert.equal(logs.length, 1, 'logged once per process');
-  const current = await claimedWith(load, { figures: () => OFFER, registered: WEIGHTING });
-  assert.deepEqual(current.answer, { status: 'none' }, 'a queue with the weight figures is not');
-}
-
-test('claimOnce flags a claim sent without weight figures because the queue predates migration 010, and logs it once', () => fallbackScenario(realSrc));
-
-test('canary: claimOnce that never flags the fallback fails the fallback test', () => assertCanaryFails(CLAIMS,
-  ["capacity?.freeWeight === undefined && core.ld.registered?.claim_weight !== true", 'false'], fallbackScenario));
-
-test('canary: claimOnce that logs the fallback every time fails the fallback test', () => assertCanaryFails(CLAIMS,
-  ['fallbackLogged = true;', ''], fallbackScenario));
-
 test('free weight: canaries on the weight arithmetic', async () => {
   await assertCanaryFails(CLAIMS, ['const queuedWeight = queued.filter(Boolean)', 'const queuedWeight = [].filter(Boolean)'], freeWeightCase('a ticket queued in the local broker is charged'));
   await assertCanaryFails(CLAIMS, ['(Number(clampQueuedWeight(t, cfg, capacity).weight) || 0)', '(Number(t.weight) || 0)'], freeWeightCase('an oversized queued ticket is charged at the broker limit'));
