@@ -665,10 +665,11 @@ test('an attempt that ended without a confirmed stop is not submitted again; one
 const never = () => new Promise(() => {});
 
 test('Ctrl-C ends the command while a lookup, a submission or a read has not answered', { timeout: scaledMs(20_000) }, async (t) => {
-  for (const stuck of ['lookup', 'submit', 'read']) {
+  for (const stuck of ['lookup', 'submit', 'holder', 'read']) {
     const job = opened(fixture(t));
     const queue = new MemQueue(t, job, () => null);
     const controller = new AbortController();
+    let held = false;
     const hang = () => {
       setImmediate(() => controller.abort());
       return never();
@@ -677,17 +678,18 @@ test('Ctrl-C ends the command while a lookup, a submission or a read has not ans
       signal: controller.signal,
       ...(stuck === 'lookup' ? { lookup: hang } : {}),
       ...(stuck === 'submit' ? { sub: { submit: hang } } : {}),
+      ...(stuck === 'holder' ? { sub: { submit: async () => ({ code: (held = true) && 73, stdout: '', stderr: '' }) }, lookup: async () => (held ? hang() : null) } : {}),
       ...(stuck === 'read' ? { getById: hang } : {}),
     });
     assert.equal(run.exitCode, 130, stuck);
     assert.match(run.err, /no ticket was cancelled/, stuck);
-    assert.equal(/may have been submitted/.test(run.err), stuck === 'submit', `${stuck}: ${run.err}`);
+    assert.equal(/may have been submitted/.test(run.err), stuck === 'submit' || stuck === 'holder', `${stuck}: ${run.err}`);
   }
 });
 
 test('a read that does not answer is cut at what is left of the ten minutes', { timeout: scaledMs(20_000) }, async (t) => {
   const job = opened(fixture(t));
-  const queue = new MemQueue(t, job);
+  const queue = new MemQueue(t, job, () => null);
   const clock = { t: 0 };
   const setTimer = (c) => (ms, fire) => {
     const at = c.t + ms;
@@ -698,10 +700,12 @@ test('a read that does not answer is cut at what is left of the ten minutes', { 
     return () => clearImmediate(handle);
   };
   let reads = 0;
-  const getById = async () => {
+  // the first ticket is silent from the start, the second one answered once, nine minutes later
+  const getById = async (id) => {
     reads += 1;
     if (reads > 2) return never();
     clock.t = 9 * MINUTE;
+    if (reads === 2) return queue.get(id);
     throw new Error('connection reset');
   };
   const run = await runOnce(job, queue, { clock, getById, setTimer });

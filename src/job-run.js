@@ -167,6 +167,7 @@ export async function runJob({ opened, lookup, getById, submit, isClean, sleep, 
         try {
           holder = liveHolder(await ask(entry.key));
         } catch {
+          if (signal?.aborted) return { interrupted: true, unsure };
           holder = null;
         }
         if (holder !== null) return { id: holder.id };
@@ -207,11 +208,12 @@ export async function runJob({ opened, lookup, getById, submit, isClean, sleep, 
     e.lastGood = now();
     e.done = e.row !== null && verdictOf(e.row, opened).verdict !== 'live';
   }
-  // side by side, so a slow read never eats another ticket's time
-  async function readOne(e) {
+  // side by side and all cut at the first ticket's end, so neither a slow read nor a later ticket delays it
+  async function readOne(e, _, open) {
+    const ends = Math.min(...open.map((o) => o.lastGood)) + READ_GIVE_UP_MS;
     let row;
     try {
-      row = await bounded(() => getById(e.id), { signal, ms: Math.max(0, e.lastGood + READ_GIVE_UP_MS - now()), setTimer });
+      row = await bounded(() => getById(e.id), { signal, ms: Math.max(0, ends - now()), setTimer });
     } catch (x) {
       return { e, x };
     }

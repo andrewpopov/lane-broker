@@ -562,8 +562,8 @@ async function main() {
       return (await doctorCommand(rest)).exitCode;
     case 'job': {
       const { exitCode } = await jobCommand(rest[0], rest.slice(1));
-      // PKG-718: Ctrl-C leaves a queue read or a child behind; their handles must not keep the command running
-      if (exitCode === 130) process.stderr.write('', () => process.exit(exitCode));
+      // PKG-718: Ctrl-C or a queue that stops answering leaves a read or a child behind; their handles must not keep the command running
+      if (exitCode === 130 || exitCode === 75) process.stdout.write('', () => process.stderr.write('', () => process.exit(exitCode)));
       return exitCode;
     }
     case 'drain-hook': {
