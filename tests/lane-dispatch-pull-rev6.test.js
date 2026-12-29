@@ -421,7 +421,7 @@ const CANARIES = [
   ['eff_score holds an aged low and medium under a fresh high until 3 hours, then ties it', 'v_credit >= lane_dispatch.age_horizon_s()', 'v_credit >= 360000'],
   ['eff_score holds an aged low and medium under a fresh high until 3 hours, then ties it', 'ELSE 1.98 END', 'ELSE 2.0 END'],
   ['eff_score holds an aged low and medium under a fresh high until 3 hours, then ties it', 'CASE WHEN p_priority >= 9 THEN 0.01 ELSE 0 END', '0'],
-  ['an aged low ties a fresh priority 8 and wins on age, and a fresh priority 9 beats both', 'WHEN p_priority >= 9 THEN 10', 'WHEN p_priority >= 9 THEN -1'],
+  ['an aged low ties a fresh priority 8 and wins on age, and a fresh priority 9 beats both', 'WHEN p_priority >= 9 THEN 100', 'WHEN p_priority >= 9 THEN -1'],
   ['an aged low ties a fresh priority 8 and wins on age, and a fresh priority 9 beats both', 'v_credit >= lane_dispatch.starve_horizon_s()', 'v_credit >= 360000'],
   ['an aged low ties a fresh priority 8 and wins on age, and a fresh priority 9 beats both',
     "lane_dispatch.fifo_since(t.priority, t.ages, t.created_at, v_now) NULLS LAST,\n            lane_dispatch.scarcity(t.requires_tags, lane_dispatch.ticket_repo(t.header), t.class_platform, t.avoid_hosts), t.created_at, t.id LIMIT 1", "NULL::timestamptz NULLS LAST,\n            lane_dispatch.scarcity(t.requires_tags, lane_dispatch.ticket_repo(t.header), t.class_platform, t.avoid_hosts), t.id DESC LIMIT 1"],

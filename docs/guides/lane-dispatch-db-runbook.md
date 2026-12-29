@@ -138,7 +138,8 @@ On a reap error the unit rolls back, runs the guard in its own transaction, then
 
 - `ld_reap(lease_ttl '120 seconds', lost_after '2 hours', amnesty_after '60 seconds')` (the SQL defaults; the reap timer passes `lost_after '30 minutes'`, BRAIN-1464) takes the `cluster` row lock, so two reapers and a restore serialise. A claimed row past its lease returns to `queued` (or settles `cancelled` when a cancel was requested). A running row never returns to the queue on expiry alone: it settles `lost` (reason `runner-lost`) only `lost_after` past its lease. A gap since the last tick longer than `amnesty_after` extends every lease first, so an outage settles nothing. It prunes no `none` rows, because `ld_claim` never writes one.
 - Every return to `queued`, by release or lease expiry, increments `requeues` and sets `not_before` to now plus `least(5 s * 2^requeues, 60 s)` (5, 10, 20, 40, 60 s). The sixth return settles the row `lost` with reason `release-cap`.
-- `ld_guard('30 seconds')` terminates every `lane_agent_*` and `lane_submit_*` backend whose transaction is older than 30 s, whatever its state, and skips superusers. No claim holds a global lock any more (`ld_claim` locks only its own principal row and the ticket it takes), so a pinned claim delays only its own login.
+- `ld_guard('30 seconds')` terminates every `lane_agent_*` and `lane_submit_*` backend whose transaction is older than 30 s, whatever its state, and skips superusers.
+- Every `ld_claim` holds the shared `lane_focus_config` advisory lock until its transaction ends. A pinned claim can therefore stall a focus update waiting for the exclusive lock. When an active focus group has a maximum, `focus_bounds` also takes the exclusive `lane_focus_count` advisory lock until the claim transaction ends. A pinned claim holding that lock can stall claims from other runners across the queue. Check `pg_locks` and `pg_stat_activity` for advisory lock waits and open claim transactions.
 
 `ld_guard` is the only `SECURITY INVOKER` function in the schema, because it must run with the admin login's own cluster privileges. `ld_log` accepts at most 256 KiB per call, 64 MiB per attempt and 1 GiB across the table; past a cap it answers `capped`.
 
@@ -304,6 +305,18 @@ It prints `{ version: 10, applied: [...] }` and is safe to repeat.
 ## Test receipts (migration 018)
 
 `018-receipts.sql` creates `lane_dispatch.receipts` (`id` is the lane run id; `head_sha` and a present `head_tree` are checked as 40 lowercase hex; indexes on `(repo_key, head_sha)` and `published_at`) and touches no role, so a NOCREATEROLE migrator applies it. A submitter writes through `lane_dispatch.ld_publish_receipt(...)` (granted to `lane_submit` only; it needs a submit principal, takes `published_by` from `session_user`, and returns false for a run id already published). Readers use the view `lane.receipt_v1`, whose column list is final; `functions.sql` grants it to `lane_admin` (select only) and to `train_reader` once that role exists, with no table access and no writes. `ld_prune(ids, rows_after)` also deletes receipts whose `published_at` is older than 45 days (a fixed interval, not `rows_after`: ticket rows keep `lanePull.rowRetentionMs`, 7 days by default); it runs whenever `src/pull-gc.js` calls `ld_prune`, which it does only for a page with a ticket due. Nothing publishes or reads receipts yet: the `lane run` publisher and the `lane receipt` command are later slices (`tests/lane-dispatch-receipts.test.js`).
+
+## Focus limits (migration 025)
+
+`025-focus-limits.sql` adds `cluster.focus_limits jsonb NOT NULL DEFAULT '[]'` and widens `cluster_focus_group_count_check` to 1..40. It changes only the table and touches no role. `ld_focus`, `ld_set_focus`, `ld_focus_off` and the three-argument `ld_set_focus_groups(groups, low_hold_s, limits)` are in `functions-focus.sql`, which drops the two-argument form; the rules are in [priority.md](../reference/priority.md). Apply it with `applyMigrations` as above, as `lane_migrate`, after a dry run on a restored copy; on the live queue that needs Andrew's yes.
+
+Rollback. Migrations have no way down and an older checkout refuses a newer schema, so the revert PR keeps `025-focus-limits.sql` (the column and the wider check stay) and keeps `ld_focus`, `ld_set_focus` and `ld_focus_off` in `functions-focus.sql` with the bodies and grants of 023: no migration will run to bring them back. Then, on the live queue, with Andrew's yes:
+
+1. `SELECT lane_dispatch.ld_focus_off(true);` clears the groups and limits. Nothing is held any more.
+2. In one transaction: `DROP FUNCTION lane_dispatch.ld_set_focus_groups(jsonb, int, jsonb);`, then apply the reverted function files. They bring back the two-argument form and its grant (PKG-752). Without the drop, a two-argument call fits both forms and fails as not unique.
+3. Check that `lane_admin` can call `ld_set_focus_groups(groups, 0)`, then `SELECT lane_dispatch.ld_focus_off(false);`. The publisher's next run sets the list again.
+
+`tests/lane-dispatch-focus.test.js` runs these steps on a disposable database (the runbook rollback, and a canary without the drop).
 
 ## Runner blocks (migrations 019 and 020)
 

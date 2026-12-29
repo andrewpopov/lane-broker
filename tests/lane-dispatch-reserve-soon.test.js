@@ -376,7 +376,7 @@ const GUARDS = {
 
 const HOOK = ' AND lane_dispatch.head_fits_soon(v_me.host, v_now, v_head.id, v_head.need, v_head.memory_bytes, v_head.weight, p_free_cpu, p_free_mem, p_capacity_cpu, p_capacity_mem, p_free_weight, p_weight_limit)';
 const OLD = 'coalesce(t.started_at, t.status_changed_at) <= p_now - make_interval(secs => v_run_s) AS old';
-const CLAIM_ORDER = '   ORDER BY lane_dispatch.claim_rank(t.priority, t.header, t.ages, t.created_at, v_now, v_focus, v_levels, v_groups) DESC,';
+const CLAIM_ORDER = '   ORDER BY lane_dispatch.claim_rank(t.priority, t.header, t.ages, t.created_at, v_now, v_focus, v_levels, v_groups, v_under) DESC,';
 const CPU_SOON = 'greatest(p_free_cpu + v_room.young_cpu, p_capacity_cpu - v_room.old_cpu)';
 const ROOM = "IF v_short = '' THEN RETURN true; END IF;";
 const LIMIT = 'IF v_run_s = 0 OR v_created <= p_now - make_interval(secs => 12.0 * v_run_s) THEN RETURN true; END IF;';
@@ -388,7 +388,7 @@ const RAISE = "  RAISE LOG 'reserve-soon: runner % does not wait for head %: no 
 const CANARIES = [
   [WINTOP, HOOK, ''],
   [WINTOP_YOUNG, OLD, 'true AS old'],
-  [AFTER_RUN, CLAIM_ORDER, '   ORDER BY t.memory_bytes, lane_dispatch.claim_rank(t.priority, t.header, t.ages, t.created_at, v_now, v_focus, v_levels, v_groups) DESC,'],
+  [AFTER_RUN, CLAIM_ORDER, '   ORDER BY t.memory_bytes, lane_dispatch.claim_rank(t.priority, t.header, t.ages, t.created_at, v_now, v_focus, v_levels, v_groups, v_under) DESC,'],
   [TWO_YOUNG, OLD, 'true AS old'],
   [ALL_THREE, OLD, 'false AS old'],
   [YOUNG_TEST_OLD_SIM, CPU_SOON, '(p_capacity_cpu - v_room.old_cpu)'],
@@ -420,13 +420,15 @@ describe('room is kept for a waiting head only while it can come free soon (PKG-
     test(name, async () => scenario(await World.create(cluster)));
   }
 
-  test('a queue at schema version 23 gets migration 024 and nothing else, and a second apply changes nothing', async () => {
+  test('a queue at schema version 23 gets migration 024 and the ones after it, and a second apply changes nothing', async () => {
     const w = await World.create(cluster);
     const su = await w.su();
     await su.query('ALTER TABLE lane_dispatch.cluster DROP COLUMN reserve_run_s');
     await su.query('DROP FUNCTION lane_dispatch.head_fits_soon(text, timestamptz, uuid, real, bigint, numeric, real, bigint, real, bigint, real, real)');
-    await su.query('DELETE FROM lane.schema_version WHERE version = 24');
-    assert.deepEqual((await applyMigrations(su)).applied, [MIGRATION]);
+    // PKG-753: 025 is undone too, so the version rows stay contiguous
+    await su.query('ALTER TABLE lane_dispatch.cluster DROP COLUMN focus_limits, DROP CONSTRAINT cluster_focus_group_count_check, ADD CONSTRAINT cluster_focus_group_count_check CHECK (focus_group_count BETWEEN 1 AND 9)');
+    await su.query('DELETE FROM lane.schema_version WHERE version IN (24, 25)');
+    assert.deepEqual((await applyMigrations(su)).applied, [MIGRATION, '025-focus-limits.sql']);
     assert.equal((await su.query('SELECT reserve_run_s FROM lane_dispatch.cluster')).rows[0].reserve_run_s, 1800);
     assert.equal((await su.query("SELECT has_function_privilege('public', 'lane_dispatch.head_fits_soon(text, timestamptz, uuid, real, bigint, numeric, real, bigint, real, bigint, real, real)', 'EXECUTE') AS x")).rows[0].x, false);
     assert.deepEqual((await applyMigrations(su)).applied, []);

@@ -246,12 +246,13 @@ nothing here claims it: compare wait distributions by tier, and do not read a ca
 ### Focus repos and `urgent` (pull queue)
 
 The queue holds one focus list of `owner/name` repos, matched against the repo name a submitter stamps on its ticket,
-as up to nine ordered groups (migrations 021 and 023). Two functions replace the whole list, both `lane_admin` only:
+as up to 40 ordered groups (migrations 021, 023 and 025). Two functions replace the whole list, both `lane_admin` only:
 
-- `ld_set_focus_groups(groups jsonb, low_hold_s int DEFAULT 0)`, for example `[["a/b","c/d"],["e/f"]]`, first group
-  first. At most 4000 entries, each at most once (any case), and only the last group may be empty. The definition in
-  `sql/lane/functions-focus.sql` replaces migration 023's limit of 64.
-- `ld_set_focus(text[])`: one group and no low hold. `'{}'` clears the list.
+- `ld_set_focus_groups(groups jsonb, low_hold_s int DEFAULT 0, limits jsonb DEFAULT '[]')`, for example
+  `[["a/b","c/d"],["e/f"]]`, first group first. At most 4000 entries, each at most once (any case), and only the last
+  group may be empty. The definition in `sql/lane/functions-focus.sql` replaces migration 023's limit of 64. It works
+  with one, two or three arguments; a call without `limits` sets none and clears the old ones.
+- `ld_set_focus(text[])`: one group, no low hold and no limits. `'{}'` clears the list.
 
 **Work keys.** An entry with no `/` is a work key: a ticket key such as `pkg-752`, or a fleet task id `t-<12 hex>`. A
 submitter stamps `header.work` from the branch it submits on: `t-<12 hex>` for a fleet task branch
@@ -260,7 +261,9 @@ branch with no key, stamps nothing. A test whose work key is in the list ranks b
 its repo, as before, so an unknown or unlisted key never makes a test wait longer. A false key such as `node-22` of
 `fix/node-22` is harmless: nobody lists it.
 
-`ld_focus()` reads it (submitters and admins): `repos`, `groups`, `low_hold_s`, `set_at`, `age_s`, `off` and `active`.
+`ld_focus()` reads it (submitters and admins): `repos`, `groups`, `low_hold_s`, `set_at`, `age_s`, `off`, `active`, and
+`limits` and `running`, each with one item per group (PKG-753): the group's `{"target"?, "max"?}` or `null`, and the number
+of its tests claimed or running now.
 Setting it is refused while the installed `ld_claim` does not read it, and `ld_set_focus_groups` also refuses a list with a
 work key while `ld_claim` ranks by repo alone (an older release's `functions.sql` applied over this one). Apply the function
 files with `applyMigrations` ([runbook](../guides/lane-dispatch-db-runbook.md)): `functions.sql` needs
@@ -268,7 +271,27 @@ files with `applyMigrations` ([runbook](../guides/lane-dispatch-db-runbook.md)):
 publisher sets it again every hour; a list not set for `cluster.focus_ttl_s` (6 h) counts as empty, and `ld_focus()`
 then says `active: false`.
 
-**Off.** `ld_focus_off(true)` (`lane_admin`) clears the list and switches it off: both set functions then change nothing
+**Target and max (PKG-753).** `limits` is `[]` (none) or one item per group: `null`, or an object with `target` (0 or
+more) and `max` (1 or more), whole numbers up to 100000, no other key. Anything else is refused with 22023 and changes
+nothing. So one project cannot take every test place:
+
+- **Which tests count.** A test with a listed work key counts for that key's group. A test with only a listed repo counts
+  for the repo's group when that group has no work key. In a group that has work keys, a repo-only test ranks there but
+  never counts and is never held: a test with no known project is never held by a max. **Running** is the tests that
+  count, claimed or running, `urgent` ones too.
+- **Max.** A waiting test of a group at its max is not claimed and holds no cores back; it can go when one finishes or
+  its lease ends. A max set below the running number stops nothing that runs, only new claims. Two agents claiming at
+  the same moment cannot both take a group's last place: while some group has a max, claims take one lock for the count
+  (`lane_focus_count`) and so run one after the other. With no max set they do not wait for each other.
+- **Target.** Tests that count for a group below its target rank before all others except `urgent`; among them the group
+  order holds. At the target the usual group order is back.
+- **`urgent`.** Priority 9 passes a max and ranks first, with any number of groups, in the claim and in the hold for a
+  waiting head.
+- A lapsed or switched-off list has no limits. The low hold is unchanged. A change to the list waits for the claims in
+  flight (`lane_focus_config`, shared in `ld_claim`, exclusive in the three setters), so every later claim reads it.
+  `ld_claimable_count` knows no max and may count a test that is held.
+
+**Off.** `ld_focus_off(true)` (`lane_admin`) clears the list and its limits and switches it off: both set functions then change nothing
 and return `ld_focus()` with `off: true`, without an error. `ld_focus_off(false)` lets them set it again; it does not
 bring the old list back.
 
