@@ -190,6 +190,25 @@ history-informed CPU, so it needs `historyDemandEnabled`, but re-reads its memor
 also stops CPU right-sizing. Nothing kills a run at its reservation, so the over-budget shadow (`src/over-budget.js`) may
 note more runs above their reservation and still stops none.
 
+After a memory kill (PKG-719). When a run in the window ended as `memory-killed` with a cgroup peak, later leases of the
+lane on that machine hold at least 1.5 x that peak (the largest such figure), also before 5 passing runs are known. A raise
+still stops at the room left; with no other learned figure the lane never goes below its declared memory. RSS never sets
+this floor. Placement keeps the declared memory.
+
+A waiting `lane run` whose run ends as `memory-killed` also runs the command once more, as a new ticket with its own
+history row, with `--memory` set to at least 1.5 x the peak and at least one byte over the first reservation (so no machine
+learns the retry down). A line before it says how much it asks for; a line after it says whether it passed, was killed
+again or failed otherwise. There is never a third run, and no other failure (a plain failure, exit 137 alone, a lost run)
+is retried. Both runs share one `--timeout`; with none left after the first, there is no retry. The answer is the second
+run's: a 75 when the timeout ends while it waits or runs (it may still be queued, so follow it with `lane wait`), a 130
+when it is cancelled. The limit is this machine's whole memory budget (total memory less `memoryReserveBytes`), also for a
+run that may go to a runner: when 1.5 x the peak is above it, one line says so and nothing is retried. A runner smaller
+than that keeps the second run queued until `--timeout`, or until it is cancelled. No retry for `--detach`, `--id`,
+`--dispatch-key`, `--memory`, an exclusive run (the flag or the lane's `exclusive`), a sim, a nested run
+(`LANE_BROKER_LEASE` set), a lane with `rightSize: false`, or when `rightSizeFromHistory` is `false`. A test that writes
+outside its checkout may do so twice. A run whose main process was killed usually keeps no reason (see
+[runner-resources.md](runner-resources.md)), so it is not retried.
+
 A runner's capacity report (`claimCapacity`) counts what the leases that stay hold, not the declared memory of its own
 claims, so a lowered or raised lease is offered right; with `lanePull.budgetEnforce` it is also capped at bosun's free
 memory plus the declared memory of those claims, and at bosun's ceiling. A runner that cannot read that memory in time

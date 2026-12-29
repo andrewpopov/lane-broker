@@ -271,6 +271,46 @@ test('PKG-716: a raise stops at the room left, never below declared, and not at 
 test('canary: a raise without the room cap fails the raise test', () => assertCanaryFails(RS, ['Math.max(declared, Math.min(learned, Math.floor(admissible)))', 'Math.max(declared, learned)'], raiseScenario));
 test('canary: a raise without the declared floor fails the raise test', () => assertCanaryFails(RS, ['Math.max(declared, Math.min(learned, Math.floor(admissible)))', 'Math.min(learned, Math.floor(admissible))'], raiseScenario));
 
+// PKG-719: after a memory kill on this machine the lane holds at least 1.5 x that run's cgroup peak, as far as the room allows.
+async function killFloorScenario(load) {
+  const { learnedMemoryBytes } = await load(RS);
+  const declared = 4 * GIB;
+  const need = await needOf(load, [...mrows([GIB, GIB]), mrow(4 * GIB, 9, { exit: 1, reason: 'memory-killed' })]);
+  assert.equal(need.killFloor, 6 * GIB, '1.5 x the cgroup peak of the killed run');
+  assert.equal(learnedMemoryBytes({ need, declared, admissible: 10 * GIB }), 6 * GIB, 'with room, the floor, from fewer than 5 runs');
+  assert.equal(learnedMemoryBytes({ need, declared, admissible: 5 * GIB }), 5 * GIB, 'as far as the room allows');
+  assert.equal(learnedMemoryBytes({ need, declared, admissible: null }), declared, 'with no room known, the declared figure');
+}
+
+test('PKG-719: a memory kill with a 4 GiB cgroup peak raises a declared 4 GiB lane to 6 GiB with room, and keeps 4 GiB with none', () => killFloorScenario(realSrc));
+test('canary: needing 5 runs before the floor fails the kill-floor test', () => assertCanaryFails(RS,
+  ['if (!Number.isFinite(need?.bytes) && !(killFloor > 0)) return declared;', 'if (!Number.isFinite(need?.bytes)) return declared;'], killFloorScenario));
+
+async function floorBelowScenario(load) {
+  const { learnedMemoryBytes } = await load(RS);
+  assert.equal(learnedMemoryBytes({ need: { bytes: null, failedPeak: 2 * GIB, killFloor: 3 * GIB }, declared: 4 * GIB, admissible: null }), 4 * GIB, 'a floor below declared, nothing else learned');
+  assert.equal(learnedMemoryBytes({ need: { bytes: GIB, failedPeak: 0, killFloor: 3 * GIB }, declared: 4 * GIB, admissible: null }), 3 * GIB, 'a smaller learned figure stops at the floor');
+}
+
+test('PKG-719: a floor below declared never lowers a lane with no learned figure', () => floorBelowScenario(realSrc));
+test('canary: the floor alone fails the floor-below test', () => assertCanaryFails(RS, [': declared, killFloor);', ': 0, killFloor);'], floorBelowScenario));
+
+async function floorSourceScenario(load) {
+  const rssOnly = await needOf(load, [mrow(undefined, 9, { exit: 1, reason: 'memory-killed', observedRssPeakBytes: 4 * GIB })]);
+  assert.equal(rssOnly.killFloor, 0, 'an RSS peak never sets the floor');
+  const { memoryGrant, memoryNeedKey } = await load(RS);
+  const needs = new Map([[memoryNeedKey('r', 'default'), { bytes: null, failedPeak: 0, killFloor: 3 * GIB }]]);
+  const ticket = { repoId: 'r', lane: 'default', weight: 1, resources: { memoryBytes: 4 * GIB } };
+  const grant = memoryGrant({ ticket, cfg: { defaultMemoryBytesPerWeight: GIB }, needs, memoryInfo: null, others: [] });
+  assert.deepEqual(grant, { declared: 4 * GIB, learned: 3 * GIB, granted: 4 * GIB }, 'a lane with only a floor has a grant');
+}
+
+test('PKG-719: a killed run with only an RSS peak sets no floor, and memoryGrant with only a floor is not null', () => floorSourceScenario(realSrc));
+test('canary: an RSS peak as the floor fails the floor-source test', () => assertCanaryFails(RS,
+  ['if (r.reason === MEMORY_KILLED_REASON && cgroupPeakOf(r) !== null) group.killFloor = Math.max(group.killFloor, Math.ceil(MEMORY_RETRY_FACTOR * cgroupPeakOf(r)));',
+    'if (r.reason === MEMORY_KILLED_REASON) group.killFloor = Math.max(group.killFloor, Math.ceil(MEMORY_RETRY_FACTOR * (cgroupPeakOf(r) ?? r.observedRssPeakBytes)));'], floorSourceScenario));
+test('canary: the old null check fails the floor-source test', () => assertCanaryFails(RS, ['if (!(top > 0)) return null;', 'if (!Number.isFinite(need?.bytes)) return null;'], floorSourceScenario));
+
 async function learnsScenario(load) {
   const { learnsMemory } = await load(RS);
   const cfg = { rightSizeFromHistory: true, defaultMemoryBytesPerWeight: GIB };

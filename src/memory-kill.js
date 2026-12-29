@@ -1,5 +1,6 @@
 import { sanitizeRssPeak } from './observed.js';
 import { MEMORY_KILLED_REASON } from './reasons.js';
+import { timeoutBudget } from './run-budget.js';
 
 const mib = (bytes) => `${Math.round(bytes / 2 ** 20)} MiB`;
 
@@ -34,4 +35,56 @@ export function settleMemoryKill(result, { lease, memoryPeak, reservedBytes, wri
   const reserved = Number.isFinite(reservedBytes) ? mib(reservedBytes) : 'none';
   write(`lane run: a process of this run was killed for lack of memory (peak ${mib(memoryPeakBytes)}, reserved ${reserved})\n`);
   return { ...result, reason: MEMORY_KILLED_REASON, memoryPeakBytes };
+}
+
+/** PKG-719: the retry of a memory kill, and later leases of its lane on this machine, reserve at least this times the run's peak. */
+export const MEMORY_RETRY_FACTOR = 1.5;
+
+/** A run the retry never covers: a detached or keyed submission, a chosen memory, an exclusive run and a nested run (it holds a lease already). */
+function retryCovered(options, env) {
+  if (options.detach || options.ticketId !== undefined || options.dispatchKey !== undefined) return false;
+  return options.memoryOverride === undefined && !options.exclusive && !env.LANE_BROKER_LEASE;
+}
+
+/**
+ * PKG-719: `run(options)` (runCommand) once more when its result says `memory-killed`, with at least MEMORY_RETRY_FACTOR x its peak. Never a third
+ * run, and no other failure is retried. `retryLimit()` is called only after a kill: this machine's memory budget in bytes, or null when the retry
+ * is off for this run (a switch, an exclusive or a sim lane). Both runs share one `--timeout` clock. The retry asks at least one byte more than the
+ * first reservation, so its memory is never the lane's own figure, which a machine may learn down (`learnsMemory`). The second run's own answer is
+ * returned, also a 75 (it may still be queued or running) and a 130 (cancelled while queued). `write` gets one line before it and one after.
+ */
+export async function runWithMemoryRetry(run, options, { readResult, retryLimit, write, now = Date.now, env = process.env }) {
+  if (!retryCovered(options, env)) return run(options);
+  const budget = timeoutBudget(options.timeoutMs, now(), now);
+  const keeping = (keep) => async (id) => {
+    keep(id);
+    return options.onTicketCreated ? options.onTicketCreated(id) : true;
+  };
+  let firstId = null;
+  const first = await run({ ...options, onTicketCreated: keeping((id) => { firstId = id; }) });
+  if (first.exitCode === 0 || firstId === null) return first;
+  const killed = readResult(firstId);
+  if (killed?.reason !== MEMORY_KILLED_REASON || !Number.isFinite(killed.memoryPeakBytes) || !Number.isFinite(killed.ranOn?.memoryBytes)) return first;
+  const limit = retryLimit();
+  if (limit === null) return first;
+  const peak = killed.memoryPeakBytes;
+  const next = Math.max(Math.ceil(MEMORY_RETRY_FACTOR * peak), killed.ranOn.memoryBytes + 1);
+  if (next > limit) {
+    write(`lane run: no second run of ${firstId}: it would need ${mib(next)} (${MEMORY_RETRY_FACTOR} x its peak ${mib(peak)}), above this machine's memory budget of ${mib(limit)}\n`);
+    return first;
+  }
+  const wait = budget.waitLeft();
+  if (wait.expired) {
+    write(`lane run: no second run of ${firstId}: the --timeout ran out\n`);
+    return first;
+  }
+  write(`lane run: ${firstId} was killed for lack of memory (peak ${mib(peak)}); running it once more with ${mib(next)}\n`);
+  let secondId = null;
+  const second = await run({ ...options, memoryOverride: next, noReuse: true, timeoutMs: wait.timeoutMs, onTicketCreated: keeping((id) => { secondId = id; }) });
+  const settled = secondId === null ? null : readResult(secondId);
+  if (!settled) write(`lane run: the second run ${secondId ?? '(no ticket)'} has no result (exit ${second.exitCode}); the first run ${firstId} was killed for lack of memory (exit ${first.exitCode})\n`);
+  else if (second.exitCode === 0) write(`lane run: the second run ${secondId} passed with ${mib(next)}\n`);
+  else if (settled.reason === MEMORY_KILLED_REASON) write(`lane run: the second run ${secondId} was killed for lack of memory again, with ${mib(next)}; no further run\n`);
+  else write(`lane run: the second run ${secondId} failed (exit ${second.exitCode}), not for lack of memory\n`);
+  return second;
 }

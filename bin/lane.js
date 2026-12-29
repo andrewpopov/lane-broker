@@ -11,9 +11,10 @@ import { priorityCommand } from '../src/retier.js';
 import { waitAndExit } from '../src/wait.js';
 import { pauseCommand, resumeCommand, drainCommand, drainShutdownCommand, undrainCommand } from '../src/pause.js';
 import { migrateSchedulerCommand } from '../src/migrate.js';
-import { parseByteSize } from '../src/resources.js';
+import { parseByteSize, detectResourceCapacity, exclusiveBudget } from '../src/resources.js';
+import { runWithMemoryRetry } from '../src/memory-kill.js';
 import { MIN_CPU_GRANT_CORES } from '../src/cpu-limit.js';
-import { isTicketId, canonicalTicketId, stateHome, executionIdOf, HUMAN_DRAIN_OWNER, DRAIN_OWNER_RE } from '../src/state.js';
+import { isTicketId, canonicalTicketId, stateHome, executionIdOf, HUMAN_DRAIN_OWNER, DRAIN_OWNER_RE, paths, readJsonSafe } from '../src/state.js';
 import { writeBrokerLog } from '../src/admission.js';
 import { leaseCheckCommand } from '../src/lease.js';
 import { resultCommand } from '../src/result.js';
@@ -32,7 +33,7 @@ import {
 } from '../src/remote-runner.js';
 import { parseReadinessArgs } from '../src/runner-readiness.js';
 import { gcCommand } from '../src/gc.js';
-import { loadGlobalConfig } from '../src/config.js';
+import { loadGlobalConfig, resolveTicketConfig } from '../src/config.js';
 import { runnerWatchCommand, runnerStatusCommand, runnerMarkCommand } from '../src/runner-watch.js';
 import { runnerBlockCommand } from '../src/runner-block.js';
 import { moveTicketCommand } from '../src/move-ticket.js';
@@ -51,6 +52,7 @@ import { ticketByKeyCommand } from '../src/ticket-by-key.js';
 import { doctorCommand } from '../src/doctor.js';
 import { jobCommand } from '../src/job.js';
 import fs from 'node:fs';
+import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 function usage() {
@@ -335,7 +337,17 @@ async function main() {
         process.stderr.write(`lane run: ${err.message}\n`);
         return 2;
       }
-      const result = await runCommand({
+      // PKG-719: once more with more memory after a memory kill; off with either right-size switch, for an exclusive and for a sim lane
+      const retryLimit = () => {
+        const cfg = loadGlobalConfig();
+        if (!cfg.rightSizeFromHistory) return null;
+        const resolved = resolveTicketConfig({ cwd: process.cwd(), repo: opts.repo, lane: opts.lane });
+        if (resolved.rightSize === false || resolved.exclusive || resolved.class === 'sim') return null;
+        return exclusiveBudget(detectResourceCapacity(), cfg).memoryBudgetBytes;
+      };
+      const readResult = (id) => readJsonSafe(path.join(paths(stateHome()).results, `${id}.json`));
+      const write = (line) => process.stderr.write(line);
+      const result = await runWithMemoryRetry(runCommand, {
         repo: opts.repo,
         lane: opts.lane,
         weightOverride: opts.weightOverride,
@@ -364,7 +376,7 @@ async function main() {
         avoidHosts: opts.avoidHosts,
         json: opts.json === true,
         cmd,
-      });
+      }, { readResult, retryLimit, write });
       return result.exitCode;
     }
     case 'status': {

@@ -2,6 +2,7 @@ import { classifyRow, percentile } from './estimates-history.js';
 import { WINDOW_RUNS, WINDOW_MS, runPeakCores } from './cpu-estimates.js';
 import { admissibleMemoryBytes, resolveTicketResources } from './resources.js';
 import { MEMORY_KILLED_REASON } from './reasons.js';
+import { MEMORY_RETRY_FACTOR } from './memory-kill.js';
 
 /**
  * BRAIN-550: reserve a lane's CPU from what its finished runs actually used (their time-weighted mean cores), not
@@ -64,6 +65,7 @@ const killedWithoutPeak = (r) => (r.signal === 'SIGKILL' || r.exit === 137 || r.
  * Pure: history rows -> Map<memoryNeedKey(repo, configLane ?? lane), { bytes, failedPeak }>. `bytes` is the learned figure, null below
  * RIGHT_SIZE_MIN_RUNS samples. `failedPeak` is the highest cgroup peak of a run in the window that did not pass and was not cancelled;
  * Infinity when such a run was killed (SIGKILL, exit 137, its group reaped or `memory-killed`) and kept no cgroup peak (PKG-715); else 0.
+ * `killFloor` (PKG-719) is the largest MEMORY_RETRY_FACTOR x cgroup peak of a `memory-killed` run in the window, else 0; an RSS peak never counts.
  */
 export function memoryNeeds(rows, { now = Date.now() } = {}) {
   const groups = new Map();
@@ -71,20 +73,21 @@ export function memoryNeeds(rows, { now = Date.now() } = {}) {
     if (!r || typeof r !== 'object' || !r.repo || !r.lane || (r.executor ?? 'local') !== 'local') continue;
     if (!Number.isFinite(r.endedAt) || now - r.endedAt > WINDOW_MS) continue;
     const key = memoryNeedKey(r.repo, r.configLane ?? r.lane);
-    const group = groups.get(key) ?? { samples: [], failedPeak: 0 };
+    const group = groups.get(key) ?? { samples: [], failedPeak: 0, killFloor: 0 };
     groups.set(key, group);
     if (passed(r)) {
       if (cgroupPeakOf(r) !== null && r.observedCpu?.samples >= RIGHT_SIZE_MIN_SAMPLES) group.samples.push({ endedAt: r.endedAt, peak: r.observedCgroupMemoryPeakBytes });
     } else if (r.cancelled !== true) {
       group.failedPeak = Math.max(group.failedPeak, killedWithoutPeak(r) ? Infinity : cgroupPeakOf(r) ?? 0);
+      if (r.reason === MEMORY_KILLED_REASON && cgroupPeakOf(r) !== null) group.killFloor = Math.max(group.killFloor, Math.ceil(MEMORY_RETRY_FACTOR * cgroupPeakOf(r)));
     }
   }
   const out = new Map();
-  for (const [key, { samples, failedPeak }] of groups) {
+  for (const [key, { samples, failedPeak, killFloor }] of groups) {
     const recent = samples.sort((a, b) => a.endedAt - b.endedAt).slice(-WINDOW_RUNS);
     const peak = recent.reduce((max, s) => Math.max(max, s.peak), 0);
     const bytes = recent.length >= RIGHT_SIZE_MIN_RUNS ? Math.max(MIN_LEARNED_MEMORY_BYTES, Math.ceil(peak * RIGHT_SIZE_MEMORY_FACTOR)) : null;
-    if (bytes !== null || failedPeak > 0) out.set(key, { bytes, failedPeak });
+    if (bytes !== null || failedPeak > 0) out.set(key, { bytes, failedPeak, killFloor });
   }
   return out;
 }
@@ -117,11 +120,12 @@ export function usualCpuCores(rows, { now = Date.now() } = {}) {
 /**
  * Pure: the memory a lease holds for a learned ticket. `declared` without a learned figure; a lane that failed above its figure keeps at least
  * `declared`. A smaller figure applies; a larger one only up to `admissible` (the room nobody here has asked for), never below `declared`,
- * and not at all when `admissible` is unknown.
+ * and not at all when `admissible` is unknown. PKG-719: never below the lane's `killFloor`, nor below `declared` when only that floor was learned.
  */
 export function learnedMemoryBytes({ need, declared, admissible }) {
-  if (!Number.isFinite(need?.bytes)) return declared;
-  const learned = need.failedPeak > need.bytes ? Math.max(need.bytes, declared) : need.bytes;
+  const killFloor = need?.killFloor ?? 0;
+  if (!Number.isFinite(need?.bytes) && !(killFloor > 0)) return declared;
+  const learned = Math.max(Number.isFinite(need.bytes) ? (need.failedPeak > need.bytes ? Math.max(need.bytes, declared) : need.bytes) : declared, killFloor);
   if (learned <= declared) return learned;
   return Number.isFinite(admissible) ? Math.max(declared, Math.min(learned, Math.floor(admissible))) : declared;
 }
@@ -133,10 +137,11 @@ export function learnedMemoryBytes({ need, declared, admissible }) {
  */
 export function memoryGrant({ ticket, cfg, needs, memoryInfo, others, now = Date.now() }) {
   const need = needs.get(memoryNeedKey(ticket.repoId, ticket.configLane ?? ticket.lane));
-  if (!Number.isFinite(need?.bytes)) return null;
+  const top = Math.max(Number.isFinite(need?.bytes) ? need.bytes : 0, need?.killFloor ?? 0);
+  if (!(top > 0)) return null;
   const declared = resolveTicketResources({ weight: ticket.weight, memoryBytes: ticket.resources?.memoryBytes, defaultMemoryBytesPerWeight: cfg.defaultMemoryBytesPerWeight }).memoryBytes;
-  const admissible = need.bytes > declared ? admissibleMemoryBytes({ memoryInfo, heldLeases: others, cfg, now }) : null;
-  return { declared, learned: need.bytes, granted: learnedMemoryBytes({ need, declared, admissible }) };
+  const admissible = top > declared ? admissibleMemoryBytes({ memoryInfo, heldLeases: others, cfg, now }) : null;
+  return { declared, learned: top, granted: learnedMemoryBytes({ need, declared, admissible }) };
 }
 
 /**
