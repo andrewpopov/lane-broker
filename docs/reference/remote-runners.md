@@ -71,7 +71,7 @@ What a remote run does:
    `headroom` (BRAIN-506: the room this runner's own admission would see for
    a ticket at the default `laneNice`, `budget − projectBusy` over its held
    leases with the same `leaseDemand` charges and preemptible discount, via
-   admission's `cpuHeadroomCores`; from the supervisor's stored sample when it
+   admission's `projectCpuHeadroom`; from the supervisor's stored sample when it
    is fresh, else from a read-only host measurement taken by the probe; the
    larger of reserved and the 1-minute load average only when no sample can be
    taken; available memory minus the memory reserve; the probe also reports

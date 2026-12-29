@@ -17,6 +17,7 @@ import { CPU_LIMIT_MODES, MEMORY_LIMIT_MODES, MIN_CPU_GRANT_CORES } from './cpu-
 import { readOfflineMarks, applyOfflineMarks } from './runner-offline.js';
 import { CONFIG_OVERLAY_DIR, LIVE_RELOAD_KEYS, isPlainObject, loadOverlayLayers, noEndNotices, overlaysSetting, parseConfigFile } from './config-overlays.js';
 import { validatePullLimits } from './config-pull-limits.js';
+import { validateDemand } from './config-demand.js';
 
 /** The largest delay Node's setTimeout honours; above it the timer fires after 1 ms. */
 const MAX_TIMER_MS = 2_147_483_647;
@@ -75,6 +76,7 @@ export const DEFAULT_GLOBAL_CONFIG = {
   settledDemandWindowMs: 180_000,
   settledDemandHeadroom: 1.25,
   settledDemandFloorFraction: 0.5,
+  cpuLearning: 'off', // PKG-735: "on" counts a settled run at its lane's usual use here (docs/reference/cpu-claims.md)
   // BRAIN-433: charge a lane its history-informed CPU (p90 of its recent runs' mean cores, capped at its
   // declaration) instead of the declaration, once it has historyDemandMinRuns successful runs.
   historyDemandEnabled: true,
@@ -437,14 +439,7 @@ function validateGlobalConfig(cfg, sourcePath) {
     cfg.schedulerMode === 'shadow' || cfg.schedulerMode === 'active',
     `${sourcePath}: "schedulerMode" must be "shadow" or "active"`,
   );
-  assert(typeof cfg.settledDemandEnabled === 'boolean', `${sourcePath}: "settledDemandEnabled" must be a boolean`);
-  assert(Number.isFinite(cfg.settledDemandSettleMs) && cfg.settledDemandSettleMs >= 0, `${sourcePath}: "settledDemandSettleMs" must be a non-negative number`);
-  assert(Number.isFinite(cfg.settledDemandWindowMs) && cfg.settledDemandWindowMs > 0, `${sourcePath}: "settledDemandWindowMs" must be a positive number`);
-  assert(Number.isFinite(cfg.settledDemandHeadroom) && cfg.settledDemandHeadroom >= 1, `${sourcePath}: "settledDemandHeadroom" must be a number >= 1`);
-  assert(
-    Number.isFinite(cfg.settledDemandFloorFraction) && cfg.settledDemandFloorFraction >= 0 && cfg.settledDemandFloorFraction <= 1,
-    `${sourcePath}: "settledDemandFloorFraction" must be a number in [0, 1]`,
-  );
+  validateDemand(cfg, sourcePath, assert);
   assert(Number.isInteger(cfg.resultCacheTtlSec) && cfg.resultCacheTtlSec >= 0, `${sourcePath}: "resultCacheTtlSec" must be a non-negative integer (0 disables the result cache)`);
   assert(Number.isInteger(cfg.knownRedTtlSec) && cfg.knownRedTtlSec >= 0, `${sourcePath}: "knownRedTtlSec" must be a non-negative integer (0 disables the known-red refusal)`);
   assert(typeof cfg.historyDemandEnabled === 'boolean', `${sourcePath}: "historyDemandEnabled" must be a boolean`);

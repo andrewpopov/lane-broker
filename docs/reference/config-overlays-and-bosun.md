@@ -54,7 +54,7 @@ the agent or any supervisor: the supervisor's poll loop re-reads the config ever
 claim and device-gate sample, keeping its last good config if the file cannot be read. The list is the exported `LIVE_RELOAD_KEYS` and appears as `liveReload` in `lane config effective --json`:
 
 `capacity`, `cpuAdmissionPercent`, `cpuReserveCores`, `memoryReserveBytes`, `schedulerMode`, `sampleMs`, `laneNice`,
-`priorityNice`, `localExecution`, `deviceGates`.
+`priorityNice`, `localExecution`, `deviceGates`, `cpuLearning`.
 
 A lane that is already running keeps the nice, the CPU quota and the heartbeat (from `sampleMs`) it got at spawn; the new values
 apply to the next lane that starts. Every other key is read when a process starts or needs it, so a change reaches new processes but is not a promise for

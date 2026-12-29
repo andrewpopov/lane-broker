@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import { paths, atomicWriteJson, readJsonSafe, fingerprintOf } from './state.js';
 import { sampleHostCpu } from './cpu.js';
-import { peekCpuEstimates, lookupEstimate, clampEstimate, raiseEstimate } from './cpu-estimates.js';
+import { peekCpuEstimates, lookupEstimate, clampEstimate, raiseEstimate, peekUsualCpuCores } from './cpu-estimates.js';
 import { isPriorityTier, priorityOf, tierRank } from './priority.js';
 import { evaluateMemoryAdmission, resolveTicketResources, leaseCpuCores, elasticClaimRange } from './resources.js';
 
@@ -80,8 +80,12 @@ export { OBSERVED_HISTORY_MAX } from './observed.js';
 function recentObservedCores(lease, now, windowMs, current) {
   const history = Array.isArray(lease.observedCpuHistory) ? lease.observedCpuHistory : [];
   const inWindow = history.filter((h) => h && Number.isFinite(h.at) && Number.isFinite(h.cores) && h.cores >= 0 && now - h.at <= windowMs);
-  return { count: inWindow.length, peak: Math.max(current, ...inWindow.map((h) => h.cores)) };
+  const mean = inWindow.length > 0 ? inWindow.reduce((sum, h) => sum + h.cores, 0) / inWindow.length : current;
+  return { count: inWindow.length, peak: Math.max(current, ...inWindow.map((h) => h.cores)), mean };
 }
+
+/** PKG-735: a run is counted at its lane's usual use only this long after its start, and never before it is settled. */
+export const LEARNED_SETTLE_MS = 120_000;
 
 /**
  * BRAIN-354: a lease's CPU demand and the basis it was charged on. A SETTLED lease (admitted at
@@ -100,8 +104,11 @@ export function leaseDemandBasis(lease, now = Date.now(), cfg, budget) {
   const unsettled = { demand: Math.max(observed, estimated), basis: 'cold' };
   if (cfg?.settledDemandEnabled !== true) return unsettled;
   if (!Number.isFinite(lease.admittedAt) || now - lease.admittedAt < cfg.settledDemandSettleMs) return unsettled;
-  const { count, peak } = recentObservedCores(lease, now, cfg.settledDemandWindowMs, observed);
+  const { count, peak, mean } = recentObservedCores(lease, now, cfg.settledDemandWindowMs, observed);
   if (count < 2) return unsettled;
+  // PKG-735: a settled run of a lane with a usual figure counts at it, never under half its grant nor under its own window mean (even above the grant)
+  const usual = lease.class !== 'sim' && lease.exclusive !== true && now - lease.admittedAt >= LEARNED_SETTLE_MS ? peekUsualCpuCores(lease, cfg, now) : null;
+  if (usual !== null) return { demand: Math.max(Math.min(cold, Math.max(cold * Math.max(0.5, cfg.settledDemandFloorFraction), usual)), mean), basis: 'learned' };
   const padded = Math.min(cold, Math.max(cold * cfg.settledDemandFloorFraction, peak * cfg.settledDemandHeadroom));
   return { demand: Math.max(observed, padded), basis: 'settled' };
 }
@@ -281,10 +288,17 @@ export function headClearWithoutBypass(headFloorCores, heldLeases, cpuSample, ga
   return gateClear && !cooldownActive(rest, cfg, now) && projectBusy(Math.max(externalFloor, externalBusy - unobserved), rest, headFloorCores, now, cfg, budget) <= budget;
 }
 
-/** BRAIN-506: the cores a zero-claim candidate would still fit, by admission's own projection (the runner's headroom probe reports this). */
-export function cpuHeadroomCores(cpuSample, heldLeases, cfg, now = Date.now()) {
+/**
+ * BRAIN-506: the cores a zero-claim candidate would still fit, by admission's own projection (the runner's headroom probe reports this). PKG-735: from
+ * the same reading and time, `signedCpuCores` (negative when over budget) and, once any lease is learned, what every
+ * held lease was charged (`chargedCpu`, by lane id), for adding back once it ends.
+ */
+export function projectCpuHeadroom(cpuSample, heldLeases, cfg, now = Date.now()) {
   const { externalBusy, budget } = hostCpuLoad(cpuSample, heldLeases, cfg, now);
-  return Math.max(0, budget - projectBusy(externalBusy, heldLeases, 0, now, cfg, budget));
+  const signedCpuCores = budget - projectBusy(externalBusy, heldLeases, 0, now, cfg, budget);
+  const charges = heldLeases.map((l) => [l.id, leaseDemandBasis(l, now, cfg, budget)]);
+  const chargedCpu = new Map(charges.some(([, c]) => c.basis === 'learned') ? charges.map(([id, c]) => [id, c.demand]) : []);
+  return { cpuCores: Math.max(0, signedCpuCores), signedCpuCores, chargedCpu };
 }
 
 export const KNOWN_BIAS_NOTE = 'self-subtracted-when-observed';

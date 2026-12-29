@@ -636,7 +636,7 @@ export function historyRow(ticket, result, { fallbackReason, lease, contentKey =
     ...(ticket.localFirst ? { localFirst: true } : {}),
     ...(ticket.exclusive === true ? { exclusive: true } : {}),
     weight: ticket.weight,
-    resources: ticket.resources,
+    resources: ticket.resources, ...(ticket.dispatchedAs && { submittedCpuCores: ticket.dispatchedAs.submittedCpuCores }),
     // BRAIN-550: what admission was asked for (right-sized from history), and the declaration it replaced when they differ
     ...(Number.isFinite(ticket.resources?.cpuCores) ? { requestedCpuCores: ticket.resources.cpuCores } : {}),
     ...(ticket.declaredCpuCores !== undefined ? { declaredCpuCores: ticket.declaredCpuCores } : {}),

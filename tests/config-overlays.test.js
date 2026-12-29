@@ -339,6 +339,7 @@ const LIVE_VALUES = {
   priorityNice: [{ high: 5 }, { high: 2, low: 19 }],
   localExecution: ['allowed', 'refused'],
   deviceGates: [{ thermal: { maxPressureLevel: 1 } }, { thermal: { maxPressureLevel: 2 } }],
+  cpuLearning: ['off', 'on'],
 };
 
 test('the live-reload table here covers exactly LIVE_RELOAD_KEYS', () => {
