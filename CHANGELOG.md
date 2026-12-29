@@ -8,6 +8,10 @@ reference restates it as of the installed 0.34.0.** Its release commits
 (`lane-broker <version> (...)`) are the other release-by-release source; this
 changelog keeps the fleet-specific incidents and install notes that are not there.
 
+## 1.0.0
+
+- `lane status` names who uses the machine outside every lease: program, account, start time and, on Linux, the script after an interpreter and the working folder. It no longer prints any command line, which can hold a key: `cmd` is gone from `lane status --json`, and `program`, `user` and `startedAt` replace it. (#459)
+
 ## 0.158.1
 
 - `localLanes`: a test whose lane is added to the list while it waits in the pull queue now runs here when its wait ends; a local run's pipeline asks for its lease's exception before every phase, so a supervisor that dies during setup leaves the command unstarted; and a list naming an owner or repository that cannot exist (upper case, `*`, `..`) is set aside with the existing warning. (#461)
