@@ -34,9 +34,12 @@ export async function startAgent({ remoteRoot, config, version, log = (line) => 
   const readBrokerConfig = brokerConfigReader({ log });
   let budget;
   // PKG-723: every offer, an injected one too, is capped under the config it was measured under, read once before the measuring.
+  // PKG-722: the supervisors' capacity is read once per offer, and the cap's demand and fallback follow that same reading.
   const claimFiguresOf = async (pending) => {
     const cfg = readBrokerConfig();
-    return budget.cap(await (figures ?? ((p) => claimFigures({ cfg, host: driver.supervisorHost(), ...p })))(pending), cfg);
+    if (figures) return budget.cap(await figures(pending), cfg);
+    const host = driver.supervisorHost();
+    return budget.cap(await claimFigures({ cfg, host, ...pending }), cfg, host);
   };
   const isDrainingNow = draining ?? (() => isDraining(config.stateDir));
   const waker = new Waker();

@@ -3,7 +3,7 @@ import { paths, atomicWriteJson, readJsonSafe, fingerprintOf } from './state.js'
 import { sampleHostCpu } from './cpu.js';
 import { peekCpuEstimates, lookupEstimate, clampEstimate, raiseEstimate, peekUsualCpuCores } from './cpu-estimates.js';
 import { isPriorityTier, priorityOf, tierRank } from './priority.js';
-import { evaluateMemoryAdmission, resolveTicketResources, leaseCpuCores, elasticClaimRange } from './resources.js';
+import { cpuBudgetCores, evaluateMemoryAdmission, resolveTicketResources, leaseCpuCores, elasticClaimRange } from './resources.js';
 
 /**
  * Cold-start CPU-core estimate for a lease with no observed measurement yet.
@@ -330,11 +330,9 @@ function candidatePriorityOf(ref) {
   return Number.isInteger(ref?.nice) && isPriorityTier(ref.priorityAdmitted) ? { nice: ref.nice, tier: ref.priorityAdmitted } : null;
 }
 
-/** The CPU-core budget for ALL work on the host: the smaller of the percent budget and all-cores-minus-reserve. */
+/** The CPU-core budget for ALL work on the host: `cpuBudgetCores` at the host's cores (PKG-722: the whole host when bosun's grant is enforced). */
 export function cpuBudget(cpuSample, cfg) {
-  const percentBudget = (cfg.cpuAdmissionPercent / 100) * cpuSample.cores;
-  const reserveBudget = Math.max(0, cpuSample.cores - (cfg.cpuReserveCores ?? 0));
-  return Math.min(percentBudget, reserveBudget);
+  return cpuBudgetCores({ cpuCores: cpuSample.cores, hostCpuCores: cpuSample.cores }, cfg);
 }
 
 /** A ticket's CPU claim as admission computes it (resolved resources, history-or-declared estimate), with its source. */

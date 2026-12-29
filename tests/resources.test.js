@@ -13,6 +13,8 @@ import {
   parseCpuSet,
   resolveTicketResources,
 } from '../src/resources.js';
+import { cpuBudget } from '../src/admission.js';
+import { DEFAULT_GLOBAL_CONFIG } from '../src/config.js';
 
 delete process.env.LANE_BROKER_TEST_HOST_CORES;
 delete process.env.LANE_BROKER_TEST_HOST_MEMORY;
@@ -274,6 +276,23 @@ test('the static budget of our own work is min(own cap, host - reserve, percent 
   assert.equal(effectiveWeightCapacity({ capacity: 'auto', cpuReserveCores: 6 }, host), 10);
   assert.equal(effectiveWeightCapacity({ capacity: 'auto', cpuReserveCores: 0 }, host), 12);
   assert.equal(cpuBudgetCores({ cpuCores: 16 }, { cpuReserveCores: 6, cpuAdmissionPercent: 100 }), 10);
+});
+
+test('PKG-722 with budgetEnforce on, the static budget is our own capacity under the quota, whatever the percent and the reserve', () => {
+  const host = { cpuCores: 12, hostCpuCores: 16 };
+  const budget = (budgetEnforce, cpuReserveCores, cpuAdmissionPercent) => cpuBudgetCores(host, { cpuReserveCores, cpuAdmissionPercent, lanePull: { budgetEnforce } });
+  assert.deepEqual([budget(true, 6, 100), budget(true, 0, 40), budget(true, 15, 10)], [12, 12, 12]);
+  assert.deepEqual([budget(false, 6, 100), budget(false, 0, 50)], [10, 8], 'enforcement off: as before');
+});
+
+test('PKG-722 admission\'s cpuBudget is cpuBudgetCores at the host\'s cores, with enforcement on and off and 40% in the config', () => {
+  for (const budgetEnforce of [true, false]) {
+    for (const cpuReserveCores of [0, 3]) {
+      const cfg = { ...DEFAULT_GLOBAL_CONFIG, cpuAdmissionPercent: 40, cpuReserveCores, lanePull: { ...DEFAULT_GLOBAL_CONFIG.lanePull, budgetEnforce } };
+      assert.equal(cpuBudget({ cores: 12 }, cfg), cpuBudgetCores({ cpuCores: 12 }, cfg), JSON.stringify({ budgetEnforce, cpuReserveCores }));
+    }
+  }
+  assert.equal(cpuBudget({ cores: 12 }, { ...DEFAULT_GLOBAL_CONFIG, cpuAdmissionPercent: 40, lanePull: { ...DEFAULT_GLOBAL_CONFIG.lanePull, budgetEnforce: true } }), 12, 'admission does not refuse work for the 40%');
 });
 
 test('a sample persisted without capCores, or at another capacity, does not match this one', () => {

@@ -311,8 +311,11 @@ export function effectiveWeightCapacity(cfg, host) {
  * Extracted so every caller that needs a runner's/host's static CPU budget
  * (`checkResourceBudget` below, and BRAIN-320 S1a's `remote-probe` capacity
  * report) shares this one formula instead of each re-deriving it.
+ * PKG-722: with `lanePull.budgetEnforce` true, bosun's grant bounds the claims, so neither the percent nor the reserve limits processors here:
+ * the budget is the capacity under our own processor quota.
  */
 export function cpuBudgetCores(host, globalCfg) {
+  if (globalCfg.lanePull?.budgetEnforce === true) return host.cpuCores;
   const percent = (globalCfg.cpuAdmissionPercent / 100) * (host.hostCpuCores ?? host.cpuCores);
   return Math.max(0, Math.min(unreservedCores(host, globalCfg), percent));
 }

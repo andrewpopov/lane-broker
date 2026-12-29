@@ -116,7 +116,7 @@ Every key the loader (`src/config.js`) accepts, with its type or range and its d
 | `localFallbackWhenUnreachable` | boolean | `false` |
 | `localFallbackAfterMs` | positive integer | `600000` |
 | `blobGc`, `budgetEnforce` | boolean | `true`, `false` |
-| `budgetFallback` | object of optional `cpuCores` (a number of at least `0.25`, decimals allowed) and `memoryBytes` (positive integer): with `budgetEnforce` true, the limit of a runner under bosun whose grant is missing or expired | unset (each figure half of the standalone one) |
+| `budgetFallback` | object of optional `cpuCores` (a number of at least `0.25`, decimals allowed) and `memoryBytes` (positive integer): with `budgetEnforce` true, the limit of a runner with no bosun or whose bosun grant is missing or expired; a `cpuCores` as large as the machine's processors or larger is taken as half of them (PKG-722) | unset (each figure half of the standalone one) |
 | `blobRefreshAfterDays` | positive integer | `7` |
 | `rowRetentionMs` | positive integer | `604800000` |
 | `ledgerRetentionMs` | integer of at least `3024000000` (35 days) | `3888000000` |
@@ -317,7 +317,10 @@ that runner is skipped, and when every runner is never-fits the existing
 point-in-time reading, so a transient outside-memory spike can read as never-fits.
 
 `cpuAdmissionPercent` and `cpuReserveCores` retain CPU headroom for interactive
-work. Both are measured against the whole machine's processors, not this account's
+work, except with `lanePull.budgetEnforce` true: then bosun's grant (or, with no
+grant or no bosun, `lanePull.budgetFallback`) bounds the processors a claim offers,
+and neither key limits processors, whether set in `config.json` or an overlay; the
+CPU budget is this account's own cap (PKG-722). Otherwise both are measured against the whole machine's processors, not this account's
 CPU quota or cpuset. The budget for ALL work on the machine, other users' included,
 is the smaller of host cores minus `cpuReserveCores` and `cpuAdmissionPercent` of
 host cores. The broker's own leases are also held to its own cap (the quota or
