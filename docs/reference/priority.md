@@ -279,15 +279,19 @@ nothing. So one project cannot take every test place:
   for the repo's group when that group has no work key. In a group that has work keys, a repo-only test ranks there but
   never counts and is never held: a test with no known project is never held by a max. **Running** is the tests that
   count, claimed or running, `urgent` ones too.
-- **Max.** A waiting test of a group at its max is not claimed and holds no cores back; it can go when one finishes or
-  its lease ends. A max set below the running number stops nothing that runs, only new claims. Two agents claiming at
+- **Max.** A waiting test of a group at its max is not claimed and holds no cores back; it can go when one stops
+  counting. An expired lease alone frees no place: the reaper first requeues a claimed test whose lease ran out, and
+  counts a running one as lost only after `lost_after` without a renewal
+  ([runbook](../guides/lane-dispatch-db-runbook.md)). A max set below the running number stops nothing that runs, only new claims. Two agents claiming at
   the same moment cannot both take a group's last place: while some group has a max, claims take one lock for the count
   (`lane_focus_count`) and so run one after the other. With no max set they do not wait for each other.
 - **Target.** Tests that count for a group below its target rank before all others except `urgent`; among them the group
-  order holds. At the target the usual group order is back.
+  order holds. At the target the usual group order is back. In a group that has both work keys and
+  repo-only tests, only the keyed ones get this rank: below the target a keyed low goes before a repo-only high of the
+  same group, and a waiting keyed test can make a runner hold cores back from its own group's repo-only tests.
 - **`urgent`.** Priority 9 passes a max and ranks first, with any number of groups, in the claim and in the hold for a
   waiting head.
-- A lapsed or switched-off list has no limits. The low hold is unchanged. A change to the list waits for the claims in
+- A lapsed or switched-off list has no limits. A change to the list waits for the claims in
   flight (`lane_focus_config`, shared in `ld_claim`, exclusive in the three setters), so every later claim reads it.
   `ld_claimable_count` knows no max and may count a test that is held.
 
@@ -302,12 +306,12 @@ bring the old list back.
   (`starve_horizon_s`; never one with `ages = false`) ranks with the first group and can be kept room for like one; the
   low-hold rule below still applies to a low inside that group.
 - **Low hold.** While the list is in force with `low_hold_s` above 0, a waiting low test (priority 0-3) sorts after
-  every other test of its group until it has waited that long, then takes its usual place. A ticket that does not age
+  every other test of the same rank (its group, or the part of it that a target puts first) until it has waited that long, then takes its usual place. A ticket that does not age
   stays behind. A low test makes no runner hold cores back, at any age.
 - **Reserve.** When the first ticket a runner could ever fit is priority 9 or in a group above the last and does not fit
   now, the runner holds back at once instead of after an hour, but only while it runs a claim of its own whose end can
-  make room, and only against a lower group: tests of one group never hold each other back this way, and nothing holds
-  back priority 9. A ticket the runner cannot run (tags, tools, repo, class, total size) holds nothing. With no list in
+  make room, and only against a lower group: tests of the same rank never hold each other back this way (for a
+  group below its target see **Target**), and nothing holds back priority 9. A ticket the runner cannot run (tags, tools, repo, class, total size) holds nothing. With no list in
   force there is no immediate hold.
 - **`urgent`.** `lane run --priority urgent` is priority 9 in the pull queue. It is for release tests and fixes that
   keep a live service up, nothing else. A caller checks for the `priority-urgent/1` capability first: an older
