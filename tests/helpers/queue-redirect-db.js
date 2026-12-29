@@ -18,6 +18,7 @@ export async function connect(config) {
   client.query = (sql, ...rest) => {
     const text = typeof sql === 'string' ? sql : sql?.text;
     const stalled = typeof text === 'string' && process.env.LANE_TEST_QUEUE_STALL && text.includes(process.env.LANE_TEST_QUEUE_STALL);
+    if (stalled && process.env.LANE_TEST_QUEUE_FAILED) fs.appendFileSync(process.env.LANE_TEST_QUEUE_FAILED, `stalled ${sql?.query_timeout ?? 'unlimited'}\n`);
     if (stalled) return query(typeof sql === 'string' ? 'SELECT pg_sleep(60)' : { text: 'SELECT pg_sleep(60)', query_timeout: sql.query_timeout });
     const injected = typeof text === 'string' ? failing.find((name) => text.includes(name)) : undefined;
     if (injected === undefined) return query(sql, ...rest);

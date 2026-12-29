@@ -79,6 +79,7 @@ export async function pullE2E(t, w, { load, pullRunner = true, pushRunner = fals
     supervisorExits: () => (fs.existsSync(exits) ? fs.readFileSync(exits, 'utf8').split('\n').filter((line) => line.includes('supervisor.js')).map((line) => Number(line.split(' ').at(-1))) : []),
     unpauseLocal: () => fs.rmSync(pause, { force: true }),
     injectedFailures: (name) => (fs.existsSync(failed) ? fs.readFileSync(failed, 'utf8').split('\n').filter((line) => line === name).length : 0),
+    stalledQueryLimits: () => (fs.existsSync(failed) ? [...fs.readFileSync(failed, 'utf8').matchAll(/^stalled (.+)$/gmu)].map((match) => Number(match[1])) : []),
     queueCalls: () => queueConnectTimes().length,
     queueConnectTimes,
     lane,

@@ -420,6 +420,6 @@ for (const [name, scenario] of Object.entries(SCENARIOS)) test(name, (t) => scen
 
 for (const [file, mutation, name] of CANARIES) {
   test(`canary (${file}): with "${mutation[0].slice(0, 60)}" mutated, "${name.slice(0, 70)}" fails`, async (t) => {
-    await assertCanaryFails(file, mutation, (load) => SCENARIOS[name](load, t), /^(Error: )?42883|^42883|QueueError|Query read timeout/);
+    await assertCanaryFails(file, mutation, (load) => SCENARIOS[name](load, t), /^(Error: )?42883|^42883|ld_enqueue_fenced failed|Query read timeout/);
   });
 }

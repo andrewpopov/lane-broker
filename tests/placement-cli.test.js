@@ -232,7 +232,9 @@ const SCENARIOS = {
     assert.equal(res.code, 75, res.stderr);
     assert.ok(elapsedMs < scaledMs(3000) + 6000, `the probe held the run for ${elapsedMs}ms against a 3 s budget`);
     assert.equal(await ticketCount(w), 1, 'nothing was submitted');
-    assert.equal(stalled.queueCalls(), 1, 'the probe was given the run budget, so it was not retried');
+    assert.equal(stalled.queueCalls(), 1, 'the probe was not retried');
+    const [limitMs] = stalled.stalledQueryLimits();
+    assert.ok(limitMs > 0 && limitMs < 3000, `the probe was given ${limitMs} ms, not what was left of the 3 s budget`);
   },
 
   'the supervisor checks an applied alias again before it enqueues: a check it cannot make is 75 with nothing queued or run': async (load, w, t) => {
