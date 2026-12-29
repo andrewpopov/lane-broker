@@ -135,6 +135,7 @@ describe('lane schema versioning', { skip: pgSkipOption, timeout: 120000 }, () =
     const dir = fixtureDir();
     removeMigrationsFrom(dir, 13);
     fs.copyFileSync(new URL('./fixtures/lane-v12-functions.sql', import.meta.url), path.join(dir, 'functions.sql'));
+    fs.writeFileSync(path.join(dir, 'functions-focus.sql'), '-- v12 had no functions-focus.sql: its ld_claim is the one in functions.sql\n');
     await applyMigrations(c, { dir });
     assert.deepEqual(await versions(c), Array.from({ length: 12 }, (_, i) => i + 1));
     const { rows: [{ db }] } = await c.query('SELECT current_database() AS db');
@@ -165,6 +166,7 @@ describe('lane schema versioning', { skip: pgSkipOption, timeout: 120000 }, () =
     const dir = fixtureDir();
     removeMigrationsFrom(dir, 15);
     fs.copyFileSync(new URL('./fixtures/lane-v14-functions.sql', import.meta.url), path.join(dir, 'functions.sql'));
+    fs.writeFileSync(path.join(dir, 'functions-focus.sql'), '-- v14 had no functions-focus.sql: its ld_claim is the one in functions.sql\n');
     assert.equal((await applyMigrations(c, { dir })).version, 14);
     const old = randomUUID();
     await c.query(`INSERT INTO lane_dispatch.tickets (id, owner, repo_key, lane, lane_key, binding, header, snapshot, cpu_cores, memory_bytes, incarnation)

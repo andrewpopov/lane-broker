@@ -731,7 +731,7 @@ test('canary: with the in-transaction held-ticket check removed, the race scenar
 });
 
 test('ld_claim takes the principal row lock that remove relies on', () => {
-  const functions = fs.readFileSync(new URL('../sql/lane/functions.sql', import.meta.url), 'utf8');
+  const functions = fs.readFileSync(new URL('../sql/lane/functions-focus.sql', import.meta.url), 'utf8'); // PKG-753 moved ld_claim there
   const claim = functions.slice(functions.indexOf('FUNCTION lane_dispatch.ld_claim('));
   const body = claim.slice(0, claim.indexOf('$$;'));
   assert.match(body, /FROM lane_dispatch\.principals p WHERE p\.login_role = session_user AND p\.kind = 'agent' FOR UPDATE/);

@@ -131,11 +131,13 @@ const GUARDS = {
 };
 
 const CLAIM_DENIED = "     AND NOT lane_dispatch.denied(v_deny, lane_dispatch.ticket_repo(t.header), t.lane, t.requires)\n";
+// PKG-753: the focus max condition sits between the deny line and the weight fit in the claim query.
+const CLAIM_FULL = "     AND (t.priority >= 9 OR cardinality(v_full) = 0 OR NOT coalesce(lane_dispatch.focus_group(t.header, v_focus, v_levels) = ANY (v_full), false))\n";
 const CANARIES = [
   [DENY_REPO, "RETURN coalesce(p_deny, '{}') && (", "RETURN false AND coalesce(p_deny, '{}') && ("],
   [DENY_LANE, "'lane:' || p_repo_name || '/' || p_lane", "'lane:' || p_repo_name || '/' || p_repo_name"],
   [DENY_REQ, "|| coalesce(p_requires, '{}'));\nEND $$;\n\n-- BRAIN-2082: the runner", ");\nEND $$;\n\n-- BRAIN-2082: the runner"],
-  [DENY_REPO, `${CLAIM_DENIED}     AND lane_dispatch.ticket_weight(t.header, p_weight_limit)`, '     AND lane_dispatch.ticket_weight(t.header, p_weight_limit)'],
+  [DENY_REPO, `${CLAIM_DENIED}${CLAIM_FULL}     AND lane_dispatch.ticket_weight(t.header, p_weight_limit)`, `${CLAIM_FULL}     AND lane_dispatch.ticket_weight(t.header, p_weight_limit)`],
   [HEAD, `p_capacity_mem, p_free_mem)\n     AND (t.id = v_t.id OR t.priority >= 4 OR v_low_hold = interval '0')\n     AND NOT (t.lane_key = ANY (coalesce(p_held_keys, '{}')))\n     AND t.requires <@ coalesce(p_has_tools, '{}')\n${CLAIM_DENIED}`, `p_capacity_mem, p_free_mem)\n     AND (t.id = v_t.id OR t.priority >= 4 OR v_low_hold = interval '0')\n     AND NOT (t.lane_key = ANY (coalesce(p_held_keys, '{}')))\n     AND t.requires <@ coalesce(p_has_tools, '{}')\n`],
   [NEEDED, "AND NOT lane_dispatch.denied(v_deny, lane_dispatch.ticket_repo(t.header), t.lane, t.requires));", ');'],
   [EMPTY, "SELECT r.protocol, r.deny, r.drain_until INTO v_protocol, v_deny, v_drain_until", "SELECT r.protocol, '{repo:repoB}'::text[], r.drain_until INTO v_protocol, v_deny, v_drain_until"],

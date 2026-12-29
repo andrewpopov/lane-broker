@@ -36,7 +36,7 @@ try { console.log(JSON.stringify(await applyMigrations(c))); } finally { await c
 ```
 
 It prints `{"version":N,"applied":[...]}`. A run with nothing new prints `"applied":[]` and only re-applies the function files, `functions.sql` and `functions-focus.sql`, in one transaction.
-Never apply `functions.sql` by itself with `psql`: its `ld_claim` needs `focus_name` from `functions-focus.sql`, and every claim would fail.
+Never apply either file by itself with `psql`: `ld_claim` is in `functions-focus.sql` (PKG-753) and calls helpers that `functions.sql` defines, so a claim would fail or run an older body.
 
 ## Cluster-level privileges
 
@@ -308,3 +308,17 @@ It prints `{ version: 10, applied: [...] }` and is safe to repeat. An agent that
 ## Runner blocks (migrations 019 and 020)
 
 `019-runner-drain.sql` adds `runners.drain_until`, which `ld_claim` reads: a runner whose value is in the future gets no new ticket. `020-block-tests.sql` adds `drain_reason`, `drain_by` and `drained_at`, adds `ld_set_drain(host, interval, reason, by)` (a NULL interval stores `infinity`) and `ld_clear_drain(host)`, and keeps the two-argument `ld_set_drain` (NULL lifts; a duration records the caller's login as `by`). The setter raises until `functions.sql` has installed an `ld_claim` that reads `drain_until`. All are for `lane_admin` only; `ld_runner_drains` (`lane_submit`, `lane_admin`) also returns `reason`, `by` and `since`. Neither touches a role. `lane runner block-tests` needs 020. To undo, run `lane runner allow-tests` on every blocked host; the columns can stay.
+
+## Focus limits (migration 025)
+
+`025-focus-limits.sql` adds `cluster.focus_limits jsonb NOT NULL DEFAULT '[]'` (a JSON array) and widens `cluster_focus_group_count_check` to 1 to 40 groups. It changes only the table and touches no role. The function files then replace `ld_set_focus_groups(jsonb, int)` with `ld_set_focus_groups(groups, low_hold_s DEFAULT 0, limits DEFAULT '[]')` (`lane_admin` only). `functions-focus.sql` now also holds `ld_focus`, `ld_set_focus` and `ld_focus_off`, moved from migration 023 with their grants, and `ld_claim`, moved from `functions.sql`. The rules are in [priority](../reference/priority.md). `ld_claim` takes the advisory lock `lane_focus_config` shared before any row lock, and the three setters take it exclusive. While some group has a max, every claim also takes `lane_focus_count` exclusive until it commits. So a change of the list waits for open claims, and a claim waits for an open change: keep admin transactions that set the list short.
+
+Apply it with `applyMigrations` like every migration: first on a restored copy, then on the live queue as `lane_migrate`. Applying it to the live queue is a write to a production database and needs the owner's own yes.
+
+**Rollback.** Migrations have no way down, and an older checkout refuses a newer schema. So the revert keeps `025-focus-limits.sql`: the column and the wider check stay. It also keeps `ld_focus`, `ld_set_focus` and `ld_focus_off` in `functions-focus.sql`, with the bodies and grants of 023, because no migration will run to bring them back. Then, on the live queue, with the owner's yes:
+
+1. `SELECT lane_dispatch.ld_focus_off(true);` clears the groups and the limits, so nothing is held any more.
+2. In one transaction: `DROP FUNCTION lane_dispatch.ld_set_focus_groups(jsonb, int, jsonb);`, then apply the reverted function files. They bring back the two-argument form and its grant (PKG-752). Without the drop, a call with two arguments fits both forms and fails.
+3. Check that `lane_admin` can call `ld_set_focus_groups(groups, 0)`, then run `SELECT lane_dispatch.ld_focus_off(false);`. The next run of the publisher sets the list again.
+
+`tests/lane-dispatch-focus.test.js` runs these steps with the base release's two-argument setter (`tests/fixtures/lane-v24-set-focus-groups.sql`), and checks that leaving out the drop makes them fail.

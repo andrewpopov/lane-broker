@@ -183,8 +183,9 @@ const CANARIES = [
 ];
 
 test('the head query shares the claim query\'s eligibility and order, so the reservation never names a ticket the claim would rank differently', () => {
-  const sql = fs.readFileSync(new URL('../sql/lane/functions.sql', import.meta.url), 'utf8');
-  const body = sql.slice(sql.indexOf('CREATE OR REPLACE FUNCTION lane_dispatch.ld_claim('), sql.indexOf('CREATE OR REPLACE FUNCTION lane_dispatch.ld_start('));
+  const sql = fs.readFileSync(new URL('../sql/lane/functions-focus.sql', import.meta.url), 'utf8'); // PKG-753 moved ld_claim there
+  const start = sql.indexOf('CREATE OR REPLACE FUNCTION lane_dispatch.ld_claim(');
+  const body = sql.slice(start, sql.indexOf('END $$;', start));
   const queries = [...body.matchAll(/FROM lane_dispatch\.tickets t\n([\s\S]*?)LIMIT 1/g)].map((m) => m[1].split('\n').filter((line) => !/<= p_(free|capacity)_cpu|ticket_weight/.test(line)).join('\n'));
   assert.equal(queries.length, 2);
   // the one deliberate difference (PKG-702): under a low hold the head query leaves out every low but the candidate, so none reserves
