@@ -7,6 +7,7 @@ import { readAttempt, supervisorAlive, updateAttempt } from '../src/attempts.js'
 import { atomicWriteJson, paths, readJsonSafe } from '../src/state.js';
 import { sha256Hex } from '../src/s3-presign.js';
 import { freshEnv, laneRun, scaledMs } from './helpers.js';
+import { waitBudget } from './helpers/canary-budget.js';
 import { assertCanaryFails, realSrc } from './helpers/mutant-module.js';
 import { advancing, ARTIFACT_PATH, artifactsStream, deadQueue, definePullSuite, pullFixture, transportError } from './helpers/pull-fixture.js';
 import { pullE2E } from './helpers/pull-e2e.js';
@@ -25,7 +26,7 @@ const readIf = (file) => (fs.existsSync(file) ? fs.readFileSync(file, 'utf8').tr
 const ticketCount = async (w) => (await (await w.su()).query('SELECT count(*)::int AS n FROM lane_dispatch.tickets')).rows[0].n;
 
 async function until(fn, timeoutMs = 60_000) {
-  for (const deadline = Date.now() + scaledMs(timeoutMs); !(await fn()); await sleep(100)) if (Date.now() > deadline) assert.fail('timed out waiting');
+  for (const deadline = Date.now() + scaledMs(waitBudget(timeoutMs)); !(await fn()); await sleep(100)) if (Date.now() > deadline) assert.fail('timed out waiting');
 }
 
 async function withBrokerEnv(state, fn) {

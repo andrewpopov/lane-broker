@@ -5,6 +5,7 @@ import { call, logins } from './lane-dispatch-fixture.js';
 import { agentPaths } from '../src/agent/store.js';
 import { REPO_IDENTITY, recordingFetch, cutShort, happens, scenarioSuite } from './agent-run-harness.js';
 import { blobNamespace, hasBlob } from '../src/remote-blobs.js';
+import { inCanaryNow } from './helpers/canary-budget.js';
 
 const BIG = Buffer.alloc(20_000, 'b');
 const READS_BIG = `process.exit(require('fs').readFileSync('big.bin').length === ${BIG.length} ? 0 : 3)`;
@@ -12,6 +13,9 @@ const oneOffer = () => { let given = false; return () => (given++ ? null : { fre
 // A hung store is cut at the fetch budget; the only other answer is the 5-minute GET deadline, so this margin only has to be far under that and far over a slow host's release round-trip.
 const HANG_MARGIN_MS = 15_000;
 const snap = (t) => `lane-snap/${t.streamKey}`;
+// With its hash check removed a corrupt object is retried for the whole fetch budget and then released; in a canary that budget must end well
+// inside the canary wait budget, or `finish` times out before the strict-equal on the state. With the guard in place the harness config stays.
+const corruptCanaryConfig = () => (inCanaryNow() ? { fetchBudgetMs: 1500 } : undefined);
 
 async function runToEnd(w, rw, load, { fetchImpl, tamper, ticketOptions, config } = {}) {
   const ticket = await rw.submit(ticketOptions);
@@ -137,7 +141,7 @@ const scenarios = {
   },
 
   'a stream that arrives whole with the wrong sha256 finishes rejected and nothing is spawned': async (w, rw, load) => {
-    const run = await runToEnd(w, rw, load, { tamper: (t) => { const body = Buffer.from(rw.s3.objects.get(snap(t)).body); body[body.length - 20] ^= 0xff; rw.s3.objects.set(snap(t), { body, lastModified: Date.now() }); } });
+    const run = await runToEnd(w, rw, load, { config: corruptCanaryConfig(), tamper: (t) => { const body = Buffer.from(rw.s3.objects.get(snap(t)).body); body[body.length - 20] ^= 0xff; rw.s3.objects.set(snap(t), { body, lastModified: Date.now() }); } });
     await rejectedWith(run, /^stream-corrupt/);
     neverSpawned(rw, run);
   },
@@ -156,7 +160,7 @@ const scenarios = {
 
   'a blob whose bytes do not hash to the manifest finishes rejected cache-corrupt at once, with no release': async (w, rw, load) => {
     const fetchImpl = recordingFetch();
-    const run = await runToEnd(w, rw, load, { fetchImpl, ticketOptions: { files: [{ path: 'big.bin', bytes: BIG }] }, tamper: (t) => rw.s3.objects.set(`lane-snap/blobs/${t.blobs[0].ns}/${t.blobs[0].sha256}`, { body: Buffer.alloc(BIG.length, 'X'), lastModified: Date.now() }) });
+    const run = await runToEnd(w, rw, load, { fetchImpl, config: corruptCanaryConfig(), ticketOptions: { files: [{ path: 'big.bin', bytes: BIG }] }, tamper: (t) => rw.s3.objects.set(`lane-snap/blobs/${t.blobs[0].ns}/${t.blobs[0].sha256}`, { body: Buffer.alloc(BIG.length, 'X'), lastModified: Date.now() }) });
     await rejectedWith(run, /^cache-corrupt: 1$/);
     assert.equal(fetchImpl.count('GET', '/lane-snap/blobs/'), 1, 'a mismatch is not retried');
     neverSpawned(rw, run);

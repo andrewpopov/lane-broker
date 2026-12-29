@@ -3,6 +3,7 @@ import path from 'node:path';
 import { spawn, execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { makeTmpDir } from './helpers/tmp.js';
+import { waitBudget } from './helpers/canary-budget.js';
 
 export const BIN = fileURLToPath(new URL('../bin/lane.js', import.meta.url));
 
@@ -271,7 +272,7 @@ export function scaledMs(budgetMs, env = process.env) {
 export const GENEROUS_PROBE_DEADLINE_MS = scaledMs(60_000);
 
 export async function waitFor(predicate, { timeoutMs = 30_000, intervalMs = 20 } = {}) {
-  const deadline = Date.now() + scaledMs(timeoutMs);
+  const deadline = Date.now() + scaledMs(waitBudget(timeoutMs));
   for (;;) {
     const v = await predicate();
     if (v) return v;

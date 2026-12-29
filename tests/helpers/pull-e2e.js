@@ -3,6 +3,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { readAttempt, supervisorAlive } from '../../src/attempts.js';
 import { laneRun, laneSpawn, writeGlobalConfig, scaledMs } from '../helpers.js';
+import { waitBudget } from './canary-budget.js';
 import { logins } from '../lane-dispatch-fixture.js';
 import { setup } from '../remote-harness.js';
 import { CA_TEXT, QUEUE_URL } from './queue-fixture.js';
@@ -16,7 +17,7 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 export const PULL_RUNNER = { name: 'pullbox', ssh: 'pullbox', shell: 'sh -c', transport: 'pull' };
 
 async function until(fn, what, { timeoutMs = 40_000 } = {}) {
-  const deadline = Date.now() + scaledMs(timeoutMs);
+  const deadline = Date.now() + scaledMs(waitBudget(timeoutMs));
   let lastError = null;
   for (;;) {
     const value = await fn().catch((err) => { lastError = err; return null; });

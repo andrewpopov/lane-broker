@@ -11,7 +11,8 @@ import { pgSkipOption } from './lane-db-harness.js';
 import { startDispatchCluster, World } from './lane-dispatch-fixture.js';
 import { assertCanaryFails, realSrc } from './helpers/mutant-module.js';
 import { pullE2E } from './helpers/pull-e2e.js';
-import { gitFixture, scaledMs } from './helpers.js';
+import { gitFixture, scaledMs, timeScale } from './helpers.js';
+import { canaryOnlyScaledMs, waitBudget } from './helpers/canary-budget.js';
 
 /**
  * BRAIN-1036 R7: the placement hook and the settle mapping, through the shipped caller path. `lane run` spawns a real supervisor
@@ -22,7 +23,7 @@ import { gitFixture, scaledMs } from './helpers.js';
 const PACKAGE_VERSION = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 async function until(fn, timeoutMs = 60_000, detail = () => '') {
-  for (const deadline = Date.now() + scaledMs(timeoutMs); !(await fn()); await sleep(100)) if (Date.now() > deadline) assert.fail(`timed out waiting for the ticket state ${detail()}`);
+  for (const deadline = Date.now() + scaledMs(waitBudget(timeoutMs)); !(await fn()); await sleep(100)) if (Date.now() > deadline) assert.fail(`timed out waiting for the ticket state ${detail()}`);
 }
 const DISPATCH_ONLY = { localExecution: 'refused' };
 const supervisorExit = async (fx) => {
@@ -63,7 +64,11 @@ async function recoveredLikeLive(load, w, t, settle) {
   assert.match(fs.readFileSync(customLog, 'utf8'), /recovered output/);
 }
 
-const within = (promise, ms, what) => Promise.race([promise, sleep(ms).then(() => assert.fail(`${what} did not happen within ${ms}ms`))]);
+// unscaled outside a canary, as before; inside one the canary budget, scaled (canaryOnlyScaledMs)
+const within = (promise, ms, what) => {
+  const limit = canaryOnlyScaledMs(ms, timeScale());
+  return Promise.race([promise, sleep(limit).then(() => assert.fail(`${what} did not happen within ${limit}ms`))]);
+};
 
 const SCENARIOS = {
   'a queue that stays unreachable ends `lane run` 75 with a ledgered queue-unreachable result at once, and a later sweep sends the cancel the row is owed': async (load, w, t) => {

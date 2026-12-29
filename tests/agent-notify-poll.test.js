@@ -4,6 +4,8 @@ import fs from 'node:fs';
 import pg from 'pg';
 import { waitFor, scenarioSuite } from './agent-run-harness.js';
 import { agentPaths } from '../src/agent/store.js';
+import { scaledMs } from './helpers.js';
+import { waitBudget } from './helpers/canary-budget.js';
 
 /** The agent has finished its first claim round (its status file is written after it) and, unless `listening: false`, holds its LISTEN: a ticket submitted now arrives while the loop waits, not into a round still in flight on a slow host. */
 const idle = (rw, agent, { listening = true } = {}) => waitFor(() => fs.existsSync(agentPaths(rw.root).status) && (!listening || agent.core.ld.listening), { timeoutMs: 60_000, intervalMs: 20 });
@@ -13,10 +15,13 @@ const FALLBACK_MARGIN_MS = 20_000;
 
 const claimedWithin = (agent, ms) => waitFor(() => agent.core.table.all().length === 1, { timeoutMs: ms, intervalMs: 20 }).then(() => true, () => false);
 
-/** Unscaled on purpose: the claim must land strictly before the poll fallback's next round (due `pollMs` after the agent's last claim round began, less a margin for a slow round), so only a NOTIFY can have made it. */
+/**
+ * Unscaled on purpose: the claim must land strictly before the poll fallback's next round (due `pollMs` after the agent's last claim round began, less a margin for a slow round), so only a NOTIFY can have made it.
+ * In a canary it also gives up at the canary budget (scaled); outside one that cap lies past the boundary, so the boundary alone decides.
+ */
 async function claimedBeforeFallback(agent, pollMs) {
   const lastRoundAt = Math.max(...agent.timesOf('ld_claim'));
-  const deadline = lastRoundAt + pollMs - FALLBACK_MARGIN_MS;
+  const deadline = Math.min(lastRoundAt + pollMs - FALLBACK_MARGIN_MS, Date.now() + scaledMs(waitBudget(pollMs)));
   while (Date.now() < deadline) {
     if (agent.core.table.all().length === 1) return true;
     await new Promise((resolve) => setTimeout(resolve, 20));
