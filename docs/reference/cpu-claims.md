@@ -205,7 +205,10 @@ uses on this machine, not at its own short peaks:
     counted = max(min(booking, max(booking x max(0.5, settledDemandFloorFraction), usual)), own mean of the window)
 
 A run counts toward `usual` when it completed, ran here and was granted all it requested, and has 3 or more readings;
-runs that do not count are left out before the last 50 are taken. The figure is kept per repo and plain lane name, so
+runs that do not count are left out before the last 50 are taken. On a pull runner, "requested" is the ticket's size before
+the queue's smaller grant, kept on the history row as `submittedCpuCores`. A pull row without that field (written by an
+older version) may have been shrunk, so it is not counted, here or in history-informed CPU. A row with no `ranOn` record at all
+(older still) cannot say whether it was a pull run, so it does not count toward `usual`. The figure is kept per repo and plain lane name, so
 `Unit Tests` and `Unit_Tests` (one lane key) never share it; an ad-hoc lane uses the lane it inherits (`configLane`).
 The own mean is over the kept readings (at most 64) of the last `settledDemandWindowMs`, so a busier run counts higher,
 also above its booking.
@@ -217,7 +220,8 @@ minimum is taken before the priority discount (`preemptibleShare`), which applie
 
 Only the count changes. The run's CPU limit and its grant stay as admitted, so no run is slowed by its own limit; the freed
 count lets another run start beside it. A runner's `claimCapacity` adds back the learned count of its leased claims, not
-their claimed cores, so it offers no more than can become free. It reads the same history snapshot as
+their claimed cores, to the free figure before it is clamped to zero. Both come from one projection (one reading, one
+time), so it offers no more than can become free. With no measurement, nothing is learned there and claimed cores are added back. It reads the same history snapshot as
 history-informed CPU but does not need `historyDemandEnabled`. Turn it off with `cpuLearning: "off"` in `config.json` or
 an overlay; running processes pick it up without a restart. The admission log marks such a lease `(learned)`.
 

@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import { freshEnv, writeGlobalConfig } from './helpers.js';
 import {
   hostCpuLoad,
-  cpuHeadroomCores,
+  projectCpuHeadroom,
   coldStartEstimate,
   leaseDemand,
   updateCpuGateState,
@@ -742,7 +742,7 @@ test('under a quota our own leases plus the candidate stay within the own cap', 
   const held = [{ id: 'own', weight: 10, resources: { cpuCores: 10 }, observedCpuCores: 10, observedAt: Date.now() }];
   assert.equal(quotaAdmit(cfg, 10, held, 2).admit, true);
   assert.equal(quotaAdmit(cfg, 10, held, 3).reason, 'projected-over-budget');
-  assert.equal(cpuHeadroomCores({ hostBusyCores: 10, cores: 16, capCores: 12 }, held, cfg), 2);
+  assert.equal(projectCpuHeadroom({ hostBusyCores: 10, cores: 16, capCores: 12 }, held, cfg).cpuCores, 2);
 });
 
 test('under a quota a denial by the own cap reports the measured outside load, not the cap', () => {

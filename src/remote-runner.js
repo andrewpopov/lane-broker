@@ -31,7 +31,7 @@ import { listQueue, listQueueStrict, queueReadable, dequeueSync, HELD_STATES } f
 import { touchSimArmFor } from './sim-arm.js';
 import { createOwnedTmpDir, gcRemoteTickets, removeDetached, tmpEnv } from './gc.js';
 import { readPublisherRecord, writePublisherRecord } from './publisher-record.js';
-import { writeBrokerLog, cpuHeadroomCores } from './admission.js';
+import { writeBrokerLog, projectCpuHeadroom } from './admission.js';
 import { measureHostCpuReadOnly } from './cpu.js';
 import { preemptibleCores } from './preemptible.js';
 import { starvedStaleMs } from './external-cpu.js';
@@ -476,7 +476,7 @@ export async function remoteExecCommand({ root = defaultRemoteRoot(), stdin = pr
   // The overrides replace the submitter's fields and go through the same validation below.
   if (runnerName !== undefined) header.runnerName = runnerName;
   if (runnerSpeedFactor !== undefined) header.runnerSpeedFactor = runnerSpeedFactor;
-  Object.assign(header, claimedResources(header, claimCpuCores));
+  Object.assign(header, { submittedCpuCores: header.cpuCores ?? null }, claimedResources(header, claimCpuCores));
   const execId = epoch === undefined ? header.ticketId : executionIdOf(header.ticketId, epoch);
   testDrainAt(stateHome(), 'remote-exec');
   const ticketsDir = path.join(root, 'tickets');
@@ -692,7 +692,7 @@ export async function remoteExecCommand({ root = defaultRemoteRoot(), stdin = pr
     // change the lease key -- pin it to repoKey regardless.
     repoIdentityOverride: header.repoKey,
     idOverride: remoteLaneId,
-    dispatchedAs: { transport: epoch === undefined ? 'push' : 'pull', ticket: header.ticketId, runner: header.runnerName },
+    dispatchedAs: { transport: epoch === undefined ? 'push' : 'pull', ticket: header.ticketId, runner: header.runnerName, submittedCpuCores: header.submittedCpuCores },
     // BRAIN-320 S1d: opt-in queue timeout, relative ms, straight from the
     // validated header field -- see run.js's own doc comment on
     // `startDeadlineMs` for how it becomes an absolute deadline.
@@ -865,7 +865,7 @@ export function probeAdmissibleMemoryBytes(resources, cfg, enforced, running = [
 
 /**
  * BRAIN-506: the cores a new ticket would still fit on this runner, by the same predicate its admission applies
- * (admission.js cpuHeadroomCores): host busy counters, the preemptible discount recomputed at cfg.laneNice (the default a
+ * (admission.js projectCpuHeadroom): host busy counters, the preemptible discount recomputed at cfg.laneNice (the default a
  * remote ticket runs at; the stored discount belongs to whichever candidate was sampled last), held leases charged by
  * leaseDemand. The sample is the supervisor's when fresh (an idle runner has no polling supervisor, so it goes stale) else
  * `measure`, a read-only window that never writes cpu-sample.json. Null when no host-counter sample exists. Returns the discounted and the undiscounted figure.
@@ -878,8 +878,8 @@ export async function probeCpuHeadroom(root, cfg, heldLeases, { now = Date.now()
   const discountable = base.procWindow && cfg.preemptibleNiceMin > 0;
   // a partial process table can only shrink the discount; the busy baseline is always the host counters
   const preemptible = discountable ? Math.min(preemptibleCores({ ...base.procWindow, laneNice: cfg.laneNice, niceMin: cfg.preemptibleNiceMin, heldLeases }), base.hostBusyCores) : 0;
-  const headroomAt = (preemptibleBusyCores) => cpuHeadroomCores({ hostBusyCores: base.hostBusyCores, preemptibleBusyCores, cores: base.cores, capCores: base.capCores }, heldLeases, cfg, now);
-  return { cpuCores: headroomAt(preemptible), cpuCoresUndiscounted: headroomAt(0) };
+  const projectAt = (preemptibleBusyCores) => projectCpuHeadroom({ hostBusyCores: base.hostBusyCores, preemptibleBusyCores, cores: base.cores, capCores: base.capCores }, heldLeases, cfg, now);
+  return { ...projectAt(preemptible), cpuCoresUndiscounted: projectAt(0).cpuCores };
 }
 
 /** The have-query's stdin cap: eight megabytes holds ~120k hashes, far more than any snapshot has cacheable files. */

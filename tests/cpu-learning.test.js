@@ -1,12 +1,19 @@
 // PKG-735: with cpuLearning "on", a settled run is counted at its lane's usual processor use on this machine; its limit and grant stay.
-import test from 'node:test';
+import test, { afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import { freshEnv } from './helpers.js';
+import { freshEnv, writeGlobalConfig, waitFor } from './helpers.js';
+import os from 'node:os';
+import path from 'node:path';
+import { makeTmpDir } from './helpers/tmp.js';
+import { reapSpawned, setupRunner, makeHeader, execRemote, ticketPath } from './helpers/remote-exec-fixture.js';
 import { realSrc, assertCanaryFails } from './helpers/mutant-module.js';
 import { DEFAULT_GLOBAL_CONFIG } from '../src/config.js';
 import { bootId, paths } from '../src/state.js';
 import { LEASE_STATE, leaseIdentity, readLease, writeLease } from '../src/lease.js';
+import { LEARNED_SETTLE_MS } from '../src/admission.js';
+import { runPeakCores } from '../src/cpu-estimates.js';
+import { memoryNeedKey, usualCpuCores } from '../src/right-size.js';
 import { leaseCpuCores } from '../src/resources.js';
 import { resolveExecutionCpuCores } from '../src/cpu-limit.js';
 
@@ -21,12 +28,13 @@ const baseCfg = (over = {}) => ({
 });
 const on = (over = {}) => baseCfg({ cpuLearning: 'on', ...over });
 const off = (over = {}) => baseCfg({ cpuLearning: 'off', ...over });
+const reserving = { head_reserve: true };
 const memory = () => ({ totalBytes: 64 * GIB, availableBytes: 64 * GIB, macPressure: 'normal', source: 'test' });
 
 /** A counted run of `lane` in repo `r`: completed, local, granted all it asked, 10 readings, peak 4 and the given mean. */
 const counted = (mean, i, over = {}) => ({
   repo: 'r', lane: 'default', executor: 'local', exit: 0, signal: null, startedAt: Date.now() - 400_000 - i * 1000, endedAt: Date.now() - 100_000 - i * 1000,
-  runMs: 300_000, observedCpu: { peak: 4, mean, samples: 10 }, resources: { cpuCores: 4 }, cmdFingerprint: 'f', ...over,
+  runMs: 300_000, observedCpu: { peak: 4, mean, samples: 10 }, resources: { cpuCores: 4 }, cmdFingerprint: 'f', ranOn: { transport: 'local' }, ...over,
 });
 const runs = (mean, n, over = {}) => Array.from({ length: n }, (_, i) => counted(mean, i, over));
 
@@ -205,13 +213,15 @@ test('canary 4: ignoring configLane fails test 4', () => assertCanaryFails(ESTIM
 
 // Test 6: cpuLearning and historyDemandEnabled are independent.
 async function independentScenario(load) {
-  await withHistory(runs(2.5, 5), async ({ basis, estimates }) => {
+  const peaked = runs(2.5, 5, { observedCgroupMemoryPeakBytes: GIB });
+  await withHistory(peaked, async ({ basis, estimates }) => {
     const now = Date.now();
     const lease = aged(heldLease('a'), [4, 0], now);
     const learning = on({ historyDemandEnabled: false });
     assert.equal(basis(lease, learning, now).basis, 'learned', 'historyDemandEnabled false, cpuLearning on: learned');
     assert.equal(estimates.peekCpuEstimates(learning, now).size, 0, 'and the history estimates stay off');
     assert.equal(estimates.peekMemoryNeeds(learning, now).size, 0, 'and so does learned memory');
+    assert.equal(estimates.peekMemoryNeeds(on({ historyDemandEnabled: true }), now).size, 1, 'the same snapshot holds a memory figure');
   }, load);
   await withHistory(runs(2.5, 5), async ({ basis, estimates }) => {
     const now = Date.now();
@@ -283,3 +293,96 @@ test('canary 12: looking up by key when the name is missing fails test 12', () =
   ["typeof lease?.key !== 'string' || !(lease.configLane ?? lease.lane)", "typeof lease?.key !== 'string'"],
   ['memoryNeedKey(repoOfKey(lease.key), lease.configLane ?? lease.lane)', 'memoryNeedKey(repoOfKey(lease.key), lease.configLane ?? lease.lane ?? lease.key.slice(lease.key.lastIndexOf(\':\') + 1))'],
 ], fallbackScenario));
+
+// Draining, through the real claimFigures: a 10-core budget, one leased claim of 2 cores, run by this runner as e1.
+async function drainCapacity(load, { lease: over = {}, cores, measure, ageMs }) {
+  return withHistory(runs(2.5, 5), async ({ state }) => {
+    const { claimFigures, claimCapacity, liveExecutions } = await load('agent/claims.js');
+    const { loadGlobalConfig } = await load('config.js');
+    const home = makeTmpDir('drain-home-');
+    writeGlobalConfig(home, { schedulerMode: 'active', cpuLearning: 'on', cpuReserveCores: 1, cpuAdmissionPercent: 100, memoryReserveBytes: 0 });
+    const savedHome = process.env.LANE_BROKER_HOME;
+    process.env.LANE_BROKER_HOME = home;
+    try {
+      writeLease(state, aged(heldLease('lane-a', { resources: { cpuCores: 2, memoryBytes: GIB }, ...over }), cores, Date.now(), ageMs));
+      const remoteRoot = makeTmpDir('drain-remote-');
+      fs.mkdirSync(path.join(remoteRoot, 'tickets', 'e1'), { recursive: true });
+      fs.writeFileSync(path.join(remoteRoot, 'tickets', 'e1', 'remote-id'), 'lane-a\n');
+      const records = [{ subphase: 'RUNNING', execId: 'e1', claim: { cpuCores: over.resources?.cpuCores ?? 2, header: { memoryBytes: GIB } } }];
+      const offered = await claimFigures({
+        cfg: loadGlobalConfig({ home }), host: { cpuCores: 11, hostCpuCores: 11, memoryBytes: 64 * GIB }, measure, memoryReader: memory,
+        executions: () => liveExecutions(records, remoteRoot),
+      });
+      return { free: offered.freeCpu, drained: claimCapacity(offered, records, reserving, remoteRoot).cpu };
+    } finally {
+      if (savedHome === undefined) delete process.env.LANE_BROKER_HOME;
+      else process.env.LANE_BROKER_HOME = savedHome;
+    }
+  }, load);
+}
+const reading = (hostBusyCores) => async () => ({ hostBusyCores, cores: 11, procWindow: null });
+
+// 8 external cores and a learned 2-core claim charged its mean of 4: 2 over budget, so only 2 can become free.
+async function overBudgetScenario(load) {
+  assert.deepEqual(await drainCapacity(load, { cores: [4, 4], measure: reading(12) }), { free: 0, drained: 2 });
+}
+
+test('draining adds back to the headroom before its clamp', () => overBudgetScenario(realSrc));
+test('canary: adding back to the clamped free figure fails the clamp test', () => assertCanaryFails('agent/claims.js',
+  ['offered.signedFreeCpu ?? ', ''], overBudgetScenario));
+
+// The lease crosses LEARNED_SETTLE_MS while the host is measured: the headroom charged it as settled, so draining adds back its claim.
+async function oneTimeScenario(load, t) {
+  const real = Date.now;
+  let later = 0;
+  const clock = t.mock.method(Date, 'now', () => real() + later);
+  try {
+    const got = await drainCapacity(load, { cores: [4, 0], ageMs: LEARNED_SETTLE_MS - 1000, lease: { resources: { cpuCores: 4, memoryBytes: GIB } }, measure: async () => {
+      later = 2000;
+      return reading(0)();
+    } });
+    assert.equal(got.drained, 10);
+  } finally {
+    clock.mock.restore();
+  }
+}
+
+// Unmeasured: the fallback reserves the claimed 4, so 4 comes back, not the learned 2.5.
+async function unmeasuredScenario(load, t) {
+  const idle = t.mock.method(os, 'loadavg', () => [0, 0, 0]);
+  try {
+    assert.deepEqual(await drainCapacity(load, { cores: [4, 0], lease: { resources: { cpuCores: 4, memoryBytes: GIB } }, measure: async () => null }), { free: 6, drained: 10 });
+  } finally {
+    idle.mock.restore();
+  }
+}
+
+test('the add-back is judged at the time of the headroom', (t) => oneTimeScenario(realSrc, t));
+test('with no measurement the claimed cores come back', (t) => unmeasuredScenario(realSrc, t));
+
+// A pull claim shrunk from 3 to 2 cores, through the real runner: its row keeps the 3 and trains nothing; a full one counts.
+afterEach(reapSpawned);
+async function pullRow(ctx, claim) {
+  const header = makeHeader('process.exit(0)', { cpuCores: 3, minCpuCores: 1 });
+  const closed = await execRemote(ctx, header, { extraArgs: ['--epoch', '1', '--claim-cpu-cores', claim] }).closed;
+  assert.equal(closed.code, 0, closed.stderr);
+  const id = fs.readFileSync(ticketPath(ctx, `${header.ticketId}.e1`, 'remote-id'), 'utf8').trim();
+  // the supervisor appends the row just after it publishes the result
+  return waitFor(() => fs.existsSync(paths(ctx.state).history) && fs.readFileSync(paths(ctx.state).history, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)).find((r) => r.id === id), { timeoutMs: 30_000 });
+}
+
+test('a shrunk pull grant keeps the queue\'s request on its row and is not counted; nor is an older row that cannot say', async () => {
+  const ctx = setupRunner();
+  const shrunk = await pullRow(ctx, '2');
+  const full = await pullRow(ctx, '3');
+  assert.deepEqual([shrunk.resources.cpuCores, shrunk.submittedCpuCores, full.submittedCpuCores], [2, 3, 3]);
+  assert.equal(runPeakCores({ ...shrunk, observedCpu: { peak: 1 } }), null, 'shrunk');
+  assert.equal(runPeakCores({ ...full, observedCpu: { peak: 1 } }), 1, 'granted all the queue asked');
+  const pull = { ranOn: { transport: 'pull' } };
+  const key = memoryNeedKey('r', 'default');
+  assert.equal(runPeakCores(counted(1, 0, pull)), null, 'a pull row without the field is unknown');
+  assert.equal(runPeakCores(counted(1, 0, { ...pull, submittedCpuCores: null })), 4, 'a submitter that named no size was not shrunk');
+  assert.equal(usualCpuCores(runs(1, 5, { ...pull, submittedCpuCores: 8 })).has(key), false);
+  assert.equal(usualCpuCores(runs(1, 5, { ranOn: undefined })).has(key), false, 'a row without ranOn may hide a pull grant');
+  assert.equal(usualCpuCores(runs(1, 5)).get(key), 1);
+});

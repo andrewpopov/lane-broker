@@ -45,12 +45,16 @@ export function argvFingerprint(argv, { root, tmp, cwd = root }) {
 
 const repoOfKey = (key) => key.slice(0, key.lastIndexOf(':'));
 
-/** One run's peak cores, only if the run counts: completed, local, granted its full declaration. Otherwise null. */
+/**
+ * One run's peak cores, only if the run counts: completed, local, granted its full declaration. Otherwise null. PKG-735: a pull runner's row declares
+ * the queue's grant, so it also needs `submittedCpuCores` (the request before it, null when none) not above that; a row without it is not counted.
+ */
 export function runPeakCores(row) {
   if (classifyRow(row).kind !== 'completed') return null;
   if ((row.executor ?? 'local') !== 'local') return null;
   const declared = row.resources?.cpuCores;
   if (!Number.isFinite(declared) || (row.grantedCpuCores ?? declared) !== declared) return null;
+  if (row.ranOn?.transport === 'pull' && (row.submittedCpuCores === undefined || row.submittedCpuCores > declared)) return null;
   const peak = row.observedCpu?.peak;
   return Number.isFinite(peak) && peak >= 0 ? peak : null;
 }

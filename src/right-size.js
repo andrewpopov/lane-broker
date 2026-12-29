@@ -92,14 +92,15 @@ export function memoryNeeds(rows, { now = Date.now() } = {}) {
 /**
  * PKG-735: Pure: history rows -> Map<memoryNeedKey(repo, configLane ?? lane), cores>, a lane's usual processor use ON THIS MACHINE: the p90 of the
  * mean cores of its last WINDOW_RUNS counted runs in WINDOW_MS, from RIGHT_SIZE_MIN_RUNS of them. A run counts when `runPeakCores` accepts it
- * (completed, local, granted all it requested) and it has RIGHT_SIZE_MIN_SAMPLES readings; the others are left out BEFORE the last runs are taken.
+ * (completed, local, granted all it requested), its row says where it ran (`ranOn`; an older row may hide a pull grant) and it has
+ * RIGHT_SIZE_MIN_SAMPLES readings; the others are left out BEFORE the last runs are taken.
  */
 export function usualCpuCores(rows, { now = Date.now() } = {}) {
   const groups = new Map();
   for (const r of rows) {
     if (!r || typeof r !== 'object' || !Number.isFinite(r.endedAt) || r.endedAt < now - WINDOW_MS) continue;
     const { samples, mean } = r.observedCpu ?? {};
-    if (runPeakCores(r) === null || !(samples >= RIGHT_SIZE_MIN_SAMPLES)) continue;
+    if (!r.ranOn || runPeakCores(r) === null || !(samples >= RIGHT_SIZE_MIN_SAMPLES)) continue;
     if (!Number.isFinite(mean) || mean < 0) continue;
     const key = memoryNeedKey(r.repo, r.configLane ?? r.lane);
     if (!groups.has(key)) groups.set(key, []);

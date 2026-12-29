@@ -17,6 +17,7 @@ const REPO_PR_LANE = JSON.parse(fs.readFileSync(new URL('../.lane-broker.json', 
 
 const NOW = 1_800_000_000_000;
 const row = (mean, i, over = {}) => ({
+  ranOn: { host: 'h', transport: 'local', ticket: `t${i}` },
   repo: 'r',
   lane: 'default',
   startedAt: NOW - 400_000 - i * 1000,
