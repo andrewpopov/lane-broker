@@ -33,7 +33,7 @@ import { exclusiveHoldView, clampQueuedWeight } from './exclusive.js';
 import { priorityOf, effectiveRank, tierName } from './priority.js';
 import { leaseOverrun, leaseSilence } from './observed.js';
 import { idleCreditCores } from './idle-credit.js';
-import { topExternalCpu, externalBusyCores, windowExternalCores, scanProcWindow, starvedStaleMs, starvedForMs } from './external-cpu.js';
+import { topExternalCpu, describeProcesses, externalBusyCores, windowExternalCores, scanProcWindow, starvedStaleMs, starvedForMs } from './external-cpu.js';
 import { detectResourceCapacity, effectiveWeightCapacity, leaseResources, leaseCpuCores, cpuBudgetCores } from './resources.js';
 import { fmtMB } from './memory.js';
 
@@ -144,14 +144,15 @@ function computeResourceBlock(root, store, cfg, head, held, now) {
  * `starvedSinceMs` is a DURATION (like noProgressSinceMs): how long admission has been denied projected-over-budget
  * with external CPU at least STARVED_BUSY_SHARE of the budget.
  */
-async function computeExternalCpu(root, cfg, lastCpuSample, held, now, scanExternal, scan) {
+async function computeExternalCpu(root, cfg, lastCpuSample, held, now, scanExternal, scan, describeExternal) {
   const fresh = Number.isFinite(lastCpuSample?.at) && now - lastCpuSample.at <= starvedStaleMs(cfg);
   const stored = fresh ? lastCpuSample.procWindow : undefined;
   // No usable stored window (discounting off, or the sample is old): measure one here, only when the caller asked
   // (`lane status`), never for programmatic callers such as remote-probe.
   const window = stored ?? (scanExternal ? await scan() : null);
   const busyCores = stored ? externalBusyCores(lastCpuSample, held, cfg, now) : window ? windowExternalCores(window, held, cfg) : null;
-  const top = (busyCores ?? 0) > 0 ? topExternalCpu({ procWindow: window, heldLeases: held }) ?? [] : [];
+  const top = (busyCores ?? 0) > 0 ? topExternalCpu({ procWindow: window, heldLeases: held, describe: describeExternal }) ?? [] : [];
+  // zirkbot's probe.sh reads `busyCores` with a sed that stops at the first `}`: it must stay before `top`
   return { busyCores, top, sampleAgeMs: stored ? now - lastCpuSample.at : window ? 0 : null, starvedSinceMs: starvedForMs(root, cfg, now) };
 }
 
@@ -214,7 +215,7 @@ export function stateRootAccess(root) {
   }
 }
 
-export async function collectStatus({ lockTimeoutMs = 5000, scanExternal = false, scan = scanProcWindow, remoteRoot = defaultRemoteRoot(), sampleDeviceGates = false, sampleGates = sampleDevice, rootAccess = stateRootAccess } = {}) {
+export async function collectStatus({ lockTimeoutMs = 5000, scanExternal = false, scan = scanProcWindow, describeExternal, remoteRoot = defaultRemoteRoot(), sampleDeviceGates = false, sampleGates = sampleDevice, rootAccess = stateRootAccess } = {}) {
   const root = paths().root;
   let access = rootAccess(root);
   // A root that does not exist yet (a fresh host before any `lane run`) is created, as it always was, then judged again.
@@ -359,7 +360,7 @@ export async function collectStatus({ lockTimeoutMs = 5000, scanExternal = false
   });
 
   const lastCpuSample = readJsonSafe(paths(root).cpuSample)?.lastValid ?? null;
-  const externalCpu = await computeExternalCpu(root, cfg, lastCpuSample, held, now, scanExternal, scan);
+  const externalCpu = await computeExternalCpu(root, cfg, lastCpuSample, held, now, scanExternal, scan, describeExternal);
 
   // BRAIN-319 T3b-4 (C4): an attempt still mid remote-dispatch (executor
   // 'remote') is neither a lease nor a queue entry -- `used`/`reservedCpu
@@ -604,6 +605,31 @@ function futileReason(rb) {
   return `head-of-line ticket (${rb.headCpu.toFixed(2)} cores) larger than remaining capacity (${(rb.budget - rb.externalBusy).toFixed(2)} cores)`;
 }
 
+const pad2 = (n) => String(n).padStart(2, '0');
+
+/** PKG-769: a start time in the machine's local time, with the date in front when it is not today. */
+function sinceLabel(iso, now = new Date()) {
+  const at = new Date(iso);
+  if (Number.isNaN(at.getTime())) return undefined;
+  const time = `${pad2(at.getHours())}:${pad2(at.getMinutes())}`;
+  const day = `${at.getFullYear()}-${pad2(at.getMonth() + 1)}-${pad2(at.getDate())}`;
+  const today = `${now.getFullYear()}-${pad2(now.getMonth() + 1)}-${pad2(now.getDate())}`;
+  return day === today ? time : `${day} ${time}`;
+}
+
+function processText(value) {
+  return value?.replace(/[\p{Cc}\p{Zl}\p{Zp}]/gu, ' ').trim();
+}
+
+/** `4.10 cores  pid 4821  node vitest.mjs  (tester, since 17:39, cwd /work/tree)`: an unknown part is left out, never guessed. */
+function externalTopLine(t) {
+  const since = t.startedAt ? sinceLabel(t.startedAt) : undefined;
+  const program = processText(t.program);
+  const cwd = processText(t.cwd);
+  const about = [processText(t.user), since && `since ${since}`, cwd && `cwd ${cwd}`].filter(Boolean);
+  return `  ${t.cores.toFixed(2)} cores  pid ${t.pid}${program ? `  ${program}` : ''}${about.length > 0 ? `  (${about.join(', ')})` : ''}`;
+}
+
 export function renderStatusText(status) {
   const lines = [];
   lines.push(`capacity: ${status.used}/${status.capacity} used`);
@@ -620,7 +646,7 @@ export function renderStatusText(status) {
   if (status.externalCpu && (status.externalCpu.starvedSinceMs != null || (status.externalCpu.top.length > 0 && (status.externalCpu.busyCores ?? 0) >= 1))) {
     const ex = status.externalCpu;
     lines.push(`external CPU: ${(ex.busyCores ?? 0).toFixed(2)} busy cores outside any lease${ex.top.length > 0 ? ', top process trees:' : ''}`);
-    for (const t of ex.top) lines.push(`  ${t.cores.toFixed(2)} cores  pid ${t.pid}  ${t.cmd}${t.cwd ? `  (cwd ${t.cwd})` : ''}`);
+    for (const t of ex.top) lines.push(externalTopLine(t));
     if (ex.starvedSinceMs != null) lines.push(`admission starved by external CPU for ${fmtMs(ex.starvedSinceMs)}`);
   }
   const informationalSuffix = status.loadGate.admission ? '' : ' [informational]';
@@ -828,7 +854,7 @@ function spawnReconcileSweep(status) {
 
 export async function statusCommand({ json, reconcile = true, rootAccess, remoteRoot } = {}) {
   const root = paths().root;
-  const status = await collectStatus({ scanExternal: true, sampleDeviceGates: true, ...(rootAccess ? { rootAccess } : {}), ...(remoteRoot ? { remoteRoot } : {}) });
+  const status = await collectStatus({ scanExternal: true, describeExternal: describeProcesses, sampleDeviceGates: true, ...(rootAccess ? { rootAccess } : {}), ...(remoteRoot ? { remoteRoot } : {}) });
   if (reconcile && !status.readOnly) spawnReconcileSweep(status);
 
   if (status.readOnly) {
