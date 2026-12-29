@@ -1,5 +1,5 @@
 import { classifyRow, percentile } from './estimates-history.js';
-import { WINDOW_RUNS, WINDOW_MS } from './cpu-estimates.js';
+import { WINDOW_RUNS, WINDOW_MS, runPeakCores } from './cpu-estimates.js';
 import { admissibleMemoryBytes, resolveTicketResources } from './resources.js';
 import { MEMORY_KILLED_REASON } from './reasons.js';
 
@@ -85,6 +85,30 @@ export function memoryNeeds(rows, { now = Date.now() } = {}) {
     const peak = recent.reduce((max, s) => Math.max(max, s.peak), 0);
     const bytes = recent.length >= RIGHT_SIZE_MIN_RUNS ? Math.max(MIN_LEARNED_MEMORY_BYTES, Math.ceil(peak * RIGHT_SIZE_MEMORY_FACTOR)) : null;
     if (bytes !== null || failedPeak > 0) out.set(key, { bytes, failedPeak });
+  }
+  return out;
+}
+
+/**
+ * PKG-735: Pure: history rows -> Map<memoryNeedKey(repo, configLane ?? lane), cores>, a lane's usual processor use ON THIS MACHINE: the p90 of the
+ * mean cores of its last WINDOW_RUNS counted runs in WINDOW_MS, from RIGHT_SIZE_MIN_RUNS of them. A run counts when `runPeakCores` accepts it
+ * (completed, local, granted all it requested) and it has RIGHT_SIZE_MIN_SAMPLES readings; the others are left out BEFORE the last runs are taken.
+ */
+export function usualCpuCores(rows, { now = Date.now() } = {}) {
+  const groups = new Map();
+  for (const r of rows) {
+    if (!r || typeof r !== 'object' || !Number.isFinite(r.endedAt) || r.endedAt < now - WINDOW_MS) continue;
+    const { samples, mean } = r.observedCpu ?? {};
+    if (runPeakCores(r) === null || !(samples >= RIGHT_SIZE_MIN_SAMPLES)) continue;
+    if (!Number.isFinite(mean) || mean < 0) continue;
+    const key = memoryNeedKey(r.repo, r.configLane ?? r.lane);
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push({ endedAt: r.endedAt, mean });
+  }
+  const out = new Map();
+  for (const [key, runs] of groups) {
+    const recent = runs.sort((a, b) => a.endedAt - b.endedAt).slice(-WINDOW_RUNS);
+    if (recent.length >= RIGHT_SIZE_MIN_RUNS) out.set(key, percentile(recent.map((r) => r.mean).sort((a, b) => a - b), 0.9));
   }
   return out;
 }

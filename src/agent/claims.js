@@ -12,6 +12,7 @@ import { clampQueuedWeight, queuedWeightLimit } from '../exclusive.js';
 import { measureHostCpuReadOnly, readMemoryInfo } from '../cpu.js';
 import { admissibleMemoryBytes, detectResourceCapacity, cpuBudgetCores, effectiveWeightCapacity, leaseResources } from '../resources.js';
 import { PROBE_LOCK_WAIT_MS, probeCpuHeadroom, probeHeadroom } from '../remote-runner.js';
+import { leaseDemandBasis } from '../admission.js';
 import { clearPendingClaim, newExecutionRecord, readPendingClaim, recordClaimHold, releaseOutbox, writePendingClaim } from './store.js';
 import { reportReadiness } from '../runner-readiness.js';
 import { MAX_FACT_TEXT, evaluate } from './facts.js';
@@ -128,6 +129,8 @@ export async function claimFigures({ cfg = loadGlobalConfig(), host = detectReso
   const queuedMem = queued.filter(Boolean).reduce((sum, t) => sum + leaseResources(t, cfg).memoryBytes, 0);
   const unleasedCpu = unadmittedExecutions(own, new Set(leases.map((l) => l.id))).reduce((sum, e) => sum + (Number(e.cpuCores) || 0), 0);
   const pendingMem = pending.reduce((sum, e) => sum + e.memoryBytes, 0);
+  // PKG-735: what the headroom charged each learned lease, so claimCapacity adds that back and not the lease's full claim
+  const learnedCpu = new Map(heldLeases.map((l) => [l.id, leaseDemandBasis(l, Date.now(), cfg)]).filter(([, b]) => b.basis === 'learned').map(([id, b]) => [id, b.demand]));
   // PKG-716: one snapshot taken after the measurement, so a lease released or a ticket leased meanwhile is seen once
   const drainedMem = await withLock(brokerRoot, () => {
     const ownLaneIds = new Set(executions().map((e) => e.laneId).filter((id) => id !== null));
@@ -136,7 +139,7 @@ export async function claimFigures({ cfg = loadGlobalConfig(), host = detectReso
   }, { timeoutMs: PROBE_LOCK_WAIT_MS }).catch(() => null);
   // No round without it: a claim with no capacity would also drop the weight figures
   if (drainedMem === null) return null;
-  return { freeCpu: Math.max(0, headroom.cpuCores - unleasedCpu), freeMem: clampMem(admissibleMem - queuedMem - pendingMem), budgetCpu, budgetMem, freeWeight, weightLimit, leasedLaneIds: new Set(heldLeases.map((l) => l.id)), drainedMem };
+  return { freeCpu: Math.max(0, headroom.cpuCores - unleasedCpu), freeMem: clampMem(admissibleMem - queuedMem - pendingMem), budgetCpu, budgetMem, freeWeight, weightLimit, leasedLaneIds: new Set(heldLeases.map((l) => l.id)), learnedCpu, drainedMem };
 }
 
 /**
@@ -165,7 +168,9 @@ export function claimCapacity(offered, records, registered, remoteRoot) {
   const live = records.filter((r) => r.subphase !== 'DONE');
   // PKG-697: a sim's cores come back only if a lease charged them against freeCpu.
   const charged = live.filter((r) => r.claim.header?.laneClass !== 'sim' || offered.leasedLaneIds?.has(readLaneId(remoteRoot, r.execId)));
-  const heldCpu = charged.reduce((sum, r) => sum + (r.claim.cpuCores ?? r.claim.header?.cpuCores ?? 0), 0);
+  // PKG-735: a learned lease gives back what admission charged it (`learnedCpu`, by lane id); an unleased claim, its claimed cores
+  const learnedOf = (r) => (offered.learnedCpu?.size > 0 ? offered.learnedCpu.get(readLaneId(remoteRoot, r.execId)) : undefined);
+  const heldCpu = charged.reduce((sum, r) => sum + (learnedOf(r) ?? r.claim.cpuCores ?? r.claim.header?.cpuCores ?? 0), 0);
   const heldMem = live.reduce((sum, r) => sum + (r.claim.header?.memoryBytes ?? 0), 0);
   const weight = registered.claim_weight === true && Number.isFinite(offered.freeWeight) ? { freeWeight: offered.freeWeight, weightLimit: offered.weightLimit } : {};
   return { cpu: Math.min(offered.budgetCpu, offered.grantCapacityCpu ?? Infinity, (offered.localFreeCpu ?? offered.freeCpu) + heldCpu), mem: Math.min(offered.budgetMem ?? MAX_FREE_MEM, clampMem(offered.drainedMem ?? offered.freeMem + heldMem)), ...weight };

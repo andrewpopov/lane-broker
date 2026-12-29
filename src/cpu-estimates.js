@@ -4,7 +4,7 @@ import { paths, stateHome } from './state.js';
 import { readHistoryRows } from './suggest.js';
 import { sanitizeKey } from './config.js';
 import { classifyRow, percentile } from './estimates-history.js';
-import { memoryNeeds } from './right-size.js';
+import { memoryNeeds, memoryNeedKey, usualCpuCores } from './right-size.js';
 
 /**
  * BRAIN-433: the CPU a workload has needed before, so a CANDIDATE (and a just-admitted lease) is charged that
@@ -112,7 +112,7 @@ const historyStamp = (file) => { try { const { size, mtimeMs } = fs.statSync(fil
  * per state root; the memory figures also as soon as the file changes. This does the file I/O, so callers run it BEFORE taking the global admission lock; admission only peeks.
  */
 export function refreshCpuEstimates(cfg, now = Date.now(), root = stateHome()) {
-  if (cfg?.historyDemandEnabled !== true) return;
+  if (cfg?.historyDemandEnabled !== true && cfg?.cpuLearning !== 'on') return;
   const minRuns = cfg.historyDemandMinRuns ?? 5;
   const hit = snapshots.get(root);
   const fresh = hit && hit.minRuns === minRuns && now >= hit.at && now - hit.at < REFRESH_MS;
@@ -120,21 +120,26 @@ export function refreshCpuEstimates(cfg, now = Date.now(), root = stateHome()) {
   if (fresh && hit.stamp === stamp) return;
   let map = fresh ? hit.map : new Map();
   let memory = new Map();
+  let usualCpu = new Map();
   try {
     const rows = readHistoryRows(paths(root).history);
     if (!fresh) map = computeCpuEstimates(rows, { now, minRuns });
     // PKG-716: from the same read, what each lane's memory peaked at on this machine
     memory = memoryNeeds(rows, { now });
+    // PKG-735: and its usual processor use, whatever cpuLearning says, so a switch turned on live finds it
+    usualCpu = usualCpuCores(rows, { now });
   } catch {
     // unreadable: memory stays empty (declared)
   }
-  snapshots.set(root, { at: fresh ? hit.at : now, minRuns, map, memory, stamp });
+  snapshots.set(root, { at: fresh ? hit.at : now, minRuns, map, memory, usualCpu, stamp });
 }
 
-const usableSnapshot = (cfg, now, root) => {
+const freshSnapshot = (cfg, now, root) => {
   const snap = snapshots.get(root);
-  return snap && cfg?.historyDemandEnabled === true && snap.minRuns === (cfg.historyDemandMinRuns ?? 5) && now >= snap.at && now - snap.at < SNAPSHOT_MAX_AGE_MS ? snap : null;
+  return snap && snap.minRuns === (cfg?.historyDemandMinRuns ?? 5) && now >= snap.at && now - snap.at < SNAPSHOT_MAX_AGE_MS ? snap : null;
 };
+
+const usableSnapshot = (cfg, now, root) => (cfg?.historyDemandEnabled === true ? freshSnapshot(cfg, now, root) : null);
 
 /** The last snapshot's estimates, only when it matches the config admission is running under and is fresh; else empty (declared). Never reads the file. */
 export function peekCpuEstimates(cfg, now = Date.now(), root = stateHome()) {
@@ -145,4 +150,14 @@ export function peekCpuEstimates(cfg, now = Date.now(), root = stateHome()) {
 export function peekMemoryNeeds(cfg, now = Date.now(), root = stateHome()) {
   if (snapshots.get(root)?.stamp !== historyStamp(paths(root).history)) return new Map();
   return usableSnapshot(cfg, now, root)?.memory ?? new Map();
+}
+
+/**
+ * PKG-735: a held lease's usual processor use on this machine (`usualCpuCores` of its lane), or null: `cpuLearning` is not "on", the lease names
+ * neither `configLane` nor `lane` (written before either was kept), the lane has no figure, or the snapshot is not fresh. Looked up by the plain
+ * lane name, so `Unit Tests` and `Unit_Tests` never share a figure. It does not need `historyDemandEnabled`. Never reads the file.
+ */
+export function peekUsualCpuCores(lease, cfg, now = Date.now(), root = stateHome()) {
+  if (cfg?.cpuLearning !== 'on' || typeof lease?.key !== 'string' || !(lease.configLane ?? lease.lane)) return null;
+  return freshSnapshot(cfg, now, root)?.usualCpu?.get(memoryNeedKey(repoOfKey(lease.key), lease.configLane ?? lease.lane)) ?? null;
 }

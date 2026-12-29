@@ -294,3 +294,46 @@ test('canary: treating every memory as declared fails the learns test', () => as
 test('canary: the lane memory without the weight floor fails the learns test', () => assertCanaryFails(RS,
   ['resolveTicketResources({ weight: resolved.weight, memoryBytes: resolved.memoryBytes ?? undefined, defaultMemoryBytesPerWeight: cfg.defaultMemoryBytesPerWeight }).memoryBytes',
     '(resolved.memoryBytes ?? (Number(resolved.weight) || 1) * cfg.defaultMemoryBytesPerWeight)'], learnsScenario));
+
+// PKG-735: a lane's usual processor use on this machine, the p90 of the mean cores of its last 50 counted runs.
+async function usualOf(load, history, lane = 'default') {
+  const { usualCpuCores, memoryNeedKey } = await load(RS);
+  return usualCpuCores(history, { now: NOW }).get(memoryNeedKey('r', lane));
+}
+const series = (mean, n, from, over = {}) => Array.from({ length: n }, (_, k) => row(mean, from + k, over));
+
+async function lastCountedScenario(load) {
+  assert.equal(await usualOf(load, [...series(3, 5, 50), ...series(1, 50, 0, { cancelled: true })]), 3, '50 newer cancelled runs are left out before the last 50 are taken');
+  assert.equal(await usualOf(load, [...series(4, 10, 50), ...series(2, 50, 0)]), 2, 'only the last 50 counted runs');
+}
+
+test('5: the usual use comes from the last 50 runs that count, the others left out first', () => lastCountedScenario(realSrc));
+test('canary 5: taking the last 50 rows before the filter fails test 5', () => assertCanaryFails(RS,
+  ["  for (const r of rows) {\n    if (!r || typeof r !== 'object' || !Number.isFinite(r.endedAt) || r.endedAt < now - WINDOW_MS) continue;",
+    "  for (const r of rows.slice().sort((a, b) => a.endedAt - b.endedAt).slice(-WINDOW_RUNS)) {\n    if (!r || typeof r !== 'object' || !Number.isFinite(r.endedAt) || r.endedAt < now - WINDOW_MS) continue;"], lastCountedScenario));
+test('canary 5: no last 50 at all fails test 5', () => assertCanaryFails(RS,
+  ['const recent = runs.sort((a, b) => a.endedAt - b.endedAt).slice(-WINDOW_RUNS);', 'const recent = runs;'], lastCountedScenario));
+
+async function p90Scenario(load) {
+  assert.equal(await usualOf(load, [...series(2, 9, 1), ...series(4, 1, 0)]), 2, 'nine runs at 2 and one at 4: the p90 of the means is 2, not a peak (3)');
+}
+
+test('9: the usual use is the p90 of the runs\' mean cores', () => p90Scenario(realSrc));
+test('canary 9: using the peak fails test 9', () => assertCanaryFails(RS,
+  ['groups.get(key).push({ endedAt: r.endedAt, mean });', 'groups.get(key).push({ endedAt: r.endedAt, mean: r.observedCpu.peak });'], p90Scenario));
+test('canary 9: using the highest fails test 9', () => assertCanaryFails(RS,
+  ['.sort((a, b) => a - b), 0.9));', '.sort((a, b) => a - b), 1));'], p90Scenario));
+
+test('10: failed, remote, 15-day-old, 2-reading and partly granted runs do not count, nor another repo\'s', async () => {
+  const good = series(3, 4, 1);
+  assert.equal(await usualOf(realSrc, [...good, row(3, 0)]), 3, 'five counted runs give a figure');
+  const bad = {
+    failed: row(3, 0, { exit: 1 }),
+    remote: row(3, 0, { executor: 'remote' }),
+    old: row(3, 0, { startedAt: NOW - 15 * 24 * 3600 * 1000 - 300_000, endedAt: NOW - 15 * 24 * 3600 * 1000 }),
+    'two readings': row(3, 0, { observedCpu: { peak: 4, mean: 3, samples: 2 } }),
+    'partly granted': row(3, 0, { grantedCpuCores: 2 }),
+    'another repo': row(3, 0, { repo: 'x' }),
+  };
+  for (const [name, r] of Object.entries(bad)) assert.equal(await usualOf(realSrc, [...good, r]), undefined, `${name}: does not count`);
+});

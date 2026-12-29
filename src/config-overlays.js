@@ -7,7 +7,7 @@ export const isPlainObject = (value) => value !== null && typeof value === 'obje
 
 export const CONFIG_OVERLAY_DIR = 'config.d';
 
-export const LIVE_RELOAD_KEYS = Object.freeze(['capacity', 'cpuAdmissionPercent', 'cpuReserveCores', 'memoryReserveBytes', 'schedulerMode', 'sampleMs', 'laneNice', 'priorityNice', 'localExecution', 'deviceGates']);
+export const LIVE_RELOAD_KEYS = Object.freeze(['capacity', 'cpuAdmissionPercent', 'cpuReserveCores', 'memoryReserveBytes', 'schedulerMode', 'sampleMs', 'laneNice', 'priorityNice', 'localExecution', 'deviceGates', 'cpuLearning']);
 
 /** PKG-714: the keys an overlay should not set without an end, as a forgotten one keeps a machine below its limit. */
 const NO_END_KEYS = Object.freeze(['capacity', 'cpuAdmissionPercent']);

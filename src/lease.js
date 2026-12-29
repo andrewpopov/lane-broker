@@ -36,6 +36,19 @@ export function leaseOwner(ticket) {
   };
 }
 
+/**
+ * The fields that name a new lease's lane and owner. PKG-735: the plain `lane` is kept beside its sanitized `key`, so a lane's learned processor
+ * figure is looked up by its own name (`Unit Tests` and `Unit_Tests` share a key, never a figure); an ad-hoc lane keeps the `configLane` it inherits.
+ */
+export function leaseIdentity(ticket) {
+  return {
+    key: ticket.key,
+    ...(typeof ticket.lane === 'string' && ticket.lane ? { lane: ticket.lane } : {}),
+    ...(ticket.configLane ? { configLane: ticket.configLane } : {}),
+    ...leaseOwner(ticket),
+  };
+}
+
 export function writeLease(root, lease) {
   atomicWriteJson(leaseFile(root, lease.id), lease);
 }

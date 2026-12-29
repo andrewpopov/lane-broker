@@ -34,6 +34,7 @@ Every key the loader (`src/config.js`) accepts, with its type or range and its d
 | `settledDemandWindowMs` | positive number | `180000` | |
 | `settledDemandHeadroom` | number >= 1 | `1.25` | |
 | `settledDemandFloorFraction` | number in [0, 1] | `0.5` | |
+| `cpuLearning` | `"off"` or `"on"` | `"off"` | [CPU claims](cpu-claims.md#learned-processor-count-pkg-735) |
 | `historyDemandEnabled`, `historyDemandRaise` | boolean | `true`, `true` | |
 | `historyDemandMinRuns` | positive integer | `5` | |
 | `rightSizeFromHistory` | boolean | `true` | [CPU claims](cpu-claims.md) |
@@ -391,7 +392,19 @@ settledDemandHeadroom, booking * settledDemandFloorFraction, booking))`
 (defaults 1.25 and 0.5) instead of its full booking, so a lane that books 4
 cores but uses 1 stops starving the queue. Unsettled leases are charged as
 before; `false` restores that for every lease. The admission log's
-`leaseDemand=<id8>:<cores>(settled|cold)` field shows the basis per held lease.
+`leaseDemand=<id8>:<cores>(settled|cold|learned)` field shows the basis per held lease:
+
+- `cold`: the lease is not settled yet, or has no fresh reading; it is charged its booking (or its history estimate), at
+  least its last reading.
+- `settled`: the settled charge above, from the lease's own recent peak.
+- `learned`: only with `cpuLearning` `"on"`: the usual use of the lane on this machine, never under half the booking and
+  never under the lease's own mean of the last `settledDemandWindowMs` (see [CPU claims](cpu-claims.md#learned-processor-count-pkg-735)).
+
+When a run falls back, at the default settings: before 2 minutes, without a fresh reading, with fewer than 2 readings in
+the window, and for every lease when `settledDemandEnabled` is `false`, it is `cold`. A sim, an exclusive run, a lane
+with fewer than 5 counted runs, a history read 5 or more minutes old, and a lease that names neither its `lane` nor its
+`configLane` (an ordinary lease written before this release; an ad-hoc lease of that time names its `configLane` and
+learns) are counted as if `cpuLearning` were `"off"`: `settled` once settled.
 
 `historyDemandRaise` (default `true`, BRAIN-454): history may also RAISE a charge. A workload whose p90 peak
 exceeds its declared cores is charged `min(host CPU budget, p90)` (source `history:raised`), so an under-declared
