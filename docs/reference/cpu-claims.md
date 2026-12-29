@@ -219,7 +219,7 @@ history read 5 or more minutes old, and a lease naming neither `lane` nor `confi
 minimum is taken before the priority discount (`preemptibleShare`), which applies as before.
 
 Only the count changes. The run's CPU limit and its grant stay as admitted, so no run is slowed by its own limit; the freed
-count lets another run start beside it. A runner's `claimCapacity` adds back the learned count of its leased claims, not
+count lets another run start beside it. A runner's `claimCapacity` adds back what admission charged each of its leased claims, not
 their claimed cores, to the free figure before it is clamped to zero. Both come from one projection (one reading, one
 time), so it offers no more than can become free. With no measurement, nothing is learned there and claimed cores are added back. It reads the same history snapshot as
 history-informed CPU but does not need `historyDemandEnabled`. Turn it off with `cpuLearning: "off"` in `config.json` or

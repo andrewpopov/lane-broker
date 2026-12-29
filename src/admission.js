@@ -290,14 +290,15 @@ export function headClearWithoutBypass(headFloorCores, heldLeases, cpuSample, ga
 
 /**
  * BRAIN-506: the cores a zero-claim candidate would still fit, by admission's own projection (the runner's headroom probe reports this). PKG-735: from
- * the same reading and time, `signedCpuCores` (negative when over budget) and what each learned lease was charged, for adding back once it ends.
+ * the same reading and time, `signedCpuCores` (negative when over budget) and, once any lease is learned, what every
+ * held lease was charged (`chargedCpu`, by lane id), for adding back once it ends.
  */
 export function projectCpuHeadroom(cpuSample, heldLeases, cfg, now = Date.now()) {
   const { externalBusy, budget } = hostCpuLoad(cpuSample, heldLeases, cfg, now);
   const signedCpuCores = budget - projectBusy(externalBusy, heldLeases, 0, now, cfg, budget);
   const charges = heldLeases.map((l) => [l.id, leaseDemandBasis(l, now, cfg, budget)]);
-  const learnedCpu = new Map(charges.filter(([, c]) => c.basis === 'learned').map(([id, c]) => [id, c.demand]));
-  return { cpuCores: Math.max(0, signedCpuCores), signedCpuCores, learnedCpu };
+  const chargedCpu = new Map(charges.some(([, c]) => c.basis === 'learned') ? charges.map(([id, c]) => [id, c.demand]) : []);
+  return { cpuCores: Math.max(0, signedCpuCores), signedCpuCores, chargedCpu };
 }
 
 export const KNOWN_BIAS_NOTE = 'self-subtracted-when-observed';

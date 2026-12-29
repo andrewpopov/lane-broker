@@ -129,7 +129,7 @@ export async function claimFigures({ cfg = loadGlobalConfig(), host = detectReso
   const unleasedCpu = unadmittedExecutions(own, new Set(leases.map((l) => l.id))).reduce((sum, e) => sum + (Number(e.cpuCores) || 0), 0);
   const pendingMem = pending.reduce((sum, e) => sum + e.memoryBytes, 0);
   // PKG-735: with a learned lease, claimCapacity adds back to the headroom before its clamp, from the same projection; unmeasured has none
-  const learned = cpuHeadroom?.learnedCpu.size > 0 ? { learnedCpu: cpuHeadroom.learnedCpu, signedFreeCpu: cpuHeadroom.signedCpuCores - unleasedCpu } : {};
+  const learned = cpuHeadroom?.chargedCpu.size > 0 ? { chargedCpu: cpuHeadroom.chargedCpu, signedFreeCpu: cpuHeadroom.signedCpuCores - unleasedCpu } : {};
   // PKG-716: one snapshot taken after the measurement, so a lease released or a ticket leased meanwhile is seen once
   const drainedMem = await withLock(brokerRoot, () => {
     const ownLaneIds = new Set(executions().map((e) => e.laneId).filter((id) => id !== null));
@@ -167,9 +167,9 @@ export function claimCapacity(offered, records, registered, remoteRoot) {
   const live = records.filter((r) => r.subphase !== 'DONE');
   // PKG-697: a sim's cores come back only if a lease charged them against freeCpu.
   const charged = live.filter((r) => r.claim.header?.laneClass !== 'sim' || offered.leasedLaneIds?.has(readLaneId(remoteRoot, r.execId)));
-  // PKG-735: a learned lease gives back what admission charged it (`learnedCpu`, by lane id); an unleased claim, its claimed cores
-  const learnedOf = (r) => offered.learnedCpu?.get(readLaneId(remoteRoot, r.execId));
-  const heldCpu = charged.reduce((sum, r) => sum + (learnedOf(r) ?? r.claim.cpuCores ?? r.claim.header?.cpuCores ?? 0), 0);
+  // PKG-735: with a learned lease on the host, every lease gives back what admission charged it (`chargedCpu`, by lane id); an unleased claim, its claimed cores
+  const chargeOf = (r) => offered.chargedCpu?.get(readLaneId(remoteRoot, r.execId));
+  const heldCpu = charged.reduce((sum, r) => sum + (chargeOf(r) ?? r.claim.cpuCores ?? r.claim.header?.cpuCores ?? 0), 0);
   const heldMem = live.reduce((sum, r) => sum + (r.claim.header?.memoryBytes ?? 0), 0);
   const weight = registered.claim_weight === true && Number.isFinite(offered.freeWeight) ? { freeWeight: offered.freeWeight, weightLimit: offered.weightLimit } : {};
   return { cpu: Math.min(offered.budgetCpu, offered.grantCapacityCpu ?? Infinity, Math.max(0, (offered.signedFreeCpu ?? offered.localFreeCpu ?? offered.freeCpu) + heldCpu)), mem: Math.min(offered.budgetMem ?? MAX_FREE_MEM, clampMem(offered.drainedMem ?? offered.freeMem + heldMem)), ...weight };

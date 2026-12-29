@@ -92,9 +92,9 @@ async function learnedScenario(load) {
   const leased = { subphase: 'RUNNING', execId: 'e1', claim: { cpuCores: 4, header: { cpuCores: 4, memoryBytes: GIB } } };
   const unleased = { subphase: 'FETCHING', execId: 'e2', claim: { cpuCores: 1, header: { cpuCores: 1, memoryBytes: GIB } } };
   // a 10-core budget, 3 external cores and the 4-core claim charged at 2: 5 free, and 7 once it ends
-  const offered = { freeCpu: 5, freeMem: GIB, budgetCpu: 10, leasedLaneIds: new Set(['lane-a']), learnedCpu: new Map([['lane-a', 2]]) };
+  const offered = { freeCpu: 5, freeMem: GIB, budgetCpu: 10, leasedLaneIds: new Set(['lane-a']), chargedCpu: new Map([['lane-a', 2]]) };
   assert.equal(capacityOf(offered, [leased], reserving, remoteRoot).cpu, 7, 'the learned count comes back, not the 4 claimed cores');
-  assert.equal(capacityOf({ ...offered, learnedCpu: new Map() }, [leased], reserving, remoteRoot).cpu, 9, 'a lease not learned gives back its claim, as before');
+  assert.equal(capacityOf({ ...offered, chargedCpu: new Map() }, [leased], reserving, remoteRoot).cpu, 9, 'a lease not learned gives back its claim, as before');
   // an unleased claim had its claimed cores taken off freeCpu, so it gives them back in full
   const both = { ...offered, freeCpu: 4 };
   assert.equal(capacityOf(both, [leased, unleased], reserving, remoteRoot).cpu, 7, 'an unleased claim gives back its claimed core');
@@ -105,4 +105,4 @@ async function learnedScenario(load) {
 
 test('PKG-735: a learned lease gives back its learned count on draining; unleased claims and bosun caps as before', () => learnedScenario(realSrc));
 test('canary: adding back the claimed cores of a learned lease fails the learned test', () => assertCanaryFails('agent/claims.js',
-  ['sum + (learnedOf(r) ?? r.claim.cpuCores', 'sum + (r.claim.cpuCores'], learnedScenario));
+  ['sum + (chargeOf(r) ?? r.claim.cpuCores', 'sum + (r.claim.cpuCores'], learnedScenario));

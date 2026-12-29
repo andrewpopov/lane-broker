@@ -295,7 +295,8 @@ test('canary 12: looking up by key when the name is missing fails test 12', () =
 ], fallbackScenario));
 
 // Draining, through the real claimFigures: a 10-core budget, one leased claim of 2 cores, run by this runner as e1.
-async function drainCapacity(load, { lease: over = {}, cores, measure, ageMs }) {
+// `ordinary`: the samples of a second claim, of 4 cores, whose lease names no lane and so is not learned.
+async function drainCapacity(load, { lease: over = {}, cores, measure, ageMs, ordinary = null }) {
   return withHistory(runs(2.5, 5), async ({ state }) => {
     const { claimFigures, claimCapacity, liveExecutions } = await load('agent/claims.js');
     const { loadGlobalConfig } = await load('config.js');
@@ -309,6 +310,14 @@ async function drainCapacity(load, { lease: over = {}, cores, measure, ageMs }) 
       fs.mkdirSync(path.join(remoteRoot, 'tickets', 'e1'), { recursive: true });
       fs.writeFileSync(path.join(remoteRoot, 'tickets', 'e1', 'remote-id'), 'lane-a\n');
       const records = [{ subphase: 'RUNNING', execId: 'e1', claim: { cpuCores: over.resources?.cpuCores ?? 2, header: { memoryBytes: GIB } } }];
+      if (ordinary !== null) {
+        const { lane, ...unnamed } = heldLease('lane-b', { resources: { cpuCores: 4, memoryBytes: GIB } });
+        assert.equal(lane, 'default');
+        writeLease(state, aged(unnamed, ordinary, Date.now(), ageMs));
+        fs.mkdirSync(path.join(remoteRoot, 'tickets', 'e2'));
+        fs.writeFileSync(path.join(remoteRoot, 'tickets', 'e2', 'remote-id'), 'lane-b\n');
+        records.push({ subphase: 'RUNNING', execId: 'e2', claim: { cpuCores: 4, header: { memoryBytes: GIB } } });
+      }
       const offered = await claimFigures({
         cfg: loadGlobalConfig({ home }), host: { cpuCores: 11, hostCpuCores: 11, memoryBytes: 64 * GIB }, measure, memoryReader: memory,
         executions: () => liveExecutions(records, remoteRoot),
@@ -330,6 +339,16 @@ async function overBudgetScenario(load) {
 test('draining adds back to the headroom before its clamp', () => overBudgetScenario(realSrc));
 test('canary: adding back to the clamped free figure fails the clamp test', () => assertCanaryFails('agent/claims.js',
   ['offered.signedFreeCpu ?? ', ''], overBudgetScenario));
+
+// 3 external cores, a learned 2-core claim charged 4 and an ordinary 4-core claim charged less than its claim: once both end, 7 of the 10 are free.
+async function mixedScenario(load) {
+  const { drained } = await drainCapacity(load, { cores: [4, 4], ordinary: [2, 2], measure: reading(9) });
+  assert.equal(drained, 7);
+}
+
+test('beside a learned lease an ordinary one also gives back what it was charged', () => mixedScenario(realSrc));
+test('canary: charging back only the learned leases fails the mixed test', () => assertCanaryFails(ADMISSION,
+  ["? charges.map(", "? charges.filter(([, c]) => c.basis === 'learned').map("], mixedScenario));
 
 // The lease crosses LEARNED_SETTLE_MS while the host is measured: the headroom charged it as settled, so draining adds back its claim.
 async function oneTimeScenario(load, t) {
