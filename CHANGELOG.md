@@ -8,6 +8,10 @@ reference restates it as of the installed 0.34.0.** Its release commits
 (`lane-broker <version> (...)`) are the other release-by-release source; this
 changelog keeps the fleet-specific incidents and install notes that are not there.
 
+## 1.2.0
+
+- The bosun lane module takes `budgetEnforce` and `budgetFallback` (both default `-`, which changes nothing); `lane node-setup --budget-enforce true|false --budget-fallback <json>` writes `lanePull.budgetEnforce` and `lanePull.budgetFallback` into the runner's broker config together with `memoryReserveBytes`, in one checked write or none. Enforcement without fallback processors is refused, `"false"` switches a machine off, and no machine is switched on by default (PKG-774). Checking a broker config in `node-setup` no longer changes the classes fence in the state dir. (#466)
+
 ## 1.1.0
 
 - Pull queue: each focus group can have a target and a maximum of running tests (`ld_set_focus_groups(groups, low_hold_s, limits)`, migration 025), so one project cannot take every test place; `ld_focus()` reports `limits` and `running`, and the list takes up to 40 groups. Urgent tests pass a maximum and still go first. (#463)
