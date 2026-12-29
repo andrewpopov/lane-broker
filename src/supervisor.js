@@ -49,7 +49,7 @@ import { CLASS_ENFORCEMENT_ENV, CLASSES_CAPABILITY, isEnforcementRequired, class
 import { effectiveWeightCapacity, detectResourceCapacity, checkResourceBudget, localSimRefusal, noRunnerRefusal, noRunnerLocallyIneligibleRefusal, dispatchOnlyRefusal, LOCAL_REFUSED_EXIT_CODE, NO_RUNNER_EXIT_CODE, locallyRefusedNow, localWindowAllowing, leaseCpuCores, terminalRowDefaults, sampleAtCapacity } from './resources.js';
 import { downRunnerReasons, heartbeatUpRunners, recordReadiness, recordEnforcement } from './runner-unreachable.js';
 import { readinessNeeds, hasNeed } from './runner-readiness.js';
-import { localIneligibilityOf, queueTimeoutFor } from './local-eligibility.js';
+import { localIneligibilityOf, localPrepDir, queueTimeoutFor } from './local-eligibility.js';
 export { localIneligibilityOf };
 import { reconcileRemoteAttempt } from './remote-reconcile.js';
 import { placeForPull } from './pull-placement.js';
@@ -446,7 +446,7 @@ const declaresTreePreparation = (remote) => remote?.remoteDeps?.length > 0 || re
  */
 function writeLocalPreparation(root, ticket, lockWaitMs) {
   const { worktreeRoot, relCwd, remoteDeps, remoteSetup } = ticket.remote;
-  const ticketDir = path.join(root, 'local-prep', ticket.id);
+  const ticketDir = localPrepDir(root, ticket.id);
   const treeLockPath = path.join(root, 'tree-locks', crypto.createHash('sha256').update(worktreeRoot).digest('hex').slice(0, 24));
   fs.mkdirSync(ticketDir, { recursive: true });
   atomicWriteJson(path.join(ticketDir, 'pipeline.json'), {
@@ -461,7 +461,6 @@ function writeLocalPreparation(root, ticket, lockWaitMs) {
     localTree: true,
     pipelineLockPath: `${treeLockPath}.pipeline`,
     pipelineLockWaitMs: lockWaitMs,
-    ...(ticket.localLane ? { localLane: ticket.localLane } : {}), // PKG-505: the pipeline's own execution guards ask about this lane
   });
   return { ticketDir, treeLockPath, cmd: [process.execPath, ...childExitSafeFlags(), laneBinPath, 'remote-pipeline', ticketDir] };
 }
@@ -1291,12 +1290,12 @@ async function dispatchRemoteAttempt(root, enriched, globalCfg, abortSignal, reb
     const { worktreeRoot } = enriched.remote;
     const publication = publicationOf(enriched, { placement, attemptStartedAt, refusalExit: refusalExitOf({ dispatchOnly: isDispatchOnly(globalCfg, enriched.localLane), pullOnly: isPullOnly(enriched) }, NO_RUNNER_EXIT_CODE) });
     const envelopeFields = pullDispatchEnvelope({ root, globalCfg, enriched, manifest, generation: gen, publication });
-    const stillLocal = () => !isDispatchOnly(reloadGlobalConfig(globalCfg), enriched.localLane); // PKG-505: read again before a move, so a lane taken off localLanes stays queued
+    const fallbackEnabledNow = () => !isPullOnly(enriched) && pullLocalFallbackEnabled((globalCfg = reloadGlobalConfig(globalCfg)), enriched) && requiredToolsPresent();
     const ctx = {
       ...pullContextFor(root, globalCfg, services, { id: enriched.id, generation: gen }),
       ...(isPlaced(enriched) ? { neverEnqueuedExit: PLACEMENT_UNREACHABLE_EXIT } : {}),
       ...publicationBindings(root, publication),
-      localFallback: { enabled: !isPullOnly(enriched) && pullLocalFallbackEnabled(globalCfg, enriched) && requiredToolsPresent(), allowedNow: stillLocal, couldAdmitNow: async () => stillLocal() && (await couldAdmitNow(root, globalCfg, enriched)).admit },
+      localFallback: { get enabled() { return fallbackEnabledNow(); }, couldAdmitNow: async () => fallbackEnabledNow() && (await couldAdmitNow(root, globalCfg, enriched)).admit },
       prepare: {
         worktreeRoot,
         manifest,

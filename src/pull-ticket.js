@@ -674,7 +674,7 @@ async function fallBackToLocalRun(ctx) {
     const attempt = readAttempt(run.root, run.id);
     if (!attempt || attempt.generation !== run.generation || attempt.executor === 'local') return null;
     // PKG-505: the policy may have changed while this waited for the lock (a lane taken off localLanes): asked again before the owed cancel
-    if (ctx.localFallback?.allowedNow?.() === false) return null;
+    if (ctx.localFallback?.enabled === false) return null;
     run.envelope = readEnvelope(run.root, run.id);
     writeOwedCancel(run.root, run.id, { generation: run.generation, at: run.now() });
     const moved = await fallbackToLocal(run.root, run.id, PULL_UNREACHABLE_REASON);

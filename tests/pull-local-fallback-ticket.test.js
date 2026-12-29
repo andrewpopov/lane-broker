@@ -1,14 +1,20 @@
 // @requires pg
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 import { readAttempt } from '../src/attempts.js';
 import { readLedger } from '../src/pull-ledger.js';
 import { S3Error } from '../src/s3-client.js';
 import { definePullSuite, pullFixture, artifactsStream, ARTIFACT_PATH, advancing, deadQueue, prepareOver, transportError } from './helpers/pull-fixture.js';
 import { tid } from './lane-dispatch-fixture.js';
+import { gitFixture, waitFor } from './helpers.js';
+import { pullE2E } from './helpers/pull-e2e.js';
+import { makeTmpDir } from './helpers/tmp.js';
 
 /** PKG-401: the pull step's local fallback while the queue is unreachable, against a disposable queue. Its own file so its parent suite has its own time budget. */
 
 const SCENARIOS = {};
+const until = (ready) => waitFor(ready, { timeoutMs: 60_000, intervalMs: 50 });
 
 const FALLBACK_CFG = { queueUnreachableAfterMs: 900_000, localFallbackAfterMs: 120_000 };
 const admitsNow = { enabled: true, couldAdmitNow: async () => true };
@@ -103,7 +109,7 @@ SCENARIOS['PKG-505: a lane taken off localLanes between the admission probe and 
   const fx = await pullFixture(t, w, { load, cfg: { ...FALLBACK_CFG, queueUnreachableAfterMs: 300_000 } });
   await fx.enqueue();
   let listed = true;
-  const localFallback = { enabled: true, allowedNow: () => listed, couldAdmitNow: async () => { const admit = listed; listed = false; return admit; } };
+  const localFallback = { get enabled() { return listed; }, couldAdmitNow: async () => { const admit = listed; listed = false; return admit; } };
   const { outcome } = await fallbackRun(fx, { load, ctx: { localFallback } });
   assert.deepEqual([outcome.outcome, outcome.decision?.reason], ['lost', 'queue-unreachable'], 'the queue attempt stayed until the queue was given up as usual');
   assert.notEqual(readAttempt(fx.state, fx.id)?.executor, 'local', 'never moved to local');
@@ -120,13 +126,35 @@ SCENARIOS['PKG-401: while the host is marked down the preparation budget is 60 s
   assert.equal(sleeps.length, 4, 'four polls of 15 s, then the shortened budget is spent');
 };
 
+const ADDED_WHILE_WAITING = 'PKG-505: a lane added to localLanes while its pull ticket waits out a queue outage moves here and runs';
+
+SCENARIOS[ADDED_WHILE_WAITING] = async (load, w, t) => {
+  const gate = path.join(makeTmpDir('pkg505-queue-gate-', t), 'down');
+  const lanePull = { localFallbackWhenUnreachable: true, localFallbackAfterMs: 500, queueUnreachableAfterMs: 20_000 };
+  const fx = await pullE2E(t, w, { load, queueFail: 'ld_get', queueFailGate: gate, lanePull, globalExtra: { localExecution: 'refused', localLanes: [] } });
+  gitFixture(['remote', 'add', 'origin', 'https://github.com/acme/app.git'], fx.repoDir);
+  const id = await fx.detach(fx.markLocalRun);
+  await fx.enqueued();
+  const seen = fx.queueCalls();
+  await until(() => fx.queueCalls() >= seen + 3); // the row has been read as queued
+  fs.writeFileSync(gate, '');
+  await until(() => fx.injectedFailures('ld_get') >= 10); // past localFallbackAfterMs, still unlisted
+  assert.equal(fx.ranLocally(), false);
+  const file = path.join(fx.home, 'config.json');
+  fs.writeFileSync(file, JSON.stringify({ ...JSON.parse(fs.readFileSync(file, 'utf8')), localLanes: ['acme/app/default'] }));
+  const waited = await fx.wait(id);
+  assert.equal(waited.code, 0, waited.stderr);
+  assert.equal(fx.ranLocally(), true);
+};
+
 const CANARIES = [
+  [ADDED_WHILE_WAITING, 'supervisor.js', ['get enabled() { return fallbackEnabledNow(); }', 'enabled: fallbackEnabledNow()']],
   ['PKG-401: a ticket last seen queued moves to local once the host has lost the queue for localFallbackAfterMs: attempt A settles lost queue-unreachable-local, the owed cancel is written once, and the ticket continues at generation + 1', 'pull-ticket.js', ['downFor >= afterMs && ', '']],
   ['PKG-401: a ticket last seen queued moves to local once the host has lost the queue for localFallbackAfterMs: attempt A settles lost queue-unreachable-local, the owed cancel is written once, and the ticket continues at generation + 1', 'pull-ticket.js', ["    writeOwedCancel(run.root, run.id, { generation: run.generation, at: run.now() });\n    const moved", "    const moved"]],
   ['PKG-401: a ticket last seen claimed or running keeps today\'s behaviour: it never moves to local and settles lost queue-unreachable', 'pull-ticket.js', ["lastRowState === 'queued' && ", '']],
-  ['PKG-401: a ticket stays put when the lane opted out, or this host cannot admit it locally now, and settles lost queue-unreachable', 'pull-ticket.js', ['ctx.localFallback?.enabled === true && lastRowState', 'lastRowState']],
+  ['PKG-401: a ticket stays put when the lane opted out, or this host cannot admit it locally now, and settles lost queue-unreachable', 'pull-ticket.js', [['ctx.localFallback?.enabled === true && lastRowState', 'lastRowState'], ['    if (ctx.localFallback?.enabled === false) return null;\n', '']]],
   ['PKG-401: a ticket stays put when the lane opted out, or this host cannot admit it locally now, and settles lost queue-unreachable', 'pull-ticket.js', [' && (await ctx.localFallback.couldAdmitNow())', '']],
-  ['PKG-505: a lane taken off localLanes between the admission probe and the ticket lock stays on the queue and never moves to local', 'pull-ticket.js', ['    if (ctx.localFallback?.allowedNow?.() === false) return null;\n', '']],
+  ['PKG-505: a lane taken off localLanes between the admission probe and the ticket lock stays on the queue and never moves to local', 'pull-ticket.js', ['    if (ctx.localFallback?.enabled === false) return null;\n', '']],
   ['PKG-401: while the host is marked down the preparation budget is 60 s, not prepareBudgetMs, for a ticket that may fall back', 'pull-ticket.js', ['Math.min(prepareBudgetMs, FALLBACK_PREPARE_BUDGET_MS)', 'prepareBudgetMs']],
   ['PKG-401: a ticket whose completion was already observed (a finished row still being downloaded) never falls back to local', 'pull-ticket.js', ["['queued', 'claimed', 'running', 'fetching', 'withdrawn', 'unresolved']", "['queued', 'claimed', 'running', 'withdrawn', 'unresolved']"]],
   ['PKG-401: a death between the move to local and the ledger entry leaves a local attempt with its cancel owed, and recovery publishes nothing for the pull attempt', 'pull-ticket.js', [

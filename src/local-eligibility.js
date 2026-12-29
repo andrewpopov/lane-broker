@@ -1,7 +1,24 @@
+import path from 'node:path';
 import { isDispatchOnly } from './config.js';
 import { CpuLimitUnavailableError } from './cpu-limit.js';
 import { checkResourceBudget, detectResourceCapacity, dispatchOnlyRefusal, LOCAL_REFUSED_EXIT_CODE, locallyRefusedNow, localSimRefusal } from './resources.js';
+import { liveLease } from './lease.js';
+import { localLaneOf } from './run-deadline.js';
 import { isPinnedToHost } from './runner-readiness.js';
+import { stateHome } from './state.js';
+
+/** Where a local run's supervisor writes its `lane remote-pipeline` preparation, named by its lease id. */
+export const localPrepDir = (root, id) => path.join(root, 'local-prep', id);
+
+/** PKG-505: the `localLanes` key a pipeline may run under. pipeline.json is never believed: the key is the live lease's own, only for that
+ *  lease's preparation dir and a work dir of that key's repository. */
+export function admittedLocalLane(ticketDir, workDir, root = stateHome()) {
+  const id = path.basename(ticketDir);
+  if (path.resolve(ticketDir) !== path.resolve(localPrepDir(root, id))) return undefined;
+  const localLane = liveLease(root, id).lease?.localLane;
+  if (!localLane) return undefined;
+  return localLaneOf(workDir, localLane.split('/').slice(2).join('/')) === localLane ? localLane : undefined;
+}
 
 /** Why this machine can never run the ticket (a refusal result), or null: a `localRefused` lane without --allow-local-sim,
  *  an explicit execution ceiling without usable quotas, or a claim over the local budget. The one definition behind local-first, the queued-runner choice, the fallback and

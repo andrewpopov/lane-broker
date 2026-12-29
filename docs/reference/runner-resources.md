@@ -98,7 +98,8 @@ prints `local execution: refused`.
 
 `"localLanes": ["<owner>/<repo>/<lane>", ...]` (default `[]`) names the lanes a `refused` host still runs itself. The key has the
 form `laneDeadlines` uses: the repo name comes from the checkout's `remote.origin.url`, lower case, and the lane is the resolved
-lane name, so the same lane name in another repo is not listed. A repo with no usable origin is never listed, whatever the list says.
+lane name (any text, spaces and slashes included), so the same lane name in another repo is not listed. A repo with no usable origin is
+never listed, whatever the list says.
 
 ```json
 { "localExecution": "refused", "localLanes": ["popovlabs/rouge/sim"] }
@@ -111,8 +112,11 @@ lane name, so the same lane name in another repo is not listed. A repo with no u
   effect. With `"localExecution": "allowed"` the list has no effect either.
 - The list is read again at every place that asks whether a ticket may run here: a ticket waiting in the local queue follows the
   list as it is when it would start, so taking a lane off the list refuses its waiting tests (`69`, or `76` if remote-eligible), and
-  a pull-queue ticket whose lane left the list stays on the queue instead of moving here. Every ticket carries its key, with the
-  list empty or not, so a ticket queued before the host switched to `refused` follows the list after it.
+  a pull-queue ticket whose lane left the list stays on the queue instead of moving here, and one whose lane was added while it
+  waited may move here. Every ticket carries its key, with the list empty or not, so a ticket queued before the host switched to
+  `refused` follows the list after it.
+- The hidden `lane remote-pipeline` (a local run's deps and setup) takes the exception from the live lease whose preparation
+  directory it was given, and only in a checkout of that lane's repository; `pipeline.json` cannot name a lane.
 - A wrong value (not a list of `<owner>/<repo>/<lane>` strings, such as `["default"]` or `"x"`) never opens the host: it is set
   aside as `[]` with the warning `"localLanes" must list "<owner>/<repo>/<lane>"; ignored`, and `localExecution` stays as written.
 - `lane status` prints `local execution: refused, except <lanes>` (JSON: `localLanes` beside `localExecution`), during a queue

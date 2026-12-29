@@ -4,6 +4,7 @@ import path from 'node:path';
 import { spawn, execFileSync } from 'node:child_process';
 import { reloadGlobalConfig, isDispatchOnly } from './config.js';
 import { dispatchOnlyRefusal, LOCAL_REFUSED_EXIT_CODE } from './resources.js';
+import { admittedLocalLane } from './local-eligibility.js';
 import { atomicWriteFile, atomicWriteJson, readJsonSafe, withLock, ensureStateDirs } from './state.js';
 import {
   computeDepsKey,
@@ -50,7 +51,7 @@ class DispatchOnlyError extends Error {}
 export const LOCAL_SETUP_FAILED_EXIT_CODE = 77;
 
 /** BRAIN-634: re-evaluated (fresh config read + marker + env) at every point this pipeline would execute something. PKG-505: `localLane` is the
- *  `localLanes` key a local run of this host carries in pipeline.json; a runner never gets one, so it applies its own policy. */
+ *  `localLanes` key of this host's admitted local ticket (`admittedLocalLane`); a runner's pipeline has none, so it applies its own policy. */
 function assertLocalExecutionAllowed(localLane) {
   if (isDispatchOnly(reloadGlobalConfig(undefined), localLane)) throw new DispatchOnlyError(dispatchOnlyRefusal('remote-pipeline').message.trim());
 }
@@ -453,7 +454,8 @@ export async function remotePipelineCommand(ticketDir) {
 
 async function runPipeline(ticketDir, payload) {
   const localTree = payload.localTree === true;
-  const { workDir, relCwd, remoteDeps = [], remoteSetup = [], argv, npmCacheDir, npmUserConfig, depsCache, localLane } = payload;
+  const { workDir, relCwd, remoteDeps = [], remoteSetup = [], argv, npmCacheDir, npmUserConfig, depsCache } = payload;
+  const localLane = admittedLocalLane(ticketDir, workDir);
   const npmGlobalConfig = path.join(path.dirname(npmUserConfig), 'npmrc-global');
   ensureNpmrcFile(npmUserConfig);
   ensureNpmrcFile(npmGlobalConfig);

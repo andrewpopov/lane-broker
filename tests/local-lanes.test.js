@@ -52,12 +52,18 @@ async function hold(src, ctx, laneName) {
   };
 }
 
-const pipelineDir = (payload) => {
-  const dir = tmpDir('local-lanes-pipeline');
+const pipelineDir = (payload, dir = tmpDir('local-lanes-pipeline')) => {
+  fs.mkdirSync(dir, { recursive: true });
   fs.writeFileSync(path.join(dir, 'pipeline.json'), JSON.stringify({ npmCacheDir: path.join(dir, 'c'), npmUserConfig: path.join(dir, 'npmrc'), ...payload }));
   return dir;
 };
 const writer = (file) => ['node', '-e', `require('fs').writeFileSync(${JSON.stringify(file)}, 'ran')`];
+
+const withOrigin = (dir, origin) => {
+  gitFixture(['init', '-q'], dir);
+  gitFixture(['remote', 'add', 'origin', origin], dir);
+  return dir;
+};
 
 /** A work dir whose `npm ci` installs nothing and needs no network, so the deps phase reaches its inner execution guard. */
 function emptyDepsDir() {
@@ -76,7 +82,51 @@ const QUEUED_BEFORE_SWITCH = 'a test queued while the host allowed local runs fo
 const ADHOC_LANE = 'a repo without an origin whose lane is named app/keep does not run here, even with adhoc/app/keep listed';
 const FALLBACK_WITH_SETUP = 'a listed lane marked remote with setup steps, its runner down, falls back and runs setup and command here';
 
+const ADMITTED_ONLY = "remote-pipeline runs a listed lane only for that live lease's own preparation dir and repository, whatever pipeline.json says";
+const SPACED_LANE = 'a listed lane whose name holds spaces runs here, and does not clear the rest of the list';
+
 const SCENARIOS = {
+  [ADMITTED_ONLY]: async (src) => {
+    const { listLeases } = await src('lease.js');
+    const { localPrepDir } = await src('local-eligibility.js');
+    const ctx = host();
+    const pipeline = async (dir, origin, extra = {}) => {
+      const markers = [markerPath(), markerPath()];
+      const workDir = withOrigin(emptyDepsDir(), origin);
+      const payload = { workDir, remoteDeps: ['.'], remoteSetup: [writer(markers[0])], argv: writer(markers[1]), ...extra };
+      const res = await lane(src, ctx, ['remote-pipeline', pipelineDir(payload, dir)]);
+      return { code: res.code, stderr: res.stderr, ran: markers.map((m) => fs.existsSync(m)) };
+    };
+    const refused = async (what, result) => {
+      const { code, stderr, ran } = await result;
+      assert.deepEqual([code, ran], [69, [false, false]], `${what}: ${stderr}`);
+    };
+    const release = await hold(src, ctx, 'keep');
+    let prep;
+    try {
+      const [{ id }] = listLeases(ctx.state);
+      prep = localPrepDir(ctx.state, id);
+      const admitted = await pipeline(prep, ORIGIN);
+      assert.deepEqual([admitted.code, admitted.ran], [0, [true, true]], admitted.stderr);
+      await refused('a forged localLane', pipeline(undefined, ORIGIN, { localLane: KEEP }));
+      await refused('the lease id outside local-prep', pipeline(path.join(tmpDir('local-lanes-elsewhere'), id), ORIGIN));
+      await refused('another repository', pipeline(prep, 'https://github.com/other/app.git', { localLane: KEEP }));
+    } finally {
+      await release();
+    }
+    await refused('a lease that ended', pipeline(prep, ORIGIN, { localLane: KEEP }));
+  },
+
+  [SPACED_LANE]: async (src) => {
+    const ctx = host({ lanes: { ...LANES, 'Unit Tests': { weight: 1 } }, global: { localLanes: ['acme/app/Unit Tests', KEEP] } });
+    for (const name of ['Unit Tests', 'keep']) {
+      const marker = markerPath();
+      const res = await run(src, ctx, name, markerCmd(marker, 0));
+      assert.equal(res.code, 0, `${name}: ${res.stderr}`);
+      assert.equal(fs.readFileSync(marker, 'utf8'), 'local');
+    }
+  },
+
   [LISTED_RUNS_HERE]: async (src) => {
     const ctx = host();
     const marker = markerPath();
@@ -216,24 +266,6 @@ test('a listed test waiting in the local queue starts; one waiting when its lane
   assert.deepEqual(linesOf(second), [], 'it never ran');
 });
 
-test('remote-pipeline runs deps, setup and command for a payload with a listed localLane, and refuses each without the field', T, async () => {
-  const ctx = host();
-  const work = emptyDepsDir();
-  const [setupMarker, cmdMarker] = [markerPath(), markerPath()];
-  const listed = await lane(realSrc, ctx, ['remote-pipeline', pipelineDir({ workDir: work, localLane: KEEP, remoteDeps: ['.'], remoteSetup: [writer(setupMarker)], argv: writer(cmdMarker) })]);
-  assert.equal(listed.code, 0, listed.stderr);
-  assert.equal(fs.existsSync(setupMarker), true, 'setup ran');
-  assert.equal(fs.existsSync(cmdMarker), true, 'the command ran');
-
-  const [s2, c2, c3] = [markerPath(), markerPath(), markerPath()];
-  const unlistedSetup = await lane(realSrc, ctx, ['remote-pipeline', pipelineDir({ workDir: tmpDir('local-lanes-work'), remoteSetup: [writer(s2)], argv: writer(c2) })]);
-  assert.equal(unlistedSetup.code, 69, unlistedSetup.stderr);
-  const unlistedDeps = await lane(realSrc, ctx, ['remote-pipeline', pipelineDir({ workDir: emptyDepsDir(), remoteDeps: ['.'], argv: writer(c3) })]);
-  assert.equal(unlistedDeps.code, 69, unlistedDeps.stderr);
-  assert.match(unlistedDeps.stderr, /localExecution is refused/);
-  for (const marker of [s2, c2, c3]) ranNowhere(marker);
-});
-
 test('lane status (text and JSON), capabilities and lane doctor --dispatch-only with the list, without it, and with the marker beside it', T, async () => {
   const ctx = host();
   const doctorEnv = { ...ctx.env, BOSUN_NODE: 'grandy' };
@@ -295,7 +327,11 @@ const CANARIES = [
   ['a wrong list throws instead of being set aside', WRONG_LISTS, 'config.js', ['    cfg.localLanes = [];\n', '    throw new ConfigError(`${file}: "localLanes" must list "<owner>/<repo>/<lane>"`);\n']],
   ['localLane is stored only when the list is not empty', QUEUED_BEFORE_SWITCH, 'run.js', ['    ...(localLane ? { localLane } : {}),\n', '    ...(localLane && globalCfg.localLanes.length > 0 ? { localLane } : {}),\n']],
   ['ADHOC_REPO is not excluded', ADHOC_LANE, 'run-deadline.js', ['repo === ADHOC_REPO ? null : ', '']],
-  ['writeLocalPreparation drops localLane', FALLBACK_WITH_SETUP, 'supervisor.js', ['    ...(ticket.localLane ? { localLane: ticket.localLane } : {}), // PKG-505: the pipeline\'s own execution guards ask about this lane\n', '']],
+  ['the lease drops localLane', FALLBACK_WITH_SETUP, 'lease.js', ['    ...(ticket.localLane ? { localLane: ticket.localLane } : {}),\n', '']],
+  ['the pipeline trusts pipeline.json', ADMITTED_ONLY, 'remote-pipeline.js', ['const localLane = admittedLocalLane(ticketDir, workDir);', 'const { localLane } = payload;']],
+  ['any directory named by a lease id is accepted', ADMITTED_ONLY, 'local-eligibility.js', ['  if (path.resolve(ticketDir) !== path.resolve(localPrepDir(root, id))) return undefined;\n', '']],
+  ['any repository is accepted', ADMITTED_ONLY, 'local-eligibility.js', ["return localLaneOf(workDir, localLane.split('/').slice(2).join('/')) === localLane ? localLane : undefined;", 'return localLane;']],
+  ['a lane name may not hold spaces', SPACED_LANE, 'run-deadline.js', ['\\/[^]+$/;', '\\/\\S+$/;']],
 ];
 
 for (const [fault, name, file, mutation] of CANARIES) {

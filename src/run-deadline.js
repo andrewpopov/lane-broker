@@ -21,7 +21,7 @@ export function localLaneOf(root, lane) {
   return repo === ADHOC_REPO ? null : `${repo}/${lane}`;
 }
 
-const LOCAL_LANE_RE = /^[^/\s]+\/[^/\s]+\/\S+$/;
+const LOCAL_LANE_RE = /^[^/\s]+\/[^/\s]+\/[^]+$/; // a lane name is any text, spaces and slashes included
 
 /** PKG-505: whether a `localLanes` value lists `<owner>/<repo>/<lane>`. config.js sets a wrong one aside, never throws: a ConfigError loads the defaults, where local execution is allowed. */
 export const isLocalLanesList = (value) => Array.isArray(value) && value.every((key) => typeof key === 'string' && LOCAL_LANE_RE.test(key));

@@ -1201,7 +1201,7 @@ export function loadEffectiveGlobalConfig({ home = brokerHome(), now = Date.now(
   setClassesFence(cfg.classes !== undefined || cfg.classesInvalid !== undefined);
   if (!isLocalLanesList(cfg.localLanes)) {
     cfg.localLanes = [];
-    faults.push(`${file}: "localLanes" must list "<owner>/<repo>/<lane>"; ignored`);
+    faults.push(`${active.find((layer) => layer.source === keySource.localLanes).file}: "localLanes" must list "<owner>/<repo>/<lane>"; ignored`);
   }
   const config = applyOfflineMarks(cfg, readOfflineMarks(stateHome()));
   return {

@@ -442,7 +442,7 @@ test('PKG-505 live reload: localLanes in an overlay lets a refused host run the 
     writeOverlay(env.home, '50-bosun.json', { localLanes: ['keep'] });
     cfg = reloadGlobalConfig(cfg);
     assert.deepEqual([cfg.localExecution, cfg.localLanes, isDispatchOnly(cfg, 'acme/app/keep')], ['refused', [], true]);
-    assert.match(cfg.overlayWarnings.join('\n'), /"localLanes" must list "<owner>\/<repo>\/<lane>"; ignored/);
+    assert.deepEqual(cfg.overlayWarnings, [`${path.join(env.home, CONFIG_OVERLAY_DIR, '50-bosun.json')}: "localLanes" must list "<owner>/<repo>/<lane>"; ignored`]);
   });
 });
 
