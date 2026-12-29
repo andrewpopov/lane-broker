@@ -1384,7 +1384,7 @@ async function dispatchRemoteAttempt(root, enriched, globalCfg, abortSignal, reb
       locallyIneligible: () => localIneligibility() || isDispatchOnly(globalCfg),
       couldRunLocally: async () => (await couldAdmitNow(root, globalCfg, enriched)).admit || (await couldBypassNow(root, globalCfg, enriched)).admit,
     });
-    // a placed ticket that cannot be queued is refused whole: 76 when the queue decided (no runner fits, an unknown host, a queue too old), 75 when it was not reached, so nothing was enqueued and retrying is safe
+    // a placed ticket that cannot be queued is refused whole: 76 when the queue decided (no runner fits, an unknown host, a key held elsewhere), 75 when it was not reached, so nothing was enqueued and retrying is safe
     if (pullOnlyPlacement && route.route !== 'pull') {
       return route.route === 'refuse' ? refusePullOnly(route.reason, { exitCode: route.exitCode ?? PLACEMENT_REFUSED_EXIT })
         : refusePullOnly(`${route.reason ?? `route ${route.route}`}; nothing was enqueued, retry`, { exitCode: PLACEMENT_UNREACHABLE_EXIT });

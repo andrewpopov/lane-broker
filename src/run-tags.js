@@ -49,7 +49,7 @@ export function cpuBudgetMessage(detail, need) {
 
 /**
  * Before a run with per-run tags enqueues anything: `{ ok: true }` when a runner that polls the queue can claim it, else the named refusal.
- * A queue without `ld_placeable_detail` (migration 012 not applied) is asked `ld_placeable` instead, which still catches "no runner has the tag".
+ * When `ld_placeable_detail` fails, `ld_placeable` is asked instead, which still catches "no runner has the tag".
  * Best effort beyond that: pull not configured or a queue that cannot be reached never blocks the run.
  */
 export async function checkRunnable({ cfg, root, repoKey, repoName, tags, placement, cpuCores, minCpuCores, options = QUEUE_PROBE, servicesFor = pullServices }) {

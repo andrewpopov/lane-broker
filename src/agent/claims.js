@@ -194,15 +194,9 @@ export const toolsOnPath = (names, envPath) => {
   return names.filter((name) => found[name] === true);
 };
 
-/** BRAIN-1135: the requirements of the queued tickets this agent may claim that hold here (bare names on `envPath`, its lanes' PATH; BRAIN-2074 grammar by `facts`); null on a queue before migration 008. `report` receives each evaluation (BRAIN-2082). */
+/** BRAIN-1135: the requirements of the queued tickets this agent may claim that hold here (bare names on `envPath`, its lanes' PATH; BRAIN-2074 grammar by `facts`). `report` receives each evaluation (BRAIN-2082). */
 export async function presentTools({ ld, envPath, facts = evaluate, report }) {
-  let needed;
-  try {
-    needed = await ld.neededTools();
-  } catch (err) {
-    if (err.code === UNDEFINED_FUNCTION) return null;
-    throw err;
-  }
+  const needed = await ld.neededTools();
   const evaluated = await facts(needed ?? [], { envPath });
   await report?.(evaluated);
   return evaluated.satisfied;
@@ -247,8 +241,6 @@ export function factsReporter({ ld, deny = [], log = () => {}, now = Date.now, r
     sent = key;
   };
 }
-
-let fallbackLogged = false;
 
 /**
  * One `ld_claim`. The request id is persisted before the call and kept until a definite answer, however long ago: a replay returns the
@@ -297,10 +289,5 @@ export async function claimOnce({ core, remoteRoot, figures = claimFigures, bloc
   } catch (err) {
     log(`claim hold record: ${err.message}`);
   }
-  const fallback = capacity?.freeWeight === undefined && core.ld.registered?.claim_weight !== true;
-  if (fallback && !fallbackLogged) {
-    fallbackLogged = true;
-    log('ld_claim: the queue predates migration 010; claiming without weight figures (the broker may be offered tickets it cannot start yet)');
-  }
-  return { ...(execId ? { status: 'claimed', execId } : { status: answer.status }), ...(fallback ? { fallback: true } : {}) };
+  return { ...(execId ? { status: 'claimed', execId } : { status: answer.status }) };
 }

@@ -8,7 +8,7 @@ import { atomicWriteJson, ensureDurableDir, fsyncDirectory, isUuid, paths, readJ
 export const ENVELOPE_VERSION = 1;
 /** An envelope that carries a dispatch key is version 2: a reader older than the key checks `v === 1` and refuses it, so it can never enqueue the run without its key. */
 export const KEYED_ENVELOPE_VERSION = 2;
-/** PKG-439: an envelope that carries a placement, or `pinCompare` (a keyed run pinned to a runner, whose enqueue must carry the long form so the queue compares the pin), is version 3, which a PKG-438 reader (it accepts 1 and 2 only) refuses instead of enqueueing the run without its placement. */
+/** PKG-439: an envelope that carries a placement, or `pinCompare` (a keyed run pinned to a runner, so a queue's refusal of the pin ends it), is version 3, which a PKG-438 reader (it accepts 1 and 2 only) refuses instead of enqueueing the run without its placement. */
 export const PLACED_ENVELOPE_VERSION = 3;
 const versionOf = (envelope) => (envelope.placementRequest !== undefined || envelope.pinCompare === true ? PLACED_ENVELOPE_VERSION : envelope.dispatchKey === undefined ? ENVELOPE_VERSION : KEYED_ENVELOPE_VERSION);
 const REQUIRED_FIELDS = ['logicalId', 'binding', 'header', 'repoKey', 'lane', 'laneKey', 'cpuCores', 'memoryBytes', 'requiresTags', 'priority'];

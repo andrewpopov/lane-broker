@@ -4,7 +4,7 @@ import { describe, test, before, after, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { pgSkipOption } from './lane-db-harness.js';
 import {
-  startDispatchCluster, World, logins, call, enqueue, claim, start, finish, heartbeat, liftBackoff, setNow, downgradeToV9, tid,
+  startDispatchCluster, World, logins, call, enqueue, claim, start, finish, heartbeat, liftBackoff, setNow, tid,
 } from './lane-dispatch-fixture.js';
 
 const T0 = Date.parse('2030-01-01T00:00:00Z');
@@ -106,15 +106,6 @@ const GUARDS = {
 
   'ld_register tells an agent the queue takes weight figures': async (w) => {
     assert.equal((await call(await w.as(logins.a1), 'ld_register', 't', 1, null)).claim_weight, true);
-  },
-
-  'a queue still at schema version 9 answers the seven-argument claim and has no nine-argument one': async (w) => {
-    await downgradeToV9(w);
-    await enqueue(await w.as(logins.s1), tid(1));
-    const a1 = await w.as(logins.a1);
-    await assert.rejects(claim(a1, { freeWeight: 4 }), { code: '42883' });
-    assert.equal((await claim(a1, { capacity: 12 })).id, tid(1));
-    assert.equal((await call(a1, 'ld_register', 't', 1, null)).claim_weight, undefined, 'a v9 queue does not advertise the weight figures');
   },
 
   'an unstarted ticket whose supervisor died goes back to the queue instead of finishing unfinished, and a replayed finish is fenced': async (w) => {

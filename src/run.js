@@ -741,7 +741,6 @@ export async function runCommand({
     const wait = budget.waitLeft();
     return wait.expired ? timedOut(`the budget ran out before ${waitId} could be followed; next: lane wait ${waitId}`) : waitCommand(waitId, { timeoutMs: wait.timeoutMs });
   };
-  let adoptionBlocked = false;
   // a host alias that is itself a known runner is refused before anything can be adopted; a probe that could not reach the queue is not a clean check
   if (aliasesApplied.length > 0 && pullConfigured(globalCfg)) {
     const shadowed = await shadowCheck(globalCfg, aliasesApplied, { options: budget.limits(2_000, 3_000) });
@@ -754,8 +753,6 @@ export async function runCommand({
       process.stderr.write(`lane run: ${shadowed.reason}\n`);
       return { exitCode: shadowed.exitCode };
     }
-    // a queue that cannot answer the alias check (42883) adopts nothing: the supervisor publishes the refusal
-    adoptionBlocked = shadowed !== null;
   }
   // PKG-438: a ticket the queue already holds under this key is this submission, so nothing is submitted again. A ticket this machine has a record of
   // is answered from that record (`lane wait` semantics); one it never submitted is reported (id, state, host) and ended with a distinct exit, and
@@ -763,7 +760,7 @@ export async function runCommand({
   // is stamped, and reads only: a hit writes nothing here. The one write before it is the config reload's `classes-configured` marker (config.js
   // `setClassesFence`), made only when a `classes` block comes into or goes out of force, which happens before any run can be told apart. A lookup that fails is not fatal: the enqueue is keyed too, and the queue refuses a second
   // ticket under the key. A withdrawn view holds nothing, so it counts as no holder and the enqueue decides.
-  if (dispatchKey !== undefined && !idOverride && !adoptionBlocked) {
+  if (dispatchKey !== undefined && !idOverride) {
     if (budget.expired()) return timedOut('nothing was submitted');
     const probeRoot = stateHome();
     let held = null;
@@ -772,8 +769,7 @@ export async function runCommand({
     try {
       held = await lookupKey(globalCfg, undefined, dispatchKey, { options: budget.limits(QUEUE_CONNECT_TIMEOUT_MS, QUEUE_QUERY_TIMEOUT_MS), ...(asksPlacement ? { placement: placement ?? undefined, pinTags } : {}) });
     } catch (err) {
-      // a queue that answers the lookup with a placement refusal (a holder placed otherwise, or no placement support at all) has decided: nothing is adopted and nothing is submitted
-      // a holder placed otherwise (LK423) is final; a queue without the placement lookup (42883) is left to the supervisor, whose refusal is published and durable
+      // a queue that answers the lookup with a placement refusal (a holder placed otherwise) has decided: nothing is adopted and nothing is submitted
       const refusal = !asksPlacement || err.code !== PLACEMENT_MISMATCH_SQLSTATE ? null : placementRefusal(err);
       if (refusal !== null) {
         process.stderr.write(`lane run: ${refusal.reason}; nothing was submitted\n`);
@@ -817,7 +813,7 @@ export async function runCommand({
   const retryReason = (retryReasonFlag !== undefined ? retryReasonFlag.trim() : envRetry).slice(0, RETRY_REASON_MAX) || undefined;
   // A client-supplied --id or --dispatch-key may be a resubmission of a ticket that already ran: its idempotent answer is that ticket, never a history verdict.
   // A placed run asks where it runs, so a cached pass or a known-red from another host answers nothing.
-  if (contentKey && !noReuse && !retryReason && !ticketId && dispatchKey === undefined && placement === null && !adoptionBlocked) {
+  if (contentKey && !noReuse && !retryReason && !ticketId && dispatchKey === undefined && placement === null) {
     const now = Date.now();
     // A detached caller waits on a ticket id, which a cached answer has none of, so it always runs (and still records its key).
     // `--no-cache` skips only the pass; the known-red refusal also covers detached runs and ignores `--no-cache`.
@@ -1130,7 +1126,7 @@ export async function runCommand({
       return { exitCode: 1 };
     }
     // PKG-438: a keyed caller is told an id only once the queue has answered the enqueue, and the id is the one the queue holds for the key
-    // PKG-439: so is a placed one, whose refusal (an unknown host, a queue too old) must reach the caller as an exit, not as an id
+    // PKG-439: so is a placed one, whose refusal (an unknown host, a key held elsewhere) must reach the caller as an exit, not as an id
     let printedId = id;
     if (dispatchKey !== undefined || placement !== null) {
       const answer = await awaitKeyedEnqueue({ root, id, resultPath, supervisorEnded, keyed: dispatchKey !== undefined, timeoutMs: budget.bounded ? Math.max(0, budget.left()) : undefined });

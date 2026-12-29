@@ -136,8 +136,7 @@ limit) fits, so a claim is made only for work the broker can start now. The aged
 the weight now as well as cores and memory, or the answer is `reserved_for`, but only while
 the weight can come free soon by the same rule (free weight plus the young claims' weight); its age is the
 credited age (a ticket with `ages = false` never reserves) and it is picked in claim order,
-so a fresh priority-9 ticket outranks an aged low one. An agent on a queue below 010 claims
-without weights; `claimOnce` flags that as `fallback: true` and logs it once. A ticket whose
+so a fresh priority-9 ticket outranks an aged low one. A ticket whose
 local supervisor died before the broker admitted it (`supervisor-died-while-queued`,
 `neverStarted`) is requeued by `ld_finish` at most 3 times, with the release backoff and a
 cleared token, so a late call of the old attempt is fenced; after that it finishes

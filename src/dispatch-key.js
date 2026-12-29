@@ -19,19 +19,14 @@ export const heldTicketLine = (dispatchKey, { id, state, host }, json) => (json 
 
 /** SQLSTATE the queue raises when the key belongs to another owner (migration 014). */
 export const DISPATCH_KEY_HELD_SQLSTATE = 'LK409';
-const UNDEFINED_FUNCTION_SQLSTATE = '42883';
 
 /** A ticket view that holds the key: a withdrawn one has given it up (a withdrawal can commit between the queue's lookup and its read of the view). */
 export const liveHolder = (view) => (view == null || view.state === 'withdrawn' ? null : view);
 
 export const isDispatchKey = (value) => typeof value === 'string' && DISPATCH_KEY_RE.test(value);
 
-/**
- * How a queue's answer to a keyed enqueue ends it, or null when it is not a definite refusal. 42883 is a queue without the 19-argument
- * enqueue; the key is never trimmed off to fit it, so the submission is refused instead.
- */
+/** How a queue's answer to a keyed enqueue ends it, or null when it is not a definite refusal. */
 export function dispatchKeyRefusal(err) {
-  if (err?.code === UNDEFINED_FUNCTION_SQLSTATE) return { reason: `${DISPATCH_KEY_REQUIRES_PULL} with this version (the queue predates migration 014)`, exitCode: DISPATCH_KEY_REFUSED_EXIT };
   if (err?.code === DISPATCH_KEY_HELD_SQLSTATE) return { reason: 'dispatch key is held by another owner', exitCode: DISPATCH_KEY_FOREIGN_EXIT };
   return null;
 }

@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import { createQueueClient, QueueError } from '../src/queue-client.js';
 import { assertCanaryFails, realSrc } from './helpers/mutant-module.js';
 import { pgSkipOption } from './lane-db-harness.js';
-import { startDispatchCluster, World, logins, call, claim, start, openRepoMode, tid, downgradeToV6, downgradeToV8, downgradeToV12 } from './lane-dispatch-fixture.js';
+import { startDispatchCluster, World, logins, call, claim, start, openRepoMode, tid } from './lane-dispatch-fixture.js';
 import { CA_TEXT, QUEUE_URL, harnessClient, secretFiles } from './helpers/queue-fixture.js';
 
 /** BRAIN-1036 R4: the submitter queue client against a disposable Postgres. */
@@ -103,23 +103,6 @@ const SCENARIOS = {
     assert.equal(await queue.placeable('repoA', ['fast'], 'repoA'), 1);
   },
 
-  'a queue from before the 3-argument ld_placeable answers the 2-argument call, which still sends the repo key': async (w, t, createClient) => {
-    await downgradeToV12(w);
-    const sent = [];
-    const { queue } = harnessClient(t, w, {
-      createClient,
-      onConnect: (client) => {
-        const query = client.query.bind(client);
-        client.query = (sql, values) => { sent.push([sql, values]); return query(sql, values); };
-      },
-    });
-    const placeable = await queue.placeable('repoA', ['fast'], 'popovlabs/towerpower').catch((err) => assert.fail(`the 2-argument fallback was not taken: ${err.message}`));
-    assert.equal(placeable, 1);
-    assert.deepEqual(sent.map(([sql]) => sql.match(/ld_placeable\((.*)\)/)[1]), ['$1::text, $2::text[], $3::text', '$1::text, $2::text[]']);
-    assert.deepEqual(sent.map(([, values]) => values), [['repoA', ['fast'], 'popovlabs/towerpower'], ['repoA', ['fast']]]);
-    assert.equal(await queue.placeable('repoA', []), 3);
-  },
-
   'placeableDetail sends the repo name to the 3-argument function, and an unnamed caller is scored as adhoc': async (w, t, createClient) => {
     const { queue } = harnessClient(t, w, { createClient });
     assert.equal((await queue.placeableDetail('repoA', [], 'repoA')).eligible, 3, 'a1 lists repoA, a2 and x are open');
@@ -155,22 +138,6 @@ const SCENARIOS = {
       ['repoA', ['fast'], 'repoA', null, ['a2'], 2],
       ['repoA', ['fast'], 'repoA', null, ['a2']],
     ]);
-  },
-
-  'a queue from before the 3-argument ld_placeable_detail answers the 2-argument call, which still sends the repo key': async (w, t, createClient) => {
-    await downgradeToV12(w);
-    const sent = [];
-    const { queue } = harnessClient(t, w, {
-      createClient,
-      onConnect: (client) => {
-        const query = client.query.bind(client);
-        client.query = (sql, values) => { sent.push([sql, values]); return query(sql, values); };
-      },
-    });
-    const detail = await queue.placeableDetail('repoA', ['fast'], 'popovlabs/towerpower').catch((err) => assert.fail(`the 2-argument fallback was not taken: ${err.message}`));
-    assert.equal(detail.eligible, 1);
-    assert.deepEqual(sent.map(([sql]) => sql.match(/ld_placeable_detail\((.*)\)/)[1]), ['$1::text, $2::text[], $3::text', '$1::text, $2::text[]']);
-    assert.deepEqual(sent.map(([, values]) => values), [['repoA', ['fast'], 'popovlabs/towerpower'], ['repoA', ['fast']]]);
   },
 
   'enqueueFenced carries min_protocol to the row, and a caller that names none gets protocol 1': async (w, t, createClient) => {
@@ -210,16 +177,6 @@ const SCENARIOS = {
     assert.deepEqual((await w.ticket(tid(8))).avoid_tags, []);
   },
 
-  'a queue still at schema version 6 accepts an enqueue from this client that sets no avoidTags, and refuses one that does with the missing function': async (w, t, createClient) => {
-    await downgradeToV6(w);
-    const { queue } = harnessClient(t, w, { createClient });
-    const ref = await queue.queueRef();
-    await assert.doesNotReject(queue.enqueueFenced(enqueueArgs(tid(6), ref)));
-    assert.equal((await w.ticket(tid(6))).state, 'queued');
-    await assert.rejects(queue.enqueueFenced({ ...enqueueArgs(tid(7), ref), avoidTags: ['slow'] }), (err) => err instanceof QueueError && err.code === '42883' && /ld_enqueue_fenced/.test(err.message));
-    assert.equal(await w.ticket(tid(7)), undefined);
-  },
-
   'enqueueFenced carries an elastic floor to min_cpu_cores, and a caller with no floor, or a floor at its claim, stores none': async (w, t, createClient) => {
     const { queue } = harnessClient(t, w, { createClient });
     const ref = await queue.queueRef();
@@ -241,16 +198,6 @@ const SCENARIOS = {
     await s1.query(`SELECT lane_dispatch.ld_enqueue_fenced(${v0105.map((type, i) => `$${i + 1}::${type}`).join(', ')})`, values);
     assert.equal((await w.ticket(tid(8))).min_cpu_cores, null);
     assert.deepEqual((await w.ticket(tid(8))).avoid_tags, ['slow']);
-  },
-
-  'a queue still at schema version 8 accepts an enqueue from this client with no floor, and refuses an elastic one with the missing function': async (w, t, createClient) => {
-    await downgradeToV8(w);
-    const { queue } = harnessClient(t, w, { createClient });
-    const ref = await queue.queueRef();
-    await assert.doesNotReject(queue.enqueueFenced({ ...enqueueArgs(tid(6), ref), avoidTags: ['slow'] }));
-    await assert.doesNotReject(queue.enqueueFenced({ ...enqueueArgs(tid(7), ref), cpuCores: 8, minCpuCores: 8 }));
-    await assert.rejects(queue.enqueueFenced({ ...enqueueArgs(tid(8), ref), cpuCores: 8, minCpuCores: 4 }), (err) => err instanceof QueueError && err.code === '42883' && /ld_enqueue_fenced/.test(err.message));
-    assert.equal(await w.ticket(tid(8)), undefined);
   },
 
   'too many connections (53300) is retried with jitter for every call, then surfaces when it never clears': async (w, t) => {
@@ -289,18 +236,12 @@ const SCENARIOS = {
 };
 
 const CANARIES = [
-  ['a queue from before the 3-argument ld_placeable_detail answers the 2-argument call, which still sends the repo key', [": withTwoArgFallback(name, repoKey, requiresTags, repoName, options));", ": invoke(name, [repoKey, requiresTags, repoName ?? null], options));"]],
-  ['placeableDetail sends the repo name to the 3-argument function, and an unnamed caller is scored as adhoc', [": withTwoArgFallback(name, repoKey, requiresTags, repoName, options));", ": withTwoArgFallback(name, repoKey, requiresTags, undefined, options));"]],
-  ['a queue from before the 3-argument ld_placeable answers the 2-argument call, which still sends the repo key', ['if (err.code !== UNDEFINED_FUNCTION) throw err;', 'throw err;']],
-  ['a queue from before the 3-argument ld_placeable answers the 2-argument call, which still sends the repo key', ["return invoke(name, [repoKey, requiresTags], options);", "return invoke(name, [repoName, requiresTags], options);"]],
-  ['placeable sends the repo name to the 3-argument function: an enforce host counts only for a repo it lists, and a caller with no name is scored as adhoc', ["await invoke(name, [repoKey, requiresTags, repoName ?? null], options)", "await invoke(name, [repoKey, requiresTags, null], options)"]],
+  ['placeableDetail sends the repo name to the 3-argument function, and an unnamed caller is scored as adhoc', ['[repoKey, requiresTags, repoName ?? null], options));', '[repoKey, requiresTags, null], options));']],
+  ['placeable sends the repo name to the 3-argument function: an enforce host counts only for a repo it lists, and a caller with no name is scored as adhoc', ['[repoKey, requiresTags, repoName ?? null], options));', '[repoKey, requiresTags, null], options));']],
   ['enqueueFenced carries min_protocol to the row, and a caller that names none gets protocol 1', ['priority, minProtocol,', 'priority, 1,']],
-  ['a queue still at schema version 6 accepts an enqueue from this client that sets no avoidTags, and refuses one that does with the missing function', ['avoidTags.length > 0 ? [true, null, null, avoidTags] : [];', '[true, null, null, avoidTags];']],
-  ['enqueueFenced carries the lane requires to the row, and a caller that names none requires nothing (BRAIN-1135)', [': requires.length > 0 ? [true, null, null, avoidTags, requires]', ': requires.length > 0 ? [true, null, null, avoidTags]']],
-  ['a queue still at schema version 8 accepts an enqueue from this client with no floor, and refuses an elastic one with the missing function',
-    ['const elastic = Number.isFinite(minCpuCores) && minCpuCores < cpuCores;', 'const elastic = Number.isFinite(minCpuCores);']],
-  ['enqueueFenced carries an elastic floor to min_cpu_cores, and a caller with no floor, or a floor at its claim, stores none', ['[true, null, null, avoidTags, requires, minCpuCores]', '[true, null, null, avoidTags, requires, null]']],
-  ['enqueueFenced carries the lane avoid_tags to the row, and a caller that names none avoids nothing', ['[true, null, null, avoidTags] : []', '[true, null, null, []] : []']],
+  ['enqueueFenced carries the lane requires to the row, and a caller that names none requires nothing (BRAIN-1135)', ['avoidTags, requires, elastic', 'avoidTags, [], elastic']],
+  ['enqueueFenced carries an elastic floor to min_cpu_cores, and a caller with no floor, or a floor at its claim, stores none', ['elastic ? minCpuCores : null', 'null']],
+  ['enqueueFenced carries the lane avoid_tags to the row, and a caller that names none avoids nothing', ['null, avoidTags, requires,', 'null, [], requires,']],
 ];
 
 const SOCKET_URL = 'postgres://lane_submit_train@%2Fvar%2Frun%2Fpostgresql/lane_queue';

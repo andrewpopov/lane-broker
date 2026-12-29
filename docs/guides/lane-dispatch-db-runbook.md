@@ -246,7 +246,7 @@ The key is global, not per owner: callers namespace it (merge-train: `train:<rep
 - An id that already names a ticket of the caller's that never held this key raises `23505` ("already exists under another dispatch key").
 - `ld_ticket_by_key(key)` (granted to `lane_submit`) returns the caller's own live ticket under the key as `ticket_view`, or null. `lane status --dispatch-key <key> [--json]` prints its id, state and host (exit 0; 1 when there is none; 64 for an invalid key).
 
-`lane run --dispatch-key <key>` never falls back: a key needs the pull queue. The run is refused (exit 76, "dispatch key needs the pull queue") when the lane would not be dispatched, pull dispatch is off, or placement would choose a push runner, local execution or the legacy flow; and when the queue lacks the 19-argument enqueue (42883, a queue below migration 012) the key is never trimmed off. A key the queue already holds is observed, never submitted again: for a ticket this machine has a record of, the run answers with `lane wait` semantics; otherwise it attaches to the queue ticket (no placement, no snapshot, no supervisor), waits until it ends and reports its exit from the stored result, which it keeps as a local result so a later run answers from it (no history row: this machine ran nothing). `--detach` prints the held id at once. A `--detach` that submits prints an id only after the queue answered the enqueue, and it is the id the queue holds for the key, so two callers racing on one key print the same id. A refusal (old queue, foreign owner, a withdrawn ticket) is a ledgered decision published with its exit (76 or 64), so a recovery after a crash publishes it instead of sending the enqueue again. A keyed submission's envelope is version 2, which a release older than the key refuses (it checks for version 1), so it can never enqueue the run without its key. `--dispatch-key` and `--id` are exclusive (exit 64).
+`lane run --dispatch-key <key>` never falls back: a key needs the pull queue. The run is refused (exit 76, "dispatch key needs the pull queue") when the lane would not be dispatched, pull dispatch is off, or placement would choose a push runner, local execution or the legacy flow. A key the queue already holds is observed, never submitted again: for a ticket this machine has a record of, the run answers with `lane wait` semantics; otherwise it attaches to the queue ticket (no placement, no snapshot, no supervisor), waits until it ends and reports its exit from the stored result, which it keeps as a local result so a later run answers from it (no history row: this machine ran nothing). `--detach` prints the held id at once. A `--detach` that submits prints an id only after the queue answered the enqueue, and it is the id the queue holds for the key, so two callers racing on one key print the same id. A refusal (foreign owner, a withdrawn ticket) is a ledgered decision published with its exit (76 or 64), so a recovery after a crash publishes it instead of sending the enqueue again. A keyed submission's envelope is version 2, which a release older than the key refuses (it checks for version 1), so it can never enqueue the run without its key. `--dispatch-key` and `--id` are exclusive (exit 64).
 
 ## Runner facts and deny (migration 016)
 
@@ -283,7 +283,7 @@ node ops/runner/lane-runner-admin.js set-platform wintop linux --apply
 
 Do not use `add` for this: it rewrites tags, repos and max_claims through `ld_set_principal`. `status <host>` shows the platform on the principal row.
 
-Rollout order: apply 015 (the migrator), set the platforms, then update the clients (`lane` on the submitters, the merge-train host). A queue below 015 refuses a placed run (`76`, "queue too old for placement constraints") and never runs it without its placement; an old client against a migrated queue is unaffected. The zirkbot collector `ops/monitoring/collectors/lane-pull.sql` reimplements `eligible` and does not know placement; it needs its own change.
+Rollout order: apply 015 (the migrator), set the platforms, then update the clients (`lane` on the submitters, the merge-train host). An old client against a migrated queue is unaffected. The zirkbot collector `ops/monitoring/collectors/lane-pull.sql` reimplements `eligible` and does not know placement; it needs its own change.
 
 ## Weight-aware claims and requeue (migration 010)
 
@@ -295,7 +295,7 @@ Rollout order: apply 015 (the migrator), set the platforms, then update the clie
 PGHOST=<host or socket dir> PGUSER=<owner> PGDATABASE=<db> node --input-type=module -e "import { connect, applyMigrations } from './src/lane-db.js'; const c = await connect({}); console.log(await applyMigrations(c)); await c.end();"
 ```
 
-It prints `{ version: 10, applied: [...] }` and is safe to repeat. An agent that reaches a queue below 010 claims without weights, logs it once and reports `fallback: true`; that fallback is removed once every agent and queue is on schema 10.
+It prints `{ version: 10, applied: [...] }` and is safe to repeat.
 
 ## Runner budget (migration 017)
 

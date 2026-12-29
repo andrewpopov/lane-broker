@@ -21,7 +21,7 @@ const readEnqueueAck = (root, id) => readJsonSafe(enqueueAckFile(root, id));
 
 const EMPTY_INTENT = { attempts: [], seenRowAt: null };
 
-// `placed` names a placement even when every field of it is empty, so no envelope can select the short, unconstrained signature
+// `placed` names a placement even when every field of it is empty, so a queue's placement refusal ends the run
 const placementArgs = ({ capabilityClass, avoidHosts }) => ({
   placed: true,
   ...(capabilityClass === null ? {} : { capabilityClass }),
