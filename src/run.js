@@ -33,7 +33,7 @@ import { learnsMemory, rightSizedCpuCores } from './right-size.js';
 import { scrubbedGitEnv } from './remote-manifest.js';
 import { repoName, originUrlOf } from './repo-name.js';
 import { workKeyAt } from './work-key.js';
-import { hostLaneDeadline } from './run-deadline.js';
+import { hostLaneDeadline, localLaneOf } from './run-deadline.js';
 import { isExclusive, oversizedWeight, oversizedWeightMessage, EXCLUSIVE_PURPOSES, exclusiveDeadlineProblem } from './exclusive.js';
 import { parseScrubCommandEnv, scrubCommandEnv, SCRUB_COMMAND_ENV_VAR } from './scrub-command-env.js';
 import { checkRunnable, effectiveRequiresTags } from './run-tags.js';
@@ -480,14 +480,13 @@ export async function runCommand({
   // reloadGlobalConfig gives the supervisor's own polling loop.
   const globalCfg = reloadGlobalConfig(undefined);
   const nice = resolved.nice ?? globalCfg.laneNice;
-  // BRAIN-319 T3b-1: eligible for the supervisor to attempt a remote runner
-  // for -- the supervisor itself does not act on this yet (T3b-2). A nested
-  // run (LANE_BROKER_LEASE inherited) never goes remote regardless of the
-  // lane/config, since it either reuses the ancestor's lease below or is
-  // itself the remote-exec child of an already-remote run (I5: a runner
-  // never re-dispatches).
-  // BRAIN-634: on a dispatch-only host every ticket is remote-only whatever the repo config says (`--local` included).
-  const dispatchOnly = isDispatchOnly(globalCfg);
+  // BRAIN-319: eligible for the supervisor to attempt a remote runner. A nested run (LANE_BROKER_LEASE inherited) never goes remote: it
+  // reuses the ancestor's lease below or is itself the remote-exec child of an already-remote run (I5: a runner never re-dispatches).
+  // BRAIN-634: on a dispatch-only host every ticket is remote-only whatever the repo config says (`--local` included), but a `localLanes`
+  // lane (PKG-505). Its key is stamped on every ticket, list empty or not, so a waiting ticket follows a later change of the setting.
+  const worktreeRoot = resolveWorktreeRoot(cwd);
+  const localLane = localLaneOf(worktreeRoot ?? cwd, resolved.lane);
+  const dispatchOnly = isDispatchOnly(globalCfg, localLane);
   const remoteCapable =
     (resolved.remote === true || dispatchOnly) &&
     !runnerIntake &&
@@ -507,7 +506,7 @@ export async function runCommand({
   // resource-budget skip below and the ticket payload agree on the exact
   // same eligibility -- a worktree root that fails to resolve must also
   // re-enable the local budget check, not just omit `ticket.remote`.
-  const remoteWorktreeRoot = remoteWanted ? resolveWorktreeRoot(cwd) : null;
+  const remoteWorktreeRoot = remoteWanted ? worktreeRoot : null;
   const remoteEligible = remoteWanted && remoteWorktreeRoot !== null;
   const submitRepoName = remoteEligible ? repoName(originUrlOf(remoteWorktreeRoot), { baseDir: remoteWorktreeRoot }) : undefined;
   const submitWork = remoteEligible ? workKeyAt(remoteWorktreeRoot) : undefined; // PKG-752: the branch may change before dispatch
@@ -927,6 +926,7 @@ export async function runCommand({
     key: resolved.key,
     repoId: resolved.repoId,
     lane: resolved.lane,
+    ...(localLane ? { localLane } : {}),
     ...(resolved.configLane ? { configLane: resolved.configLane } : {}),
     ...configProvenance,
     weight,
@@ -943,7 +943,7 @@ export async function runCommand({
     ...resolveDeadline({
       cli: cliDeadlineMs,
       submitted: submittedDeadline,
-      host: hostLaneDeadline(globalCfg.laneDeadlines, resolved.lane, () => remoteWorktreeRoot ?? resolveWorktreeRoot(cwd) ?? cwd),
+      host: hostLaneDeadline(globalCfg.laneDeadlines, resolved.lane, () => worktreeRoot ?? cwd),
       lane: resolved.deadlineMs,
       global: globalCfg.deadlineMs,
     }),

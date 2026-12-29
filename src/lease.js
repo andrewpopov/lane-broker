@@ -45,6 +45,7 @@ export function leaseIdentity(ticket) {
     key: ticket.key,
     ...(typeof ticket.lane === 'string' && ticket.lane ? { lane: ticket.lane } : {}),
     ...(ticket.configLane ? { configLane: ticket.configLane } : {}),
+    ...(ticket.localLane ? { localLane: ticket.localLane } : {}),
     ...leaseOwner(ticket),
   };
 }

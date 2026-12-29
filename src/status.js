@@ -19,6 +19,7 @@ import { liveDeviceGates, readMemoryGate, renderDeviceGatesLine, sampleDevice } 
 import { readMemorySample, classifyMemorySample } from './memory.js';
 import { loadGlobalConfigOrError, isDispatchOnly, pullLocalFallbackEnabled } from './config.js';
 import { queueDownSince } from './queue-health.js';
+import { activeLocalLanes } from './local-eligibility.js';
 import { resolveCpuLimit, enforcementOf } from './cpu-limit.js';
 import { collectRunnerStates, renderRunnersLines } from './runner-unreachable.js';
 import { remoteOwnerMap } from './retier.js';
@@ -186,7 +187,8 @@ export function renderRemoteDrainLine(remoteDrain, { running, queued }) {
   return `drain: draining (${remoteDrain.reason}) since ${since}; remaining here: ${running} running, ${queued} queued`;
 }
 
-const pullQueueDownSince = (root, cfg) => (pullLocalFallbackEnabled(cfg) ? queueDownSince(root) : null);
+// PKG-505: on a host that refuses all but its `localLanes`, those lanes may still fall back, so the outage is still reported
+const pullQueueDownSince = (root, cfg) => ([undefined, ...(cfg.localLanes ?? [])].some((localLane) => pullLocalFallbackEnabled(cfg, { localLane })) ? queueDownSince(root) : null);
 
 const countJsonFiles = (dir) => {
   try {
@@ -422,7 +424,7 @@ export async function collectStatus({ lockTimeoutMs = 5000, scanExternal = false
       return { lastRun, lastSuccess, errors: sweep?.errors ?? [] };
     })(),
     paused,
-    ...(isDispatchOnly(cfg) ? { localExecution: 'refused' } : {}),
+    ...(isDispatchOnly(cfg) ? { localExecution: 'refused', ...(activeLocalLanes(cfg).length > 0 ? { localLanes: activeLocalLanes(cfg) } : {}) } : {}),
     ...(pullQueueDownSince(root, cfg) === null ? {} : { pullQueue: { downSince: pullQueueDownSince(root, cfg) } }),
     // BRAIN-651 L1: whether lane CPU grants can be enforced with a systemd quota here (never probes while mode is "off")
     cpuLimit,
@@ -725,8 +727,8 @@ export function renderStatusText(status) {
     const h = status.exclusiveHold;
     lines.push(`HOLD (exclusive) ${h.id} (${h.key}) waiting for ${h.waitingFor} running lane(s)`);
   }
-  if (status.localExecution === 'refused') lines.push('local execution: refused (dispatch-only host)');
-  if (status.pullQueue) lines.push(`pull queue: unreachable since ${new Date(status.pullQueue.downSince).toTimeString().slice(0, 8)}, local fallback active`);
+  if (status.localExecution === 'refused') lines.push(status.localLanes ? `local execution: refused, except ${status.localLanes.join(', ')}` : 'local execution: refused (dispatch-only host)');
+  if (status.pullQueue) lines.push(`pull queue: unreachable since ${new Date(status.pullQueue.downSince).toTimeString().slice(0, 8)}, local fallback active${status.localLanes ? ` for ${status.localLanes.join(', ')}` : ''}`);
   if (status.claimHold) lines.push(`pull runner: free cores are held for ticket ${status.claimHold.id} since ${new Date(status.claimHold.since).toTimeString().slice(0, 8)}`);
   lines.push(`pause: ${status.paused ? `PAUSED — ${status.paused}` : 'not paused'}`);
   lines.push(renderRemoteDrainLine(status.remoteDrain, { running: status.running.length, queued: status.queued.length }));

@@ -18,6 +18,7 @@ import { readOfflineMarks, applyOfflineMarks } from './runner-offline.js';
 import { CONFIG_OVERLAY_DIR, LIVE_RELOAD_KEYS, isPlainObject, loadOverlayLayers, noEndNotices, overlaysSetting, parseConfigFile } from './config-overlays.js';
 import { validatePullLimits } from './config-pull-limits.js';
 import { validateDemand } from './config-demand.js';
+import { isLocalLanesList } from './run-deadline.js';
 
 /** The largest delay Node's setTimeout honours; above it the timer fires after 1 ms. */
 const MAX_TIMER_MS = 2_147_483_647;
@@ -216,8 +217,9 @@ export const DEFAULT_GLOBAL_CONFIG = {
   laneNice: 10,
   // PKG-439: spellings of a runner that `--avoid-host`, `--runner` and `--target-host` accept, mapped to its one canonical id (the runner's `principals.host`); keys are lower-case.
   hostAliases: {},
-  // BRAIN-634: `refused` makes this host dispatch-only: no lane payload ever executes here, whatever a repo config says.
+  // BRAIN-634: `refused` makes this host dispatch-only: no lane payload executes here, whatever a repo config says, but a `localLanes` `<owner>/<repo>/<lane>` (PKG-505).
   localExecution: 'allowed',
+  localLanes: [],
   // BRAIN-627: the nice a lane runs at, by the tier it was ADMITTED at; a tier not named uses laneNice, and a lane's own
   // `nice` wins over both. A human-waiting `high` lane runs ahead of medium/low ones, so admission trusts the kernel to
   // yield them (preemptibleNiceMin / preemptibleShare). `{}` gives every tier laneNice.
@@ -550,10 +552,7 @@ function validateGlobalConfig(cfg, sourcePath) {
   assert(Number.isInteger(cfg.idleCreditAfterMs) && cfg.idleCreditAfterMs > 0, `${sourcePath}: "idleCreditAfterMs" must be a positive integer`);
   assert(cfg.idleCreditMode !== 'active', `${sourcePath}: "idleCreditMode" "active" is not implemented until BRAIN-532 step 3`);
   assert(['off', 'shadow'].includes(cfg.idleCreditMode), `${sourcePath}: "idleCreditMode" must be "off" or "shadow"`);
-  assert(
-    cfg.localExecution === 'allowed' || cfg.localExecution === 'refused',
-    `${sourcePath}: "localExecution" must be "allowed" or "refused"`,
-  );
+  assert(cfg.localExecution === 'allowed' || cfg.localExecution === 'refused', `${sourcePath}: "localExecution" must be "allowed" or "refused"`);
   // BRAIN-320 S1a: how long a remote ticket may sit queued on the runner
   // before it is cancelled and treated as unconfirmed (fallback to local).
   // Absent by default (not read yet -- that is a later slice) so a config
@@ -737,7 +736,7 @@ export function noPushRunnersReason(cfg) {
 
 /** How long a pull ticket may sit unclaimed before the supervisor withdraws it, per lane then globally; undefined is unbounded. */
 /** Whether this host may run `ticket` itself while the pull queue is unreachable: opted in per host, not opted out per lane, and never a dispatch-only host. */
-export const pullLocalFallbackEnabled = (cfg, ticket) => cfg?.lanePull?.localFallbackWhenUnreachable === true && ticket?.pullLocalFallback !== false && !isDispatchOnly(cfg);
+export const pullLocalFallbackEnabled = (cfg, ticket) => cfg?.lanePull?.localFallbackWhenUnreachable === true && ticket?.pullLocalFallback !== false && !isDispatchOnly(cfg, ticket?.localLane);
 
 export const pullQueuedTimeoutMs = (cfg, lane) => cfg?.lanePull?.queuedTimeoutMsByLane?.[lane] ?? cfg?.lanePull?.queuedTimeoutMs;
 
@@ -1200,6 +1199,10 @@ export function loadEffectiveGlobalConfig({ home = brokerHome(), now = Date.now(
     cfg.classesInvalid = `${file} is gone but a classes block was in force; restore it (or remove ${paths(stateHome()).classesConfigured})`;
   }
   setClassesFence(cfg.classes !== undefined || cfg.classesInvalid !== undefined);
+  if (!isLocalLanesList(cfg.localLanes)) {
+    cfg.localLanes = [];
+    faults.push(`${active.find((layer) => layer.source === keySource.localLanes).file}: "localLanes" must list "<owner>/<repo>/<lane>"; ignored`);
+  }
   const config = applyOfflineMarks(cfg, readOfflineMarks(stateHome()));
   return {
     config, faults, warnings: [...faults, ...noEndNotices(active)],
@@ -1261,13 +1264,10 @@ function withClassPolicyUnknown(cfg, reason) {
 /** BRAIN-634: file whose mere presence in the broker home keeps this host dispatch-only even when config.json is missing or invalid. */
 export const LOCAL_EXECUTION_MARKER = 'local-execution-refused';
 
-/**
- * BRAIN-634: the ONE answer to "may this host execute a lane payload". Refused when the config says so, when the marker file
- * exists in the broker home, or when LANE_BROKER_LOCAL_EXECUTION=refused: the last two do not depend on parsing config.json,
- * so a missing or invalid config (which loads as defaults) cannot silently restore local execution.
- */
-export function isDispatchOnly(cfg) {
-  return cfg?.localExecution === 'refused' || process.env.LANE_BROKER_LOCAL_EXECUTION === 'refused' || fs.existsSync(path.join(brokerHome(), LOCAL_EXECUTION_MARKER));
+/** BRAIN-634: the ONE answer to "may this host execute a lane payload". The marker file and LANE_BROKER_LOCAL_EXECUTION=refused refuse everything, config.json unparsed; `localExecution: "refused"` all but `localLanes` (PKG-505), and a caller without `localLane` gets the strict answer. */
+export function isDispatchOnly(cfg, localLane) {
+  if (process.env.LANE_BROKER_LOCAL_EXECUTION === 'refused' || fs.existsSync(path.join(brokerHome(), LOCAL_EXECUTION_MARKER))) return true;
+  return cfg?.localExecution === 'refused' && !(typeof localLane === 'string' && Array.isArray(cfg.localLanes) && cfg.localLanes.includes(localLane));
 }
 
 export function reloadGlobalConfig(previous, { onError } = {}) {

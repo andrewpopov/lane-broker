@@ -54,7 +54,17 @@ the agent or any supervisor: the supervisor's poll loop re-reads the config ever
 claim and device-gate sample, keeping its last good config if the file cannot be read. The list is the exported `LIVE_RELOAD_KEYS` and appears as `liveReload` in `lane config effective --json`:
 
 `capacity`, `cpuAdmissionPercent`, `cpuReserveCores`, `memoryReserveBytes`, `schedulerMode`, `sampleMs`, `laneNice`,
-`priorityNice`, `localExecution`, `deviceGates`, `cpuLearning`.
+`priorityNice`, `localExecution`, `localLanes`, `deviceGates`, `cpuLearning`.
+
+`localLanes` is the one exception to dropping a bad overlay whole: a wrong list (not an array of `"<owner>/<repo>/<lane>"`) is set
+aside as `[]` with the warning `"localLanes" must list "<owner>/<repo>/<lane>"; ignored`, and the rest of the overlay, including
+`localExecution`, stays in force. A wrong list never lets a `refused` host run anything ([resources](runner-resources.md#lanes-this-host-still-runs-locallanes-pkg-505)).
+
+**Upgrade before setting `localLanes` in an overlay.** A version without the key drops the whole overlay that names it, its
+`localExecution: "refused"` included, so a base `config.json` that allows local execution then lets every lane run here. Upgrade
+lane-broker on the host, restart the agent and let the `lane run` processes started before the upgrade finish, then add the key.
+Until every process is new, keep the refusal in `config.json` (where an old version ignores an unknown `localLanes`) or in an
+overlay that does not name `localLanes`. The same order applies in reverse before a downgrade: remove the key first.
 
 A lane that is already running keeps the nice, the CPU quota and the heartbeat (from `sampleMs`) it got at spawn; the new values
 apply to the next lane that starts. Every other key is read when a process starts or needs it, so a change reaches new processes but is not a promise for

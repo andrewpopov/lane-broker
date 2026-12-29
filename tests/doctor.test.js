@@ -90,6 +90,19 @@ async function allowedScenario(load, t) {
 
 test('local-execution-refused fails when no config, env or marker refuses local execution', (t) => allowedScenario(realSrc, t));
 
+test('PKG-505: local-execution-refused fails while a lane is listed in localLanes, and passes with the marker beside the list', async (t) => {
+  const home = homeOf(t);
+  home.cfg.localLanes = ['acme/app/keep'];
+  const listed = (await run(realSrc, home))['local-execution-refused'];
+  assert.equal(listed.ok, false);
+  assert.equal(listed.detail, 'this host still runs acme/app/keep itself (localLanes)');
+  fs.writeFileSync(path.join(home.brokerHome, 'local-execution-refused'), '');
+  assert.equal((await run(realSrc, home))['local-execution-refused'].ok, true, 'the marker refuses every lane, listed or not');
+  fs.rmSync(path.join(home.brokerHome, 'local-execution-refused'));
+  home.cfg.localLanes = [];
+  assert.equal((await run(realSrc, home))['local-execution-refused'].ok, true, 'an empty list changes nothing');
+});
+
 test('canary: with the refusal check removed, the allowed home passes local-execution-refused', (t) =>
   assertCanaryFails('doctor.js', ['return isDispatchOnly(cfg)', 'return true'], (load) => allowedScenario(load, t), null, /not dispatch-only/));
 

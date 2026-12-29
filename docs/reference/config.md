@@ -72,6 +72,7 @@ Every key the loader (`src/config.js`) accepts, with its type or range and its d
 | `priorityNice` | object of tier to integer in [0, 19] | `{ "high": 5 }` | [priority](priority.md) |
 | `hostAliases` | object of alias to runner id | `{}` | [placement](runner-placement.md) |
 | `localExecution` | `"allowed"` or `"refused"` | `"allowed"` | [resources](runner-resources.md) |
+| `localLanes` | array of `"<owner>/<repo>/<lane>"` | `[]` | lanes a `refused` host still runs; a wrong value is set aside as `[]` with a warning ([resources](runner-resources.md#lanes-this-host-still-runs-locallanes-pkg-505)) |
 | `noProgressTimeoutMs`, `silenceTimeoutMs` | non-negative integer, `0` disables | `0`, `0` | [watchdogs](watchdogs-and-reaping.md) |
 | `deadlineMs` | integer from 60000 to 7200000 | `3600000` | [watchdogs](watchdogs-and-reaping.md) |
 | `laneDeadlines` | object of `"<owner>/<repo>/<lane>"` to an integer from 60000 to 7200000 | `{}` | [watchdogs](watchdogs-and-reaping.md) |
@@ -282,6 +283,7 @@ An agent older than this key refuses to start on it: update the agent before add
   "admissionLoadGate": false,
   "laneNice": 10,
   "localExecution": "allowed",
+  "localLanes": [],
   "priorityNice": { "high": 5 },
   "noProgressTimeoutMs": 0
 }
