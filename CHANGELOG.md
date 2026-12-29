@@ -8,6 +8,10 @@ reference restates it as of the installed 0.34.0.** Its release commits
 (`lane-broker <version> (...)`) are the other release-by-release source; this
 changelog keeps the fleet-specific incidents and install notes that are not there.
 
+## 1.1.0
+
+- Pull queue: each focus group can have a target and a maximum of running tests (`ld_set_focus_groups(groups, low_hold_s, limits)`, migration 025), so one project cannot take every test place; `ld_focus()` reports `limits` and `running`, and the list takes up to 40 groups. Urgent tests pass a maximum and still go first. (#463)
+
 ## 1.0.0
 
 - `lane status` names who uses the machine outside every lease: program, account, start time and, on Linux, the script after an interpreter and the working folder. It no longer prints any command line, which can hold a key: `cmd` is gone from `lane status --json`, and `program`, `user` and `startedAt` replace it. (#459)
