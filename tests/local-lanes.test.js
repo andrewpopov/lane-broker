@@ -396,7 +396,7 @@ const CANARIES = [
   ['any repository is accepted', ADMITTED_ONLY, 'local-eligibility.js', ["  if (localLaneOf(workDir, localLane.split('/').slice(2).join('/')) !== localLane) return undefined;\n", '']],
   ['a lane name may not hold spaces', SPACED_LANE, 'run-deadline.js', ['\\/[^]+$/;', '\\/\\S+$/;']],
   ['the exception is asked once, at the start', LEASE_ENDS_IN_SETUP, 'remote-pipeline.js', ['const admittedLane = () => admittedLocalLane(ticketDir, workDir);', 'const admittedOnce = admittedLocalLane(ticketDir, workDir);\n  const admittedLane = () => admittedOnce;']],
-  ['the lease is not asked again after the repository lookup', LEASE_ENDS_IN_LOOKUP, 'local-eligibility.js', ['return again?.supervisorPid === lease.supervisorPid && again.localLane === localLane ? localLane : undefined;', 'return localLane;']],
+  ['the lease is not asked again after the repository lookup', LEASE_ENDS_IN_LOOKUP, 'local-eligibility.js', ['return again?.supervisorPid === lease.supervisorPid && again.supervisorStart === lease.supervisorStart && again.localLane === localLane ? localLane : undefined;', 'return localLane;']],
   ['the owner and repository keep the old pattern', WRONG_LISTS, 'run-deadline.js', ["isRepoName(LOCAL_LANE_RE.exec(key)?.[1] ?? '')", 'LOCAL_LANE_RE.test(key)']],
   ['the name check applies to the lane part too', SPACED_LANE, 'run-deadline.js', ["isRepoName(LOCAL_LANE_RE.exec(key)?.[1] ?? '')", "isRepoName(LOCAL_LANE_RE.exec(key)?.[1] ?? '') && isRepoName(key.split('/').slice(1).join('/'))"]],
 ];

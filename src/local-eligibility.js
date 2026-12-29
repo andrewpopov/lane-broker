@@ -21,7 +21,7 @@ export function admittedLocalLane(ticketDir, workDir, root = stateHome()) {
   if (!localLane) return undefined;
   if (localLaneOf(workDir, localLane.split('/').slice(2).join('/')) !== localLane) return undefined;
   const again = liveLease(root, id).lease;
-  return again?.supervisorPid === lease.supervisorPid && again.localLane === localLane ? localLane : undefined;
+  return again?.supervisorPid === lease.supervisorPid && again.supervisorStart === lease.supervisorStart && again.localLane === localLane ? localLane : undefined;
 }
 
 /** Why this machine can never run the ticket (a refusal result), or null: a `localRefused` lane without --allow-local-sim,

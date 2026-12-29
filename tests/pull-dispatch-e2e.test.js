@@ -70,7 +70,7 @@ const OTHER_LISTED_WHILE_QUEUED = 'PKG-775: on a refused host another lane of th
 
 /** PKG-775: a refused host's test in a checkout of acme/app waits out `queuedTimeoutMs` in a healthy queue; `listed` goes on localLanes once it is queued. */
 async function listedWhileQueued(load, w, t, listed) {
-  const fx = await pullE2E(t, w, { load, globalExtra: { ...DISPATCH_ONLY, localLanes: [] }, lanePull: { queuedTimeoutMs: 4000 } });
+  const fx = await pullE2E(t, w, { load, globalExtra: { ...DISPATCH_ONLY, localLanes: [] }, lanePull: { queuedTimeoutMs: 1500 } });
   gitFixture(['remote', 'add', 'origin', 'https://github.com/acme/app.git'], fx.repoDir);
   const running = fx.run(fx.markLocalRun);
   const id = await fx.enqueued();
@@ -398,7 +398,7 @@ const CANARIES = [
   ['a pull-only host whose placement probe keeps failing refuses 76 saying pull dispatch is unavailable, not that no runners are configured (BRAIN-1275)', ...supervisor("    if (route.reason && route.route === 'legacy' && pushRunners(globalCfg).length === 0) {", "    if (false) {")],
   ['T32: a withdraw the queue committed on a dispatch-only host is a retryable refusal, exit 76', ...supervisor("'withdrawn from the pull queue', { neverStarted: true, noRunner: true, retryable: true }", "'withdrawn from the pull queue', { neverStarted: true, noRunner: true, retryable: false }")],
   // PKG-775: the configuration read before the wait is used, so the lane added since is not seen
-  [LISTED_WHILE_QUEUED, ...supervisor('const dispatchOnly = isDispatchOnly((globalCfg = reloadGlobalConfig(globalCfg)), enriched.localLane);', 'const dispatchOnly = isDispatchOnly(globalCfg, enriched.localLane);')],
+  [LISTED_WHILE_QUEUED, ...supervisor('const dispatchOnly = isDispatchOnly((globalCfg = reloadGlobalConfig(globalCfg, { onError: (err) => recordConfigReloadError(root, err) })), enriched.localLane);', 'const dispatchOnly = isDispatchOnly(globalCfg, enriched.localLane);')],
   // PKG-775: the list is matched on the repository alone, so every lane of acme/app counts as listed
   [OTHER_LISTED_WHILE_QUEUED, 'config.js', ['cfg.localLanes.includes(localLane)', "cfg.localLanes.some((key) => key.split('/').slice(0, 2).join('/') === localLane.split('/').slice(0, 2).join('/'))"]],
   ['a ticket nobody claims within its queued timeout is withdrawn and, where this host may run it, runs locally', ...pullTicket('return queuedTooLong(run, attempt) ? expireQueued(run, attempt) :', 'return false ? expireQueued(run, attempt) :')],
