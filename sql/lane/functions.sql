@@ -817,13 +817,6 @@ BEGIN
   RETURN 3600;
 END $$;
 
--- Seconds a non-high must wait before it ties a high (PKG-643): until then a waiting high is claimed first.
-CREATE OR REPLACE FUNCTION lane_dispatch.starve_horizon_s() RETURNS double precision
-LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, lane_dispatch, pg_temp AS $$
-BEGIN
-  RETURN 10800;
-END $$;
-
 -- min(ceiling, 2 * tierFactor + 2 * ageFactor), age capped at 20 min. A non-high's ceiling is 1.98, then 1.99 from age_horizon_s, then a high's 2.0 from starve_horizon_s.
 -- Differs from src/priority.js score(), the local scheduler, which ties a high at 60 min and has no 1.99 step.
 -- The tier is the priority band: 7-9 high, 4-6 medium, 0-3 low. A ticket that does not age credits no wait.
@@ -852,7 +845,7 @@ BEGIN
                AND v_age >= CASE WHEN p_priority >= 7 THEN lane_dispatch.high_fifo_s() ELSE lane_dispatch.age_horizon_s() END THEN p_created_at END;
 END $$;
 
--- PKG-752: claim_rank, focus_rank, focus_name and ld_set_focus_groups are in functions-focus.sql, applied after this file in the same transaction.
+-- PKG-752: claim_rank, focus_rank, focus_name, starve_horizon_s, the focus limits (focus_bounds, PKG-753) and ld_focus with its setters are in functions-focus.sql, applied after this file in the same transaction.
 
 DROP FUNCTION IF EXISTS lane_dispatch.ticket_view(uuid);
 CREATE OR REPLACE FUNCTION lane_dispatch.ticket_view(p_id uuid, p_owner text) RETURNS jsonb
@@ -1338,8 +1331,10 @@ CREATE OR REPLACE FUNCTION lane_dispatch.ld_claim(p_req uuid, p_free_cpu real, p
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, lane_dispatch, pg_temp AS $$
 DECLARE v_me record; v_out jsonb; v_now timestamptz; v_protocol int; v_held int; v_id uuid; v_epoch int; v_token uuid; v_avoid_grace interval; v_floor_after interval;
         v_head record; v_t record; v_grant real; v_deny text[]; v_drain_until timestamptz; v_focus text[]; v_levels int[]; v_groups int; v_low_hold interval;
+        v_limits jsonb; v_full text[]; v_under text[];
 BEGIN
   PERFORM lane_dispatch.ld_entry();
+  PERFORM pg_advisory_xact_lock_shared(hashtext('lane_focus_config'));
   SELECT p.host, p.tags, p.allowed_repos, p.max_claims, p.repo_mode, p.platform INTO v_me FROM lane_dispatch.principals p WHERE p.login_role = session_user AND p.kind = 'agent' FOR UPDATE;
   IF NOT FOUND THEN
     RAISE EXCEPTION 'no agent principal for %', session_user USING ERRCODE = '42501';
@@ -1357,12 +1352,13 @@ BEGIN
   END IF;
   v_now := lane_dispatch.now();
   IF v_drain_until > v_now THEN RETURN jsonb_build_object('status', 'none', 'draining', true, 'drain_until', v_drain_until); END IF;
-  SELECT make_interval(secs => c.avoid_grace_s), make_interval(secs => c.elastic_floor_after_s), CASE WHEN l.live THEN c.focus_repos ELSE '{}' END, c.focus_levels, c.focus_group_count, make_interval(secs => CASE WHEN l.live THEN c.focus_low_hold_s ELSE 0 END)
-    INTO v_avoid_grace, v_floor_after, v_focus, v_levels, v_groups, v_low_hold
+  SELECT make_interval(secs => c.avoid_grace_s), make_interval(secs => c.elastic_floor_after_s), CASE WHEN l.live THEN c.focus_repos ELSE '{}' END, c.focus_levels, c.focus_group_count, make_interval(secs => CASE WHEN l.live THEN c.focus_low_hold_s ELSE 0 END),
+         CASE WHEN l.live THEN c.focus_limits ELSE '[]' END INTO v_avoid_grace, v_floor_after, v_focus, v_levels, v_groups, v_low_hold, v_limits
     FROM lane_dispatch.cluster c CROSS JOIN LATERAL (SELECT NOT c.focus_off AND cardinality(c.focus_repos) > 0 AND c.focus_set_at > v_now - make_interval(secs => c.focus_ttl_s) AS live) l WHERE c.id = 1;
   SELECT count(*) INTO v_held FROM lane_dispatch.tickets t WHERE t.host = v_me.host AND t.state IN ('claimed','running');
   IF v_held >= v_me.max_claims THEN RETURN jsonb_build_object('status', 'none'); END IF;
-  SELECT t.id, lane_dispatch.claim_rank(t.priority, t.header, t.ages, t.created_at, v_now, v_focus, v_levels, v_groups) AS focus_rank, t.cpu_cores, lane_dispatch.claim_need(t.cpu_cores, t.min_cpu_cores, v_now - t.created_at, v_floor_after) AS need INTO v_t FROM lane_dispatch.tickets t
+  SELECT b.o_full, b.o_under INTO v_full, v_under FROM lane_dispatch.focus_bounds(v_focus, v_levels, v_groups, v_limits) b;
+  SELECT t.id, lane_dispatch.claim_rank(t.priority, t.header, t.ages, t.created_at, v_now, v_focus, v_levels, v_groups, v_under) AS focus_rank, t.cpu_cores, lane_dispatch.claim_need(t.cpu_cores, t.min_cpu_cores, v_now - t.created_at, v_floor_after) AS need INTO v_t FROM lane_dispatch.tickets t
    WHERE t.state = 'queued' AND NOT t.cancel_requested AND t.min_protocol <= v_protocol AND t.not_before <= v_now
      AND lane_dispatch.eligible(t.requires_tags, lane_dispatch.ticket_repo(t.header), v_me.tags, v_me.allowed_repos, v_me.repo_mode)
      AND lane_dispatch.placeable_on(t.class_platform, t.avoid_hosts, v_me.host, v_me.platform)
@@ -1372,7 +1368,8 @@ BEGIN
      AND t.requires <@ coalesce(p_has_tools, '{}')
      AND NOT lane_dispatch.denied(v_deny, lane_dispatch.ticket_repo(t.header), t.lane, t.requires)
      AND lane_dispatch.ticket_weight(t.header, p_weight_limit) <= coalesce(p_free_weight::numeric, 'Infinity'::numeric)
-   ORDER BY lane_dispatch.claim_rank(t.priority, t.header, t.ages, t.created_at, v_now, v_focus, v_levels, v_groups) DESC,
+     AND (t.priority >= 9 OR NOT lane_dispatch.focus_in(t.header, v_focus, v_full))
+   ORDER BY lane_dispatch.claim_rank(t.priority, t.header, t.ages, t.created_at, v_now, v_focus, v_levels, v_groups, v_under) DESC,
             (t.priority < 4 AND CASE WHEN t.ages THEN greatest(v_now - t.created_at, interval '0') ELSE interval '0' END < v_low_hold),
             lane_dispatch.eff_score(t.priority, t.ages, extract(epoch FROM v_now - t.created_at)) DESC,
             lane_dispatch.fifo_since(t.priority, t.ages, t.created_at, v_now) NULLS LAST,
@@ -1380,7 +1377,7 @@ BEGIN
   IF NOT FOUND THEN RETURN jsonb_build_object('status', 'none'); END IF;
   v_token := gen_random_uuid();
   IF p_capacity_cpu IS NOT NULL AND v_held > 0 THEN
-    SELECT t.id, lane_dispatch.claim_rank(t.priority, t.header, t.ages, t.created_at, v_now, v_focus, v_levels, v_groups) AS focus_rank, lane_dispatch.claim_need(t.cpu_cores, t.min_cpu_cores, v_now - t.created_at, v_floor_after) AS need, t.memory_bytes,
+    SELECT t.id, lane_dispatch.claim_rank(t.priority, t.header, t.ages, t.created_at, v_now, v_focus, v_levels, v_groups, v_under) AS focus_rank, lane_dispatch.claim_need(t.cpu_cores, t.min_cpu_cores, v_now - t.created_at, v_floor_after) AS need, t.memory_bytes,
            lane_dispatch.ticket_weight(t.header, p_weight_limit) AS weight, CASE WHEN t.ages THEN v_now - t.created_at ELSE interval '0' END AS credited INTO v_head FROM lane_dispatch.tickets t
    WHERE t.state = 'queued' AND NOT t.cancel_requested AND t.min_protocol <= v_protocol AND t.not_before <= v_now
      AND lane_dispatch.eligible(t.requires_tags, lane_dispatch.ticket_repo(t.header), v_me.tags, v_me.allowed_repos, v_me.repo_mode)
@@ -1391,7 +1388,8 @@ BEGIN
      AND NOT (t.lane_key = ANY (coalesce(p_held_keys, '{}')))
      AND t.requires <@ coalesce(p_has_tools, '{}')
      AND NOT lane_dispatch.denied(v_deny, lane_dispatch.ticket_repo(t.header), t.lane, t.requires)
-   ORDER BY lane_dispatch.claim_rank(t.priority, t.header, t.ages, t.created_at, v_now, v_focus, v_levels, v_groups) DESC,
+     AND (t.priority >= 9 OR NOT lane_dispatch.focus_in(t.header, v_focus, v_full))
+   ORDER BY lane_dispatch.claim_rank(t.priority, t.header, t.ages, t.created_at, v_now, v_focus, v_levels, v_groups, v_under) DESC,
             (t.priority < 4 AND CASE WHEN t.ages THEN greatest(v_now - t.created_at, interval '0') ELSE interval '0' END < v_low_hold),
             lane_dispatch.eff_score(t.priority, t.ages, extract(epoch FROM v_now - t.created_at)) DESC,
             lane_dispatch.fifo_since(t.priority, t.ages, t.created_at, v_now) NULLS LAST,

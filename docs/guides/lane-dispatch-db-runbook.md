@@ -305,6 +305,18 @@ It prints `{ version: 10, applied: [...] }` and is safe to repeat.
 
 `018-receipts.sql` creates `lane_dispatch.receipts` (`id` is the lane run id; `head_sha` and a present `head_tree` are checked as 40 lowercase hex; indexes on `(repo_key, head_sha)` and `published_at`) and touches no role, so a NOCREATEROLE migrator applies it. A submitter writes through `lane_dispatch.ld_publish_receipt(...)` (granted to `lane_submit` only; it needs a submit principal, takes `published_by` from `session_user`, and returns false for a run id already published). Readers use the view `lane.receipt_v1`, whose column list is final; `functions.sql` grants it to `lane_admin` (select only) and to `train_reader` once that role exists, with no table access and no writes. `ld_prune(ids, rows_after)` also deletes receipts whose `published_at` is older than 45 days (a fixed interval, not `rows_after`: ticket rows keep `lanePull.rowRetentionMs`, 7 days by default); it runs whenever `src/pull-gc.js` calls `ld_prune`, which it does only for a page with a ticket due. Nothing publishes or reads receipts yet: the `lane run` publisher and the `lane receipt` command are later slices (`tests/lane-dispatch-receipts.test.js`).
 
+## Focus limits (migration 025)
+
+`025-focus-limits.sql` adds `cluster.focus_limits jsonb NOT NULL DEFAULT '[]'` and widens `cluster_focus_group_count_check` to 1..40. It changes only the table and touches no role. `ld_focus`, `ld_set_focus`, `ld_focus_off` and the three-argument `ld_set_focus_groups(groups, low_hold_s, limits)` are in `functions-focus.sql`, which drops the two-argument form; the rules are in [priority.md](../reference/priority.md). Apply it with `applyMigrations` as above, as `lane_migrate`, after a dry run on a restored copy; on the live queue that needs Andrew's yes.
+
+Rollback. Migrations have no way down and an older checkout refuses a newer schema, so the revert PR keeps `025-focus-limits.sql` (the column and the wider check stay) and keeps `ld_focus`, `ld_set_focus` and `ld_focus_off` in `functions-focus.sql` with the bodies and grants of 023: no migration will run to bring them back. Then, on the live queue, with Andrew's yes:
+
+1. `SELECT lane_dispatch.ld_focus_off(true);` clears the groups and limits. Nothing is held any more.
+2. In one transaction: `DROP FUNCTION lane_dispatch.ld_set_focus_groups(jsonb, int, jsonb);`, then apply the reverted function files. They bring back the two-argument form and its grant (PKG-752). Without the drop, a two-argument call fits both forms and fails as not unique.
+3. Check that `lane_admin` can call `ld_set_focus_groups(groups, 0)`, then `SELECT lane_dispatch.ld_focus_off(false);`. The publisher's next run sets the list again.
+
+`tests/lane-dispatch-focus.test.js` runs these steps on a disposable database (the runbook rollback, and a canary without the drop).
+
 ## Runner blocks (migrations 019 and 020)
 
 `019-runner-drain.sql` adds `runners.drain_until`, which `ld_claim` reads: a runner whose value is in the future gets no new ticket. `020-block-tests.sql` adds `drain_reason`, `drain_by` and `drained_at`, adds `ld_set_drain(host, interval, reason, by)` (a NULL interval stores `infinity`) and `ld_clear_drain(host)`, and keeps the two-argument `ld_set_drain` (NULL lifts; a duration records the caller's login as `by`). The setter raises until `functions.sql` has installed an `ld_claim` that reads `drain_until`. All are for `lane_admin` only; `ld_runner_drains` (`lane_submit`, `lane_admin`) also returns `reason`, `by` and `since`. Neither touches a role. `lane runner block-tests` needs 020. To undo, run `lane runner allow-tests` on every blocked host; the columns can stay.

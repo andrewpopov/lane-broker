@@ -217,7 +217,7 @@ const GUARDS = {
 
 };
 
-const HEAD_ORDER = "AND NOT (t.lane_key = ANY (coalesce(p_held_keys, '{}')))\n     AND t.requires <@ coalesce(p_has_tools, '{}')\n     AND NOT lane_dispatch.denied(v_deny, lane_dispatch.ticket_repo(t.header), t.lane, t.requires)\n   ORDER BY lane_dispatch.claim_rank(t.priority, t.header, t.ages, t.created_at, v_now, v_focus, v_levels, v_groups) DESC,\n            (t.priority < 4 AND CASE WHEN t.ages THEN greatest(v_now - t.created_at, interval \'0\') ELSE interval \'0\' END < v_low_hold),\n            lane_dispatch.eff_score(t.priority, t.ages, extract(epoch FROM v_now - t.created_at)) DESC,\n            lane_dispatch.fifo_since(t.priority, t.ages, t.created_at, v_now) NULLS LAST,\n            lane_dispatch.scarcity(t.requires_tags, lane_dispatch.ticket_repo(t.header), t.class_platform, t.avoid_hosts), t.created_at, t.id LIMIT 1;";
+const HEAD_ORDER = "AND NOT (t.lane_key = ANY (coalesce(p_held_keys, '{}')))\n     AND t.requires <@ coalesce(p_has_tools, '{}')\n     AND NOT lane_dispatch.denied(v_deny, lane_dispatch.ticket_repo(t.header), t.lane, t.requires)\n     AND (t.priority >= 9 OR NOT lane_dispatch.focus_in(t.header, v_focus, v_full))\n   ORDER BY lane_dispatch.claim_rank(t.priority, t.header, t.ages, t.created_at, v_now, v_focus, v_levels, v_groups, v_under) DESC,\n            (t.priority < 4 AND CASE WHEN t.ages THEN greatest(v_now - t.created_at, interval \'0\') ELSE interval \'0\' END < v_low_hold),\n            lane_dispatch.eff_score(t.priority, t.ages, extract(epoch FROM v_now - t.created_at)) DESC,\n            lane_dispatch.fifo_since(t.priority, t.ages, t.created_at, v_now) NULLS LAST,\n            lane_dispatch.scarcity(t.requires_tags, lane_dispatch.ticket_repo(t.header), t.class_platform, t.avoid_hosts), t.created_at, t.id LIMIT 1;";
 const WEIGHT_FIT = "AND lane_dispatch.ticket_weight(t.header, p_weight_limit) <= coalesce(p_free_weight::numeric, 'Infinity'::numeric)";
 const HEAD_WEIGHT_FIT = " AND v_head.weight <= coalesce(p_free_weight::numeric, 'Infinity'::numeric)";
 const HEAD_FITS = 'a head whose weight does not fit now is reserved even though its cores and memory fit, and is claimed once the weight is free';
@@ -229,7 +229,7 @@ const ELASTIC = 'an elastic ticket at its floor must also fit the free weight, a
 const STALL = 'a memory-stalled finish requeues without counting a failure, waits out a cooldown, and never exhausts the cap';
 const CANARIES = [
   [HEAD_FITS, HEAD_WEIGHT_FIT, ''],
-  [FRESH, HEAD_ORDER, "AND NOT (t.lane_key = ANY (coalesce(p_held_keys, '{}')))\n     AND t.requires <@ coalesce(p_has_tools, '{}')\n     AND NOT lane_dispatch.denied(v_deny, lane_dispatch.ticket_repo(t.header), t.lane, t.requires)\n   ORDER BY t.created_at, t.id LIMIT 1;"],
+  [FRESH, HEAD_ORDER, "AND NOT (t.lane_key = ANY (coalesce(p_held_keys, '{}')))\n     AND t.requires <@ coalesce(p_has_tools, '{}')\n     AND NOT lane_dispatch.denied(v_deny, lane_dispatch.ticket_repo(t.header), t.lane, t.requires)\n     AND (t.priority >= 9 OR NOT lane_dispatch.focus_in(t.header, v_focus, v_full))\n   ORDER BY t.created_at, t.id LIMIT 1;"],
   ['a ticket that does not age never reserves, however long it has waited', "CASE WHEN t.ages THEN v_now - t.created_at ELSE interval '0' END", 'v_now - t.created_at'],
   [HEAVIER, WEIGHT_FIT, ''],
   [LIMIT, "coalesce(p_weight_limit::numeric, 'Infinity'::numeric)", "'Infinity'::numeric"],
