@@ -138,7 +138,7 @@ describe('lane schema versioning', { skip: pgSkipOption, timeout: 120000 }, () =
     await c.query("DO $do$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'lane_mig_agent') THEN CREATE ROLE lane_mig_agent LOGIN IN ROLE lane_agent; END IF; END $do$");
     await c.query("SELECT lane_dispatch.ld_set_principal('lane_mig_agent', 'agent', 'mig1', '{linux}', '{repoZ}', 1)");
     await c.query(`INSERT INTO lane_dispatch.tickets (id, owner, repo_key, lane, lane_key, binding, header, snapshot, cpu_cores, memory_bytes, incarnation)
-      VALUES ('00000000-0000-0000-0000-000000000001', 'lane_mig_submit', 'repoZ', 'test', 'lk1', '{}', '{"cmd": ["true"]}', '{}', 1, 1000, 0)`);
+      VALUES ('00000000-0000-0000-0000-000000000001', 'lane_mig_submit', 'repoZ', 'test', 'lk1', '{}', '{"cmd": ["true"], "repoName": "repoZ"}', '{}', 1, 1000, 0)`);
     const held = await cluster.client(db, 'lane_mig_agent');
     await held.query("SELECT lane_dispatch.ld_register('t', 1, NULL)");
     const claimOnce = async (free) => (await held.query('SELECT lane_dispatch.ld_claim(gen_random_uuid(), $1::real, 1e9::bigint, \'{}\'::text[]) AS v', [free])).rows[0].v;
