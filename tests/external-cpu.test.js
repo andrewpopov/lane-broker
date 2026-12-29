@@ -307,6 +307,22 @@ test('status --json shape: externalCpu {busyCores, top[{pid,cores,program?,user?
   });
 });
 
+test('external process metadata stays on one terminal line', () => {
+  const text = renderStatusText({
+    used: 0, capacity: 1, loadGate: {}, queued: [], running: [],
+    externalCpu: {
+      busyCores: 2,
+      top: [{
+        pid: 4242, cores: 2,
+        program: programOf({ exe: '/usr/bin/worker\n\x1b[2Jfake' }),
+        user: 'test\x9ber',
+        cwd: '/work\r/tree\u2028name',
+      }],
+    },
+  });
+  assert.match(text, /\n {2}2\.00 cores {2}pid 4242 {2}worker {2}\[2Jfake {2}\(test er, cwd \/work \/tree name\)\n/);
+});
+
 test('a caller that did not ask gets numbers only', async () => {
   const { home, state } = freshEnv();
   writeTwoTreeSample(state);

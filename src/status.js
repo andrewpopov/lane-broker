@@ -617,11 +617,17 @@ function sinceLabel(iso, now = new Date()) {
   return day === today ? time : `${day} ${time}`;
 }
 
+function processText(value) {
+  return value?.replace(/[\p{Cc}\p{Zl}\p{Zp}]/gu, ' ').trim();
+}
+
 /** `4.10 cores  pid 4821  node vitest.mjs  (tester, since 17:39, cwd /work/tree)`: an unknown part is left out, never guessed. */
 function externalTopLine(t) {
   const since = t.startedAt ? sinceLabel(t.startedAt) : undefined;
-  const about = [t.user, since && `since ${since}`, t.cwd && `cwd ${t.cwd}`].filter(Boolean);
-  return `  ${t.cores.toFixed(2)} cores  pid ${t.pid}${t.program ? `  ${t.program}` : ''}${about.length > 0 ? `  (${about.join(', ')})` : ''}`;
+  const program = processText(t.program);
+  const cwd = processText(t.cwd);
+  const about = [processText(t.user), since && `since ${since}`, cwd && `cwd ${cwd}`].filter(Boolean);
+  return `  ${t.cores.toFixed(2)} cores  pid ${t.pid}${program ? `  ${program}` : ''}${about.length > 0 ? `  (${about.join(', ')})` : ''}`;
 }
 
 export function renderStatusText(status) {

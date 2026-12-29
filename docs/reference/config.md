@@ -366,9 +366,11 @@ the last sample window. A tree is reported against its topmost ancestor that is
 not init/launchd, a shell or a terminal (so `zsh -> xargs -> timeout -> node
 --test` with four workers is one entry with the summed cores). Lease trees, lease
 supervisors, the status process and kernel threads are excluded; if a held lease's
-tree is not known yet the list is empty rather than guessed. It reads the
-per-process window the CPU sampler already stores (`cpu-sample.json`), so status
-runs no extra scan, plus one `ps` for the few pids shown. Each entry names the
+tree is not known yet the list is empty rather than guessed. Status uses the
+per-process window in `cpu-sample.json` while it is fresh. When the window is missing
+or stale, `lane status` takes two process scans about 250 ms apart to measure a
+fresh window. Programmatic callers such as the remote probe use only a fresh
+stored window by default. The CLI also runs one `ps` for the few pids shown. Each entry names the
 program, its account and when it started (local time, with the date in front when
 it is not today). The program is the executable as the system names it; on Linux,
 when it is an interpreter (`node`, `python3`, `bash`, ...) the script right after
@@ -377,8 +379,7 @@ with spaces, so it shows the interpreter alone. Command lines are never printed 
 returned: they can hold keys. A pid whose process changed since the sample is not
 described, and a part that cannot be read (another account's `/proc/<pid>/exe`) is
 left out, never guessed; the row stays. `cwd` appears on Linux only
-(`/proc/<pid>/cwd`); on macOS `lsof` costs seconds, so it is omitted. The window is
-as old as the last admission poll, so an idle broker shows an old picture.
+(`/proc/<pid>/cwd`); on macOS `lsof` costs seconds, so it is omitted.
 
 `admission starved by external CPU for <duration>` appears while admission denials
 are `projected-over-budget` and external busy is at least 25% of the CPU budget. The
