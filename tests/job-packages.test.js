@@ -316,13 +316,11 @@ test('a tracked list that changes during the check is a problem', (t) => {
   assert.deepEqual(check(root, { globalCfg: stagesAFileMidCheck }).problems, ['the tracked file list changed during the check; run it again']);
 });
 
-test('neither module reaches the queue', () => {
-  for (const file of ['../src/job-packages.js', '../src/job.js']) {
-    const source = fs.readFileSync(new URL(file, import.meta.url), 'utf8');
-    const imports = [...source.matchAll(/from '([^']+)'/g)].map((m) => m[1]);
-    for (const banned of ['queue-client', 'pull-services', 'pull-enqueue', 'ld-client', './run.js']) {
-      assert.ok(!imports.some((spec) => spec.includes(banned)), `${file} imports ${banned}`);
-    }
+test('planning a job never reaches the queue', () => {
+  const source = fs.readFileSync(new URL('../src/job-packages.js', import.meta.url), 'utf8');
+  const imports = [...source.matchAll(/from '([^']+)'/g)].map((m) => m[1]);
+  for (const banned of ['queue-client', 'pull-services', 'pull-enqueue', 'ld-client', './run.js', './job']) {
+    assert.ok(!imports.some((spec) => spec.includes(banned)), `job-packages.js imports ${banned}`);
   }
 });
 

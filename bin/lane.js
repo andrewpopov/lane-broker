@@ -84,6 +84,7 @@ function usage() {
   lane job check --job <name> [--json]
   lane job plan --job <name> [--json]
   lane job status --job <name> [--json]
+  lane job run --job <name>
   lane doctor --dispatch-only [--node <runner>] [--repo <owner/name>]
   lane agent [--check | --claimable] [--root <remoteRoot>] [--config <dir>]
   lane drain-hook --apply|--lift|--status [--root <remoteRoot>] [--config <dir>]
@@ -559,8 +560,12 @@ async function main() {
     }
     case 'doctor':
       return (await doctorCommand(rest)).exitCode;
-    case 'job':
-      return (await jobCommand(rest[0], rest.slice(1))).exitCode;
+    case 'job': {
+      const { exitCode } = await jobCommand(rest[0], rest.slice(1));
+      // PKG-718: Ctrl-C or a queue that stops answering leaves a read or a child behind; their handles must not keep the command running
+      if (exitCode === 130 || exitCode === 75) process.stdout.write('', () => process.stderr.write('', () => process.exit(exitCode)));
+      return exitCode;
+    }
     case 'drain-hook': {
       const { drainHookCommand } = await import('../src/agent/drain-hook.js');
       return (await drainHookCommand(rest, { remoteRoot: parseRootFlag(rest) || defaultRemoteRoot() })).exitCode;

@@ -34,7 +34,8 @@ export async function awaitKeyedEnqueue({ root, id, resultPath, supervisorEnded,
     if (ack?.ticketId) {
       return heldLocally(root, ack.ticketId) ? { id: ack.ticketId } : { exitCode: DISPATCH_KEY_HELD_ELSEWHERE_EXIT, held: { id: ack.ticketId, state: ack.state, host: ack.host }, note: `dispatch key is held by ticket ${ack.ticketId}, which this machine did not submit` };
     }
-    if (published !== null) return { exitCode: Number.isInteger(published.exit) ? published.exit : 1, note: published.error ?? `${id} ended (exit ${published.exit}) before it was queued` };
+    // PKG-718: a refusal published with `lostResult` carries its text in `lostDetail`, not `error`
+    if (published !== null) return { exitCode: Number.isInteger(published.exit) ? published.exit : 1, note: published.error ?? published.lostDetail ?? `${id} ended (exit ${published.exit}) before it was queued` };
     // a duplicate supervisor (exit 78) is the same submission arriving twice: the original one is followed through its ack, refusal or the deadline
     if (ended !== null && ended.code !== DUPLICATE_SUBMISSION_EXIT) return { exitCode: 1, note: `the supervisor of ${id} ended before the queue answered the enqueue` };
     // the read above was the last one at or after the deadline, so an answer that was there on time is never discarded

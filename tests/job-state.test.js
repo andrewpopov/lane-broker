@@ -11,6 +11,9 @@ import { jobCommand } from '../src/job.js';
 import { buildManifest } from '../src/remote-manifest.js';
 import { buildResult } from '../src/remote-runner.js';
 import { infraEvidence } from '../src/cpu-limit.js';
+import { buildExecHeader } from '../src/remote-client.js';
+import { serializeHeader } from '../src/remote-stream.js';
+import { DEADLINE_EXCEEDED_REASON } from '../src/reasons.js';
 
 const ORIGIN = 'https://github.com/acme/widgets.git';
 const JOB_LANE = { weight: 2, cpuCores: 2, remote: true };
@@ -239,6 +242,77 @@ test('exit 1 is red for protocol 1, which has no phase, and in phase command for
     const job = opened(fixture(t, { lane }));
     assert.deepEqual(verdictOf(rowFor(t, job, { exit: 1 }), job), { verdict: 'red', reason: 'exit 1' }, `protocol ${job.protocol}`);
   }
+});
+
+// ---- PKG-718: the real header, phases before exits, the deadline, a withdrawn key ----
+
+test('a result made from the real exec header gives green and red, for a lane with and one without remoteSetup', (t) => {
+  for (const lane of [JOB_LANE, SETUP_LANE]) {
+    const root = fixture(t, { lane });
+    const job = opened(root);
+    const manifest = buildManifest(root);
+    for (const [exit, want] of [[0, 'green'], [1, 'red']]) {
+      const id = crypto.randomUUID();
+      const header = buildExecHeader({
+        runner: { name: 'runner-a' }, ticketId: id, generation: 0, repoKey: 'acme/widgets', lane: job.lane.lane, weight: job.lane.weight, cpuCores: 2, memoryBytes: 2 * 1024 ** 3,
+        argv: ['node', '--test', 'tests/a.test.js'], relCwd: '.', remoteDeps: job.lane.remoteDeps ?? undefined, remoteSetup: job.lane.remoteSetup ?? undefined, group: job.job.group,
+      });
+      const parsed = JSON.parse(serializeHeader(header, manifest.entries, manifest.manifestHash));
+      assert.equal(parsed.protocol, job.protocol, `protocol of ${JSON.stringify(lane)}`);
+      const dir = makeTmpDir('job-state-header-', t);
+      fs.writeFileSync(path.join(dir, 'phase'), 'command');
+      const result = buildResult(parsed, dir, { kind: 'completed', exit, settlement: infraEvidence({ startedAt: Date.now(), exit, signal: null, cpuScoped: false }) });
+      const row = { id, state: 'finished', host: 'runner-a', result };
+      assert.equal(verdictOf(row, job).verdict, want, `protocol ${job.protocol}, exit ${exit}`);
+    }
+  }
+});
+
+test('a key whose row is withdrawn gives no attempt; the same row given to verdictOf is lost', async (t) => {
+  const job = opened(fixture(t));
+  const withdrawn = rowFor(t, job, { state: 'withdrawn', result: null });
+  const read = await readAttempts({ lookup: async (key) => (key === keyOf(job, 'top', 1) ? withdrawn : null), opened: job });
+  assert.deepEqual(read.map((p) => [p.name, p.attempts.length]), [['top', 0], ['sub', 0]]);
+  assert.equal(verdictOf(withdrawn, job).verdict, 'lost');
+});
+
+test('in phase setup and deps, exit 143, exit 124 without a reason and a signal are lost; in phase command they stay cut', (t) => {
+  const job = opened(fixture(t, { lane: SETUP_LANE }));
+  const ends = [{ exit: 143 }, { exit: 124 }, { exit: null, signal: 'SIGKILL' }];
+  for (const end of ends) {
+    for (const phase of ['setup', 'deps']) {
+      const result = verdictOf(rowFor(t, job, { phase, ...end }), job);
+      assert.equal(result.verdict, 'lost', `${phase} ${JSON.stringify(end)}`);
+      assert.match(result.reason, /the command never ran/);
+    }
+    assert.equal(verdictOf(rowFor(t, job, { phase: 'command', ...end }), job).verdict, 'cut', `command ${JSON.stringify(end)}`);
+  }
+});
+
+test('reason deadline_exceeded with exit 124 is cut in phase setup and in phase command', (t) => {
+  const job = opened(fixture(t, { lane: SETUP_LANE }));
+  for (const phase of ['setup', 'command']) {
+    const result = verdictOf(rowFor(t, job, { phase, exit: 124, reason: DEADLINE_EXCEEDED_REASON }), job);
+    assert.equal(result.verdict, 'cut', phase);
+    assert.match(result.reason, /deadline exceeded/);
+  }
+});
+
+test('exit -1 in phase command is lost, not red', (t) => {
+  const job = opened(fixture(t, { lane: SETUP_LANE }));
+  assert.deepEqual(verdictOf(rowFor(t, job, { exit: -1 }), job), { verdict: 'lost', reason: 'exit -1' });
+});
+
+test('a completed exit 0 that left processes behind (groupReaped) is green', (t) => {
+  const job = opened(fixture(t));
+  const row = rowFor(t, job, { settlement: { ...infraEvidence({ startedAt: Date.now(), exit: 0, signal: null, cpuScoped: false }), groupReaped: true } });
+  assert.equal(row.result.groupReaped, true);
+  assert.deepEqual(verdictOf(row, job), { verdict: 'green' });
+});
+
+test('openJob gives the commit it read', (t) => {
+  const root = fixture(t);
+  assert.equal(opened(root).commit, gitFixture(['rev-parse', 'HEAD'], root).trim());
 });
 
 // ---- openJob: everything belongs to one clean commit ----
