@@ -1,7 +1,9 @@
 import fs from 'node:fs';
+import path from 'node:path';
 import { brokerHome, loadEffectiveGlobalConfig, ConfigError } from './config.js';
 import { isEndTime } from './config-overlays.js';
-import { atomicWriteFile, paths, stateHome, withLock } from './state.js';
+import { atomicWriteFile, paths, stateHome, withLock, readDrainMarkers, HUMAN_DRAIN_OWNER } from './state.js';
+import { askAtOf } from './drain-end.js';
 import { holdKinds, holdSettingsFile, parseLength } from './hold-settings.js';
 import { HOLD_NAME_RE, holdInForce, holdProblem, holdSource, holdsFile, readHolds } from './hold-store.js';
 
@@ -189,12 +191,28 @@ export function holdRows({ home, root, now }) {
     // not paused
   }
   if (reason !== null) rows.push({ kind: 'pause', source: pause, reason, end: null });
+  rows.push(...readDrainMarkers(root, now).map((marker) => machineRow(root, marker, now)));
   return rows;
+}
+
+const isoOrNull = (ms) => (Number.isFinite(ms) ? new Date(ms).toISOString() : null);
+
+/** PKG-747: one drain marker in force. A keep drain's end is in its `drainId`; a marker with no end (an old one, an unreadable one) is listed with `end: null`. */
+function machineRow(root, marker, now) {
+  const askAt = askAtOf(marker);
+  const end = Number.isFinite(marker.expiresAt) ? marker.expiresAt : askAt;
+  const source = marker.owner === HUMAN_DRAIN_OWNER ? paths(root).remoteDrain : path.join(paths(root).drainOwners, `${marker.owner}.json`);
+  return {
+    kind: 'machine', source,
+    hold: { owner: marker.owner, reason: marker.reason, since: isoOrNull(marker.since), keep: askAt !== null },
+    end: isoOrNull(end), expired: false, overdue: askAt !== null && now >= askAt,
+  };
 }
 
 const rowLine = (row) => {
   if (row.kind === 'unreadable') return `UNREADABLE ${row.source}: ${row.error}`;
   if (row.kind === 'pause') return `PAUSED ${row.source}: ${row.reason} (no end)`;
+  if (row.kind === 'machine') return `DRAINED ${row.source} ${row.overdue ? 'OVERDUE' : 'in force'}, ${row.end ? `ends ${row.end}` : 'no end'}${row.hold.keep ? ' (keep)' : ''}; ${row.hold.owner}: ${row.hold.reason}`;
   const state = row.expired ? 'lifted' : row.overdue ? 'OVERDUE' : 'in force';
   return `${row.source} ${JSON.stringify(row.limits)} ${state}, ends ${row.end}${row.hold.keep ? ' (keep)' : ''}; ${row.hold.owner}: ${row.hold.reason}${row.hold.ticket ? ` [${row.hold.ticket}]` : ''}`;
 };

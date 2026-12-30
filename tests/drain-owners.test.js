@@ -112,7 +112,7 @@ test('lane drain --owner --reason --expires, then lane undrain --owner removes o
   assert.equal(marker.owner, 'bosun');
   assert.ok(Math.abs(marker.expiresAt - (Date.now() + 30 * 60_000)) < 60_000);
 
-  assert.equal((await laneRun(['drain', 'disk swap'], { env })).code, 0);
+  assert.equal((await laneRun(['drain', 'disk swap', '--expires', '1h'], { env })).code, 0);
   assert.deepEqual(owners(state), ['human', 'bosun']);
 
   const undrain = await laneRun(['undrain', '--owner', 'bosun'], { env });
@@ -123,8 +123,8 @@ test('lane drain --owner --reason --expires, then lane undrain --owner removes o
 
 test('the ownerless lane undrain removes only the human marker and says another owner still drains', async () => {
   const { state, env } = freshEnv();
-  await laneRun(['drain', '--owner', 'bosun', '--reason', 'tuning'], { env });
-  await laneRun(['drain', 'disk swap'], { env });
+  await laneRun(['drain', '--owner', 'bosun', '--reason', 'tuning', '--expires', '1h'], { env });
+  await laneRun(['drain', 'disk swap', '--expires', '1h'], { env });
   const undrain = await laneRun(['undrain'], { env });
   assert.equal(undrain.code, 0, undrain.stderr);
   assert.match(undrain.stdout, /still draining: bosun: tuning/);
@@ -140,13 +140,13 @@ test('--expires takes an ISO time too, and applies to the human marker', async (
 
 test('bad drain and undrain arguments exit 2 and change nothing', async () => {
   const { state, env } = freshEnv();
-  await laneRun(['drain', 'keep'], { env });
+  await laneRun(['drain', 'keep', '--expires', '1h'], { env });
   for (const args of [
     ['drain', '--owner'],
     ['drain', '--owner', 'Bad Owner'],
-    ['drain', '--owner', 'bosun', '--expires', 'soon'],
-    ['drain', '--owner', 'bosun', '--expires', '2020-01-01T00:00:00Z'],
-    ['drain', '--owner', 'bosun', '--expires'],
+    ['drain', '--owner', 'bosun', '--reason', 'tuning', '--expires', 'soon'],
+    ['drain', '--owner', 'bosun', '--reason', 'tuning', '--expires', '2020-01-01T00:00:00Z'],
+    ['drain', '--owner', 'bosun', '--reason', 'tuning', '--expires'],
     ['drain', 'a', 'b'],
     ['drain', '--bogus'],
     ['undrain', '--owner', 'Bad Owner'],
@@ -159,13 +159,16 @@ test('bad drain and undrain arguments exit 2 and change nothing', async () => {
 test('lane status lists every active marker with owner, reason and expiry, and prunes expired ones; --json carries drainMarkers', async () => {
   const { state, env } = freshEnv();
   await laneRun(['drain', '--owner', 'bosun', '--reason', 'tuning', '--expires', '2h'], { env });
-  await laneRun(['drain', 'disk swap'], { env });
+  await laneRun(['drain', 'disk swap', '--keep', '--expires', '1h'], { env });
   writeRawOwner(state, 'gone', { reason: 'lapsed', since: 1, expiresAt: Date.now() - 1000 });
+  writeRawOwner(state, 'old', { reason: 'from before ends', since: 1 });
   const text = (await laneRun(['status'], { env })).stdout;
-  assert.match(text, /^ {2}drain marker: human: disk swap \(no expiry\)$/m);
+  assert.match(text, /^ {2}drain marker: human: disk swap \(keep: ends \d{4}-.*Z, stays in force after it\)$/m);
   assert.match(text, /^ {2}drain marker: bosun: tuning \(expires \d{4}-.*Z\)$/m);
+  assert.match(text, /^ {2}drain marker: old: from before ends \(no expiry\)$/m, 'a marker written with no end, as old ones are');
   assert.doesNotMatch(text, /lapsed/);
   assert.equal(fs.existsSync(ownerFile(state, 'gone')), false, 'status pruned it');
+  fs.rmSync(ownerFile(state, 'old'));
   const json = JSON.parse((await laneRun(['status', '--json'], { env })).stdout);
   assert.deepEqual(json.drainMarkers.map((m) => m.owner), ['human', 'bosun']);
   assert.equal(json.remoteDrain.reason, 'disk swap');

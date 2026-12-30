@@ -25,3 +25,22 @@ export function parseLength(text) {
   const ms = Number(match[1]) * UNIT_MS[match[2]];
   return Number.isFinite(ms) ? ms : null;
 }
+
+/**
+ * PKG-747: the settings of kind `machine` (`lane drain`, `lane runner block-tests`): `longest` in ms (null when none is given or it is
+ * unreadable), its text, the `default` text (null when none) and the file they come from.
+ */
+export function machinePauseSettings(env = process.env) {
+  const file = holdSettingsFile(env);
+  const machine = holdKinds(file)?.machine;
+  const longestText = typeof machine?.longest === 'string' ? machine.longest : null;
+  return { file, longest: parseLength(longestText), longestText, default: typeof machine?.default === 'string' ? machine.default : null };
+}
+
+/** Why a machine pause of `length` ms is refused (null when it is not); `example(default)` is the command with that end filled in. */
+export function machineLengthProblem(length, settings, example) {
+  if (settings.longest === null || length <= settings.longest) return null;
+  return `a machine pause lasts at most ${settings.longestText} (${settings.file}), whoever sets it; set it again when it ends${settings.default ? `; for example ${example(settings.default)}` : ''}`;
+}
+
+export const notCheckedLine = (settings) => (settings.longest === null ? `no longest length was checked: ${settings.file} gives none for a machine pause` : null);

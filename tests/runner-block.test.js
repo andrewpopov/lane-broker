@@ -51,7 +51,7 @@ test('allow succeeds only on an empty drain_until for that host', async () => {
 });
 
 test('an unconfirmed change exits 1 and prints no success line', async () => {
-  for (const [sub, args] of [['block-tests', ['a2', '--reason', 'why']], ['allow-tests', ['a2']]]) {
+  for (const [sub, args] of [['block-tests', ['a2', '--reason', 'why', '--for', '1h']], ['allow-tests', ['a2']]]) {
     const out = await captured(() => runnerBlockCommand(sub, args, { exec: answers(''), config: { laneQueueUrl: QUEUE } }));
     assert.deepEqual([out.result, out.stdout], [{ exitCode: 1 }, ''], sub);
     assert.match(out.stderr, new RegExp(`^lane runner ${sub}: the queue returned no row`));
@@ -61,7 +61,7 @@ test('an unconfirmed change exits 1 and prints no success line', async () => {
 test('a configured queue other than the one the write path reaches is refused before any ssh', async () => {
   let calls = 0;
   const exec = async () => { calls += 1; return { code: 0, stdout: '', stderr: '' }; };
-  const run = (laneQueueUrl) => captured(() => runnerBlockCommand('block-tests', ['a2', '--reason', 'why'], { exec, config: { laneQueueUrl } }));
+  const run = (laneQueueUrl) => captured(() => runnerBlockCommand('block-tests', ['a2', '--reason', 'why', '--for', '1h'], { exec, config: { laneQueueUrl } }));
   for (const url of [undefined, 'postgres://u:hunter2@otherhost:5432/lane_queue_db', 'postgres://u@pitelite:5432/lane_queue', 'postgres://u@pitelite:6432/lane_queue_db',
     'postgres://u@pitelite.example.com/lane_queue_db', 'postgres://u@%2Fvar%2Frun%2Fpostgresql/lane_queue_db']) {
     const out = await run(url);
@@ -90,7 +90,7 @@ test('usage errors exit 2 and reach no queue', async () => {
   for (const args of [
     ['block-tests'], ['block-tests', 'a2'], ['block-tests', 'a2', '--reason', '  '], ['block-tests', 'a2', '--reason', 'x'.repeat(201)], ['block-tests', 'a2', '--reason', 'two\nlines'],
     ['block-tests', 'A2;', '--reason', 'why'], ['block-tests', 'a2', 'x', '--reason', 'why'], ['block-tests', 'a2', '--reason', 'why', '--for', 'soon'], ['block-tests', 'a2', '--reason', 'why', '--for', '0s'],
-    ['block-tests', 'a2', '--reason', 'why', '--force'], ['allow-tests'], ['allow-tests', 'a2', '--reason', 'why'],
+    ['block-tests', 'a2', '--reason', 'why', '--force'], ['allow-tests'], ['allow-tests', 'a2', '--reason', 'why'], ['block-tests', 'a2', '--reason', 'why'],
   ]) {
     const [sub, ...rest] = args;
     const out = await captured(() => runnerBlockCommand(sub, rest, { config: {}, exec }));
@@ -132,6 +132,10 @@ const [bin, ...args] = ${JSON.stringify(psql)};
 process.exit(spawnSync(bin, args, { stdio: 'inherit' }).status);
 `, { mode: 0o755 });
     const disposable = `postgres://${logins.s1}@${encodeURIComponent(cluster.dir)}:${cluster.port}/${DB}`;
+    // PKG-747: the hold settings of BRAIN-5865, so the longest length is checked and the output does not depend on this host's own file
+    const settings = path.join(base, 'hold-settings.json');
+    fs.writeFileSync(settings, JSON.stringify({ kinds: { machine: { default: '4h', longest: '7d' } } }));
+    env.HOLD_SETTINGS = settings;
     // status reads the disposable queue over its socket; a write is allowed only for the queue the ssh path reaches, which the fake ssh stands for
     return (...args) => {
       writeGlobalConfig(home, { laneQueueUrl: args[0] === 'status' ? disposable : QUEUE });
@@ -148,14 +152,20 @@ process.exit(spawnSync(bin, args, { stdio: 'inherit' }).status);
     assert.equal(lease.status, 'claimed');
     const reason = "AWS's sims; keep off \\ $1 :x";
 
-    const done = await lane('block-tests', 'a2', '--reason', reason);
+    const done = await lane('block-tests', 'a2', '--reason', reason, '--for', '6h');
     const me = `${os.userInfo().username}@${os.hostname()}`;
-    assert.deepEqual([done.code, done.stdout], [0, `runner a2: new tests blocked until lifted by ${me} (${reason}); running tests that will finish: 1\n`], done.stderr);
+    const end = /until \d{4}-\d\d-\d\d \d\d:\d\d by /;
+    assert.equal(done.code, 0, done.stderr);
+    assert.match(done.stdout, end);
+    assert.equal(done.stdout.split('\n')[0].replace(end, 'until <end> by '), `runner a2: new tests blocked until <end> by ${me} (${reason}); running tests that will finish: 1`);
     assert.equal((await claim(await w.as(logins.a2))).draining, true);
+    // a block with no end, written straight into the queue, as old rows and standing limits still look
+    await (await w.su()).query("SELECT lane_dispatch.ld_set_drain('x', NULL, 'standing limit', 'op@desk')");
 
     const status = await lane('status');
     assert.equal(status.code, 0, status.stderr);
-    assert.match(status.stdout, /BLOCKED \(no new tests\):\n {2}a2 {2}by \S+@\S+ {2}since \d{4}-\d\d-\d\d \d\d:\d\d {2}until lifted {2}why: AWS's sims/);
+    assert.match(status.stdout, /BLOCKED \(no new tests\):\n {2}a2 {2}by \S+@\S+ {2}since \d{4}-\d\d-\d\d \d\d:\d\d {2}until \d{4}-\d\d-\d\d \d\d:\d\d {2}why: AWS's sims/);
+    assert.match(status.stdout, /\n {2}x {2}by op@desk {2}since \d{4}-\d\d-\d\d \d\d:\d\d {2}until lifted {2}why: standing limit/);
     const json = await lane('status', '--json');
     assert.deepEqual([JSON.parse(json.stdout), json.stderr], [[], '']);
 
@@ -173,7 +183,7 @@ process.exit(spawnSync(bin, args, { stdio: 'inherit' }).status);
   test('an unknown host exits 1 with the queue reason and no success line', async () => {
     await queueWorld();
     const lane = laneHost();
-    for (const args of [['block-tests', 'nobody', '--reason', 'why'], ['allow-tests', 'nobody']]) {
+    for (const args of [['block-tests', 'nobody', '--reason', 'why', '--for', '1h'], ['allow-tests', 'nobody']]) {
       const r = await lane(...args);
       assert.deepEqual([r.code, r.stdout], [1, ''], args[0]);
       assert.match(r.stderr, /no agent principal for host nobody/);

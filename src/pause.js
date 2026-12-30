@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import { ensureStateDirs, paths, atomicWriteFile, withLock, LockTimeoutError, readRemoteDrain, readDrainMarkers, writeRemoteDrain, clearRemoteDrain, HUMAN_DRAIN_OWNER } from './state.js';
 import { remoteShutdownCommand } from './remote-runner.js';
 import { collectStatus, renderRemoteDrainLine, renderDrainMarkerLines } from './status.js';
+import { keepDrainId } from './drain-end.js';
 
 export async function pauseCommand(reason = '') {
   const p = ensureStateDirs();
@@ -26,10 +27,20 @@ export async function resumeCommand() {
   return { exitCode: 0 };
 }
 
-/** BRAIN-520: take this host out of remote selection. Local admission, queued tickets and running leases are untouched. */
-export async function drainCommand(reason = '', { owner = HUMAN_DRAIN_OWNER, expiresAt } = {}) {
+/**
+ * BRAIN-520: take this host out of remote selection. Local admission, queued tickets and running leases are untouched.
+ * PKG-747: `end` (ms, checked by the caller) is the marker's `expiresAt`; with `keep` the marker has none, so it never lifts by itself,
+ * and the end is in its `drainId` instead: one marker, one write, one rename.
+ */
+export async function drainCommand(reason, { owner = HUMAN_DRAIN_OWNER, end, keep = false } = {}) {
   const p = ensureStateDirs();
-  const marker = await writeRemoteDrain(p.root, reason, { owner, expiresAt });
+  let marker;
+  try {
+    marker = await writeRemoteDrain(p.root, reason, keep ? { owner, drainId: keepDrainId(end) } : { owner, expiresAt: end });
+  } catch (err) {
+    process.stderr.write(`lane drain: writing the drain marker failed (${err.message}); the drain may be in force: lane hold list shows it\n`);
+    return { exitCode: 1 };
+  }
   const status = await collectStatus();
   process.stdout.write(`lane draining: no new remote work is sent here; this host still runs its own\n${renderRemoteDrainLine(marker, { running: status.running.length, queued: status.queued.length })}\n${renderDrainMarkerLines(readDrainMarkers(p.root))}\n`);
   return { exitCode: 0 };
