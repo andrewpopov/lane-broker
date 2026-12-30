@@ -6,7 +6,6 @@ import { agentPaths } from '../src/agent/store.js';
 import { REPO_IDENTITY, recordingFetch, cutShort, happens, scenarioSuite, sleep } from './agent-run-harness.js';
 import { PRECONDITION_MS, skewClock } from './helpers/agent-guard-fixture.js';
 import { proofMs } from './helpers/mutant-module.js';
-import { scaledMs } from './helpers.js';
 import { blobNamespace, hasBlob } from '../src/remote-blobs.js';
 
 const BIG = Buffer.alloc(20_000, 'b');
@@ -49,7 +48,7 @@ const releasedNeverStarted = async (w, rw, run) => {
 const FETCH_BUDGET_MS = 20_000; // rw.agent's fetchBudgetMs
 const CORRUPT_REFUSED = 'the corrupt object was refused at once, so the ticket finished rejected';
 // a setup slower than a named stop's 5 s: it must not end a corruption canary before the corrupt object is read
-const SLOW_SETUP_MS = scaledMs(7_000);
+const SLOW_SETUP_MS = 7_000; // unscaled, like the fetch budget it is spent from
 
 /**
  * PKG-777: a corrupt stream or blob (`target`, a path fragment) is refused at once. The fetch budget runs from the claim and covers the
