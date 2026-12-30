@@ -8,6 +8,10 @@ reference restates it as of the installed 0.34.0.** Its release commits
 (`lane-broker <version> (...)`) are the other release-by-release source; this
 changelog keeps the fleet-specific incidents and install notes that are not there.
 
+## 2.1.0
+
+- `lane.pull_tickets`, the queue view monitoring reads as `lane_reader`, now ends with the ticket's `dispatch_key`, so a package's run can be followed by its key. Run `applyMigrations` as shown in `docs/guides/lane-dispatch-db-runbook.md` to apply `functions.sql` and `functions-focus.sql` in one transaction. After upgrading, keep the new view definition because PostgreSQL cannot remove a column with `CREATE OR REPLACE VIEW`. (#478)
+
 ## 2.0.0
 
 - A machine pause needs a reason and an end (PKG-747). `lane drain` refuses to run without a reason and `--expires`, and `lane runner block-tests` without `--for`; both refuse a length over the `longest` of kind `machine` in the hold settings (`7d`), for every owner and host. `lane drain --keep` keeps the drain in force after its end, and `lane hold list` lists every drain marker, a keep drain `overdue` once its end has passed. `lane drain --shutdown` and bosun's `lane drain-hook` are unchanged. **Before this version is installed on the Mac that runs the test fixer, change agent_brain's `global/hooks/test-fixer-lane-guard.sh` to pass an end (`lane drain "<reason>" --expires 30m`), or its drain is refused.** (#479)
