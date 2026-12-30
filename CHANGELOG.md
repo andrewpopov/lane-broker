@@ -8,6 +8,11 @@ reference restates it as of the installed 0.34.0.** Its release commits
 (`lane-broker <version> (...)`) are the other release-by-release source; this
 changelog keeps the fleet-specific incidents and install notes that are not there.
 
+## 1.5.0
+
+- A remote test job's throwaway snapshot repository now stores files without compression, so `git add` takes about a third less time before each job (measured on a 9,768-file, 133 MB repository: about 4.1 s to 2.6 s). (#477)
+- `lane hold set|clear|list` keeps memory or processors free on a machine in `holds.json`, with an owner, a reason and an end for every hold. A hold only adds protection, lifts at its end unless `--keep`, and is applied after the overlays (PKG-746). (#472)
+
 ## 1.4.0
 
 - A pull job cancelled while it waited in the shared queue, and that no machine ever took, now says so in `lane result`: `neverClaimed: true` and `waitedMs`, the time it waited in the queue. A stop that reaches the supervisor during a queue read is sent at once instead of a poll later. (#475)
