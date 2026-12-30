@@ -83,6 +83,11 @@ const halvedOf = (cfg, budget) => cfg?.lanePull?.budgetFallback?.cpuCores !== bu
 
 export const budgetEnforced = (cfg) => cfg?.lanePull?.budgetEnforce === true;
 
+const endOf = (value) => {
+  const ms = typeof value === 'string' ? Date.parse(value) : value;
+  return typeof ms === 'number' && Number.isFinite(ms) ? ms : null;
+};
+
 export function openBudgetShadow({ readConfig, records, log, now = Date.now, env = process.env, host = detectResourceCapacity, call = requestSocket, heartbeatMs = USAGE_HEARTBEAT_MS, clientOptions = {}, rootOptions = {} }) {
   // The agent's own capacity, read once. PKG-722: `measured` is the supervisors' capacity the last offer was measured at; only an enforced
   // config uses it, so with enforcement off the demand and the shadow figures stay on the agent's own capacity.
@@ -95,7 +100,15 @@ export function openBudgetShadow({ readConfig, records, log, now = Date.now, env
     const cfg = measuring ?? readConfig();
     return standaloneBudget({ cfg, host: hostOf(cfg) });
   };
-  const client = budgetClient({ standalone: { get cpu() { return standalone().cpu; }, get mem() { return standalone().mem; } }, env, now, call, ...clientOptions });
+  // PKG-601: bosun's `current()` carries no end, the answer to its request does; the last one a 200 answer named is kept.
+  let grantEnd = null;
+  const keepingEnd = async (socket, options) => {
+    const response = await call(socket, options);
+    const end = response?.status === 200 ? endOf(response.body?.expiresAt) : null;
+    if (end !== null) grantEnd = end;
+    return response;
+  };
+  const client = budgetClient({ standalone: { get cpu() { return standalone().cpu; }, get mem() { return standalone().mem; } }, env, now, call: keepingEnd, ...clientOptions });
   const rootsOf = rootsReader(rootOptions);
   const abort = new AbortController();
   const following = client.follow(abort.signal, (budget) => log(`budget: bosun grants ${JSON.stringify(shadowSamples(budget).figures)}${budget.gates.length ? ` gates ${budget.gates.map((g) => g.name).join(',')}` : ''}`)).catch((err) => log(`budget: ${err.message}`));
@@ -186,6 +199,14 @@ export function openBudgetShadow({ readConfig, records, log, now = Date.now, env
   return {
     shadow,
     enforced,
+    /** PKG-601: when the bosun grant in force ends unless renewed, in ms; null without one or once that end has passed. */
+    grantExpiresAt() {
+      try {
+        return grantEnd !== null && grantEnd > now() && client.current().source === 'bosun' ? grantEnd : null;
+      } catch {
+        return null;
+      }
+    },
     /**
      * `offered` capped by the budget in force under `cfg`, the broker config it was measured under. Kept for `overtaken`, with or without bosun,
      * so an offer measured with enforcement off cannot be sent once it is on. PKG-722: `measuredHost`, the capacity the offer was measured at,

@@ -47,6 +47,7 @@ const GATE_CLOSED = 'the gate closed and the status says why';
 const ONE_CLEAN = 'one clean sample is counted and the gate stays closed';
 const FIRST_CLAIMED = 'the first ticket is claimed';
 const LOAD_CLOSED = 'the load gate is closed and the status says why';
+const PACING_PUBLISHED = 'a tick inside the pacing window publishes the pacing and its end';
 const SCHEDULE = { timezone: 'UTC', available: [{ days: ['mon'], from: '09:00', to: '10:00' }] };
 const MONDAY = (hh, mm) => Date.UTC(2026, 10, 16, hh, mm);
 
@@ -147,7 +148,10 @@ const scenarios = {
     // every ping re-registers the runner, so the row is deleted again and again until the queue has answered `upgrade`
     const remove = setInterval(() => su.query("DELETE FROM lane_dispatch.runners WHERE host = 'a1'").catch(() => {}), 15);
     try {
-      await happens(`the upgrade answer is logged (calls ${agent.names().join(',')}; logs ${rw.logs.join(' | ')})`, () => rw.logs.some((l) => /UPGRADE REQUIRED/.test(l)), proofMs(load, 15_000));
+      await happens('the upgrade answer is logged', () => rw.logs.some((l) => /UPGRADE REQUIRED/.test(l)), proofMs(load, 15_000)).catch((err) => {
+        if (err.code !== 'ERR_ASSERTION') throw err;
+        assert.fail(`${err.message} (calls ${agent.names().join(',')}; logs ${rw.logs.join(' | ')})`);
+      });
     } finally {
       clearInterval(remove);
     }
@@ -286,9 +290,27 @@ const scenarios = {
     const tickets = [];
     for (let i = 0; i < 2; i += 1) tickets.push(await rw.submit({ code: SLEEPS }));
     const claimedCount = async () => (await Promise.all(tickets.map((t) => w.ticket(t.id)))).filter((row) => row.epoch > 0).length;
-    await rw.agent({ load, deviceSampler, config: { pollMs: 1500, deviceGates: { memory: false } } });
+    let releaseSample;
+    const sampleReady = new Promise((resolve) => { releaseSample = resolve; });
+    const agent = await rw.agent({ load, deviceSampler: async () => { await sampleReady; return deviceSampler(); }, config: { pollMs: 1500, deviceGates: { memory: false } } });
+    const ticks = [];
+    const publish = agent.core.tick;
+    agent.core.tick = (tick) => {
+      publish(tick);
+      ticks.push(tick);
+    };
+    releaseSample();
+    await happens('the first claim tick is published', () => ticks.length > 0);
+    assert.equal(ticks[0].pacing?.reason, 'load-approaching', 'the tick that starts pacing publishes it');
     await happens('the first claim', async () => (await claimedCount()) >= 1);
-    await sleep(1300); // pollMs 1500 less the slack of noticing the first claim: a NOTIFY-woken tick must not claim again inside the window
+    const firstSeenAt = Date.now();
+    // PKG-601: the NOTIFY-woken tick inside the window says the pacing holds the claim, while the load gate stays open
+    await happens(PACING_PUBLISHED, () => ticks.slice(1).some((tick) => tick.pacing?.reason === 'load-approaching'), proofMs(load, 1200, PACING_PUBLISHED));
+    const paced = ticks.slice(1).find((tick) => tick.pacing?.reason === 'load-approaching');
+    assert.equal(paced.claims, 'running', 'the load gate is open: only the pacing holds the next claim');
+    assert.equal(paced.limit.measured, false, 'a paced tick measured nothing');
+    assert.ok(paced.pacing.until > paced.tickAt - 1500 && paced.pacing.until <= paced.tickAt + 1500, `the pacing ends within pollMs of the tick: ${JSON.stringify(paced.pacing)}`);
+    await sleep(Math.max(0, 1300 - (Date.now() - firstSeenAt))); // pollMs 1500 less the slack of noticing the first claim: a NOTIFY-woken tick must not claim again inside the window
     assert.equal(await claimedCount(), 1, 'load 1.0 per core is within 0.8 of the 1.2 limit: one claim per pollMs');
     await happens('the next tick claims the second', async () => (await claimedCount()) === 2, 30_000);
   },
@@ -318,7 +340,9 @@ const canaries = [
   [hotName, CLAIMS, ['return closedGateReason(deviceGates, { idle });', 'return closedGateReason(deviceGates);'], { stopsAt: FIRST_CLAIMED }],
   [hotName, 'agent/run.js', ["idle: !core.table.all().some((r) => r.subphase !== 'DONE')", 'idle: true'], { stopsAt: LOAD_CLOSED }],
   [hotName, 'device-gates.js', ['if (state.consecutiveOk >= openSamples) {', 'if (state.consecutiveOk >= 1) {']],
-  ['near the load limit the claim round takes one ticket per tick', 'agent/run.js', ['      if (loadApproaching(deviceGates, deviceGatesConfig) && now() - hotClaimAt < config.pollMs) return;\n', '']],
+  ['near the load limit the claim round takes one ticket per tick', 'agent/run.js', ['      if (loadApproaching(deviceGates, deviceGatesConfig) && now() - hotClaimAt < config.pollMs) {\n        pacedUntil = hotClaimAt + config.pollMs;\n        return;\n      }\n', '']],
+  ['near the load limit the claim round takes one ticket per tick', 'agent/run.js', ['          pacedUntil = claimedAt + config.pollMs;\n', '']],
+  ['near the load limit the claim round takes one ticket per tick', 'agent/run.js', ['        pacedUntil = hotClaimAt + config.pollMs;\n', ''], { stopsAt: PACING_PUBLISHED }],
   [holdName, 'device-gates.js', ['state.closed && GATES[name].informative(gateCfg, reading)', 'state.closed']],
   [liveName, 'agent/run.js', ['    reloadDeviceGatesConfig();\n    let sample', '    let sample']],
   [gateName, CLAIMS, ['return closedGateReason(deviceGates, { idle });', 'return null;'], { stopsAt: GATE_CLOSED }],

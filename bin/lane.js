@@ -37,6 +37,7 @@ import { gcCommand } from '../src/gc.js';
 import { loadGlobalConfig } from '../src/config.js';
 import { runnerWatchCommand, runnerStatusCommand, runnerMarkCommand } from '../src/runner-watch.js';
 import { runnerBlockCommand } from '../src/runner-block.js';
+import { runnerWhyCommand } from '../src/runner-why.js';
 import { moveTicketCommand } from '../src/move-ticket.js';
 import { runnerPrewarmCommand } from '../src/runner-prewarm.js';
 import { reconcileCommand } from '../src/reconcile-sweep.js';
@@ -104,6 +105,7 @@ function usage() {
   lane runner block-tests <host> --reason "<why>" --for <duration>
            (a reason and a length are required)
   lane runner allow-tests <host>
+  lane runner why [--json] [--root <remoteRoot>]
   lane runner prewarm [--lane <name>] [--runner <name>] [--dry-run]
   lane report phases --repo <a[,b]> --since <iso> --until <iso> [--history <file>] [--json]
   lane report losses --since <iso> --until <iso> [--repo <a[,b]>] [--history <file>] [--json]
@@ -572,6 +574,12 @@ async function main() {
       if (sub === 'block-tests' || sub === 'allow-tests') {
         const result = await runnerBlockCommand(sub, args);
         return result.usage ? bad(result.usage) : result.exitCode;
+      }
+      if (sub === 'why') {
+        const unknown = args.find((a, i) => a !== '--json' && a !== '--root' && args[i - 1] !== '--root');
+        if (unknown !== undefined) return bad(`unknown argument "${unknown}"`);
+        if (args.includes('--root') && !parseRootFlag(args)) return bad('--root needs a directory');
+        return (await runnerWhyCommand({ json: args.includes('--json'), remoteRoot: parseRootFlag(args) || defaultRemoteRoot() })).exitCode;
       }
       if (sub === 'status' || sub === '--json') {
         const flags = sub === '--json' ? ['--json', ...args] : args;

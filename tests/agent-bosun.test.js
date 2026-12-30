@@ -6,7 +6,7 @@ import { spawn } from 'node:child_process';
 import { makeTmpDir } from './helpers/tmp.js';
 import { SLEEP, gatedQuery, happens, recordingFetch, scenarioSuite, sleep } from './agent-run-harness.js';
 import { METRICS_FILE } from '../src/agent/metrics.js';
-import { paths, readJsonSafe } from '../src/state.js';
+import { paths, readJsonSafe, writeRemoteDrain } from '../src/state.js';
 import { readAgentStatus } from '../src/agent/store.js';
 import { holdLock, waitBlocked } from './lane-dispatch-fixture.js';
 import { backendPids } from './agent-harness.js';
@@ -39,6 +39,9 @@ const gatedFinish = () => gatedQuery('ld_finish');
 const PROBES_FAILED = 'the first probes failed';
 const TICK_WRITTEN = 'a tick with an empty queue was written';
 const CONFIGURED_WRITTEN = 'the first tick wrote the configured directory';
+const NO_CPU_NAMED = 'a tick that measured no free CPU names it as a block';
+const DRAINED_UNMEASURED = 'a drained tick says paused:draining and not measured';
+const blockName = 'PKG-601 a measured tick with no free CPU names that block; a drained tick says paused:draining, not measured, and names no resource';
 
 const scenarios = {
   'a passing scope probe starts remote-exec as systemd-run --scope with a lane-exec unit and no quota, and the record keeps the supervisor pid': async (w, rw, load) => {
@@ -136,6 +139,10 @@ const scenarios = {
       assert.equal(series(idle, 'lane_agent_scope_available'), '0');
       assert.equal(series(idle, 'lane_agent_executions{subphase="RUNNING"}'), '0');
       assert.ok(Math.abs(Number(series(idle, 'lane_agent_last_tick_timestamp_seconds')) * 1000 - Date.now()) < 10_000);
+      // PKG-601: status.json carries the limit and what set it; the one metric has the same figure and reason
+      const { limit } = readAgentStatus(rw.root);
+      assert.ok(Number.isFinite(limit?.cpu?.cores) && typeof limit.cpu.reason === 'string', `status.json has a CPU limit and its reason: ${JSON.stringify(limit)}`);
+      assert.deepEqual(idle.split('\n').filter((line) => line.startsWith('lane_agent_cpu_limit_cores{')), [`lane_agent_cpu_limit_cores{reason="${limit.cpu.reason}"} ${limit.cpu.cores}`]);
       const ticket = await rw.submit({ code: SLEEP });
       await rw.claimed(ticket);
       await happens('the running execution and the claim are counted', () => series(readProm(dir), 'lane_agent_executions{subphase="RUNNING"}') === '1' && series(readProm(dir), 'lane_agent_claims_total') === '1');
@@ -153,12 +160,25 @@ const scenarios = {
     const saved = process.env.BOSUN_TEXTFILE_DIR;
     process.env.BOSUN_TEXTFILE_DIR = bosun;
     try {
-      const agent = await rw.agent({ load, textfileDir: undefined, config: { metricsTextfileDir: configured, pollMs: 30_000 } });
+      let hostReads = 0;
+      const { ExecutionDriver } = await load('agent/execution.js');
+      class SupervisorCapacity extends ExecutionDriver {
+        supervisorHost() {
+          hostReads += 1;
+          return { cpuCores: 12, memoryBytes: 123 * 1024 ** 3 };
+        }
+      }
+      const agent = await rw.agent({ load, Driver: SupervisorCapacity, textfileDir: undefined, config: { metricsTextfileDir: configured, pollMs: 30_000 } });
       await happens(CONFIGURED_WRITTEN, () => series(readProm(configured), 'lane_agent_claims_total') === '0', proofMs(load, 15_000, CONFIGURED_WRITTEN));
       assert.deepEqual(fs.readdirSync(bosun), [], 'the bosun directory is not written when the config names one');
+      const { limit } = readAgentStatus(rw.root);
+      const config = (await load('config.js')).loadEffectiveGlobalConfig({ home: rw.ctx.home, readOnly: true }).config;
+      assert.equal(limit.memory.bytes, 123 * 1024 ** 3 - config.memoryReserveBytes, 'reports the supervisors’ capacity');
+      assert.equal(hostReads, 1, 'the first report samples the supervisors once');
       const execId = rw.execId(await rw.claimed(await rw.submit({ code: SLEEP })));
       await happens('the tick that claimed it wrote its status, the synchronous step before its metrics write', () => readAgentStatus(rw.root).executions?.some((e) => e.execId === execId));
       assert.equal(series(readProm(configured), 'lane_agent_claims_total'), '0', 'the tick the claim poked came inside pollMs, so the file was not rewritten');
+      assert.equal(hostReads, 1, 'the poked tick reuses the supervisor sample');
     } finally {
       if (saved === undefined) delete process.env.BOSUN_TEXTFILE_DIR;
       else process.env.BOSUN_TEXTFILE_DIR = saved;
@@ -292,6 +312,22 @@ const scenarios = {
     assert.equal(agent.core.table.get(execId).subphase, 'STARTING', 'a start whose outcome is unknown is not released');
   },
 
+  [blockName]: async (w, rw, load) => {
+    await rw.agent({ load, figures: () => ({ freeCpu: 0, freeMem: 4e9 }) });
+    await happens(NO_CPU_NAMED, () => readAgentStatus(rw.root).limit?.blocks?.includes('no-free-cpu'), proofMs(load, 15_000, NO_CPU_NAMED));
+    assert.equal(readAgentStatus(rw.root).limit.measured, true);
+    await writeRemoteDrain(rw.ctx.state, 'PKG-601 test drain');
+    // a tick that measured before the marker landed may still say paused:draining; the next one measures nothing
+    await happens(DRAINED_UNMEASURED, () => {
+      const status = readAgentStatus(rw.root);
+      return status.claims?.startsWith('paused:draining') === true && status.limit?.measured === false;
+    }, proofMs(load, 15_000, DRAINED_UNMEASURED));
+    const { limit } = readAgentStatus(rw.root);
+    assert.deepEqual(limit.blocks, [], 'not measured names no resource');
+    assert.equal(limit.free, null);
+    assert.equal(limit.drains.length, 1, 'the drain is in the report');
+  },
+
   'a textfile directory that is a regular file logs a metrics error each failure and claims carry on': async (w, rw, load) => {
     const notDir = path.join(makeTmpDir('bosun-notdir-'), 'file');
     fs.writeFileSync(notDir, 'x');
@@ -323,6 +359,9 @@ const canaries = [
   [xdgName, RUN, [', ...userManagerEnv({ ...process.env, ...spawnEnv }, { platform })', '']],
   [propName, RUN, ['        writeMetrics(tickAt);\n', ''], { stopsAt: TICK_WRITTEN }],
   [propName, RUN, ['listening: core.ld.listening', 'listening: false']],
+  [propName, RUN, ['...(limit ? { limit } : {})', '...{}']],
+  [propName, RUN, [', cpuLimit: limit?.cpu', '']],
+  [blockName, RUN, ['        offered = undefined;\n        pacedUntil = null;\n', '        pacedUntil = null;\n'], { stopsAt: DRAINED_UNMEASURED }],
   [dirName, RUN, ['config.metricsTextfileDir ?? process.env.BOSUN_TEXTFILE_DIR', 'process.env.BOSUN_TEXTFILE_DIR'], { stopsAt: CONFIGURED_WRITTEN }],
   [dirName, RUN, ['!textfileDir || tickAt - metricsWrittenAt < config.pollMs', '!textfileDir']],
   ['with no textfile directory the agent writes no file and logs no metrics error', RUN, ['if (!textfileDir || tickAt - metricsWrittenAt < config.pollMs) return;', 'if (false) return;'], /./],
