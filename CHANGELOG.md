@@ -8,6 +8,10 @@ reference restates it as of the installed 0.34.0.** Its release commits
 (`lane-broker <version> (...)`) are the other release-by-release source; this
 changelog keeps the fleet-specific incidents and install notes that are not there.
 
+## 1.3.2
+
+- The pull agent runs `lane gc` for its own root in a child process 60 s after it starts and then hourly, so a quiet runner clears finished runs by itself. `lane gc` without `--max` now sweeps one list of ticket folders in short batches and waits for each removal, so read-only trees go too. A marker stops holding a past-retention ticket killed by a restart, and a tmp dir that cannot be moved, or whose owner cannot be checked, keeps its ticket whole until a later sweep. (#470)
+
 ## 1.3.1
 
 - A test sent from a fleet build's branch `fleet/task/<taskId>-<12 hex attempt>`, or from the bare `fleet/task/<taskId>`, now carries `<taskId>` as its work key, so it ranks and counts by its task instead of by its repo alone. (#473)
