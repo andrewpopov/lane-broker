@@ -8,6 +8,10 @@ reference restates it as of the installed 0.34.0.** Its release commits
 (`lane-broker <version> (...)`) are the other release-by-release source; this
 changelog keeps the fleet-specific incidents and install notes that are not there.
 
+## 1.3.0
+
+- A waiting `lane run` whose run the kernel killed for memory (`memory-killed`) runs once more with at least 1.5 x its peak, never a third time, and later leases of that lane on the same machine hold at least 1.5 x that peak for 14 days as far as free room allows. `rightSizeFromHistory: false` or a lane's `rightSize: false` turns both off. (#465)
+
 ## 1.2.1
 
 - `lane wait` of a run refused before the queue now prints the stored reason on stderr (one line, at most 500 characters, URLs, connection values and passwords removed), so it lands in the caller's own output. The exit code is unchanged. (#469)
