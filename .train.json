@@ -20,7 +20,7 @@
   },
   "mode": "master-only",
   "lane": "train",
-  "shards": 4,
+  "shards": 1,
   "command": [
     "sh",
     "scripts/train-gate.sh",
