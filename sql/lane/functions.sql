@@ -1874,11 +1874,12 @@ DECLARE v_repo_mode boolean := EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid
                            AND EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = to_regclass('lane_dispatch.principals') AND attname = 'platform' AND NOT attisdropped);
 BEGIN
   IF EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = to_regclass('lane_dispatch.tickets') AND attname = 'requeues' AND NOT attisdropped) THEN
-    -- repo_mode, then the PKG-439 placement columns, are appended last; a view cannot drop a column, so once they are there every apply keeps them.
+    -- repo_mode, then the PKG-439 placement columns, then dispatch_key (PKG-709), are appended last; a view cannot drop a column, so once
+    -- they are there every apply keeps them. dispatch_key needs no guard of its own: migration 014 adds it before 015 adds capability_class.
     IF v_placement THEN
       CREATE OR REPLACE VIEW lane.pull_tickets AS
         SELECT id, repo_key, lane, state, host, cpu_cores, requeues, result, created_at, started_at, finished_at, requires_tags,
-               md5(header ->> 'argv') AS argv_md5, capability_class, avoid_hosts
+               md5(header ->> 'argv') AS argv_md5, capability_class, avoid_hosts, dispatch_key
           FROM lane_dispatch.tickets;
       CREATE OR REPLACE VIEW lane.pull_principals AS
         SELECT host, tags, allowed_repos, max_claims, repo_mode, platform FROM lane_dispatch.principals WHERE kind = 'agent';

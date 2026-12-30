@@ -118,7 +118,7 @@ On the node, `lane doctor --dispatch-only` as `_fleet` then checks the result: l
 
 `lane_reader` has no USAGE on `lane_dispatch` and no grant on its tables. Monitoring reads these views in schema `lane`, owned by
 `lane_definer` and granted SELECT in `sql/lane/functions.sql`, so every apply keeps them: `lane.pull_tickets` (no `claim_token`;
-the header only as `argv_md5`), `lane.pull_principals` (agent principals' `host, tags, allowed_repos, max_claims, repo_mode`, no
+the header only as `argv_md5`; `dispatch_key` last, so a package's `job:<repo>:<job>:<tree>:<package>:<attempt>` ticket can be followed, PKG-709), `lane.pull_principals` (agent principals' `host, tags, allowed_repos, max_claims, repo_mode`, no
 `login_role`), `lane.pull_runners` (`host, last_seen`) and `lane.pull_repo_audit` (below). `last_seen` is liveness: `ld_register`, `ld_claim` and `ld_heartbeat`
 all refresh it, at most once per 30 s per host, so a live agent's row is under about 45 s old (BRAIN-1301). A reader that needs another column gets it added to a view; never grant
 `lane_reader` anything in `lane_dispatch` by hand, because the next apply's REVOKE removes it (BRAIN-1154).
@@ -262,7 +262,7 @@ The key is global, not per owner: callers namespace it (merge-train: `train:<rep
 - stores placement canonical: class platform first with the class's tags de-duplicated and sorted (and added to `requires_tags`), host ids lower-case, lists sorted and de-duplicated (C collation). A malformed value raises `22023`. `avoid_hosts` must be a known id (a current agent principal host, or a host on a retained `tickets.host` or `attempts.host`), else `LK422` "unknown host <id>". A runner that is both pinned and avoided is refused by the client (exit 64): the pin is only a tag here.
 - answers a repeat first: after the ownership check an existing row with the same id (or the live row under the same dispatch key) is returned before the hosts are looked up, so a retry after an avoided runner was removed still returns the ticket. A holder or id placed otherwise is refused `LK423` ("different placement"). A placed request is compared to the row's canonical values; an unconstrained request adopts any holder, placed or not (it ran under a placement at least as strict, and a pre-439 client never meets the new SQLSTATE).
 - adds `unplaceable` (NULL, or `no-runner`, `tags`, `class`, `avoid`, `cpu`; `cpu` means the runner's stored CPU budget is below the ticket's floor need) and the two placement fields to `ticket_view`, which is what `ld_get`, `ld_list_mine`, `ld_enqueue` and `ld_ticket_by_key` return; the reason is computed over the scarcity set (agent, `max_claims > 0`) with the same `eligible` and `placeable_on` tests, in that order.
-- appends `capability_class`, `avoid_hosts` to `lane.pull_tickets` and `platform` to `lane.pull_principals` once the columns exist (`ticket_status_v1` is unchanged).
+- appends `capability_class`, `avoid_hosts` (then `dispatch_key`, PKG-709) to `lane.pull_tickets` and `platform` to `lane.pull_principals` once the columns exist (`ticket_status_v1` is unchanged).
 
 **Setting platforms is a step of the rollout**, because a runner with no platform never claims a ticket that names one. Production values (pitelite, read 2026-11-26):
 

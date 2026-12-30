@@ -150,6 +150,21 @@ describe('lane schema versioning', { skip: pgSkipOption, timeout: 120000 }, () =
     assert.equal((await claimOnce(8)).id, '00000000-0000-0000-0000-000000000001');
   });
 
+  test('a queue running 014 keeps lane.pull_tickets ending at argv_md5; the upgrade and a second apply append capability_class, avoid_hosts, dispatch_key in that order (PKG-709)', async () => {
+    const c = await emptyDb();
+    const dir = fixtureDir();
+    removeMigrationsFrom(dir, 15);
+    assert.equal((await applyMigrations(c, { dir })).version, 14);
+    const columns = async () => (await c.query("SELECT column_name FROM information_schema.columns WHERE table_schema = 'lane' AND table_name = 'pull_tickets' ORDER BY ordinal_position")).rows.map((r) => r.column_name);
+    const before = await columns();
+    assert.equal(before.at(-1), 'argv_md5', 'the 014 view has no placement column and no dispatch_key yet');
+    assert.deepEqual((await applyMigrations(c)).applied, REAL_MIGRATIONS.slice(14));
+    const after = [...before, 'capability_class', 'avoid_hosts', 'dispatch_key'];
+    assert.deepEqual(await columns(), after, 'the old columns keep their order and the three are appended last');
+    assert.deepEqual((await applyMigrations(c)).applied, []);
+    assert.deepEqual(await columns(), after, 'a second apply changes nothing');
+  });
+
   test('migration 016 adds the runner facts to a queue running 015: an existing runner keeps its row with no facts and an empty deny, and ld_report_facts exists once', async () => {
     const c = await emptyDb();
     const dir = fixtureDir();
