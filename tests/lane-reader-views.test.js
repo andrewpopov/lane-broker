@@ -6,8 +6,11 @@ import { applyMigrations } from '../src/lane-db.js';
 import { pgSkipOption } from './lane-db-harness.js';
 import { startDispatchCluster, World, logins, enqueue, claim, tid } from './lane-dispatch-fixture.js';
 
+// PKG-709: one package's queue ticket, keyed as the job splitter keys it (job:<repo>:<job>:<tree>:<package>:<attempt>).
+const DISPATCH_KEY = `job:repoA:unit:${'a1'.repeat(20)}:pkg-core:1`;
+
 const VIEWS = {
-  pull_tickets: ['id', 'repo_key', 'lane', 'state', 'host', 'cpu_cores', 'requeues', 'result', 'created_at', 'started_at', 'finished_at', 'requires_tags', 'argv_md5', 'capability_class', 'avoid_hosts'],
+  pull_tickets: ['id', 'repo_key', 'lane', 'state', 'host', 'cpu_cores', 'requeues', 'result', 'created_at', 'started_at', 'finished_at', 'requires_tags', 'argv_md5', 'capability_class', 'avoid_hosts', 'dispatch_key'],
   pull_principals: ['host', 'tags', 'allowed_repos', 'max_claims', 'repo_mode', 'platform'],
   pull_runners: ['host', 'last_seen'],
   pull_repo_audit: ['repo', 'named', 'submitter', 'submitter_version', 'state', 'host', 'covered_configured', 'covered_live', 'holder_would_deny', 'n'],
@@ -36,6 +39,7 @@ describe('lane_reader pull-queue views (BRAIN-1154)', { skip: pgSkipOption, time
     await enqueue(await world.as(logins.s1), tid(1));
     await (await world.su()).query(`UPDATE lane_dispatch.tickets SET header = header || '{"argv": ["npm", "test"]}' WHERE id = $1`, [tid(1)]);
     await claim(await world.as(logins.a1));
+    await enqueue(await world.as(logins.s1), tid(2), { dispatchKey: DISPATCH_KEY });
   });
   after(async () => { await cluster?.closeClients(); cluster?.stop(); });
   afterEach(async () => { await cluster.closeClients(); world.connections.clear(); });
@@ -61,6 +65,19 @@ describe('lane_reader pull-queue views (BRAIN-1154)', { skip: pgSkipOption, time
     await assert.rejects(reader.query('SELECT 1 FROM lane_dispatch.tickets'), /permission denied for schema lane_dispatch/);
     const { rows: [{ usage }] } = await su.query("SELECT has_schema_privilege('lane_reader', 'lane_dispatch', 'USAGE') AS usage");
     assert.equal(usage, false);
+  });
+
+  test('lane_reader reads the exact dispatch key of a keyed ticket, before and after functions.sql is applied again (PKG-709)', async () => {
+    const readKeys = async () => {
+      const reader = await world.as(logins.reader);
+      const { rows } = await reader.query('SELECT id, dispatch_key FROM lane.pull_tickets WHERE id = ANY($1::uuid[]) ORDER BY id', [[tid(1), tid(2)]]);
+      return rows;
+    };
+    const expected = [{ id: tid(1), dispatch_key: null }, { id: tid(2), dispatch_key: DISPATCH_KEY }];
+    assert.deepEqual(await readKeys(), expected);
+    await applyMigrations(await world.su());
+    assert.deepEqual(await viewColumns(await world.su(), 'pull_tickets'), VIEWS.pull_tickets, 'a second apply keeps the column order');
+    assert.deepEqual(await readKeys(), expected);
   });
 
   test('a functions.sql re-apply restores a revoked view grant, and a re-apply without the grant line leaves the reader refused', async () => {
