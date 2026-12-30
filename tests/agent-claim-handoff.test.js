@@ -7,6 +7,7 @@ import { randomUUID } from 'node:crypto';
 import { logins, call, enqueue, claim, tid } from './lane-dispatch-fixture.js';
 import { agentPg } from './agent-harness.js';
 import { scenarioSuite, happens, sleep } from './agent-run-harness.js';
+import { proofMs } from './helpers/mutant-module.js';
 import { readAgentStatus } from '../src/agent/store.js';
 import { writeGlobalConfig } from './helpers.js';
 
@@ -141,7 +142,7 @@ const scenarios = {
     // every ping re-registers the runner, so the row is deleted again and again until the queue has answered `upgrade`
     const remove = setInterval(() => su.query("DELETE FROM lane_dispatch.runners WHERE host = 'a1'").catch(() => {}), 15);
     try {
-      await happens(`the upgrade answer is logged (calls ${agent.names().join(',')}; logs ${rw.logs.join(' | ')})`, () => rw.logs.some((l) => /UPGRADE REQUIRED/.test(l)));
+      await happens(`the upgrade answer is logged (calls ${agent.names().join(',')}; logs ${rw.logs.join(' | ')})`, () => rw.logs.some((l) => /UPGRADE REQUIRED/.test(l)), proofMs(load, 15_000));
     } finally {
       clearInterval(remove);
     }
@@ -239,7 +240,7 @@ const scenarios = {
       await feed(cool);
       await happens('two clean samples under the old thresholds', () => gate()?.consecutiveOk === 2);
       await feed(cool);
-      await happens('the edit restarted the countdown, and the gate is still closed', () => gate()?.consecutiveOk === 1 && gate().closed === true);
+      await happens('the edit restarted the countdown, and the gate is still closed', () => gate()?.consecutiveOk === 1 && gate().closed === true, proofMs(load, 15_000));
       await asked();
       brokerGates(rw, { thermal: { maxPressureLevel: 9 } });
       await feed(cool);

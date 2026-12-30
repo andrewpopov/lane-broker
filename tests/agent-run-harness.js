@@ -127,11 +127,11 @@ export class RunnerWorld {
   }
 
   /** The row once the queue has handed `ticket` to the agent. */
-  claimed(ticket) {
+  claimed(ticket, timeoutMs = 60_000) {
     return waitFor(async () => {
       const row = await this.w.ticket(ticket.id);
       return row.epoch > 0 ? row : null;
-    }, { timeoutMs: 60_000, intervalMs: 25 }).catch(() => assert.fail(`ticket ${ticket.id} was never claimed; log ${this.logs.join(' | ')}`));
+    }, { timeoutMs, intervalMs: 25 }).catch(() => assert.fail(`ticket ${ticket.id} was never claimed; log ${this.logs.join(' | ')}`));
   }
 
   async untilGone(agent, execId, timeoutMs = 30_000) {
@@ -202,7 +202,7 @@ export const cutShort = () => new Response(new ReadableStream({ start(c) { c.enq
 export const happens = (what, check, timeoutMs = 15_000) => waitFor(check, { timeoutMs, intervalMs: 25 }).then(() => true, () => false).then((ok) => assert.ok(ok, what));
 
 /**
- * One describe of scenarios `(w, rw, load)` on a disposable Postgres. Each canary `[scenario name, file under src/, [from, to], expected?]` reruns
+ * One describe of scenarios `(w, rw, load)` on a disposable Postgres. Each canary `[scenario name, file under src/, [from, to], expected?, assertionPattern?]` reruns
  * its scenario against a copy of the tree with that one guard removed, and the scenario must fail on its own assertion.
  */
 export function scenarioSuite(title, { timeout = 300_000, scenarios, canaries = [] }) {
@@ -218,9 +218,9 @@ export function scenarioSuite(title, { timeout = 300_000, scenarios, canaries = 
       return [w, rw];
     };
     for (const [name, scenario] of Object.entries(scenarios)) test(name, async () => scenario(...await world(), realSrc));
-    for (const [name, file, mutation, expected] of canaries) {
+    for (const [name, file, mutation, expected, assertionPattern] of canaries) {
       test(`canary (${file}): with the guard removed, "${name}" fails on its own assertion`, async (t) => {
-        const failure = await assertCanaryFails(file, mutation, async (load) => scenarios[name](...await world(), load), expected);
+        const failure = await assertCanaryFails(file, mutation, async (load) => scenarios[name](...await world(), load), expected, assertionPattern);
         t.diagnostic(`failed as expected: ${failure.message.split('\n')[0]}`);
       });
     }

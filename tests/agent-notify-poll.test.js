@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import pg from 'pg';
 import { waitFor, scenarioSuite } from './agent-run-harness.js';
+import { scaledMs } from './helpers.js';
+import { proofMs, realSrc } from './helpers/mutant-module.js';
 import { agentPaths } from '../src/agent/store.js';
 
 /** The agent has finished its first claim round (its status file is written after it) and, unless `listening: false`, holds its LISTEN: a ticket submitted now arrives while the loop waits, not into a round still in flight on a slow host. */
@@ -13,10 +15,14 @@ const FALLBACK_MARGIN_MS = 20_000;
 
 const claimedWithin = (agent, ms) => waitFor(() => agent.core.table.all().length === 1, { timeoutMs: ms, intervalMs: 20 }).then(() => true, () => false);
 
-/** Unscaled on purpose: the claim must land strictly before the poll fallback's next round (due `pollMs` after the agent's last claim round began, less a margin for a slow round), so only a NOTIFY can have made it. */
-async function claimedBeforeFallback(agent, pollMs) {
+/**
+ * Unscaled on purpose: the claim must land strictly before the poll fallback's next round (due `pollMs` after the agent's last claim round began, less a margin for a slow round), so only a NOTIFY can have made it.
+ * A canary, whose NOTIFY wake is removed, gives up after a scaled 5 s if that comes first.
+ */
+async function claimedBeforeFallback(agent, pollMs, load) {
   const lastRoundAt = Math.max(...agent.timesOf('ld_claim'));
-  const deadline = lastRoundAt + pollMs - FALLBACK_MARGIN_MS;
+  const boundary = lastRoundAt + pollMs - FALLBACK_MARGIN_MS;
+  const deadline = load === realSrc ? boundary : Math.min(boundary, Date.now() + scaledMs(5_000));
   while (Date.now() < deadline) {
     if (agent.core.table.all().length === 1) return true;
     await new Promise((resolve) => setTimeout(resolve, 20));
@@ -38,14 +44,14 @@ const scenarios = {
     const agent = await rw.agent({ load, config: { pollMs: 60_000 } });
     await idle(rw, agent);
     await rw.submit();
-    assert.equal(await claimedBeforeFallback(agent, 60_000), true, 'claimed by the NOTIFY, before the poll fallback could have');
+    assert.equal(await claimedBeforeFallback(agent, 60_000, load), true, 'claimed by the NOTIFY, before the poll fallback could have');
   },
 
   'with LISTEN disabled the poll fallback claims on the next poll': async (w, rw, load) => {
     const agent = await rw.agent({ load, config: { pollMs: 400 }, coreOptions: { connect: noListen } });
     await idle(rw, agent, { listening: false });
     await rw.submit();
-    assert.equal(await claimedWithin(agent, POLL_BOUND_MS), true, 'claimed by the poll');
+    assert.equal(await claimedWithin(agent, proofMs(load, POLL_BOUND_MS)), true, 'claimed by the poll');
   },
 };
 

@@ -103,8 +103,8 @@ export async function pullE2E(t, w, { load, pullRunner = true, pushRunner = fals
     },
     wait: (id, timeout = '60s') => lane(['wait', id, '--timeout', timeout]),
     ticket: async (id) => (await (await w.su()).query('SELECT * FROM lane_dispatch.tickets WHERE id = $1', [id])).rows[0],
-    async enqueued(known = []) {
-      return until(async () => (await (await w.su()).query('SELECT id FROM lane_dispatch.tickets WHERE id <> ALL($1::uuid[]) ORDER BY created_at LIMIT 1', [known])).rows[0]?.id, 'the ticket to reach the queue');
+    async enqueued(known = [], options) {
+      return until(async () => (await (await w.su()).query('SELECT id FROM lane_dispatch.tickets WHERE id <> ALL($1::uuid[]) ORDER BY created_at LIMIT 1', [known])).rows[0]?.id, 'the ticket to reach the queue', options);
     },
     async killSupervisor(id) {
       process.kill(readAttempt(base.state, id).supervisor.pid, 'SIGKILL');

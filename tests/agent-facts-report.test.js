@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import { factsReporter } from '../src/agent/claims.js';
 import { denyEntryProblem } from '../src/agent/facts.js';
 import { happens, scenarioSuite, sleep } from './agent-run-harness.js';
+import { proofMs } from './helpers/mutant-module.js';
 
 /** BRAIN-2082: the agent publishes its facts and deny list (ld_report_facts) before its first claim and again only when they change. */
 
@@ -35,7 +36,7 @@ const scenarios = {
     await (await w.su()).query('DROP FUNCTION lane_dispatch.ld_report_facts(text[], jsonb, text[])');
     const ticket = await rw.submit();
     const agent = await rw.agent({ load, config: { deny: ['repo:other'] } });
-    await rw.untilGone(agent, rw.execId(await rw.claimed(ticket)));
+    await rw.untilGone(agent, rw.execId(await rw.claimed(ticket, proofMs(load, 60_000))));
     assert.equal((await w.ticket(ticket.id)).state, 'finished');
     assert.equal(agent.callsTo('ld_report_facts').length, 1, 'asked once, then never again');
     assert.equal(rw.logs.filter((line) => line.includes('predates migration 016')).length, 1, rw.logs.join(' | '));
