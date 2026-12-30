@@ -25,6 +25,24 @@ async function reconcileOrphan(root, id, deadline, pullContext) {
   return reconcileRemoteAttempt(root, id, { globalCfg: config, deadlineMs: RECONCILE_SSH_DEADLINE_MS, deadlineAt: deadline ?? undefined, pullContext });
 }
 
+const REASON_MAX_CHARS = 500;
+// a value: quoted (single or double, backslash escapes allowed) or bare up to whitespace or a separator
+const VALUE = String.raw`(?:'(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*"|[^\s,;&'"}]+)`;
+const URL_RE = /\b[a-z][a-z0-9+.-]*:\/\/[^\s"'<>]*/gi;
+// libpq keyword form (`host=db user=worker dbname=q password = 'two words'`) and env/assignment forms such as PGPASSWORD=
+const KEYWORD_RE = new RegExp(String.raw`\b([a-z_]*password|host|hostaddr|port|dbname|user|passfile|sslkey|service)\s*=\s*${VALUE}`, 'gi');
+const JSON_PASSWORD_RE = new RegExp(String.raw`("[a-z_]*password")\s*:\s*${VALUE}`, 'gi');
+
+/** PKG-791: a stored refusal reason as one safe line: no URL, connection value or password, no line break, at most 500 characters. */
+export function cleanReason(text) {
+  const cleaned = String(text)
+    .replace(URL_RE, '[url removed]')
+    .replace(JSON_PASSWORD_RE, '$1:"[removed]"')
+    .replace(KEYWORD_RE, '$1=[removed]')
+    .replace(/\r\n|[\r\n\u2028\u2029]/g, ' ');
+  return [...cleaned].slice(0, REASON_MAX_CHARS).join('');
+}
+
 /** The exit `lane wait` reports for a published result. A reconciled-as-lost result (exit 75) says why on stderr (BRAIN-594). */
 function resultExit(id, result) {
   if (isSuperseded(result)) {
@@ -37,6 +55,9 @@ function resultExit(id, result) {
   }
   if (result.reconciled && result.reason) {
     process.stderr.write(`lane wait: ${id} was settled as lost (${result.reason}${result.lostDetail ? `: ${result.lostDetail}` : ''}); the job's outcome is unknown\n`);
+  } else if (result.exit !== 0 && typeof result.error === 'string' && result.error.trim()) {
+    // PKG-791: a run refused before the queue (or whose command could not start) stores why; say it in the caller's own output
+    process.stderr.write(`lane wait: ${id}: ${cleanReason(result.error.trim())}\n`);
   }
   return { exitCode: result.exit ?? 1 };
 }
