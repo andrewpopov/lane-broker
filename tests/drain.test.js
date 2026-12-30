@@ -119,7 +119,7 @@ test('the capability list advertises remote-drain/1', () => {
 
 test('lane drain / undrain: exit codes, output, counts, bad arguments exit 2, the migration marker is untouched', async () => {
   const { state, env } = freshEnv();
-  const d = await laneRun(['drain', 'disk swap'], { env });
+  const d = await laneRun(['drain', 'disk swap', '--expires', '1h'], { env });
   assert.equal(d.code, 0, d.stderr);
   assert.match(d.stdout, /drain: draining \(disk swap\) since \d{4}-\d\d-\d\dT.*; remaining here: 0 running, 0 queued/);
   assert.equal(readRemoteDrain(state).reason, 'disk swap');
@@ -138,13 +138,13 @@ test('lane drain / undrain: exit codes, output, counts, bad arguments exit 2, th
 test('resume does not clear a drain and says so; undrain does not clear a pause and says so', async () => {
   const { state, env } = freshEnv();
   await laneRun(['pause', 'maintenance'], { env });
-  await laneRun(['drain', 'disk swap'], { env });
+  await laneRun(['drain', 'disk swap', '--expires', '1h'], { env });
 
   const undrain = await laneRun(['undrain'], { env });
   assert.match(undrain.stdout, /still paused: maintenance; lane resume/);
   assert.equal(fs.existsSync(paths(state).pause), true, 'undrain left the pause');
 
-  await laneRun(['drain', 'disk swap'], { env });
+  await laneRun(['drain', 'disk swap', '--expires', '1h'], { env });
   const resume = await laneRun(['resume'], { env });
   assert.match(resume.stdout, /still draining: disk swap; lane undrain/);
   assert.equal(readRemoteDrain(state).reason, 'disk swap', 'resume left the drain');
@@ -162,7 +162,7 @@ test('lane status renders the drain line and --json carries remoteDrain without 
   const offJson = JSON.parse((await laneRun(['status', '--json'], { env })).stdout);
   assert.equal(offJson.remoteDrain, null);
 
-  await laneRun(['drain', 'disk swap'], { env });
+  await laneRun(['drain', 'disk swap', '--expires', '1h'], { env });
   const on = await laneRun(['status'], { env });
   assert.match(on.stdout, /pause: not paused\ndrain: draining \(disk swap\) since \d{4}-.*Z; remaining here: 0 running, 0 queued\n/);
   const onJson = JSON.parse((await laneRun(['status', '--json'], { env })).stdout);
@@ -282,7 +282,7 @@ test('a drained host still admits a queued local ticket and a running lease comp
   const queuedClosed = new Promise((resolve) => queued.on('close', resolve));
   await waitFor(() => fs.readdirSync(paths(state).queue).length === 1, { timeoutMs: 30_000 });
 
-  const d = await laneRun(['drain', 'maint'], { env });
+  const d = await laneRun(['drain', 'maint', '--expires', '1h'], { env });
   assert.match(d.stdout, /remaining here: 1 running, 1 queued/);
   assert.equal(fs.existsSync(ran), false);
   fs.writeFileSync(gate, '');

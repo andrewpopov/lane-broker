@@ -19,6 +19,7 @@ import { liveDeviceGates, readMemoryGate, renderDeviceGatesLine, sampleDevice } 
 import { readMemorySample, classifyMemorySample } from './memory.js';
 import { loadGlobalConfigOrError, isDispatchOnly, pullLocalFallbackEnabled } from './config.js';
 import { queueDownSince } from './queue-health.js';
+import { askAtOf } from './drain-end.js';
 import { activeLocalLanes } from './local-eligibility.js';
 import { resolveCpuLimit, enforcementOf } from './cpu-limit.js';
 import { collectRunnerStates, renderRunnersLines } from './runner-unreachable.js';
@@ -177,8 +178,15 @@ function logMtimeAgeMs(logPath) {
   }
 }
 
+/** PKG-747: a keep drain (`lane drain --keep`) shows the end it was set with; only a marker with neither end is `no expiry`. */
+function drainEndText(m) {
+  if (Number.isFinite(m.expiresAt)) return ` (expires ${new Date(m.expiresAt).toISOString()})`;
+  const askAt = askAtOf(m);
+  return askAt === null ? ' (no expiry)' : ` (keep: ends ${new Date(askAt).toISOString()}, stays in force after it)`;
+}
+
 export function renderDrainMarkerLines(markers) {
-  return markers.map((m) => `  drain marker: ${m.owner}: ${m.reason}${Number.isFinite(m.expiresAt) ? ` (expires ${new Date(m.expiresAt).toISOString()})` : ' (no expiry)'}`).join('\n');
+  return markers.map((m) => `  drain marker: ${m.owner}: ${m.reason}${drainEndText(m)}`).join('\n');
 }
 
 /** BRAIN-520: the `drain:` line shared by `lane status` and `lane drain`. A drained host keeps admitting its own queued and local work, hence the counts. */

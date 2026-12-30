@@ -74,15 +74,18 @@ a long-running one: treat it as needing a restart. The pull agent's own `~/.conf
 **Drain owners.**
 
 ```
-lane drain --owner bosun --reason "tuning" [--expires 30m|2026-11-16T09:00:00Z]
-lane undrain --owner bosun
+lane drain --owner tuner --reason "tuning" --expires 30m
+lane undrain --owner tuner
 ```
 
-Several owners can hold a drain at once, each with its own marker, and the host is draining while any marker is unexpired. A marker
-with `--expires` (an ISO time, or a duration such as `30m`, `2h`) is ignored from that moment and removed by the next `lane
-drain`, `lane undrain` or `lane status`. `lane undrain --owner x` removes only `x`'s marker; when others remain it prints who.
+Several owners can hold a drain at once, each with its own marker, and the host is draining while any marker is unexpired. `lane
+drain` needs a reason and `--expires`. Use a duration such as `30m` or `2h`, or pass a future ISO timestamp to `--expires`.
+The end must be within the `longest` length of kind `machine` in the hold settings, whatever the owner (PKG-747, see [runner lifecycle](runner-lifecycle.md#taking-a-runner-out-of-rotation)). A marker
+with `--expires` is ignored from that moment and removed by the next `lane drain`, `lane undrain` or `lane status`. With `--keep`
+the marker has no expiry: its end is in its `drainId` (`lane-keep:<ms>:<hex>`), it stays in force, and `lane hold list` shows it
+overdue after the end. bosun's own marker is written by `lane drain-hook` (below), which needs no end and is never read as a keep drain. `lane undrain --owner x` removes only `x`'s marker; when others remain it prints who.
 Re-draining under the same owner keeps `since` and replaces the reason and expiry. An owner is lowercase letters, digits, `.`, `_`
-or `-`. `lane drain ["reason"]` and `lane undrain` with no `--owner` are owner `human`, with the same file (`remote-drain.json`) and
+or `-`. `lane drain "reason" --expires <end>` and `lane undrain` with no `--owner` are owner `human`, with the same file (`remote-drain.json`) and
 output as before, so an ownerless `lane undrain` no longer clears another owner's drain. Other owners' markers are
 `drain-owners/<owner>.json` in the state root. `lane status` lists each active marker with owner, reason and expiry (`drainMarkers` in `--json`), and the
 agent's status shows `claims: paused:draining (bosun)`, naming every owner.

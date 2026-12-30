@@ -39,11 +39,18 @@ Not covered: work already running when a window closes is left to the existing o
 ### Taking a runner out of rotation
 
 ```
-lane drain ["reason"]    # on the runner: stop sending it remote work
-lane undrain             # put it back
+lane drain "reason" --expires 4h          # on the runner: stop sending it remote work until then
+lane drain "reason" --expires 4h --keep   # the same, but it stays in force after its end until lane undrain
+lane undrain                              # put it back
 ```
 
-Run these on the runner itself (the machine whose `lane remote-exec` receives the work). `lane drain` writes
+Run these on the runner itself (the machine whose `lane remote-exec` receives the work). A drain needs a reason with some text
+in it and an end (`--expires`, an ISO time or a duration such as `30m`, `4h`); without either it exits `2` and writes nothing
+(PKG-747). The end may be at most the `longest` length of kind `machine` in the hold settings (`$HOLD_SETTINGS`, default
+agent_brain `global/fleet/holds.json`; `7d` in BRAIN-5865), for every owner; with no settings file the drain is set and says that no
+longest length was checked. A drain with an end lifts by itself then. One with `--keep` does not: it keeps its end in its own
+marker and `lane hold list` shows it `overdue` once the end has passed, so somebody lifts or renews it. `lane drain --shutdown`
+needs neither (below). `lane drain` writes
 `remote-drain.json` under the runner's state root, so it survives restarts and reboots; `lane status` shows `drain: draining
 (<reason>) since <time>` with how much is still running and queued there, and `lane undrain` removes it. Re-draining keeps the
 original `since` and replaces the reason. A marker that cannot be read counts as draining (`drain marker unreadable`), and

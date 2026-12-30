@@ -14,7 +14,8 @@ import { migrateSchedulerCommand } from '../src/migrate.js';
 import { parseByteSize } from '../src/resources.js';
 import { runWithMemoryRetry } from '../src/memory-kill.js';
 import { MIN_CPU_GRANT_CORES } from '../src/cpu-limit.js';
-import { isTicketId, canonicalTicketId, stateHome, executionIdOf, HUMAN_DRAIN_OWNER, DRAIN_OWNER_RE, paths, readJsonSafe } from '../src/state.js';
+import { isTicketId, canonicalTicketId, stateHome, executionIdOf, HUMAN_DRAIN_OWNER, DRAIN_OWNER_RE, paths, readJsonSafe, sanitizeDrainReason } from '../src/state.js';
+import { machineLengthProblem, machinePauseSettings, notCheckedLine } from '../src/hold-settings.js';
 import { writeBrokerLog } from '../src/admission.js';
 import { leaseCheckCommand } from '../src/lease.js';
 import { resultCommand } from '../src/result.js';
@@ -79,7 +80,8 @@ function usage() {
   lane hold set <name> [--memory-reserve <bytes>] [--cpu-reserve <cores>] [--cpu-percent <n>] --owner <o> --reason "<why>" (--for <length> | --until <iso>) [--keep] [--ticket <KEY>]
   lane hold clear <name>
   lane hold list [--json]
-  lane drain ["reason" | --reason <text>] [--owner <name>] [--expires <iso|duration>]
+  lane drain ("reason" | --reason <text>) --expires <iso|duration> [--keep] [--owner <name>]
+           (a reason and an end are required; --keep keeps the drain in force after its end, shown overdue in lane hold list)
   lane drain --shutdown ["reason"] [--wait-ms N]
   lane undrain [--owner <name>]
   lane migrate-scheduler [--dry-run | --when-idle [--timeout <duration>]]
@@ -99,7 +101,8 @@ function usage() {
   lane runner watch
   lane runner offline <name>
   lane runner online <name>
-  lane runner block-tests <host> --reason "<why>" [--for <duration>]
+  lane runner block-tests <host> --reason "<why>" --for <duration>
+           (a reason and a length are required)
   lane runner allow-tests <host>
   lane runner prewarm [--lane <name>] [--runner <name>] [--dry-run]
   lane report phases --repo <a[,b]> --since <iso> --until <iso> [--history <file>] [--json]
@@ -277,9 +280,17 @@ function parseDurationMs(spec) {
   return n * mult;
 }
 
-function parseDrainArgs(args, { allowReason = true } = {}) {
+const quoted = (arg) => (/^[\w./:@=+-]+$/.test(arg) ? arg : JSON.stringify(arg));
+
+/**
+ * `lane drain` (PKG-747: a reason and an end are required; `--keep` keeps it in force after the end) and `lane undrain` (`allowReason: false`).
+ * `now` is read once, for the end and for the longest length of kind `machine` in the hold settings. Nothing is written here.
+ */
+function parseDrainArgs(args, { allowReason = true, now = Date.now(), settings } = {}) {
   let owner = HUMAN_DRAIN_OWNER;
-  let expiresAt;
+  let expires;
+  let expiresArg = null;
+  let keep = false;
   const positional = [];
   for (let i = 0; i < args.length; i += 1) {
     const arg = args[i];
@@ -287,33 +298,46 @@ function parseDrainArgs(args, { allowReason = true } = {}) {
       owner = args[i + 1];
       i += 1;
       if (typeof owner !== 'string' || !DRAIN_OWNER_RE.test(owner)) return { error: `--owner needs a name of lowercase letters, digits, ".", "_" or "-" (got ${JSON.stringify(owner)})` };
-    } else if (arg === '--reason' && allowReason) {
-      positional.push(args[i + 1] ?? '');
+    } else if ((arg === '--reason' || arg === '--expires') && allowReason) {
+      // a missing value, or the next option, is no value: `--reason --keep` must not take `--keep` as the reason
+      const value = args[i + 1];
+      if (value === undefined || value.startsWith('--')) return { error: `${arg} needs a value` };
+      if (arg === '--reason') positional.push(value);
+      else if (expires !== undefined) return { error: '--expires is given twice' };
+      else [expires, expiresArg] = [value, i];
       i += 1;
-    } else if (arg === '--expires' && allowReason) {
-      const spec = args[i + 1];
-      i += 1;
-      expiresAt = parseExpiry(spec);
-      if (expiresAt === null) return { error: `--expires needs an ISO time or a duration such as 30m, 2h (got ${JSON.stringify(spec)})` };
-      if (expiresAt <= Date.now()) return { error: `--expires ${spec} is already in the past` };
-    } else if (arg.startsWith('-')) return { error: `unknown option "${arg}"` };
+    } else if (arg === '--keep' && allowReason) keep = true;
+    else if (arg.startsWith('-')) return { error: `unknown option "${arg}"` };
     else positional.push(arg);
   }
   if (positional.length > (allowReason ? 1 : 0)) return { error: `unexpected argument "${positional[allowReason ? 1 : 0]}"${allowReason ? ' (quote a multi-word reason)' : ''}` };
-  return { owner, expiresAt, reason: positional[0] ?? '' };
+  if (!allowReason) return { owner };
+  const reason = positional[0] ?? '';
+  if (!sanitizeDrainReason(reason)) return { error: 'a drain needs a reason with some text in it: lane drain "<why>" --expires <iso|duration>' };
+  const machine = settings ?? machinePauseSettings();
+  const others = expiresArg === null ? args : args.filter((_, j) => j !== expiresArg && j !== expiresArg + 1);
+  const example = (length) => `lane drain ${[...others, '--expires', length].map(quoted).join(' ')}`;
+  if (expires === undefined) return { error: `a drain needs an end: --expires <iso|duration>, with --keep to keep it in force after it${machine.default ? `; for example ${example(machine.default)}` : ''}` };
+  const end = parseExpiry(expires, now);
+  if (end === null) return { error: `--expires needs an ISO time or a duration such as 30m, 2h that ends at a valid date (got ${JSON.stringify(expires)})` };
+  if (end <= now) return { error: `--expires ${expires} is already in the past` };
+  const tooLong = machineLengthProblem(end - now, machine, example);
+  if (tooLong) return { error: tooLong };
+  return { owner, reason, end, keep, notChecked: notCheckedLine(machine) };
 }
 
-function parseExpiry(spec) {
-  if (typeof spec !== 'string') return null;
+/** The end in whole milliseconds, or null when it is not a valid date (a duration that is not finite, or past the last date there is). */
+function parseExpiry(spec, now) {
+  let at;
   if (/^\d/.test(spec) && !/^\d{4}-/.test(spec)) {
     try {
-      return Date.now() + parseDurationMs(spec);
+      at = now + parseDurationMs(spec);
     } catch {
       return null;
     }
-  }
-  const at = Date.parse(spec);
-  return Number.isFinite(at) ? at : null;
+  } else at = Date.parse(spec);
+  const end = new Date(at).getTime();
+  return Number.isFinite(end) ? end : null;
 }
 
 async function main() {
@@ -491,7 +515,8 @@ async function main() {
         process.stderr.write(`lane drain: ${parsed.error}\n${usage()}`);
         return 2;
       }
-      const result = await drainCommand(parsed.reason, { owner: parsed.owner, expiresAt: parsed.expiresAt });
+      const result = await drainCommand(parsed.reason, { owner: parsed.owner, end: parsed.end, keep: parsed.keep });
+      if (result.exitCode === 0 && parsed.notChecked) process.stdout.write(`lane drain: ${parsed.notChecked}\n`);
       return result.exitCode;
     }
     case 'undrain': {

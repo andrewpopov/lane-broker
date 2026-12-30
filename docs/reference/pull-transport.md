@@ -73,7 +73,9 @@ Pull recovery surfaces (BRAIN-1036 R6). All act only on pull attempts that alrea
 
 ### Blocking tests on a runner
 
-`lane runner block-tests <host> --reason "<why>" [--for <duration>]` stops one pull runner claiming; `lane runner allow-tests <host>` lifts it, and `lane runner status` lists who is blocked ([commands](cli.md)). The block lives in the queue, so it holds across an agent restart, an install and a new registration.
+`lane runner block-tests <host> --reason "<why>" --for <duration>` stops one pull runner claiming until the end; `lane runner allow-tests <host>` lifts it sooner, and `lane runner status` lists who is blocked ([commands](cli.md)). The block lives in the queue, so it holds across an agent restart, an install and a new registration.
+
+- **Every block has an end** (PKG-747): `--for` is required, and may be at most the `longest` length of kind `machine` in the hold settings (`7d` in BRAIN-5865), for every host; with no settings file the block is set and says that no longest length was checked. A block that must last longer is set again before it ends. To keep a runner out while it finishes running work past an end, run `lane drain "<why>" --expires <end> --keep` on that machine. A block written before this (an old row, a standing limit) still shows `until lifted`.
 
 - **Blocked:** every new lane on that machine, whatever its class, including a simulation or build check submitted as a lane. It moves only if another eligible machine exists: a lane pinned with `--runner`, or one that only this machine may run, waits until the block ends.
 - **Not blocked:** a test already running there, which finishes; and simulations or builds that run as their own services, which never claim a lane.
