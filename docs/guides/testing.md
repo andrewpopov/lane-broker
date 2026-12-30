@@ -109,8 +109,8 @@ npm run lint
 Run `npm run hooks` once after cloning to enable the pre-push gate.
 
 The pre-push gate is lint only and takes no lane, so a push never queues. Tests run
-on the PR: the train checks every open PR with the full suite
-(`scripts/train-gate.sh`), and `train pr add <pr>` merges it once that commit is
+on the PR: the train checks every open PR (`scripts/train-gate.sh`, see "What a pull
+request and main run"), and `train pr add <pr>` merges it once that commit is
 green; `train pr wait <pr>` reports the result. `npm run verify` is the full suite.
 
 `npm run lint` is `node --check` — a syntax parser, not a full linter. It
@@ -135,6 +135,7 @@ default is one file per granted core. The
 suite once starved itself when run in parallel; the timing races behind that (fixed sleeps standing in
 for "the other process got there") have been replaced by ordering signals and release files. The
 tmp-leak guard runs alone, after every other file has finished, because it checks what they left behind.
+`scripts/test-run.sh` gives all files and the guard one list of temp dirs (`LANE_BROKER_TMP_MANIFEST`).
 The 8×200 mutex hammer is in `tests/heavy/`.
 
 Every test file runs under `node --test --test-timeout` (`scripts/test-run.sh`, 600 s, `LANE_BROKER_TEST_TIMEOUT_MS` to
@@ -154,15 +155,36 @@ with `{ stopsAt: '<text>' }`, so the wait is short for that canary alone and the
 The scale, perf and soak tests live in `tests/heavy/` and run with `npm run test:heavy`, not
 `npm test`: claim latency at 60,000 queued jobs, the Postgres lock-order soak and the 8×200 mutex
 hammer. They measure the host as much as the code, so PR CI leaves them out, and the merge train's
-master verify runs them on every master tip (`.train.json` top-level `command`, `scripts/train-gate.sh
-heavy`). A red there opens the train's master-red incident, as any master verify does.
+master verify runs them.
 
-PR CI, the train's batches included, splits `npm test` across 8 lanes (`.train.json` `prCi.shards: 8`), sized for 7 to 8 minutes each on SkyBox (PKG-707). Master verify uses 1 (`shards: 1`): its three files take about a minute together, less than the wait for one more machine. Run whole, the suite is about 100 minutes of serial test time, too long to ride on one lane (PKG-405). The master verify's `heavy` tier runs all of `tests/heavy` (`node scripts/test-files.js tests/heavy`). The suite waits far more than it computes (one full run used 1,793 CPU-seconds in 2,428 s of wall time), so each `pr` lane claims a fixed 2 cores (`minCpuCores` 2 and `rightSize: false`, PKG-472: an equal floor is dropped from the request, so history right-sizing would otherwise still shrink it to 1; a 1-core grant ran each shard's files serially, which stretched the wall-clock-sensitive tests past their windows). When the merge train sets `TRAIN_SHARD=i/N`, `scripts/train-gate.sh`
-runs `scripts/test-shard.sh`, which lints and runs only the files `scripts/test-files.js` deals to shard `i`.
+### What a pull request and main run
+
+A pull request check asks merge-train's selector (`train-affected`, settings in `scripts/affected.json`) which tests the
+change can affect. It gets the changed tests, the tests closest to the changed files and two guards
+(`test-requirements-guard`, `zz-tmp-leak-guard`), up to about 100 seconds of tests. Part 1 runs them. The other 7 parts
+have nothing to do and pass.
+
+A line `affected: left to main: <file> (<seconds> s)` in the log names a test the time limit left out. The pull request
+did not run it. Main will.
+
+The selector answers `FULL <reason>` when it cannot bound the change, such as a lock file, a script or a shared test
+helper. Then every part runs its share of the suite, as it also does with no change list. A selector that fails, or a list
+without both guards, is an infra failure: the part ends with 1 and prints no `gate FAILED` line.
+
+Main runs everything: each of 8 parts (`.train.json` `shards: 8`) runs its share of the suite, then its share of
+`tests/heavy` one file at a time (`scripts/train-gate.sh heavy`). `.train.json` sets no `verifyMinIntervalSec`, so main
+is checked at most once in four hours, on its newest commit. A failure can show there some hours after the merge. Fix it
+forward. A red there opens the train's master-red incident, as any master verify does.
+
+PR CI, the train's batches included, has 8 lanes (`.train.json` `prCi.shards: 8`) for the checks that run everything, sized for 7 to 8 minutes each on SkyBox (PKG-707). Run whole, the suite is about 100 minutes of serial test time, too long to ride on one lane (PKG-405). The suite waits far more than it computes (one full run used 1,793 CPU-seconds in 2,428 s of wall time), so each `pr` lane claims a fixed 2 cores (`minCpuCores` 2 and `rightSize: false`, PKG-472: an equal floor is dropped from the request, so history right-sizing would otherwise still shrink it to 1; a 1-core grant ran each shard's files serially, which stretched the wall-clock-sensitive tests past their windows). When the merge train sets `TRAIN_SHARD=i/N`, `scripts/train-gate.sh`
+runs `scripts/test-shard.sh`, which lints and runs only the files `scripts/test-files.js` deals to shard `i`
+(or, on a pull request with a selection, the selected files).
 A shard re-runs its failed files once when there are at most 3 of them (`LANE_BROKER_RETRY_FAILED=1` in `scripts/test-run.sh`,
 the same once-only retry a release candidate gets), and passes if they go green, printing `test-run: FLAKY` with the
 files. PR CI has no flake retry of its own, so before this one timing flake in about 1,300 tests failed the whole check.
-`npm test` never retries.
+A requested file counts as failed unless the run reported it green, so a file that crashed while loading or left early is
+retried by its own name, and a helper never is. A red leak guard is not retried. After a green retry the guard runs once
+more, and the run fails if it is red. `npm test` never retries.
 PR CI is batched (`prCi.batch: true`, `batchMaxSize: 4`, PKG-501): the train squashes up to 4 enrolled PRs onto the
 current main tip, tests that tree, and pushes exactly what it tested. A verdict on a PR's own stale base never lands:
 #339 went green on a base without the `@requires pg` gate and broke two canaries on main that nothing re-ran, because
@@ -171,8 +193,8 @@ that edits a `gatePaths` file (`scripts/train-gate.sh`, `.lane-broker.json`) is 
 the operator path; every other PR runs under main's copy of them.
 Given the train's re-run hint (`TRAIN_RERUN_FAILED=1`, `TRAIN_FAILED_FILES`) whose every line is an existing
 top-level `tests/*.test.js`, it lints and runs only those files instead; any other list runs as without it (PKG-298).
-A green run of named files prints `train-ran-files: <path> ...`, which the train needs to trust a green recheck; a red or retried run prints none (PKG-679).
-It names only a file that finished, with at least one test and no skipped or todo test (`scripts/ran-files-reporter.js`). A file that exits early is not named, and `NODE_OPTIONS` with a test filter names nothing. `zz-tmp-leak-guard` is never named, and a skip reported from a helper names nothing.
+A run of named files prints `train-ran-files: <path> ...`, green or red, which the train needs to trust a recheck. A run green only on its retry prints none (PKG-679).
+It names only a file whose every test ran, with at least one test and no skipped, todo or cancelled test (`scripts/ran-files-reporter.js`). A file that exits early is not named, and `NODE_OPTIONS` with a test filter names nothing. `zz-tmp-leak-guard` is never named, and a skip reported from a helper names nothing.
 Files go longest first to the shard with the least time so far, weighted by `tests/durations.json` (seconds
 per file, measured on a runner); a file missing from it counts as the median. Each shard runs its files through
 `scripts/test-run.sh` as `npm test` does: several at a time, then `zz-tmp-leak-guard` alone.

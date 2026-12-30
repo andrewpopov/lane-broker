@@ -1,0 +1,6 @@
+{ "roots": ["src/**", "bin/**", "ops/**", "sql/**", "bosun/**", "tests/**", "scripts/**"],
+  "tests": ["tests/*.test.js"], "notTests": ["tests/helpers/**", "tests/heavy/**"], "noTests": ["*.md", "**/*.md"],
+  "shared": ["package.json", "npm-shrinkwrap.json", ".npmrc", ".train.json", ".lane-broker.json", "scripts/**", ".githooks/**", "tests/helpers/hermetic-host.js", "tests/helpers/tmp.js"],
+  "always": ["tests/test-requirements-guard.test.js", "tests/zz-tmp-leak-guard.test.js"],
+  "reach": "nearest", "named": ["tests/{name}.test.js", "tests/{name}-*.test.js"], "untested": "full",
+  "seconds": { "file": "tests/durations.json", "default": 12 }, "cap": { "seconds": 100, "longest": 40 } }

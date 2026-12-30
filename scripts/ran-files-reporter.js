@@ -1,4 +1,4 @@
-// The test files whose every test ran in a green run. The train trusts a named file as proven (PKG-679), so doubt names less.
+// The test files whose every test ran, green or red. The train trusts a named file as proven (PKG-679), so doubt names less.
 import path from 'node:path';
 
 // Flags a child inherits that can hide tests from these events.
@@ -19,7 +19,8 @@ export default async function* ranFiles(source) {
   // A skip whose test file is not one that finished cannot be traced, so then nothing is named.
   if (NARROWING.test(process.env.NODE_OPTIONS ?? '') || ![...unrun].every((file) => summaries.has(file))) return;
   for (const [file, { success, counts }] of summaries) {
-    const finished = success && counts.tests > 0 && counts.passed === counts.tests && seen.get(file) === counts.tests;
+    // A cancelled test is neither passed nor failed; a red file with no failed test broke outside its tests.
+    const finished = counts.tests > 0 && counts.passed + counts.failed === counts.tests && seen.get(file) === counts.tests && success === (counts.failed === 0);
     if (finished && !unrun.has(file)) yield `${path.relative(process.cwd(), file)}\n`;
   }
 }

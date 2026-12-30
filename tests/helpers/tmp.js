@@ -9,14 +9,14 @@ import { isPidAlive } from '../../src/process-liveness.js';
  * test (if a context `t` is passed) or the test-file process ends, pass or fail, and is recorded
  * in a per-run manifest so tests/zz-tmp-leak-guard.test.js can prove nothing survived.
  *
- * `node --test` runs each file in its own child process; all of them share one parent, so the
- * manifest is keyed by process.ppid. process.on('exit') runs for a clean end, a failed test and an
+ * scripts/test-run.sh names the manifest (LANE_BROKER_TMP_MANIFEST), one for all files and the guard.
+ * Without it, `node --test` runs each file in its own child of one parent, so it is keyed by process.ppid. process.on('exit') runs for a clean end, a failed test and an
  * uncaught exception alike.
  */
 const created = new Set();
 let exitHookInstalled = false;
 
-export const manifestPath = (runnerPid = process.ppid) => path.join(os.tmpdir(), `lane-broker-tmp-manifest-${runnerPid}`);
+export const manifestPath = (runnerPid = process.ppid) => process.env.LANE_BROKER_TMP_MANIFEST || path.join(os.tmpdir(), `lane-broker-tmp-manifest-${runnerPid}`);
 
 // Some fixtures are read-only on purpose (a deps cache, an artifacts dir the test made unwritable),
 // and rmSync cannot unlink inside a read-only directory.
