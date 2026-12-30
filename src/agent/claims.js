@@ -14,7 +14,7 @@ import { admissibleMemoryBytes, detectResourceCapacity, cpuBudgetCores, effectiv
 import { PROBE_LOCK_WAIT_MS, probeCpuHeadroom, probeHeadroom } from '../remote-runner.js';
 import { clearPendingClaim, newExecutionRecord, readPendingClaim, recordClaimHold, releaseOutbox, writePendingClaim } from './store.js';
 import { reportReadiness } from '../runner-readiness.js';
-import { MAX_FACT_TEXT, evaluate } from './facts.js';
+import { MAX_DENY_ENTRIES, MAX_FACT_TEXT, evaluate } from './facts.js';
 
 export const MAX_FREE_MEM = Number.MAX_SAFE_INTEGER;
 
@@ -218,28 +218,55 @@ export function boundedFacts({ satisfied, unmet }, deny) {
 /**
  * BRAIN-2082: publishes the evaluation and the configured deny list through `ld_report_facts` before a claim and again only when they change. A report that fails retryably or
  * otherwise throws, so a runner with a deny list never claims unreported; a queue before migration 016 lacks the function: logged once, and claiming goes on as before.
+ * PKG-748: `held()`, read on each report, gives the entries of the `deny` holds in force; they are sent beside `deny`, each entry once. More than the queue's
+ * `MAX_DENY_ENTRIES` in all throws, and so does a queue without the function while a hold is in force: it cannot enforce one. `stale()` is true when the
+ * refusals in force now differ from those that last passed, or cannot be read, so a claim sent again takes nothing new (`replayOnly`).
  */
-export function factsReporter({ ld, deny = [], log = () => {}, now = Date.now, retryMs = UNSUPPORTED_RETRY_MS }) {
+export function factsReporter({ ld, held = () => [], deny = [], log = () => {}, now = Date.now, retryMs = UNSUPPORTED_RETRY_MS }) {
   let sent = null;
   let unsupportedAt = null;
   let warned = false;
-  return async (evaluated) => {
-    if (unsupportedAt !== null && now() - unsupportedAt < retryMs) return;
-    const facts = boundedFacts(evaluated, deny);
+  const denied = (holds) => [...new Set([...deny, ...holds])];
+  const keyOf = (entries) => JSON.stringify([...entries].sort());
+  let passed = keyOf(denied([]));
+  const report = async (evaluated) => {
+    const holds = [...new Set(held())];
+    const all = denied(holds);
+    if (all.length > MAX_DENY_ENTRIES) throw new Error(`deny: ${all.length} different entries from the agent config and the deny holds in force, more than the ${MAX_DENY_ENTRIES} the queue takes; nothing is claimed`);
+    const unenforced = () => new Error(`ld_report_facts: the queue predates migration 016 and cannot enforce the deny hold in force (${holds.join(', ')}); nothing is claimed while it is`);
+    if (unsupportedAt !== null && now() - unsupportedAt < retryMs) {
+      if (holds.length > 0) throw unenforced();
+      passed = keyOf(all);
+      return;
+    }
+    const facts = boundedFacts(evaluated, all);
     const key = JSON.stringify(facts);
+    // `passed` is the deny of `sent` here: an answer without the function forgets `sent`
     if (key === sent) return;
     try {
       await ld.reportFacts(facts.satisfied, facts.unmet, facts.deny);
     } catch (err) {
       if (err.code !== UNDEFINED_FUNCTION) throw err;
       unsupportedAt = now();
+      sent = null;
       if (!warned) log(`ld_report_facts: the queue predates migration 016; claiming without reporting facts${deny.length > 0 ? ' (deny is NOT enforced by this queue)' : ''}; asking again every ${retryMs / 60_000} minutes`);
       warned = true;
+      if (holds.length > 0) throw unenforced();
+      passed = keyOf(all);
       return;
     }
     unsupportedAt = null;
     sent = key;
+    passed = keyOf(all);
   };
+  report.stale = () => {
+    try {
+      return keyOf(denied(held())) !== passed;
+    } catch {
+      return true;
+    }
+  };
+  return report;
 }
 
 /**
