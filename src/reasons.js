@@ -32,6 +32,7 @@ export function relayedSettlement(record) {
   return {
     reason: record.reason,
     [windowField]: record[windowField],
+    ...(record.reason === MEMORY_KILLED_REASON && Number.isFinite(record.chargedMemoryBytes) ? { chargedMemoryBytes: record.chargedMemoryBytes } : {}),
     ...(Number.isFinite(record.deadlineMs) ? { deadlineMs: record.deadlineMs } : {}),
     ...(typeof record.deadlineSource === 'string' ? { deadlineSource: record.deadlineSource } : {}),
     ...(typeof record.lastOutput === 'string' ? { lastOutput: record.lastOutput } : {}),

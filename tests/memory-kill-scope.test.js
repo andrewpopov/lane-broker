@@ -56,18 +56,23 @@ function setupLane(t) {
 
 const historyRows = (state) => fs.readFileSync(paths(state).history, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l));
 
-test('a run whose helper the kernel killed for memory, and which then exits 1, records memory-killed with its peak', { skip: SKIP_REAL }, async (t) => {
+// PKG-719: the command limits its own scope to 128 MiB on every run, so the one retry with more memory is killed too: one kill line per run.
+test('a run whose helper the kernel killed for memory, and which then exits 1, records memory-killed with its peak, and its one retry too', { skip: SKIP_REAL }, async (t) => {
   const { state, env, repoDir, script } = setupLane(t);
   const res = await laneRun(['run', '--repo', 'r', '--lane', 'default', '--', process.execPath, script, paths(state).leases], { env, cwd: repoDir });
   assert.notEqual(res.code, 3, `the command could not limit its own scope: ${res.stderr}`);
   assert.equal(res.code, 1, res.stderr);
-  const [row] = historyRows(state);
+  const rows = historyRows(state);
+  assert.equal(rows.length, 2, 'the first run and its one retry');
+  assert.equal(rows[1].reason, 'memory-killed');
+  assert.match(res.stderr, /killed for lack of memory again/);
+  const [row] = rows;
   const shown = await laneRun(['result', row.id, '--json'], { env });
   const result = JSON.parse(shown.stdout);
   assert.equal(result.reason, 'memory-killed');
   assert.equal(result.exit, 1);
   assert.ok(Number.isFinite(result.memoryPeakBytes), `memoryPeakBytes: ${result.memoryPeakBytes}`);
-  assert.equal(res.stderr.match(MEMORY_LINE)?.length, 1, `stderr: ${res.stderr}`);
+  assert.equal(res.stderr.match(MEMORY_LINE)?.length, 2, `one kill line per run, stderr: ${res.stderr}`);
   const log = fs.readFileSync(row.logPath, 'utf8');
   assert.equal(log.match(MEMORY_LINE)?.length, 1, `log: ${log}`);
 });

@@ -663,9 +663,7 @@ export async function remoteExecCommand({ root = defaultRemoteRoot(), stdin = pr
     // dispatched at all; refusing it again on this side would make every
     // remote-eligible localRefused lane refuse twice over.
     allowLocalSim: true,
-    // BRAIN-380 §6: priority comes ONLY from the validated header, never this shell's LANE_BROKER_PRIORITY. The tier is
-    // what the submitter asked for; this runner's own enqueue applies its own cap. The accrued wait is anchored on this
-    // runner's own priority clock in runCommand, so the submitter's timestamps are never read.
+    // Use the validated header's tier with the runner's enqueue cap, and anchor accrued wait on the runner's clock (BRAIN-380).
     expectClass: { laneClass: header.laneClass, classEnforcement: header.classEnforcement },
     priority: remotePriority.priority,
     priorityAccruedMs: remotePriority.accruedMs,
@@ -674,8 +672,8 @@ export async function remoteExecCommand({ root = defaultRemoteRoot(), stdin = pr
     cpuOverride: header.cpuCores,
     minCpuOverride: header.minCpuCores,
     maxExecutionCpuCoresOverride: header.maxExecutionCpuCores,
-    memoryOverride: header.memoryBytes,
-    // An older submitter sends no timeout: the kill is opt-in, so absent means disabled, never this runner's own default.
+    memoryOverride: header.memoryBytes, memoryRetry: header.memoryRetry === true,
+    // An absent watchdog timeout means disabled, including for older submitters.
     noProgressTimeoutOverride: Number.isFinite(header.noProgressTimeoutMs) ? header.noProgressTimeoutMs : 0,
     silenceTimeoutOverride: Number.isFinite(header.silenceTimeoutMs) ? header.silenceTimeoutMs : 0,
     submittedDeadline: header.deadlineMs === undefined ? null : { deadlineMs: header.deadlineMs, deadlineSource: header.deadlineSource ?? 'global' },

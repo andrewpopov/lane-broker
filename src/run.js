@@ -16,7 +16,8 @@ import { writePending } from './pending.js';
 import { DISPATCH_KEY_HELD_ELSEWHERE_EXIT, dispatchKeyPullRefusal, heldTicketLine, isDispatchKey, liveHolder } from './dispatch-key.js';
 import { aliasShadow, lookupTicketByKey } from './ticket-by-key.js';
 import { PLACEMENT_MISMATCH_SQLSTATE, PLACEMENT_REFUSED_EXIT, PLACEMENT_UNREACHABLE_EXIT, PLACEMENT_USAGE_EXIT, PlacementUsageError, adoptsPlacement, canonicalPlacement, canonicalRunTags, hostPinTags, placementKeyOfView, placementPullRefusal, placementRefusal, resolvedPlacement } from './placement.js';
-import { timeoutBudget } from './run-budget.js';
+import { timeoutBudget, waitForStreamEnd } from './run-budget.js';
+export { waitForStreamEnd };
 import { QUEUE_CONNECT_TIMEOUT_MS, QUEUE_PROBE, QUEUE_QUERY_TIMEOUT_MS } from './queue-client.js';
 import { enqueueAckFile } from './pull-enqueue.js';
 import { awaitKeyedEnqueue, heldLocally } from './keyed-enqueue.js';
@@ -56,38 +57,6 @@ export function parseDuration(spec) {
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-/** Await a readable stream reaching 'end'/'close'. Bounded by IDLE time, not total time: a stream that never ends
- *  (shouldn't happen -- the supervisor has already exited by the time this is called) can't hang `lane run` forever
- *  (BRAIN-308), but one still delivering bytes -- a big tail, a slow reader, a loaded machine -- is never cut off
- *  with output unread in the pipe (BRAIN-453). Only time spent readable and flowing counts as idle: a stream paused by
- *  its destination's backpressure is waiting on the consumer, not quiet. */
-export function waitForStreamEnd(stream, idleMs = 2000) {
-  if (!stream || stream.readableEnded || stream.destroyed) return Promise.resolve();
-  return new Promise((resolve) => {
-    const tickMs = Math.max(1, Math.min(50, Math.floor(idleMs / 4)));
-    let idle = 0;
-    let last = Date.now();
-    const done = () => {
-      clearInterval(ticker);
-      stream.off('data', onData);
-      resolve();
-    };
-    const onData = () => {
-      idle = 0;
-    };
-    const ticker = setInterval(() => {
-      const now = Date.now();
-      if (stream.readableFlowing === true && stream.readableLength === 0) idle += now - last;
-      last = now;
-      if (idle >= idleMs) done();
-    }, tickMs);
-    stream.on('data', onData);
-    stream.once('end', done);
-    stream.once('close', done);
-    stream.once('error', done);
-  });
 }
 
 /** BRAIN-552: the approval a parsed committed `.lane-broker.json` gives `lane`. An explicit lane with no cpuCores claims its weight, as resolveTicketResources does. */
@@ -278,7 +247,7 @@ export async function runCommand({
   cpuOverride,
   minCpuOverride,
   maxExecutionCpuCoresOverride,
-  memoryOverride,
+  memoryOverride, memoryRetry,
   noProgressTimeoutOverride,
   silenceTimeoutOverride,
   // BRAIN-940: `--deadline` (raw text, validated here); the lane's `deadlineMs` and the global are the other ways in
@@ -299,7 +268,7 @@ export async function runCommand({
   retryReason: retryReasonFlag,
   detach,
   leave = false,
-  timeoutMs,
+  timeoutMs, retryDeadlineAt,
   allowLocalSim,
   // BRAIN-320 S1d: opt-in queue timeout (relative ms) for a runner-side
   // pipeline ticket -- `lane remote-exec` passes this from the exec
@@ -364,6 +333,8 @@ export async function runCommand({
   // supervisor is spawned, so before any child can start). Returning
   // `false` aborts the run without ever spawning the supervisor.
   onTicketCreated,
+  // PKG-719: inspect the resolved submission config, with an optional early outcome.
+  onRunConfig,
   // PKG-402 (`lane remote-exec` only): `{transport, ticket, runner}` of the dispatch that brought this job here, for the ran-on record.
   dispatchedAs,
 }) {
@@ -384,11 +355,18 @@ export async function runCommand({
     resolved = resolveTicketConfig({ cwd, repo, lane, configRoot, repoIdentityOverride });
   } catch (err) {
     if (err instanceof ConfigError) {
+      const refused = onRunConfig?.({ error: err });
+      if (refused) return refused;
       process.stderr.write(`lane run: ${err.message}\n`);
       return { exitCode: 64 };
     }
     throw err;
   }
+  // Keep the normal global config fallback and tell the retry check if it was used.
+  let configError;
+  const globalCfg = reloadGlobalConfig(undefined, { onError: (err) => { configError = err; } });
+  const refused = onRunConfig?.({ resolved, globalCfg, error: configError });
+  if (refused) return refused;
   const { configSource } = resolved;
   // BRAIN-713: on the ticket and on every history row this invocation writes (the cached-pass and known-red rows included)
   const configProvenance =
@@ -475,10 +453,6 @@ export async function runCommand({
     return { exitCode: 64 };
   }
   const weight = weightOverride ?? resolved.weight;
-  // A bad/missing global config must never block enqueueing a lane — it
-  // degrades to the default `laneNice`, the same fallback shape
-  // reloadGlobalConfig gives the supervisor's own polling loop.
-  const globalCfg = reloadGlobalConfig(undefined);
   const nice = resolved.nice ?? globalCfg.laneNice;
   // BRAIN-319: eligible for the supervisor to attempt a remote runner. A nested run (LANE_BROKER_LEASE inherited) never goes remote: it
   // reuses the ancestor's lease below or is itself the remote-exec child of an already-remote run (I5: a runner never re-dispatches).
@@ -729,9 +703,8 @@ export async function runCommand({
     return { exitCode: 64 };
   }
 
-  // one clock for `--timeout` over the alias probe, the lookup, the ack wait and the foreground wait, so no later wait gets a fresh full timeout
-  const runStartedAt = Date.now();
-  const budget = timeoutBudget(timeoutMs, runStartedAt);
+  // One clock for --timeout across alias lookup, acknowledgement and the foreground wait.
+  const budget = timeoutBudget(timeoutMs, retryDeadlineAt === undefined ? Date.now() : retryDeadlineAt - timeoutMs);
   const timedOut = (what) => {
     process.stderr.write(`lane run: waited ${timeoutMs}ms, not failed: ${what}\n`);
     return { exitCode: 75 };
@@ -901,6 +874,7 @@ export async function runCommand({
     process.stderr.write(`lane run: --id "${ticketId}" must be a UUID for a remote-eligible lane\n`);
     return { exitCode: 64 };
   }
+  if (retryDeadlineAt !== undefined && budget.expired()) return timedOut('nothing was submitted');
   const id = ticketId || idOverride || crypto.randomUUID();
   if (onTicketCreated) {
     const proceed = await onTicketCreated(id);
@@ -931,7 +905,7 @@ export async function runCommand({
     ...configProvenance,
     weight,
     resources,
-    ...(learnsMemory({ cfg: globalCfg, resolved, exclusive, memoryBytes: declaredResources.memoryBytes }) ? { learnMemory: true } : {}),
+    ...(learnsMemory({ cfg: globalCfg, resolved, exclusive, memoryBytes: declaredResources.memoryBytes, memoryRetry }) ? { learnMemory: true } : {}),
     ...(maxExecutionCpuCores !== undefined ? { maxExecutionCpuCores } : {}),
     ...(resources !== declaredResources ? { declaredCpuCores: declaredResources.cpuCores } : {}),
     nice,
@@ -1052,9 +1026,8 @@ export async function runCommand({
       // is sent as the claim itself so the runner's own lane default cannot lower it; no declared floor still sends nothing.
       ...(remoteMinCpuCores(resources, cappedMinCpuCores) !== undefined ? { minCpuCores: remoteMinCpuCores(resources, cappedMinCpuCores) } : {}),
       memoryBytes: resources.memoryBytes,
-      // BRAIN-320 S1a: carried through so the supervisor's eligibility hook
-      // and (later slice) dispatchRemote's protocol-2 header see exactly what
-      // this process resolved, not a re-derived value.
+      ...(memoryRetry ? { memoryRetry: true } : {}),
+      // Keep eligibility and dispatch on the same resolved constraints (BRAIN-320).
       requires: resolved.requires,
       requiresTags: resolved.requiresTags,
       avoidTags: resolved.avoidTags,
@@ -1071,11 +1044,8 @@ export async function runCommand({
     };
   }
 
-  // Create the log file at registration, before the supervisor is spawned,
-  // so `--log <path>` exists the instant the id is printed rather than
-  // waiting on the supervisor's own CappedLogWriter to open it later — a
-  // caller that immediately tails --log right after a --detach id must
-  // never find nothing there.
+  if (retryDeadlineAt !== undefined && budget.expired()) return timedOut('nothing was submitted');
+  // Create the log at registration before spawning the supervisor. A caller can tail --log as soon as --detach prints the id.
   fs.mkdirSync(path.dirname(logPath), { recursive: true });
   fs.closeSync(fs.openSync(logPath, 'a'));
 
@@ -1176,21 +1146,19 @@ export async function runCommand({
   // stdout/stderr pipes are closing right about now -- wait (briefly; pipe
   // writes are async and this must never wedge) for the tail to actually
   // arrive before returning, so a caller piping our output never loses it.
+  let cancelling = false;
   const finishedReturn = async (exitCode) => {
     await Promise.all([waitForStreamEnd(supervisor.stdout), waitForStreamEnd(supervisor.stderr)]);
-    return { exitCode };
+    return cancelling ? { exitCode, cancelRequested: true } : { exitCode };
   };
 
-  // Every other return path leaves the supervisor running (queued, timed
-  // out, or cancelled before it ever started) -- destroy the read ends so a
-  // still-running supervisor's open pipe doesn't hold our event loop open.
+  // Destroy the read ends on an early return so the supervisor cannot hold our event loop open.
   const abortReturn = (exitCode) => {
     supervisor.stdout.destroy();
     supervisor.stderr.destroy();
     return { exitCode };
   };
 
-  let cancelling = false;
   const forwardCancel = () => {
     if (cancelling) return;
     cancelling = true;
@@ -1203,7 +1171,6 @@ export async function runCommand({
   process.on('SIGINT', forwardCancel);
   process.on('SIGTERM', forwardCancel);
 
-  const deadline = timeoutMs ? runStartedAt + timeoutMs : null;
   try {
     for (;;) {
       // PKG-438: another ticket won the key at the enqueue (the supervisor recorded it durably). It is answered as a lookup hit is: this machine's own
@@ -1231,7 +1198,7 @@ export async function runCommand({
       if (result) {
         return await finishedReturn(resultExit('lane run', result));
       }
-      if (deadline && Date.now() > deadline) {
+      if (budget.bounded && budget.left() < 0) {
         const state = await describeLaneState(root, id, resultPath);
         if (state.finished) {
           return await finishedReturn(resultExit('lane run', state.result));
