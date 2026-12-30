@@ -80,7 +80,7 @@ export async function runWithMemoryRetry(run, options, { readResult, retryLimit,
   }
   write(`lane run: ${firstId} was killed for lack of memory (peak ${mib(peak)}); running it once more with ${mib(next)}\n`);
   let secondId = null;
-  const second = await run({ ...options, memoryOverride: next, noReuse: true, timeoutMs: wait.timeoutMs, onTicketCreated: keeping((id) => { secondId = id; }) });
+  const second = await run({ ...options, memoryOverride: next, noReuse: true, timeoutMs: wait.timeoutMs, retryDeadlineAt: budget.deadlineAt, onTicketCreated: keeping((id) => { secondId = id; }) });
   const settled = secondId === null ? null : readResult(secondId);
   if (!settled) write(`lane run: the second run ${secondId ?? '(no ticket)'} has no result (exit ${second.exitCode}); the first run ${firstId} was killed for lack of memory (exit ${first.exitCode})\n`);
   else if (second.exitCode === 0) write(`lane run: the second run ${secondId} passed with ${mib(next)}\n`);

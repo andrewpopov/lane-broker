@@ -216,6 +216,13 @@ async function timeoutScenario(load) {
 test('PKG-719: --timeout covers both runs: 1 min left gives 1 min, none left gives no retry, 0 stays without limit', () => timeoutScenario(realSrc));
 test('canary: passing the timeout unchanged fails the timeout test', () => assertCanaryFails(MK, ['timeoutMs: wait.timeoutMs, ', ''], timeoutScenario));
 
+test('only the retry receives the absolute timeout deadline', async () => {
+  const out = await retry(realSrc, [{ exitCode: 1, result: killedAt(GiB, GiB), endsAt: MINUTE }], { options: { timeoutMs: 2 * MINUTE } });
+  assert.equal(out.calls[0].timeoutMs, 2 * MINUTE);
+  assert.equal(out.calls[0].retryDeadlineAt, undefined);
+  assert.equal(out.calls[1].retryDeadlineAt, 2 * MINUTE);
+});
+
 async function notKilledScenario(load) {
   const cases = {
     'a plain failure': { exitCode: 1, result: { exit: 1, signal: null } },
@@ -289,6 +296,17 @@ async function realRuns(load, { lane = { weight: 1 }, global = {}, args = [] } =
   const runs = fs.existsSync(file) ? fs.readFileSync(file, 'utf8').split('\n').filter(Boolean).length : 0;
   return { res, runs };
 }
+
+test('lane run submits the first run but submits no retry after its setup consumes the timeout', async () => {
+  const load = await mutateSrcTree(MK, [
+    FAKE_KILL,
+    ['  const second = await run(', '  const realNow = Date.now;\n  Date.now = () => realNow() + 120_000;\n  const second = await run('],
+  ]);
+  const { res, runs } = await realRuns(load, { args: ['--timeout', '60s'] });
+  assert.equal(runs, 1, res.stderr);
+  assert.equal(res.code, 75, res.stderr);
+  assert.match(res.stderr, /the second run \(no ticket\) has no result/);
+});
 
 test('PKG-719: the real lane run starts the second run; an exclusive, rightSize false, rightSizeFromHistory false and a sim lane run once', async () => {
   const load = await mutateSrcTree(MK, FAKE_KILL);

@@ -8,6 +8,7 @@ export function timeoutBudget(timeoutMs, startedAt = Date.now(), now = Date.now)
   const left = () => (bounded ? deadlineAt - now() : null);
   return {
     bounded,
+    deadlineAt: bounded ? deadlineAt : undefined,
     left,
     expired: () => bounded && left() <= 0,
     limits: (connectCapMs, queryCapMs) => (bounded ? { attempts: 1, connectTimeoutMs: connectCapMs, queryTimeoutMs: queryCapMs, deadlineAt } : undefined),

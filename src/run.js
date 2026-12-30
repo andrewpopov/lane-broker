@@ -299,7 +299,7 @@ export async function runCommand({
   retryReason: retryReasonFlag,
   detach,
   leave = false,
-  timeoutMs,
+  timeoutMs, retryDeadlineAt,
   allowLocalSim,
   // BRAIN-320 S1d: opt-in queue timeout (relative ms) for a runner-side
   // pipeline ticket -- `lane remote-exec` passes this from the exec
@@ -729,9 +729,7 @@ export async function runCommand({
     return { exitCode: 64 };
   }
 
-  // one clock for `--timeout` over the alias probe, the lookup, the ack wait and the foreground wait, so no later wait gets a fresh full timeout
-  const runStartedAt = Date.now();
-  const budget = timeoutBudget(timeoutMs, runStartedAt);
+  const budget = timeoutBudget(timeoutMs, retryDeadlineAt === undefined ? Date.now() : retryDeadlineAt - timeoutMs);
   const timedOut = (what) => {
     process.stderr.write(`lane run: waited ${timeoutMs}ms, not failed: ${what}\n`);
     return { exitCode: 75 };
@@ -901,6 +899,7 @@ export async function runCommand({
     process.stderr.write(`lane run: --id "${ticketId}" must be a UUID for a remote-eligible lane\n`);
     return { exitCode: 64 };
   }
+  if (retryDeadlineAt !== undefined && budget.expired()) return timedOut('nothing was submitted');
   const id = ticketId || idOverride || crypto.randomUUID();
   if (onTicketCreated) {
     const proceed = await onTicketCreated(id);
@@ -1071,11 +1070,8 @@ export async function runCommand({
     };
   }
 
-  // Create the log file at registration, before the supervisor is spawned,
-  // so `--log <path>` exists the instant the id is printed rather than
-  // waiting on the supervisor's own CappedLogWriter to open it later — a
-  // caller that immediately tails --log right after a --detach id must
-  // never find nothing there.
+  if (retryDeadlineAt !== undefined && budget.expired()) return timedOut('nothing was submitted');
+  // Create the log before spawning so callers can tail it as soon as the id is printed.
   fs.mkdirSync(path.dirname(logPath), { recursive: true });
   fs.closeSync(fs.openSync(logPath, 'a'));
 
@@ -1203,7 +1199,6 @@ export async function runCommand({
   process.on('SIGINT', forwardCancel);
   process.on('SIGTERM', forwardCancel);
 
-  const deadline = timeoutMs ? runStartedAt + timeoutMs : null;
   try {
     for (;;) {
       // PKG-438: another ticket won the key at the enqueue (the supervisor recorded it durably). It is answered as a lookup hit is: this machine's own
@@ -1231,7 +1226,7 @@ export async function runCommand({
       if (result) {
         return await finishedReturn(resultExit('lane run', result));
       }
-      if (deadline && Date.now() > deadline) {
+      if (budget.bounded && budget.left() < 0) {
         const state = await describeLaneState(root, id, resultPath);
         if (state.finished) {
           return await finishedReturn(resultExit('lane run', state.result));
