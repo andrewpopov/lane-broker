@@ -901,6 +901,29 @@ test('PKG-547: removal keeps a failed retirement marker and clears the rest of t
   assert.equal(fs.existsSync(retired), false);
 });
 
+test('PKG-547 review: removal refuses relative paths with CDPATH set', async () => {
+  const cwd = makeTmpDir('gc-remove-cwd-');
+  const cdpath = makeTmpDir('gc-remove-cdpath-');
+  const relative = 'sub/lb-dead-relative';
+  for (const base of [cwd, cdpath]) {
+    const dir = path.join(base, relative);
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, '.lane-broker-retired'), 'proof');
+    fs.writeFileSync(path.join(dir, 'data'), 'keep');
+  }
+  const absolute = path.join(cwd, 'absolute');
+  fs.mkdirSync(absolute);
+  const spawnFn = (command, args, options) => spawn(command, args, {
+    ...options, cwd, env: { ...process.env, CDPATH: cdpath },
+  });
+
+  await assert.rejects(removeAndWait([relative, absolute], { spawnFn }), /GC removal failed \(exit 1\)/);
+  for (const base of [cwd, cdpath]) {
+    assert.equal(fs.readFileSync(path.join(base, relative, 'data'), 'utf8'), 'keep');
+  }
+  assert.equal(fs.existsSync(absolute), false);
+});
+
 test('PKG-547: removal unlinks a retired-directory symlink and preserves its target files', async () => {
   const base = makeTmpDir('gc-remove-link-');
   const target = path.join(base, 'target');
@@ -1072,6 +1095,44 @@ test('PKG-547 review: an owned mode 0555 tmp root can be retired and removed', a
     assert.deepEqual(fs.readdirSync(base), []);
   } finally {
     if (fs.existsSync(ticket.tmpDir)) fs.chmodSync(ticket.tmpDir, 0o755);
+  }
+});
+
+test('PKG-547 review: a tmp path with a symlink followed by dot-dot is skipped', async (ctx) => {
+  const { state, remoteRoot, base } = reviewSetup(ctx);
+  const ticket = makeTicket(remoteRoot, { publisher: 'none', tmp: true });
+  const other = path.join(base, 'other');
+  const child = path.join(other, 'child');
+  const name = path.basename(ticket.tmpDir);
+  const actual = path.join(other, name);
+  fs.mkdirSync(child, { recursive: true });
+  fs.mkdirSync(actual);
+  fs.writeFileSync(path.join(actual, 'data'), 'keep');
+  fs.symlinkSync(child, path.join(base, 'alias'));
+  const recorded = `${base}/alias/../${name}`;
+  fs.writeFileSync(path.join(ticket.dir, 'tmp-dir'), recorded);
+
+  const summary = await gc(remoteRoot, state, { remove: removeAndWait });
+  assert.equal(summary.tmpSkipped, 1);
+  assert.equal(fs.readFileSync(path.join(ticket.dir, 'tmp-dir'), 'utf8'), recorded);
+  assert.equal(fs.readFileSync(path.join(actual, 'data'), 'utf8'), 'keep');
+  assert.deepEqual(fs.readdirSync(actual), ['data']);
+  assert.equal(fs.readFileSync(path.join(ticket.tmpDir, TMP_OWNER_FILE), 'utf8'), ticket.id);
+});
+
+test('PKG-547 review: an owned mode 0100 tmp root can be retired', async (ctx) => {
+  const { state, remoteRoot, base } = reviewSetup(ctx);
+  const ticket = makeTicket(remoteRoot, { publisher: 'none', tmp: true });
+  fs.chmodSync(ticket.tmpDir, 0o100);
+  try {
+    const summary = await gc(remoteRoot, state, { remove: async () => {} });
+    assert.equal(summary.tmpSkipped, 0);
+    const retired = fs.readdirSync(base).find((name) => name.startsWith('lb-dead-'));
+    assert.ok(retired);
+    assert.equal(fs.statSync(path.join(base, retired)).mode & 0o700, 0o700);
+    assert.equal(fs.existsSync(ticket.tmpDir), false);
+  } finally {
+    if (fs.existsSync(ticket.tmpDir)) fs.chmodSync(ticket.tmpDir, 0o700);
   }
 });
 

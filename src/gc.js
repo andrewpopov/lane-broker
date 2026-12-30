@@ -96,9 +96,14 @@ export const REMOVE_ARGS_MAX = 100;
 
 // Keep the retirement marker until the rest of its directory is empty, so a partial removal remains retryable.
 // The loop visits the original arguments and appends only eligible paths back to "$@" for the final rm.
-const REMOVE_COMMAND = `status=0
+const REMOVE_COMMAND = `unset CDPATH
+status=0
 for dir do
   shift
+  case "$dir" in
+    /*) ;;
+    *) status=1; continue ;;
+  esac
   if [ ! -L "$dir" ]; then
     chmod -R u+rwX -- "$dir" 2>/dev/null
   fi
@@ -248,7 +253,8 @@ function ownedTmpDir(ticketDir, ticketId) {
   try {
     const recorded = readIfExists(path.join(ticketDir, TMP_DIR_FILE));
     if (recorded === null) return { ...notOwned, recorded: false };
-    if (!path.isAbsolute(recorded) || !path.basename(recorded).startsWith(TMP_PREFIX) || !statRealDirInBase(recorded)) return notOwned;
+    if (!path.isAbsolute(recorded) || path.normalize(recorded) !== recorded) return notOwned;
+    if (!path.basename(recorded).startsWith(TMP_PREFIX) || !statRealDirInBase(recorded)) return notOwned;
     const marker = path.join(recorded, TMP_OWNER_FILE);
     if (!fs.lstatSync(marker, { throwIfNoEntry: false })?.isFile()) return notOwned;
     return readIfExists(marker) === ticketId ? { ...notOwned, dir: recorded } : notOwned;
@@ -292,7 +298,7 @@ function renameToDead(dir, root) {
   const stat = statRealDirInBase(dir);
   if (!stat) throw new UnsafeGcPathError(`${dir} is no longer a real tmp directory`);
   const rootReal = fs.realpathSync(root);
-  if (!(stat.mode & 0o200)) fs.chmodSync(dir, (stat.mode & 0o7777) | 0o200);
+  if ((stat.mode & 0o700) !== 0o700) fs.chmodSync(dir, (stat.mode & 0o7777) | 0o700);
   // Write inside the existing directory without creating parents if it disappeared.
   const staged = path.join(dir, `.tmp-${crypto.randomBytes(6).toString('hex')}`);
   const fd = fs.openSync(staged, 'wx');
