@@ -29,6 +29,28 @@ const PLANTED_LIST_ERROR = 'planted folder listing failure';
 const FOLDER_FAILS = 'one folder that cannot be listed does not stop the others';
 const FOLDER_ROTATES = 'the blob sweep starts at another folder each hour';
 const FOLDER_EACH = 'the blob sweep never lists all folders in one call';
+const RETRY_WORKS = 'PKG-808: a folder whose first listing fails and whose second works is swept, and the run reports no failure';
+const RETRY_FAILS = 'PKG-808: a folder whose listing fails twice is reported once with the second error, and the other folders are still swept';
+const RETRY_NO_TIME = 'PKG-808: a folder the budget leaves no second try is reported with its first error and the run is budget-cut';
+const RETRY_CUT_MID = 'PKG-808: when a second try spends the budget, every folder still waiting is reported with its own first error';
+
+// a store whose listing of a folder fails on the listed attempts (1-based), with the folder and the attempt in the message
+function flakyListing(fx, failOn, onFail = () => {}) {
+  const attempts = new Map();
+  return {
+    ...fx.s3,
+    listObjects: async (bucket, opts) => {
+      const prefix = opts?.prefix;
+      const n = (attempts.get(prefix) ?? 0) + 1;
+      attempts.set(prefix, n);
+      if (bucket === SNAP && (failOn[prefix] ?? []).includes(n)) {
+        onFail(prefix, n);
+        throw new S3Error(`${PLANTED_LIST_ERROR} ${prefix} #${n}`, { status: 500 });
+      }
+      return fx.s3.listObjects(bucket, opts);
+    },
+  };
+}
 
 async function gcFixture(t, w, load, { cfg = {}, now } = {}) {
   const stub = await startS3Stub();
@@ -265,6 +287,55 @@ const SCENARIOS = {
     assert.deepEqual(summary.failures.map((f) => f.key), [`blobs/${NS_A}/`], 'the folder that could not be listed is reported');
   },
 
+  [RETRY_WORKS]: async (load, w, t) => {
+    const fx = await gcFixture(t, w, load);
+    const [flaky, good] = [`blobs/${NS_A}/${sha(1)}`, `blobs/${NS_B}/${sha(2)}`];
+    for (const key of [flaky, good]) fx.put(SNAP, key, 20 * DAY * 1000);
+    const summary = await fx.run({ s3: flakyListing(fx, { [`blobs/${NS_A}/`]: [1] }) });
+    assert.deepEqual(summary.failures, [], 'one failed listing that works on the second try is no failure, so lane pull gc exits 0');
+    assert.deepEqual([fx.has(SNAP, flaky), fx.has(SNAP, good)], [false, false], 'the folder was swept on its second try');
+    assert.deepEqual([summary.blobsDeleted, summary.foldersRetried, summary.budgetCut], [2, 1, false]);
+  },
+
+  [RETRY_FAILS]: async (load, w, t) => {
+    const fx = await gcFixture(t, w, load);
+    const [bad, good] = [`blobs/${NS_A}/${sha(1)}`, `blobs/${NS_B}/${sha(2)}`];
+    for (const key of [bad, good]) fx.put(SNAP, key, 20 * DAY * 1000);
+    const summary = await fx.run({ s3: flakyListing(fx, { [`blobs/${NS_A}/`]: [1, 2, 3] }) });
+    assert.deepEqual(summary.failures, [{ key: `blobs/${NS_A}/`, error: `${PLANTED_LIST_ERROR} blobs/${NS_A}/ #2` }], 'reported exactly once, with the second error');
+    assert.deepEqual([fx.has(SNAP, bad), fx.has(SNAP, good)], [true, false], 'the other folder was swept');
+    assert.deepEqual([summary.blobsDeleted, summary.foldersRetried, summary.budgetCut], [1, 1, false]);
+  },
+
+  [RETRY_NO_TIME]: async (load, w, t) => {
+    const fx = await gcFixture(t, w, load);
+    const key = `blobs/${NS_A}/${sha(1)}`;
+    fx.put(SNAP, key, 20 * DAY * 1000);
+    const budgetMs = 60_000;
+    let at = Date.now();
+    // the failed first listing takes the whole budget
+    const s3 = flakyListing(fx, { [`blobs/${NS_A}/`]: [1, 2] }, () => { at += budgetMs; });
+    const summary = await fx.run({ s3, budgetMs, now: () => at });
+    assert.deepEqual(summary.failures, [{ key: `blobs/${NS_A}/`, error: `${PLANTED_LIST_ERROR} blobs/${NS_A}/ #1` }], 'reported with its first error');
+    assert.deepEqual([summary.budgetCut, summary.foldersRetried, fx.has(SNAP, key)], [true, 0, true]);
+  },
+
+  [RETRY_CUT_MID]: async (load, w, t) => {
+    const fx = await gcFixture(t, w, load);
+    for (const ns of [NS_A, NS_B]) for (const n of [1, 2]) fx.put(SNAP, `blobs/${ns}/${sha(n)}`, 20 * DAY * 1000);
+    const budgetMs = 60_000;
+    let at = Date.now();
+    const failedFirst = [];
+    const s3 = flakyListing(fx, { [`blobs/${NS_A}/`]: [1], [`blobs/${NS_B}/`]: [1] }, (prefix) => failedFirst.push(prefix));
+    // the first delete of the first second try spends the budget, so its folder stops after one blob
+    const hooks = { beforeBlobDelete: async () => { at += budgetMs; } };
+    const summary = await fx.run({ s3, budgetMs, now: () => at, hooks });
+    assert.equal(failedFirst.length, 2, 'both folders failed their first listing');
+    const waiting = failedFirst[1];
+    assert.deepEqual(summary.failures, [{ key: waiting, error: `${PLANTED_LIST_ERROR} ${waiting} #1` }], 'the folder still waiting is reported, not dropped');
+    assert.deepEqual([summary.budgetCut, summary.foldersRetried, summary.blobsDeleted], [true, 1, 1]);
+  },
+
   [FOLDER_ROTATES]: async (load, w, t) => {
     const fx = await gcFixture(t, w, load);
     // two old blobs per folder, so both folders are still there for the second run
@@ -439,7 +510,10 @@ const CANARIES = [
   ['a failed delete on one page never lets a later clean page advance objectsDone past it: its objects are cleaned before its row goes', 'pull-gc.js', ['  const cleaned = new Set();\n  for (const item of items) {', '  const cleaned = new Set();\n  ctx.prefixClean = true;\n  for (const item of items) {']],
   ['the blob sweep stops at the run budget like the ticket sweep', 'pull-gc.js', ['      if (overBudget(ctx)) {\n        summary.budgetCut = true;\n        return;\n      }\n      await ctx.hooks.beforeBlobDelete', '      await ctx.hooks.beforeBlobDelete']],
   ['T35d: a run stops when its budget is spent after k pages, and the next run continues from the persisted cursors without re-cleaning them', 'pull-gc.js', ['state.resume = cut ? page.next : null;', 'state.resume = null;']],
-  [FOLDER_FAILS, 'pull-gc.js', ['    summary.failures.push({ key: folder, error: err.message });\n    return;\n', '    throw err;\n'], new RegExp(PLANTED_LIST_ERROR)],
+  [FOLDER_FAILS, 'pull-gc.js', ['    return err;\n', '    throw err;\n'], new RegExp(PLANTED_LIST_ERROR)],
+  [RETRY_WORKS, 'pull-gc.js', ['const again = await sweepBlobFolder(ctx, summary, folder, listedAt);', 'const again = err;']],
+  [RETRY_NO_TIME, 'pull-gc.js', ['if (summary.budgetCut || overBudget(ctx)) {', 'if (summary.budgetCut) {']],
+  [RETRY_CUT_MID, 'pull-gc.js', ['      summary.failures.push({ key: folder, error: err.message });\n      continue;\n', '      return;\n']],
   [FOLDER_ROTATES, 'pull-gc.js', ['const first = Math.floor(listedAt / HOUR_MS) % folders.length;', 'const first = 0;']],
   [FOLDER_EACH, 'pull-gc.js', ['listed = await ctx.s3.listObjects(snapBucket, { prefix: folder });', "listed = await ctx.s3.listObjects(snapBucket, { prefix: 'blobs/' });"]],
   ['local retention: a ticket accepted longer ago than ledgerRetentionMs loses its ledger entry and pull directory, unless an attempt exists; a younger one and the floor are respected', 'pull-gc.js', ['if (settings.ledgerRetentionMs < LEDGER_RETENTION_FLOOR_MS) throw', 'if (false) throw']],

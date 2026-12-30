@@ -117,15 +117,14 @@ async function sweepTickets(ctx, state, summary) {
 
 const isOldBlob = (lastModified, now) => Number.isFinite(lastModified) && now - lastModified > BLOB_MIN_AGE_MS;
 
-// one blobs/<ns>/ folder: a listing that fails is a failure of this folder only, the run goes on to the next
+// one blobs/<ns>/ folder: a listing that fails is returned, not recorded, so sweepBlobs can try that folder once more (PKG-808)
 async function sweepBlobFolder(ctx, summary, folder, listedAt) {
   const { snapBucket } = ctx.settings.rustfs;
   let listed;
   try {
     listed = await ctx.s3.listObjects(snapBucket, { prefix: folder });
   } catch (err) {
-    summary.failures.push({ key: folder, error: err.message });
-    return;
+    return err;
   }
   const candidates = listed
     .filter((object) => isOldBlob(object.lastModified, listedAt))
@@ -160,13 +159,28 @@ async function sweepBlobs(ctx, summary) {
   const folders = await ctx.s3.listCommonPrefixes(snapBucket, { prefix: 'blobs/' });
   if (folders.length === 0) return;
   const first = Math.floor(listedAt / HOUR_MS) % folders.length;
+  const unlisted = [];
   for (let i = 0; i < folders.length; i++) {
     if (i > 0 && overBudget(ctx)) {
       summary.budgetCut = true;
-      return;
+      break;
     }
-    await sweepBlobFolder(ctx, summary, folders[(first + i) % folders.length], listedAt);
-    if (summary.budgetCut) return;
+    const folder = folders[(first + i) % folders.length];
+    const err = await sweepBlobFolder(ctx, summary, folder, listedAt);
+    if (err) unlisted.push({ folder, err });
+    if (summary.budgetCut) break;
+  }
+  // the store sometimes answers one listing with a 500 (BRAIN-5843): a folder fails the run only when its second listing fails too,
+  // and a folder the budget leaves no second try is reported with its first error, never dropped
+  for (const { folder, err } of unlisted) {
+    if (summary.budgetCut || overBudget(ctx)) {
+      summary.budgetCut = true;
+      summary.failures.push({ key: folder, error: err.message });
+      continue;
+    }
+    summary.foldersRetried++;
+    const again = await sweepBlobFolder(ctx, summary, folder, listedAt);
+    if (again) summary.failures.push({ key: folder, error: again.message });
   }
 }
 
@@ -177,7 +191,7 @@ async function sweepBlobs(ctx, summary) {
 export async function gcOnce({ root, queue, s3, cfg, rowsAfterMs, now = Date.now, budgetMs = GC_BUDGET_MS, pageLimit = PAGE_LIMIT, hooks = {} }) {
   const settings = { ...DEFAULT_GLOBAL_CONFIG.lanePull, ...cfg, rustfs: { ...DEFAULT_GLOBAL_CONFIG.lanePull.rustfs, ...cfg?.rustfs } };
   const ctx = { root, queue, s3, settings, now, budgetMs, pageLimit, hooks, startedAt: now(), prefixClean: true, rowsAfterMs: rowsAfterFor(settings, rowsAfterMs) };
-  const summary = { ledgersExpired: 0, pages: 0, objectsDeleted: 0, rowsPruned: 0, blobsDeleted: 0, budgetCut: false, failures: [] };
+  const summary = { ledgersExpired: 0, pages: 0, objectsDeleted: 0, rowsPruned: 0, blobsDeleted: 0, foldersRetried: 0, budgetCut: false, failures: [] };
   summary.ledgersExpired = await sweepLocal(root, ledgerRetentionFor(settings), ctx.startedAt);
   await sweepTickets(ctx, readGcState(root), summary);
   if (settings.blobGc) await sweepBlobs(ctx, summary);
