@@ -878,6 +878,46 @@ test('canary: one sh for every path of a backlog', async () => {
   await assertCanaryFails('gc.js', ['export const REMOVE_ARGS_MAX = 100;', 'export const REMOVE_ARGS_MAX = Infinity;'], boundedRemoval);
 });
 
+test('PKG-547: removal keeps a failed retirement marker and clears the rest of the batch', async () => {
+  const base = makeTmpDir('gc-remove-');
+  const retired = path.join(base, 'lb-dead-blocked');
+  const normal = path.join(base, 'normal');
+  const marker = path.join(retired, '.lane-broker-retired');
+  fs.mkdirSync(retired);
+  fs.mkdirSync(normal);
+  fs.writeFileSync(marker, 'proof');
+  fs.writeFileSync(path.join(retired, 'blocked'), 'data');
+
+  // Fail the inner deletion even as root, while leaving the final rm functional.
+  fs.writeFileSync(path.join(base, 'rm'), '#!/bin/sh\nfor arg do\n  [ "$arg" != ./blocked ] || exit 1\ndone\nexec /bin/rm "$@"\n', { mode: 0o700 });
+  const spawnFn = (command, args, options) => spawn(command, args, {
+    ...options,
+    env: { ...process.env, PATH: `${base}${path.delimiter}${process.env.PATH}` },
+  });
+  await assert.rejects(removeAndWait([retired, normal], { spawnFn }), /GC removal failed \(exit 1\)/);
+  assert.equal(fs.existsSync(normal), false);
+  assert.equal(fs.readFileSync(marker, 'utf8'), 'proof');
+  await removeAndWait([retired]);
+  assert.equal(fs.existsSync(retired), false);
+});
+
+test('PKG-547: removal unlinks a retired-directory symlink and preserves its target files', async () => {
+  const base = makeTmpDir('gc-remove-link-');
+  const target = path.join(base, 'target');
+  const link = path.join(base, 'lb-dead-link');
+  const marker = path.join(target, '.lane-broker-retired');
+  const data = path.join(target, 'data');
+  fs.mkdirSync(target);
+  fs.writeFileSync(marker, 'proof');
+  fs.writeFileSync(data, 'keep');
+  fs.symlinkSync(target, link);
+
+  await removeAndWait([link]);
+  assert.throws(() => fs.lstatSync(link), { code: 'ENOENT' });
+  assert.equal(fs.readFileSync(marker, 'utf8'), 'proof');
+  assert.equal(fs.readFileSync(data, 'utf8'), 'keep');
+});
+
 test('PKG-547: lane gc empties a gc-trash backlog larger than one removal child', async () => {
   const { state, remoteRoot } = setup();
   const trash = path.join(remoteRoot, 'gc-trash');

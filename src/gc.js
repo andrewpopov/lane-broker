@@ -95,17 +95,27 @@ export function removeNow(targets) {
 export const REMOVE_ARGS_MAX = 100;
 
 // Keep the retirement marker until the rest of its directory is empty, so a partial removal remains retryable.
-const REMOVE_COMMAND = `chmod -R u+rwX -- "$@" 2>/dev/null
+// The loop visits the original arguments and appends only eligible paths back to "$@" for the final rm.
+const REMOVE_COMMAND = `status=0
 for dir do
+  shift
+  if [ ! -L "$dir" ]; then
+    chmod -R u+rwX -- "$dir" 2>/dev/null
+  fi
   case "$dir" in
     */lb-dead-*)
-      if [ -f "$dir/${RETIRED_FILE}" ]; then
-        (cd "$dir" && find . ! -name . -prune ! -name '${RETIRED_FILE}' -exec rm -rf -- {} +) || [ ! -e "$dir" ] || exit 1
+      if [ ! -L "$dir" ] && [ -f "$dir/${RETIRED_FILE}" ]; then
+        if ! (cd -P "$dir" && find . ! -name . -prune ! -name '${RETIRED_FILE}' -exec rm -rf -- {} +) && [ -e "$dir" ]; then
+          status=1
+          continue
+        fi
       fi
       ;;
   esac
+  set -- "$@" "$dir"
 done
-exec rm -rf -- "$@"`;
+rm -rf -- "$@" || status=1
+exit "$status"`;
 
 /** PKG-547: the one removal command (read-only trees too), started once per at most REMOVE_ARGS_MAX targets; yields each child. */
 export function* spawnRemovals(targets, options, spawnFn = spawn) {
