@@ -337,22 +337,36 @@ async function main() {
         process.stderr.write(`lane run: ${err.message}\n`);
         return 2;
       }
-      // PKG-719: once more with more memory after a memory kill; off with either right-size switch, for an exclusive and for a sim lane
+      const retryConfig = () => {
+        const cfg = loadGlobalConfig();
+        if (!cfg.rightSizeFromHistory) return null;
+        const resolved = resolveTicketConfig({ cwd: process.cwd(), repo: opts.repo, lane: opts.lane });
+        return resolved.rightSize === false || resolved.exclusive || resolved.class === 'sim' ? null : cfg;
+      };
+      const readResult = (id) => readJsonSafe(path.join(paths(stateHome()).results, `${id}.json`));
+      const write = (line) => process.stderr.write(line);
+      let initiallyEligible = false;
+      const run = (options) => {
+        if (!options.memoryRetry && options.onTicketCreated) {
+          try {
+            initiallyEligible = retryConfig() !== null;
+          } catch {
+            // Let runCommand handle invalid configuration on the first attempt.
+          }
+        }
+        return runCommand(options);
+      };
       const retryLimit = () => {
+        if (!initiallyEligible) return null;
         try {
-          const cfg = loadGlobalConfig();
-          if (!cfg.rightSizeFromHistory) return null;
-          const resolved = resolveTicketConfig({ cwd: process.cwd(), repo: opts.repo, lane: opts.lane });
-          if (resolved.rightSize === false || resolved.exclusive || resolved.class === 'sim') return null;
-          return exclusiveBudget(detectResourceCapacity(), cfg).memoryBudgetBytes;
+          const cfg = retryConfig();
+          return cfg === null ? null : exclusiveBudget(detectResourceCapacity(), cfg).memoryBudgetBytes;
         } catch (err) {
           write(`lane run: skipping memory retry: ${err.message}\n`);
           return null;
         }
       };
-      const readResult = (id) => readJsonSafe(path.join(paths(stateHome()).results, `${id}.json`));
-      const write = (line) => process.stderr.write(line);
-      const result = await runWithMemoryRetry(runCommand, {
+      const result = await runWithMemoryRetry(run, {
         repo: opts.repo,
         lane: opts.lane,
         weightOverride: opts.weightOverride,

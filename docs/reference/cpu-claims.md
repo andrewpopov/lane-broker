@@ -199,11 +199,14 @@ A waiting `lane run` whose run ends as `memory-killed` also runs the command onc
 history row, with `--memory` set to at least 1.5 x the peak and at least one byte over the first reservation (so no machine
 learns the retry down). A line before it says how much it asks for; a line after it says whether it passed, was killed
 again or failed otherwise. There is never a third run, and no other failure (a plain failure, exit 137 alone, a lost run)
-is retried. Both runs share one `--timeout`; with none left after the first, there is no retry. The answer is the second
-run's: a 75 when the timeout ends while it waits or runs (it may still be queued, so follow it with `lane wait`), a 130
-when it is cancelled. The limit is this machine's whole memory budget (total memory less `memoryReserveBytes`), also for a
-run that may go to a runner: when 1.5 x the peak is above it, one line says so and nothing is retried. A runner smaller
-than that keeps the second run queued until `--timeout`, or until it is cancelled. No retry for `--detach`, `--id`,
+is retried. Both runs share one `--timeout`. If the time has already run out after the first run, there is no retry.
+The second run supplies the exit code. If the caller's timeout expires while the second run is queued or running,
+`lane run` returns 75 and the ticket may still be live. Use `lane wait` to follow it. Cancellation returns 130.
+
+The retry is bounded by this machine's whole memory budget (total memory less `memoryReserveBytes`), even for a run
+that may go to a runner. If 1.5 x the peak is above that budget, `lane run` reports why it skips the retry. An active
+runner can reject a request above its own budget during preflight. A pull ticket that stays unclaimed can be withdrawn
+when its configured [queue timeout](pull-transport.md) expires. No retry for `--detach`, `--id`, `--json`,
 `--dispatch-key`, `--memory`, an exclusive run (the flag or the lane's `exclusive`), a sim, a nested run
 (`LANE_BROKER_LEASE` set), a lane with `rightSize: false`, or when `rightSizeFromHistory` is `false`. A test that writes
 outside its checkout may do so twice. A run whose main process was killed usually keeps no reason (see

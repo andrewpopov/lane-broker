@@ -415,6 +415,19 @@ test('a runner with smaller passing history keeps the retry reservation', async 
   assert.equal(retryLease.learnedMemoryBytes ?? retryLease.resources.memoryBytes, memoryBytes);
 });
 
+test('enabling retry in the lane config during execution leaves the first kill as the answer', async () => {
+  const load = await mutateSrcTree(MK, FAKE_KILL);
+  const eligibleConfig = JSON.stringify({ version: 1, lanes: { default: { weight: 1 } } });
+  for (const lane of [{ weight: 1, rightSize: false }, { weight: 1, class: 'sim' }]) {
+    const { res, runs } = await realRuns(load, {
+      lane,
+      command: (cwd) => `printf '%s\\n' '${eligibleConfig}' > "${path.join(cwd, '.lane-broker.json')}"; exit 137`,
+    });
+    assert.equal(res.code, 137, res.stderr);
+    assert.equal(runs, 1, res.stderr);
+  }
+});
+
 test('broken config after a memory kill preserves exit 137', async () => {
   const load = await mutateSrcTree(MK, FAKE_KILL);
   const { res, runs } = await realRuns(load, {
