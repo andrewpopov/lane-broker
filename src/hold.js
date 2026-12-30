@@ -3,7 +3,7 @@ import { brokerHome, loadEffectiveGlobalConfig, ConfigError } from './config.js'
 import { isEndTime } from './config-overlays.js';
 import { atomicWriteFile, paths, stateHome, withLock } from './state.js';
 import { holdKinds, holdSettingsFile, parseLength } from './hold-settings.js';
-import { HOLD_NAME_RE, holdProblem, holdSource, holdsFile, readHolds } from './hold-store.js';
+import { HOLD_NAME_RE, holdInForce, holdProblem, holdSource, holdsFile, readHolds } from './hold-store.js';
 
 /** PKG-746: `lane hold set|clear|list`. Exit 2 is a refusal, 1 a failed lock, read or write; neither changes anything. */
 
@@ -138,7 +138,8 @@ async function setHold(args, ctx) {
   }
   const { name, entry } = asked;
   const outcome = await rewrite('set', ctx, (store) => {
-    const old = store.holds.get(name);
+    const found = store.holds.get(name);
+    const old = found && holdInForce(found, now) ? found : undefined;
     if (old && old.reason === entry.reason) return { exitCode: 2, message: `"${name}" is held already for "${old.reason}": a renewal needs a new --reason; nothing was written` };
     const next = old ? { ...entry, since: old.since, renewals: old.renewals + 1 } : entry;
     const entries = Object.entries(store.raw);

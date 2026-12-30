@@ -170,6 +170,18 @@ test('a renewal an hour later needs a new reason, keeps since and counts renewal
   assert.deepEqual(renewed.limits, { memoryReserveBytes: 2000 });
 });
 
+test('a lifted hold set again with the same reason starts new, and a --keep hold past its end is still a renewal', async () => {
+  const env = setup();
+  await setOk(env, set('graphics', '--memory-reserve', '12250000000', '--for', '1h'));
+  await setOk(env, set('graphics', '--memory-reserve', '12250000000', '--for', '1h'), { now: T0 + HOUR });
+  const again = fileHolds(env).graphics;
+  assert.deepEqual([again.since, again.end, again.renewals], [iso(T0 + HOUR), iso(T0 + 2 * HOUR), 0]);
+  assert.equal(effective(env, T0 + HOUR).config.memoryReserveBytes, 12250000000);
+  await setOk(env, set('kept', '--memory-reserve', '1000', '--for', '1h', '--keep'));
+  const kept = await hold(env, set('kept', '--memory-reserve', '1000', '--for', '1h', '--keep'), { now: T0 + 2 * HOUR });
+  assert.equal(kept.exitCode, 2);
+});
+
 test('a hold weaker than config.json changes nothing: 8 GB from config.json beside a 4 GB hold', async () => {
   const env = setup();
   writeGlobalConfig(env.home, { memoryReserveBytes: 8 * GB });
