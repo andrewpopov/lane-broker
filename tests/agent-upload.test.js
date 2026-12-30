@@ -7,6 +7,9 @@ import { recordingFetch, happens, scenarioSuite } from './agent-run-harness.js';
 import { agentPaths } from '../src/agent/store.js';
 import { sha256Hex } from '../src/s3-presign.js';
 import { RUNNER_SHUTDOWN_REASON } from '../src/state.js';
+import { proofMs } from './helpers/mutant-module.js';
+
+const TICKET_FINISHED = 'the ticket is finished';
 
 const ARTIFACT_BYTES = Buffer.from('artifact bytes\n');
 const storeArtifacts = (dir) => {
@@ -79,7 +82,9 @@ const scenarios = {
     const ticket = await rw.submit({ code: 'process.exit(0)' });
     const agent = await rw.agent({ load, fetchImpl, timing: { uploadRetryMs: 600 } });
     const row = await rw.claimed(ticket);
-    await happens('the ticket is finished', async () => (await w.ticket(ticket.id)).state === 'finished', 30_000);
+    // the claim comes long before the first PUT: the run to it keeps its full limit, and only the give-up after it is the named stop
+    await happens('the first log PUT failed', () => fetchImpl.count('PUT', '/log') >= 1, 30_000);
+    await happens(TICKET_FINISHED, async () => (await w.ticket(ticket.id)).state === 'finished', proofMs(load, 30_000, TICKET_FINISHED));
     const final = await w.ticket(ticket.id);
     assert.match(final.result.uploadError, /PUT lane-out\/a1\/.*answered 500/);
     assert.equal(final.result.logSha256, undefined);
@@ -115,7 +120,7 @@ const canaries = [
   ['an upload that never answers is cut off at the upload budget with uploadError, and uploadSince is on disk before the first PUT is answered', UPLOAD, ['{ signal, deadlineMs: Math.max(1, remainingMs()) }', '{ signal }']],
   ['a pulled ticket runs end to end, and its outputs are PUT under the host prefix the queue and the runner both derive', UPLOAD, ['`${host}/${ticketId}/e${epoch}/${name}`', '`${ticketId}/e${epoch}/${name}`']],
   ['stored artifacts are spooled to a temp file and PUT under the same prefix, with their hash and size in the finish', UPLOAD, ['await put(\'artifacts\', artifactsFile)', 'await put(\'artifacts\', artifactsFile.replace(/spool$/, "none"))'], /ENOENT/],
-  ['a log PUT that keeps failing finishes with uploadError once uploadRetryMs has passed, and still finishes the ticket', 'agent/execution.js', ['if (remainingMs() <= 0) uploadError = err.message;', 'if (false) uploadError = err.message;']],
+  ['a log PUT that keeps failing finishes with uploadError once uploadRetryMs has passed, and still finishes the ticket', 'agent/execution.js', ['if (remainingMs() <= 0) uploadError = err.message;', 'if (false) uploadError = err.message;'], { stopsAt: TICKET_FINISHED }],
   ['a job stopped by a host shutdown is finished within shutdownUploadMs when its upload never answers', 'agent/execution.js', ['[RUNNER_SHUTDOWN_REASON, RUNNER_SHUTDOWN_UNPROVEN_REASON].includes(result.reason) ? this.timing.shutdownUploadMs : this.timing.uploadRetryMs', 'this.timing.uploadRetryMs']],
 ];
 

@@ -147,6 +147,9 @@ by a sleep that assumes the host got somewhere: PR CI shards run on runners 3x s
 Waits in a break-it test (a canary) keep their full limit, so a slow setup never counts as the expected failure. Only the
 one wait where every canary of its scenario stops takes `proofMs(load, ms)` (`tests/helpers/mutant-module.js`): `ms` for
 the real tree, at most 5 s times the machine's scale for a mutated one (PKG-778).
+A wait where only some canaries of the scenario stop is a named stop: `proofMs(load, ms, '<text>')`, and the canary entry ends
+with `{ stopsAt: '<text>' }`, so the wait is short for that canary alone and the others still get past it at the full limit
+(PKG-777). That canary must fail with the wait's own message, and is red when it fails at another wait or the text names no wait.
 
 The scale, perf and soak tests live in `tests/heavy/` and run with `npm run test:heavy`, not
 `npm test`: claim latency at 60,000 queued jobs, the Postgres lock-order soak and the 8×200 mutex

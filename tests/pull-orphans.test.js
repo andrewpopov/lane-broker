@@ -4,7 +4,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { readAttempt } from '../src/attempts.js';
 import { ensureStateDirs, paths } from '../src/state.js';
-import { freshEnv } from './helpers.js';
+import { freshEnv, scaledMs } from './helpers.js';
+import { proofMs } from './helpers/mutant-module.js';
 import { ARTIFACT_PATH, artifactsStream, definePullSuite, pullFixture } from './helpers/pull-fixture.js';
 import { tid } from './lane-dispatch-fixture.js';
 
@@ -132,7 +133,7 @@ const SCENARIOS = {
     const startedAt = Date.now();
     const swept = await Promise.race([
       sweepOrphans(fx.state, { globalCfg: GLOBAL_CFG, force: true, deadlineMs: 1500, pullContext: (ticket) => fx.ctx({ generation: ticket.generation, queue: hanging }) }),
-      sleep(15_000).then(() => assert.fail('the sweep hung on a queue that never answers')),
+      sleep(scaledMs(proofMs(load, 15_000))).then(() => assert.fail('the sweep hung on a queue that never answers')),
     ]);
     assert.ok(Date.now() - startedAt < 6000, `the sweep returned after ${Date.now() - startedAt}ms`);
     assert.deepEqual(swept.results.map((r) => [r.id, r.state]), [[fx.id, 'unreachable']]);

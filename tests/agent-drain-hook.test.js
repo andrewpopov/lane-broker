@@ -4,11 +4,13 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { makeTmpDir } from './helpers/tmp.js';
 import { SLEEP, gatedQuery, happens, scenarioSuite, sleep } from './agent-run-harness.js';
+import { proofMs } from './helpers/mutant-module.js';
 import { readAgentStatus } from '../src/agent/store.js';
 
 const DRAIN = { BOSUN_DRAIN_ID: 'drain-1', BOSUN_DRAIN_MODE: 'interrupt', BOSUN_DRAIN_REASON: 'deploy' };
 const hookOf = (load, rw) => async (verb, env = DRAIN) => (await load('agent/drain-hook.js')).drainHookCommand([verb], { remoteRoot: rw.root, env, loadConfig: () => ({ stateDir: rw.ctx.state, brokerHome: rw.ctx.home }) }).then((r) => r.exitCode);
 const drainsOf = (rw) => readAgentStatus(rw.root).drains;
+const DRAIN_LISTED = 'the agent status lists the drain id';
 
 const scenarios = {
   'under a bosun drain no ld_claim is sent while a running lane still finishes; after the lift claims resume': async (w, rw, load) => {
@@ -21,7 +23,7 @@ const scenarios = {
 
     assert.equal(await hook('--apply'), 0);
     assert.equal(await hook('--status'), 75, 'the agent has not ticked since the marker');
-    await happens('the agent status lists the drain id', () => drainsOf(rw)?.some((d) => d.owner === 'bosun' && d.id === 'drain-1'));
+    await happens(DRAIN_LISTED, () => drainsOf(rw)?.some((d) => d.owner === 'bosun' && d.id === 'drain-1'), proofMs(load, 15_000, DRAIN_LISTED));
     assert.equal(await hook('--status'), 0);
 
     const queued = await rw.submit({ code: SLEEP });
@@ -65,7 +67,7 @@ const scenariosMore = {
 const RUN = 'agent/run.js';
 const canaries = [
   ['under a bosun drain no ld_claim is sent while a running lane still finishes; after the lift claims resume', RUN, ['(() => isDraining(config.stateDir))', '(() => false)']],
-  ['under a bosun drain no ld_claim is sent while a running lane still finishes; after the lift claims resume', RUN, ['drains: drainsOf(config.stateDir), ', '']],
+  ['under a bosun drain no ld_claim is sent while a running lane still finishes; after the lift claims resume', RUN, ['drains: drainsOf(config.stateDir), ', ''], { stopsAt: DRAIN_LISTED }],
 ];
 
 const DRAIN_HOOK = 'agent/drain-hook.js';

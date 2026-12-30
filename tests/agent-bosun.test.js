@@ -10,6 +10,7 @@ import { paths, readJsonSafe } from '../src/state.js';
 import { readAgentStatus } from '../src/agent/store.js';
 import { holdLock, waitBlocked } from './lane-dispatch-fixture.js';
 import { backendPids } from './agent-harness.js';
+import { proofMs } from './helpers/mutant-module.js';
 
 const groupAlive = (pgid) => { try { process.kill(-pgid, 0); return true; } catch { return false; } };
 const leaseOf = (rw) => {
@@ -33,6 +34,11 @@ const scopeOptions = (calls, probe, extra = {}) => ({
 const stubProbe = (scope) => async () => scope;
 
 const gatedFinish = () => gatedQuery('ld_finish');
+
+// PKG-777: the named stops of this file's slowest canaries
+const PROBES_FAILED = 'the first probes failed';
+const TICK_WRITTEN = 'a tick with an empty queue was written';
+const CONFIGURED_WRITTEN = 'the first tick wrote the configured directory';
 
 const scenarios = {
   'a passing scope probe starts remote-exec as systemd-run --scope with a lane-exec unit and no quota, and the record keeps the supervisor pid': async (w, rw, load) => {
@@ -80,7 +86,7 @@ const scenarios = {
     const probe = async () => { probes += 1; return results[probes - 1] ?? { available: true, reason: 'ok' }; };
     const ticket = await rw.submit({ code: 'process.exit(0)' });
     const agent = await rw.agent({ load, textfileDir: dir, driverOptions: scopeOptions(calls, probe, { scopeRequired: true, scopeRetryMs: 300 }) });
-    await happens('the first probes failed', () => probes >= 2);
+    await happens(PROBES_FAILED, () => probes >= 2, proofMs(load, 15_000, PROBES_FAILED));
     assert.equal(agent.names().includes('ld_claim'), false, 'no claim while there is no scope');
     assert.equal(series(readProm(dir), 'lane_agent_scope_available'), '0');
     assert.equal(readAgentStatus(rw.root).claims, 'paused:no-scope', 'status says why claims are paused');
@@ -122,7 +128,7 @@ const scenarios = {
     process.env.BOSUN_TEXTFILE_DIR = dir;
     try {
       const agent = await rw.agent({ load });
-      await happens('a tick with an empty queue was written', () => Number(series(readProm(dir), 'lane_agent_claim_attempts_total{answer="none"}')) >= 1);
+      await happens(TICK_WRITTEN, () => Number(series(readProm(dir), 'lane_agent_claim_attempts_total{answer="none"}')) >= 1, proofMs(load, 15_000, TICK_WRITTEN));
       const idle = readProm(dir);
       assert.equal(series(idle, 'lane_agent_listen_up'), '1');
       assert.equal(series(idle, 'lane_agent_registered'), '1');
@@ -148,7 +154,7 @@ const scenarios = {
     process.env.BOSUN_TEXTFILE_DIR = bosun;
     try {
       const agent = await rw.agent({ load, textfileDir: undefined, config: { metricsTextfileDir: configured, pollMs: 30_000 } });
-      await happens('the first tick wrote the configured directory', () => series(readProm(configured), 'lane_agent_claims_total') === '0');
+      await happens(CONFIGURED_WRITTEN, () => series(readProm(configured), 'lane_agent_claims_total') === '0', proofMs(load, 15_000, CONFIGURED_WRITTEN));
       assert.deepEqual(fs.readdirSync(bosun), [], 'the bosun directory is not written when the config names one');
       const execId = rw.execId(await rw.claimed(await rw.submit({ code: SLEEP })));
       await happens('the tick that claimed it wrote its status, the synchronous step before its metrics write', () => readAgentStatus(rw.root).executions?.some((e) => e.execId === execId));
@@ -290,7 +296,7 @@ const scenarios = {
     const notDir = path.join(makeTmpDir('bosun-notdir-'), 'file');
     fs.writeFileSync(notDir, 'x');
     const agent = await rw.agent({ load, textfileDir: notDir });
-    await happens('the write failure is logged', () => rw.logs.some((line) => line.startsWith('metrics:')));
+    await happens('the write failure is logged', () => rw.logs.some((line) => line.startsWith('metrics:')), proofMs(load, 15_000));
     const row = await rw.claimed(await rw.submit({ code: 'process.exit(0)' }));
     await rw.untilGone(agent, rw.execId(row));
   },
@@ -313,11 +319,11 @@ const canaries = [
   ['a stop while an ld_start is already in flight leaves the record STARTING for the next agent to recover', EXEC, ['context.startSent !== true', 'true']],
   [pauseName, RUN, ["blocked ? `paused:${blocked}` : 'running'", "'running'"]],
   [pauseName, EXEC, ["return this.scopeRequired && !this.#scope.available ? 'no-scope' : null;", 'return null;']],
-  [pauseName, EXEC, ['this.now() - this.#scopeProbedAt < this.scopeRetryMs', 'this.#scopeKnown']],
+  [pauseName, EXEC, ['this.now() - this.#scopeProbedAt < this.scopeRetryMs', 'this.#scopeKnown'], { stopsAt: PROBES_FAILED }],
   [xdgName, RUN, [', ...userManagerEnv({ ...process.env, ...spawnEnv }, { platform })', '']],
-  [propName, RUN, ['        writeMetrics(tickAt);\n', '']],
+  [propName, RUN, ['        writeMetrics(tickAt);\n', ''], { stopsAt: TICK_WRITTEN }],
   [propName, RUN, ['listening: core.ld.listening', 'listening: false']],
-  [dirName, RUN, ['config.metricsTextfileDir ?? process.env.BOSUN_TEXTFILE_DIR', 'process.env.BOSUN_TEXTFILE_DIR']],
+  [dirName, RUN, ['config.metricsTextfileDir ?? process.env.BOSUN_TEXTFILE_DIR', 'process.env.BOSUN_TEXTFILE_DIR'], { stopsAt: CONFIGURED_WRITTEN }],
   [dirName, RUN, ['!textfileDir || tickAt - metricsWrittenAt < config.pollMs', '!textfileDir']],
   ['with no textfile directory the agent writes no file and logs no metrics error', RUN, ['if (!textfileDir || tickAt - metricsWrittenAt < config.pollMs) return;', 'if (false) return;'], /./],
   ['a textfile directory that is a regular file logs a metrics error each failure and claims carry on', RUN, ['log(`metrics: ${err.message}`);', '']],

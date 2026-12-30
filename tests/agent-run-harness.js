@@ -9,7 +9,7 @@ import { BIN, sleep, waitFor, scaledMs } from './helpers.js';
 import { makeTmpDir } from './helpers/tmp.js';
 import { startS3Stub, STUB_CREDS, STUB_REGION } from './helpers/s3-stub.js';
 import { setupRunner, makeHeader } from './helpers/remote-exec-fixture.js';
-import { assertCanaryFails, realSrc } from './helpers/mutant-module.js';
+import { assertCanaryFailsAt, realSrc } from './helpers/mutant-module.js';
 import { World, call, logins, openRepoMode, startDispatchCluster } from './lane-dispatch-fixture.js';
 import { agentPg, closeAgents } from './agent-harness.js';
 import { pgSkipOption } from './lane-db-harness.js';
@@ -26,6 +26,9 @@ export const HOST = 'a1';
 export const FAST_TIMING = {
   tickMs: 50, heartbeatMs: 300, killRetryMs: 200, errorRetryMs: 200, uploadRetryMs: 2500, backoff: { minMs: 20, maxMs: 100 },
 };
+
+/** A wait that ran out, as against a predicate that threw (a failed query): only the first may become the wait's named assertion (PKG-777). */
+const timedOut = (err) => err?.message === 'waitFor: timed out';
 
 const sha256Of = (bytes) => crypto.createHash('sha256').update(bytes).digest('hex');
 
@@ -126,16 +129,20 @@ export class RunnerWorld {
     return path.join(this.root, 'tickets', execId);
   }
 
-  /** The row once the queue has handed `ticket` to the agent. */
-  claimed(ticket, timeoutMs = 60_000) {
+  /** The row once the queue has handed `ticket` to the agent; `what`, when given, leads the message of a wait that ran out. */
+  claimed(ticket, timeoutMs = 60_000, what = null) {
     return waitFor(async () => {
       const row = await this.w.ticket(ticket.id);
       return row.epoch > 0 ? row : null;
-    }, { timeoutMs, intervalMs: 25 }).catch(() => assert.fail(`ticket ${ticket.id} was never claimed; log ${this.logs.join(' | ')}`));
+    }, { timeoutMs, intervalMs: 25 }).catch((err) => {
+      if (!timedOut(err)) throw err;
+      assert.fail(`${what === null ? '' : `${what}: `}ticket ${ticket.id} was never claimed; log ${this.logs.join(' | ')}`);
+    });
   }
 
   async untilGone(agent, execId, timeoutMs = 30_000) {
     await waitFor(() => !agent.core.table.get(execId), { timeoutMs, intervalMs: 25 }).catch((err) => {
+      if (!timedOut(err)) throw err;
       assert.fail(`${err.message}: record ${JSON.stringify(agent.core.table.get(execId))}; calls ${agent.names().join(',')}; log ${this.logs.join(' | ')}`);
     });
   }
@@ -199,11 +206,17 @@ export function recordingFetch(intercept = async () => undefined) {
 
 export const cutShort = () => new Response(new ReadableStream({ start(c) { c.enqueue(new Uint8Array(16)); c.error(new Error('terminated')); } }), { status: 200 });
 
-export const happens = (what, check, timeoutMs = 15_000) => waitFor(check, { timeoutMs, intervalMs: 25 }).then(() => true, () => false).then((ok) => assert.ok(ok, what));
+export const happens = (what, check, timeoutMs = 15_000) => waitFor(check, { timeoutMs, intervalMs: 25 }).then(() => undefined, (err) => {
+  if (!timedOut(err)) throw err;
+  assert.fail(what);
+});
+
+const isOptions = (value) => value !== null && typeof value === 'object' && !(value instanceof RegExp);
 
 /**
  * One describe of scenarios `(w, rw, load)` on a disposable Postgres. Each canary `[scenario name, file under src/, [from, to], expected?, assertionPattern?]` reruns
- * its scenario against a copy of the tree with that one guard removed, and the scenario must fail on its own assertion.
+ * its scenario against a copy of the tree with that one guard removed, and the scenario must fail on its own assertion. A canary entry may
+ * end with `{ stopsAt: '<text>' }` (PKG-777): the wait that takes `proofMs(load, ms, '<text>')` is short for that canary alone, and it must fail there.
  */
 export function scenarioSuite(title, { timeout = 300_000, scenarios, canaries = [] }) {
   describe(title, { skip: pgSkipOption, timeout: scaledMs(timeout) }, () => {
@@ -218,9 +231,11 @@ export function scenarioSuite(title, { timeout = 300_000, scenarios, canaries = 
       return [w, rw];
     };
     for (const [name, scenario] of Object.entries(scenarios)) test(name, async () => scenario(...await world(), realSrc));
-    for (const [name, file, mutation, expected, assertionPattern] of canaries) {
+    for (const [name, file, mutation, ...rest] of canaries) {
+      const { stopsAt } = isOptions(rest.at(-1)) ? rest.pop() : {};
+      const [expected = null, assertionPattern = null] = rest;
       test(`canary (${file}): with the guard removed, "${name}" fails on its own assertion`, async (t) => {
-        const failure = await assertCanaryFails(file, mutation, async (load) => scenarios[name](...await world(), load), expected, assertionPattern);
+        const failure = await assertCanaryFailsAt(file, mutation, async (load) => scenarios[name](...await world(), load), { expected, assertionPattern, stopsAt });
         t.diagnostic(`failed as expected: ${failure.message.split('\n')[0]}`);
       });
     }

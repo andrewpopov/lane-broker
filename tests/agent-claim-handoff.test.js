@@ -42,6 +42,11 @@ function scriptedSampler() {
 }
 
 const SLEEPS = 'setTimeout(() => {}, 120000)';
+// PKG-777: the named stops of this file's slowest canaries
+const GATE_CLOSED = 'the gate closed and the status says why';
+const ONE_CLEAN = 'one clean sample is counted and the gate stays closed';
+const FIRST_CLAIMED = 'the first ticket is claimed';
+const LOAD_CLOSED = 'the load gate is closed and the status says why';
 const SCHEDULE = { timezone: 'UTC', available: [{ days: ['mon'], from: '09:00', to: '10:00' }] };
 const MONDAY = (hh, mm) => Date.UTC(2026, 10, 16, hh, mm);
 
@@ -181,12 +186,12 @@ const scenarios = {
     try {
       const agent = await rw.agent({ load, deviceSampler, config: { deviceGates } });
       const gate = () => readAgentStatus(rw.root).deviceGates?.thermal;
-      await happens('the gate closed and the status says why', () => gate()?.closed === true && readAgentStatus(rw.root).claims === 'paused:thermal');
+      await happens(GATE_CLOSED, () => gate()?.closed === true && readAgentStatus(rw.root).claims === 'paused:thermal', proofMs(load, 15_000, GATE_CLOSED));
       await sleep(400);
       assert.equal(agent.names().includes('ld_claim'), false, 'no claim while the gate is closed');
       assert.equal((await w.ticket(ticket.id)).epoch, 0);
       readings.pressureLevel = 0;
-      await happens('one clean sample is counted and the gate stays closed', () => gate()?.consecutiveOk === 1);
+      await happens(ONE_CLEAN, () => gate()?.consecutiveOk === 1, proofMs(load, 15_000, ONE_CLEAN));
       assert.deepEqual([gate().closed, gate().reading.pressureLevel, agent.names().includes('ld_claim')], [true, 0, false]);
       release();
       await rw.claimed(ticket);
@@ -264,8 +269,8 @@ const scenarios = {
     const [first, second] = [await rw.submit({ code: SLEEPS }), await rw.submit({ code: SLEEPS })];
     await rw.agent({ load, deviceSampler, config: { deviceGates } });
     const gate = () => readAgentStatus(rw.root).deviceGates?.load;
-    await rw.claimed(first);
-    await happens('the load gate is closed and the status says why', () => gate()?.closed === true && readAgentStatus(rw.root).claims === 'paused:load');
+    await rw.claimed(first, proofMs(load, 60_000, FIRST_CLAIMED), FIRST_CLAIMED);
+    await happens(LOAD_CLOSED, () => gate()?.closed === true && readAgentStatus(rw.root).claims === 'paused:load', proofMs(load, 15_000, LOAD_CLOSED));
     assert.deepEqual([gate().reading.load5PerCore, gate().reading.busyFraction], [2.5, 0.95]);
     await sleep(500);
     assert.equal((await w.ticket(second.id)).epoch, 0, 'one execution is running, so the hot host takes no more');
@@ -310,15 +315,15 @@ const holdName = 'a closed thermal gate holds while the sampler fails or reads n
 const liveName = 'thresholds are re-read from the broker config on each sample: an edit restarts the countdown and leaves the gate closed';
 const hotName = 'a hot busy host: an idle runner still claims one ticket, then takes no more while it runs one, and resumes after openSamples clean samples';
 const canaries = [
-  [hotName, CLAIMS, ['return closedGateReason(deviceGates, { idle });', 'return closedGateReason(deviceGates);']],
-  [hotName, 'agent/run.js', ["idle: !core.table.all().some((r) => r.subphase !== 'DONE')", 'idle: true']],
+  [hotName, CLAIMS, ['return closedGateReason(deviceGates, { idle });', 'return closedGateReason(deviceGates);'], { stopsAt: FIRST_CLAIMED }],
+  [hotName, 'agent/run.js', ["idle: !core.table.all().some((r) => r.subphase !== 'DONE')", 'idle: true'], { stopsAt: LOAD_CLOSED }],
   [hotName, 'device-gates.js', ['if (state.consecutiveOk >= openSamples) {', 'if (state.consecutiveOk >= 1) {']],
   ['near the load limit the claim round takes one ticket per tick', 'agent/run.js', ['      if (loadApproaching(deviceGates, deviceGatesConfig) && now() - hotClaimAt < config.pollMs) return;\n', '']],
   [holdName, 'device-gates.js', ['state.closed && GATES[name].informative(gateCfg, reading)', 'state.closed']],
   [liveName, 'agent/run.js', ['    reloadDeviceGatesConfig();\n    let sample', '    let sample']],
-  [gateName, CLAIMS, ['return closedGateReason(deviceGates, { idle });', 'return null;']],
+  [gateName, CLAIMS, ['return closedGateReason(deviceGates, { idle });', 'return null;'], { stopsAt: GATE_CLOSED }],
   [gateName, 'agent/run.js', ['        await refreshDeviceGates();\n', '']],
-  [gateName, 'device-gates.js', ['if (state.consecutiveOk >= openSamples) {', 'if (state.consecutiveOk >= 1) {']],
+  [gateName, 'device-gates.js', ['if (state.consecutiveOk >= openSamples) {', 'if (state.consecutiveOk >= 1) {'], { stopsAt: ONE_CLEAN }],
   ['the req is persisted before ld_claim is called, and a claimed answer leaves a FETCHING record and no pending req', CLAIMS, ['if (!pending) writePendingClaim(remoteRoot, req);', '']],
   ['a claim whose answer was lost is replayed under the same req however old it is, and adopts exactly one ticket', CLAIMS, ['const req = pending?.req ?? randomUUID();', 'const req = randomUUID();']],
   ['a crash after the record and before the pending delete: the replay adopts the record unchanged', CLAIMS, ['if (!core.table.get(execId)) core.table.put(', 'core.table.put(']],

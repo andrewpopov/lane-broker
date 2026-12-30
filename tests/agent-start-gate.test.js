@@ -4,7 +4,8 @@ import fs from 'node:fs';
 import { call, claim, holdLock, logins, waitBlocked } from './lane-dispatch-fixture.js';
 import { agentPg, backendPids } from './agent-harness.js';
 import { recordingFetch, happens, scenarioSuite } from './agent-run-harness.js';
-import { proofMs } from './helpers/mutant-module.js';
+import { proofMs, realSrc } from './helpers/mutant-module.js';
+import { STOP_SETTLE_MS } from '../src/agent/run.js';
 
 const oneOffer = () => { let given = false; return () => (given++ ? null : { freeCpu: 8, freeMem: 4e9 }); };
 const STREAM = '/lane-snap/streams/';
@@ -99,7 +100,8 @@ const scenarios = {
     const seed = await openAgentCore({ remoteRoot: rw.root, config: { pg: agentPg(w), schedule: null }, version: 't', log: () => {} });
     seed.table.put({ ...newExecutionRecord(claimed), subphase: 'OUTBOX', outbox: { kind: 'release', proof: 'never-started' } });
     await seed.close();
-    const agent = await rw.agent({ load, figures: () => null });
+    // a copy's record stays in OUTBOX once the proving wait is over, and its stop would wait the full settle for it at clean-up
+    const agent = await rw.agent({ load, figures: () => null, stopSettleMs: load === realSrc ? STOP_SETTLE_MS : 0 });
     const execId = `${claimed.id}.e${claimed.epoch}`;
     await rw.untilGone(agent, execId, proofMs(load, 30_000));
     assert.deepEqual(agent.callsTo('ld_release').map((a) => a[3]), ['never-started']);

@@ -46,11 +46,46 @@ export async function mutateSrcTree(file, mutation) {
 const realUrl = (module) => new URL(`../../src/${module}`, import.meta.url).href;
 export const realSrc = Object.assign((module) => import(realUrl(module)), { url: realUrl, laneBin: fileURLToPath(new URL('../../bin/lane.js', import.meta.url)) });
 
+const PROOF_MS = 5_000;
+
 /**
  * The limit for the one wait that proves a canary: `ms` for the real tree, at most 5 s for a mutated one (the caller's `waitFor` still
  * scales it). Only a wait where every canary of its scenario stops takes this; setup, process starts and cleanup keep their full limit.
+ * With `at` (PKG-777) the wait is a named stop: it is short only for the canary whose `load.stopsAt` is that text, and full for the
+ * real tree and for every other canary of the scenario, which must get past it.
  */
-export const proofMs = (load, ms) => (load === realSrc ? ms : Math.min(ms, 5_000));
+export function proofMs(load, ms, at) {
+  if (load === realSrc) return ms;
+  if (at === undefined) return Math.min(ms, PROOF_MS);
+  (load.askedStops ??= new Set()).add(at);
+  return load.stopsAt === at ? Math.min(ms, PROOF_MS) : ms;
+}
+
+/**
+ * Why a canary with a named stop proves nothing, or null: its `stopsAt` must be the text of a wait that asked `proofMs(load, ms, stopsAt)`,
+ * and its failure must be that wait's, so a canary that fails at another (full-limit) wait is red.
+ */
+export function namedStopProblem({ stopsAt, asked, failure }) {
+  if (stopsAt === undefined) return null;
+  const message = String(failure?.message);
+  const first = message.split('\n')[0];
+  if (!asked?.has(stopsAt)) return `the named stop "${stopsAt}" was never asked for by a proofMs(load, ms, "${stopsAt}") of this scenario; it failed at: ${first}`;
+  if (!message.includes(stopsAt)) return `the canary was to stop at "${stopsAt}" but stopped at another wait: ${first}`;
+  return null;
+}
+
+/** `assertCanaryFails`; with `stopsAt` the canary's load carries that named stop, and the canary must fail there (`namedStopProblem`). */
+export async function assertCanaryFailsAt(file, mutation, run, { expected = null, assertionPattern = null, stopsAt } = {}) {
+  let loaded;
+  const failure = await assertCanaryFails(file, mutation, async (load) => {
+    loaded = load;
+    if (stopsAt !== undefined) load.stopsAt = stopsAt;
+    return run(load);
+  }, expected, assertionPattern);
+  const problem = namedStopProblem({ stopsAt, asked: loaded?.askedStops, failure });
+  if (problem !== null) assert.fail(problem);
+  return failure;
+}
 
 /**
  * Runs `run(load)` against the mutated tree and demands that it fail on an assertion, or on an error whose message matches `expected`
