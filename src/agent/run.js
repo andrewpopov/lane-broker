@@ -8,6 +8,7 @@ import { writeAgentMetrics } from './metrics.js';
 import { openBudgetShadow } from './budget.js';
 import { userManagerEnv } from '../cpu-limit.js';
 import { loadApproaching, sampleDevice, updateDeviceGates } from '../device-gates.js';
+import { startSweeper } from './sweeper.js';
 
 export const STOP_SETTLE_MS = 45_000;
 
@@ -28,7 +29,7 @@ const LIVENESS_CALLS = new Set(['ld_claim', 'ld_heartbeat', 'ld_register']);
  * The broker's home and state directory come from `config` and replace whatever the environment says, here and in the lane processes this
  * agent spawns, so a supervisor's minimal environment and an operator's shell behave the same.
  */
-export async function startAgent({ remoteRoot, config, version, log = (line) => process.stderr.write(`${line}\n`), figures, draining, now = Date.now, timing, s3 = s3ClientOf(config.rustfs), spawnEnv = process.env, laneBin, Driver = ExecutionDriver, coreOptions = {}, textfileDir = config.metricsTextfileDir ?? process.env.BOSUN_TEXTFILE_DIR, stopSettleMs = STOP_SETTLE_MS, platform = process.platform, driverOptions = {}, tools, deviceSampler = (gates) => sampleDevice(gates, { platform }), budgetOptions = {} }) {
+export async function startAgent({ remoteRoot, config, version, log = (line) => process.stderr.write(`${line}\n`), figures, draining, now = Date.now, timing, s3 = s3ClientOf(config.rustfs), spawnEnv = process.env, laneBin, Driver = ExecutionDriver, coreOptions = {}, textfileDir = config.metricsTextfileDir ?? process.env.BOSUN_TEXTFILE_DIR, stopSettleMs = STOP_SETTLE_MS, platform = process.platform, driverOptions = {}, tools, deviceSampler = (gates) => sampleDevice(gates, { platform }), budgetOptions = {}, sweepOptions = {} }) {
   const brokerEnv = { LANE_BROKER_HOME: config.brokerHome, LANE_BROKER_STATE: config.stateDir, ...userManagerEnv({ ...process.env, ...spawnEnv }, { platform }) };
   Object.assign(process.env, brokerEnv);
   const readBrokerConfig = brokerConfigReader({ log });
@@ -62,6 +63,8 @@ export async function startAgent({ remoteRoot, config, version, log = (line) => 
   driver = new Driver({ core, remoteRoot, config, s3, timing, waker, log, spawnEnv: laneEnv, laneBin, draining: () => isDrainingNow() || firstWorkHold(config.firstWork, now()) !== null, now, onScopeChange: () => { poked = true; waker.poke(); }, ...driverOptions });
   driver.adoptAll();
   driver.watchScope();
+  // PKG-547: `lane gc` in a child process, hourly, also while draining, outside the schedule or needing an upgrade.
+  const sweeper = startSweeper({ remoteRoot, env: laneEnv, log, ...(laneBin ? { laneBin } : {}), ...sweepOptions });
   let stopped = false;
   let upgradeRequired = false;
   const claimAttempts = {};
@@ -168,6 +171,7 @@ export async function startAgent({ remoteRoot, config, version, log = (line) => 
     core, driver, done,
     /** Claims stop at once; in-flight claims and outbox finishes get `stopSettleMs` to settle; running lanes are left running. */
     async stop() {
+      sweeper.stop();
       stopped = true;
       waker.poke();
       await driver.close({ settleMs: stopSettleMs });
