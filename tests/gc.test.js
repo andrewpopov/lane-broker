@@ -4,13 +4,15 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
-import { freshEnv, writeGlobalConfig, laneRun, BIN, stripLogTimestamps } from './helpers.js';
+import { freshEnv, writeGlobalConfig, laneRun, laneSpawn, waitFor, BIN, stripLogTimestamps } from './helpers.js';
 import { makeTmpDir } from './helpers/tmp.js';
-import { EventEmitter } from 'node:events';
-import { gcRemoteTickets, gcLogsAndResults, maybeDailyGc, tmpBase, TMP_OWNER_FILE, removeAndWait, REMOVE_ARGS_MAX } from '../src/gc.js';
+import { EventEmitter, once } from 'node:events';
+import { gcCommand, gcLeaseTmpDirs, gcRemoteTickets, gcLogsAndResults, maybeDailyGc, tmpBase, TMP_OWNER_FILE, removeAndWait, REMOVE_ARGS_MAX } from '../src/gc.js';
 import { assertCanaryFails, realSrc } from './helpers/mutant-module.js';
+import { agentPaths } from '../src/agent/store.js';
 import { enqueue } from '../src/scheduler.js';
 import { writeLease } from '../src/lease.js';
+import { isPidAlive } from '../src/process-liveness.js';
 import { paths, atomicWriteFile, processStartTime, tombstonePath, ticketMarkerPaths, writeCancelMarkerFile, writeWithdrawMarkerFile, writeExpireMarkerFile } from '../src/state.js';
 import { appendRotatingLog, logAdmissionDecision, ADMISSION_LOG_MAX_BYTES } from '../src/admission.js';
 import { DEFAULT_GLOBAL_CONFIG, loadGlobalConfig } from '../src/config.js';
@@ -816,7 +818,7 @@ const removalNeverRan = async (load) => {
 test('PKG-547: a removal that never ran leaves the tmp dir as lb-dead-*', () => removalNeverRan(realSrc));
 
 test('canary: pushing the tmp dir without renameToDead leaves it in place when the removal never runs', async () => {
-  await assertCanaryFails('gc.js', ['doomedTmpDirs.push(renameToDead(tmpDir));', 'doomedTmpDirs.push(tmpDir);'], removalNeverRan);
+  await assertCanaryFails('gc.js', ['doomedTmpDirs.push(renameToDead(tmpDir, brokerRoot));', 'doomedTmpDirs.push(tmpDir);'], removalNeverRan);
 });
 
 // ---- PKG-547 review: an expired ticket whose tmp dir's owner cannot be looked at now ----
@@ -928,7 +930,7 @@ const leaseTmpPerHold = async (load, ctx) => {
 test('PKG-547: lane gc holds the broker lock for at most one batch of lease tmp dirs at a time', (ctx) => leaseTmpPerHold(realSrc, ctx));
 
 test('canary: an unbatched lease tmp sweep renames every dir under one lock hold', async (ctx) => {
-  await assertCanaryFails('gc.js', ['dryRun, ...(max === Infinity ? { batch, pause } : {}) });', 'dryRun });'], (load) => leaseTmpPerHold(load, ctx));
+  await assertCanaryFails('gc.js', ['dryRun, remove, ...(max === Infinity ? { batch, pause } : {}) });', 'dryRun, remove });'], (load) => leaseTmpPerHold(load, ctx));
 });
 
 // ---- PKG-547 review: one combined JSON object, after all three sweeps ----
@@ -961,4 +963,138 @@ test('PKG-547: lane gc prints one JSON object with dryRun, remote, logs and tmp 
   assert.equal(bad.code, 1);
   assert.equal(bad.stdout, '', 'no summary on a failure');
   assert.match(bad.stderr, /lane gc: .*refusing to collect/);
+});
+
+function reviewSetup(ctx) {
+  const f = setup();
+  const base = makeTmpDir('gc-review-tmp-');
+  const previous = process.env.LANE_BROKER_TMP_BASE;
+  process.env.LANE_BROKER_TMP_BASE = base;
+  ctx.after(() => {
+    if (previous === undefined) delete process.env.LANE_BROKER_TMP_BASE;
+    else process.env.LANE_BROKER_TMP_BASE = previous;
+  });
+  return { ...f, base, env: { ...f.env, LANE_BROKER_TMP_BASE: base } };
+}
+
+test('PKG-547 review: retired tmp cleanup requires proof for this broker root', async (ctx) => {
+  const { state, remoteRoot, base } = reviewSetup(ctx);
+  const unrelated = path.join(base, 'lb-dead-backup');
+  fs.mkdirSync(unrelated);
+  setAge(unrelated, DAY);
+  const other = path.join(base, 'lb-dead-0123456789ab');
+  fs.mkdirSync(other);
+  fs.writeFileSync(path.join(other, '.lane-broker-retired'), remoteRoot);
+  setAge(other, DAY);
+  const ticket = makeTicket(remoteRoot, { publisher: 'none', work: false, tmp: true });
+  const retired = [];
+  await gc(remoteRoot, state, { remove: (targets) => retired.push(...targets) });
+  assert.equal(retired.length, 1);
+  setAge(retired[0], DAY);
+  const summary = await gcLeaseTmpDirs(state, { now: NOW, remove: removeAndWait });
+  assert.deepEqual([summary.tmpDead, summary.tmpSkippedLive], [1, 2]);
+  assert.deepEqual(fs.readdirSync(base).sort(), [other, unrelated].map((dir) => path.basename(dir)).sort());
+  assert.equal(fs.existsSync(ticket.tmpDir), false);
+});
+
+test('PKG-547 review: outstanding or unreadable agent records hold expired results until settlement', async () => {
+  const { state, remoteRoot } = setup();
+  const ticket = makeTicket(remoteRoot, { id: `${crypto.randomUUID()}.e2`, publisher: 'none', ageMs: RETENTION + DAY });
+  const executions = agentPaths(remoteRoot).executions;
+  fs.mkdirSync(path.dirname(executions));
+  fs.writeFileSync(executions, 'cannot list');
+  assert.equal((await gc(remoteRoot, state)).skippedLive, 1);
+  fs.unlinkSync(executions);
+  fs.mkdirSync(executions);
+  const record = path.join(executions, `${ticket.id}.json`);
+  fs.writeFileSync(record, JSON.stringify({ subphase: 'RUNNING' }));
+  assert.equal((await gc(remoteRoot, state)).skippedLive, 1);
+  assert.ok(fs.existsSync(path.join(ticket.dir, 'result.json')));
+  fs.unlinkSync(record);
+  assert.equal((await gc(remoteRoot, state)).tickets, 1);
+  assert.equal(fs.existsSync(ticket.dir), false);
+});
+
+test('PKG-547 review: a transient tmp realpath error preserves the record for retry', async (ctx) => {
+  const { state, remoteRoot } = reviewSetup(ctx);
+  const ticket = makeTicket(remoteRoot, { publisher: 'none', tmp: true, ageMs: RETENTION + DAY });
+  const realpath = fs.realpathSync;
+  const fault = ctx.mock.method(fs, 'realpathSync', (file, ...args) => {
+    if (file === ticket.tmpDir) throw Object.assign(new Error('EIO'), { code: 'EIO' });
+    return realpath(file, ...args);
+  });
+  const first = await gc(remoteRoot, state);
+  fault.mock.restore();
+  assert.deepEqual([first.tickets, first.tmpSkipped], [0, 1]);
+  assert.equal(fs.readFileSync(path.join(ticket.dir, 'tmp-dir'), 'utf8'), ticket.tmpDir);
+  assert.equal((await gc(remoteRoot, state)).tickets, 1);
+  assert.equal(fs.existsSync(ticket.tmpDir), false);
+});
+
+test('PKG-547 review: CLI waits between lease removal batches and stops the active removal', async (ctx) => {
+  const { state, remoteRoot, base, env, home } = reviewSetup(ctx);
+  writeGlobalConfig(home, { remoteGcMaxExaminedPerRun: 1 });
+  for (const name of ['lb-a', 'lb-b']) {
+    const dir = path.join(base, name);
+    fs.mkdirSync(dir);
+    const marker = path.join(dir, TMP_OWNER_FILE);
+    fs.writeFileSync(marker, JSON.stringify({ kind: 'lease', root: fs.realpathSync(state), id: name, pid: 2147483647 }));
+    setAge(marker, DAY);
+  }
+  const shim = makeTmpDir('gc-review-sh-');
+  const pidFile = path.join(shim, 'pid');
+  fs.writeFileSync(path.join(shim, 'sh'), '#!/bin/sh\nsleep 60 &\nprintf "%s\\n" "$!" >> "$GC_TEST_PID_FILE"\nwait\n', { mode: 0o755 });
+  const child = laneSpawn(['gc', '--root', remoteRoot], { env: { ...env, PATH: `${shim}:${env.PATH}`, GC_TEST_PID_FILE: pidFile } });
+  const closed = once(child, 'close');
+  let stdout = '';
+  child.stdout.on('data', (chunk) => { stdout += chunk; });
+  try {
+    const removalPid = await waitFor(() => fs.existsSync(pidFile) && Number(fs.readFileSync(pidFile, 'utf8').split('\n')[0]), { timeoutMs: 5000 });
+    assert.ok(fs.existsSync(path.join(base, 'lb-b')), 'the next batch waits for the active removal');
+    child.kill('SIGTERM');
+    await waitFor(() => child.exitCode !== null || child.signalCode !== null, { timeoutMs: 5000 });
+    assert.deepEqual(await closed, [1, null]);
+    assert.equal(stdout, '');
+    await waitFor(() => !isPidAlive(removalPid), { timeoutMs: 5000 });
+  } finally {
+    child.kill('SIGKILL');
+    for (const pid of (fs.existsSync(pidFile) ? fs.readFileSync(pidFile, 'utf8').trim().split('\n').map(Number) : [])) {
+      if (pid <= 0 || !isPidAlive(pid)) continue;
+      try {
+        process.kill(pid, 'SIGKILL');
+      } catch (err) {
+        if (err.code !== 'ESRCH') throw err;
+      }
+    }
+    await closed;
+  }
+});
+
+test('PKG-547 review: failed removals leave trash and emit no CLI success summary', async (ctx) => {
+  const { state, remoteRoot } = reviewSetup(ctx);
+  const leftover = path.join(remoteRoot, 'gc-trash', 'leftover');
+  fs.mkdirSync(leftover, { recursive: true });
+  const lastRun = paths(state).gcLastRun;
+  atomicWriteFile(lastRun, '123');
+  const lines = [];
+  for (const [event, ...args] of [
+    ['error', new Error('cannot spawn sh')],
+    ['close', 1, null],
+    ['close', null, 'SIGKILL'],
+  ]) {
+    const remove = (targets) => removeAndWait(targets, { spawnFn: () => {
+      const child = new EventEmitter();
+      queueMicrotask(() => child.emit(event, ...args));
+      return child;
+    } });
+    const result = await gcCommand([], { remoteRoot, brokerRoot: state, cfg: DEFAULT_GLOBAL_CONFIG, remove, out: { write: (line) => lines.push(line) } });
+    assert.equal(result.exitCode, 1);
+    assert.deepEqual(lines, []);
+    assert.equal(fs.readFileSync(lastRun, 'utf8'), '123');
+    assert.ok(fs.existsSync(leftover));
+  }
+  const retry = await gcCommand([], { remoteRoot, brokerRoot: state, cfg: DEFAULT_GLOBAL_CONFIG, out: { write: (line) => lines.push(line) } });
+  assert.equal(retry.exitCode, 0);
+  assert.equal(lines.length, 1);
+  assert.equal(fs.existsSync(leftover), false);
 });

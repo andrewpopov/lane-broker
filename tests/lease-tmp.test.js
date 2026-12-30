@@ -289,9 +289,10 @@ test('LEASE_TMP_SWEEP_SYMLINK: a symlink named lb-* is never followed', async ()
   assert.equal(fs.existsSync(path.join(target, 'scratch')), true);
 });
 
-/** An lb-dead-* dir with NO marker, a read-only nested subtree and a mode-000 dir, its own mtime set `ageMs` back. */
-function deadDir(base, ageMs) {
+/** An lb-dead-* dir with a retirement marker, a read-only nested subtree and a mode-000 dir, its own mtime set `ageMs` back. */
+function deadDir(base, root, ageMs) {
   const dir = fs.mkdtempSync(path.join(base, 'lb-dead-'));
+  fs.writeFileSync(path.join(dir, '.lane-broker-retired'), fs.realpathSync(root));
   const nested = path.join(dir, 'a', 'b');
   fs.mkdirSync(nested, { recursive: true });
   fs.writeFileSync(path.join(nested, 'f'), 'x');
@@ -307,10 +308,10 @@ function deadDir(base, ageMs) {
   return dir;
 }
 
-test('LEASE_TMP_SWEEP_DEAD: an aged lb-dead-* dir with no marker and a read-only subtree is fully removed; a fresher one is kept', async () => {
+test('LEASE_TMP_SWEEP_DEAD: an aged lb-dead-* dir with retirement proof and a read-only subtree is fully removed; a fresher one is kept', async () => {
   const s = setup();
-  const stale = deadDir(s.tmpBase, 2 * HOUR);
-  const fresh = deadDir(s.tmpBase, 60_000);
+  const stale = deadDir(s.tmpBase, s.state, 2 * HOUR);
+  const fresh = deadDir(s.tmpBase, s.state, 60_000);
   const summary = await gcLeaseTmpDirs(s.state);
   assert.equal(summary.tmpDead, 1);
   assert.equal(fs.existsSync(fresh), true);
