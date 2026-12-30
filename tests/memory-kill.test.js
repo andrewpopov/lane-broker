@@ -130,6 +130,8 @@ async function retry(load, answers, { options = {}, limit = 64 * GiB, env = {} }
   let clock = 0;
   let limitCalls = 0;
   const run = async (opts) => {
+    const refused = opts.onRunConfig?.({ resolved: {}, globalCfg: { rightSizeFromHistory: true } });
+    if (refused) return refused;
     calls.push(opts);
     const answer = answers[calls.length - 1] ?? { exitCode: 0, result: { exit: 0, signal: null } };
     if (answer.ticket !== false) {
@@ -275,7 +277,7 @@ test('PKG-719: --detach, --id, --dispatch-key, --memory, --exclusive, a nested r
 for (const [name, [, , removed]] of Object.entries(NOT_COVERED)) {
   test(`canary: dropping the ${name} condition fails the not-covered test`, () => assertCanaryFails(MK, [removed, ''], (load) => notCoveredScenario(load, name)));
 }
-test('canary: dropping the retryLimit null check fails the not-covered test', () => assertCanaryFails(MK, ['  if (limit === null) return first;\n', ''], (load) => notCoveredScenario(load, 'retryLimit null')));
+test('canary: dropping the retryLimit null check fails the not-covered test', () => assertCanaryFails(MK, ['      if (limit === null) return first;\n', ''], (load) => notCoveredScenario(load, 'retryLimit null')));
 
 async function overLimitScenario(load) {
   const out = await retry(load, [{ exitCode: 1, result: killedAt(4 * GiB, 2 * GiB) }], { limit: 5 * GiB });
@@ -426,6 +428,39 @@ test('enabling retry in the lane config during execution leaves the first kill a
     assert.equal(res.code, 137, res.stderr);
     assert.equal(runs, 1, res.stderr);
   }
+});
+
+async function changeConfigAtResolution(attempt) {
+  const load = await mutateSrcTree(MK, FAKE_KILL);
+  const runFile = new URL(load.url('run.js'));
+  const resolve = '    resolved = resolveTicketConfig({ cwd, repo, lane, configRoot, repoIdentityOverride });';
+  const source = fs.readFileSync(runFile, 'utf8');
+  assert.equal(source.split(resolve).length, 2);
+  const excluded = JSON.stringify({ version: 1, lanes: { default: { weight: 1, rightSize: false } } });
+  fs.writeFileSync(runFile, source.replace(resolve, () => `    if (${attempt === 'first' ? '!memoryRetry' : 'memoryRetry'}) {
+      fs.writeFileSync(path.join(cwd, '.lane-broker.json'), ${JSON.stringify(excluded)});
+    }
+${resolve}`));
+  return load;
+}
+
+test('retry eligibility follows the first ticket config when it changes at resolution', async () => {
+  const load = await changeConfigAtResolution('first');
+  const eligible = JSON.stringify({ version: 1, lanes: { default: { weight: 1 } } });
+  const { res, runs } = await realRuns(load, {
+    command: (cwd) => `printf '%s\\n' '${eligible}' > "${path.join(cwd, '.lane-broker.json')}"; exit 137`,
+  });
+  assert.equal(res.code, 137, res.stderr);
+  assert.equal(runs, 1, res.stderr);
+  assert.doesNotMatch(res.stderr, /running it once more/);
+});
+
+test('a config opt-out at retry resolution leaves the first kill as the answer', async () => {
+  const load = await changeConfigAtResolution('retry');
+  const { res, runs } = await realRuns(load, { command: () => 'exit 137' });
+  assert.equal(res.code, 137, res.stderr);
+  assert.equal(runs, 1, res.stderr);
+  assert.doesNotMatch(res.stderr, /running it once more/);
 });
 
 test('broken config after a memory kill preserves exit 137', async () => {

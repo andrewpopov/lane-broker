@@ -16,7 +16,8 @@ import { writePending } from './pending.js';
 import { DISPATCH_KEY_HELD_ELSEWHERE_EXIT, dispatchKeyPullRefusal, heldTicketLine, isDispatchKey, liveHolder } from './dispatch-key.js';
 import { aliasShadow, lookupTicketByKey } from './ticket-by-key.js';
 import { PLACEMENT_MISMATCH_SQLSTATE, PLACEMENT_REFUSED_EXIT, PLACEMENT_UNREACHABLE_EXIT, PLACEMENT_USAGE_EXIT, PlacementUsageError, adoptsPlacement, canonicalPlacement, canonicalRunTags, hostPinTags, placementKeyOfView, placementPullRefusal, placementRefusal, resolvedPlacement } from './placement.js';
-import { timeoutBudget } from './run-budget.js';
+import { timeoutBudget, waitForStreamEnd } from './run-budget.js';
+export { waitForStreamEnd };
 import { QUEUE_CONNECT_TIMEOUT_MS, QUEUE_PROBE, QUEUE_QUERY_TIMEOUT_MS } from './queue-client.js';
 import { enqueueAckFile } from './pull-enqueue.js';
 import { awaitKeyedEnqueue, heldLocally } from './keyed-enqueue.js';
@@ -56,38 +57,6 @@ export function parseDuration(spec) {
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-/** Await a readable stream reaching 'end'/'close'. Bounded by IDLE time, not total time: a stream that never ends
- *  (shouldn't happen -- the supervisor has already exited by the time this is called) can't hang `lane run` forever
- *  (BRAIN-308), but one still delivering bytes -- a big tail, a slow reader, a loaded machine -- is never cut off
- *  with output unread in the pipe (BRAIN-453). Only time spent readable and flowing counts as idle: a stream paused by
- *  its destination's backpressure is waiting on the consumer, not quiet. */
-export function waitForStreamEnd(stream, idleMs = 2000) {
-  if (!stream || stream.readableEnded || stream.destroyed) return Promise.resolve();
-  return new Promise((resolve) => {
-    const tickMs = Math.max(1, Math.min(50, Math.floor(idleMs / 4)));
-    let idle = 0;
-    let last = Date.now();
-    const done = () => {
-      clearInterval(ticker);
-      stream.off('data', onData);
-      resolve();
-    };
-    const onData = () => {
-      idle = 0;
-    };
-    const ticker = setInterval(() => {
-      const now = Date.now();
-      if (stream.readableFlowing === true && stream.readableLength === 0) idle += now - last;
-      last = now;
-      if (idle >= idleMs) done();
-    }, tickMs);
-    stream.on('data', onData);
-    stream.once('end', done);
-    stream.once('close', done);
-    stream.once('error', done);
-  });
 }
 
 /** BRAIN-552: the approval a parsed committed `.lane-broker.json` gives `lane`. An explicit lane with no cpuCores claims its weight, as resolveTicketResources does. */
@@ -364,6 +333,8 @@ export async function runCommand({
   // supervisor is spawned, so before any child can start). Returning
   // `false` aborts the run without ever spawning the supervisor.
   onTicketCreated,
+  // PKG-719: inspect the resolved submission config, with an optional early outcome.
+  onRunConfig,
   // PKG-402 (`lane remote-exec` only): `{transport, ticket, runner}` of the dispatch that brought this job here, for the ran-on record.
   dispatchedAs,
 }) {
@@ -384,11 +355,18 @@ export async function runCommand({
     resolved = resolveTicketConfig({ cwd, repo, lane, configRoot, repoIdentityOverride });
   } catch (err) {
     if (err instanceof ConfigError) {
+      const refused = onRunConfig?.({ error: err });
+      if (refused) return refused;
       process.stderr.write(`lane run: ${err.message}\n`);
       return { exitCode: 64 };
     }
     throw err;
   }
+  // Keep the normal global config fallback and tell the retry check if it was used.
+  let configError;
+  const globalCfg = reloadGlobalConfig(undefined, { onError: (err) => { configError = err; } });
+  const refused = onRunConfig?.({ resolved, globalCfg, error: configError });
+  if (refused) return refused;
   const { configSource } = resolved;
   // BRAIN-713: on the ticket and on every history row this invocation writes (the cached-pass and known-red rows included)
   const configProvenance =
@@ -475,10 +453,6 @@ export async function runCommand({
     return { exitCode: 64 };
   }
   const weight = weightOverride ?? resolved.weight;
-  // A bad/missing global config must never block enqueueing a lane — it
-  // degrades to the default `laneNice`, the same fallback shape
-  // reloadGlobalConfig gives the supervisor's own polling loop.
-  const globalCfg = reloadGlobalConfig(undefined);
   const nice = resolved.nice ?? globalCfg.laneNice;
   // BRAIN-319: eligible for the supervisor to attempt a remote runner. A nested run (LANE_BROKER_LEASE inherited) never goes remote: it
   // reuses the ancestor's lease below or is itself the remote-exec child of an already-remote run (I5: a runner never re-dispatches).
