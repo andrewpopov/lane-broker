@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import { isIP } from 'node:net';
 import { ensureStateDirs, paths, readJsonSafe } from './state.js';
 import { readLease, NOT_FOUND_GRACE_MS } from './lease.js';
 import { listQueue } from './scheduler.js';
@@ -25,6 +26,49 @@ async function reconcileOrphan(root, id, deadline, pullContext) {
   return reconcileRemoteAttempt(root, id, { globalCfg: config, deadlineMs: RECONCILE_SSH_DEADLINE_MS, deadlineAt: deadline ?? undefined, pullContext });
 }
 
+const REASON_MAX_CHARS = 500;
+// Consume a whole token, including quoted segments and escaped whitespace.
+const QUOTED = String.raw`(?:'(?:[^'\\]|\\(?:[\s\S]|$))*(?:'|$)|"(?:[^"\\]|\\(?:[\s\S]|$))*(?:"|$))`;
+const VALUE = String.raw`(?:${QUOTED}|\\(?:[\s\S]|$)|[^\s'"\\])*`;
+const FIELD = String.raw`(?:[a-z_]*password|(?:pg)?(?:hostaddr|host|port|dbname|database|username|user|role|passfile|sslkey|sslcert|sslrootcert|service|servicefile))`;
+const SENSITIVE_RE = new RegExp([
+  String.raw`\b(${FIELD})\s*=\s*${VALUE}`,
+  String.raw`("${FIELD}")\s*:\s*${VALUE}`,
+  String.raw`\b(user|role|database|host)\s+${QUOTED}`,
+  String.raw`(?<![a-z0-9+.-])[a-z0-9+.-]+://\S*`,
+].join('|'), 'gi');
+
+function redactAddress(token) {
+  if (isIP(token)) return '[removed]';
+  const address = /[.:]$/.test(token) ? token.slice(0, -1) : token;
+  const bracketed = /^\[([^\]]+)\](?::\d+)?$/.exec(address);
+  if (isIP(address)
+    || (bracketed && isIP(bracketed[1]))
+    || /^localhost$/i.test(address)
+    || /^(?:[a-z0-9-]+\.)+[a-z0-9-]+(?::\d+)?$/i.test(address)
+    || /^[a-z0-9-]+:\d+$/i.test(address)) return '[removed]';
+  return token;
+}
+
+/** PKG-791: a stored refusal reason as one safe line: no URL, connection value or password, no line break, at most 500 characters. */
+export function cleanReason(text) {
+  // Drain reasons also strip OSC and CSI before normalizing control characters.
+  // Keep the full text until redaction is complete.
+  const cleaned = String(text)
+    .replace(/(?:\x1b\]|\x9d)[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c)?/g, '')
+    .replace(/(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]?/g, '')
+    .replace(/\x1b[ -/]*[0-~]/g, '')
+    .replace(/[\p{Cc}\u2028\u2029]+/gu, ' ')
+    .replace(SENSITIVE_RE, (_match, assignment, json, name) => {
+      if (assignment) return `${assignment}=[removed]`;
+      if (json) return `${json}:"[removed]"`;
+      if (name) return `${name} [removed]`;
+      return '[url removed]';
+    })
+    .replace(/\[[\w:.%\-]+\](?::\d+)?|[\w:.%\-]+/g, redactAddress);
+  return [...cleaned].slice(0, REASON_MAX_CHARS).join('');
+}
+
 /** The exit `lane wait` reports for a published result. A reconciled-as-lost result (exit 75) says why on stderr (BRAIN-594). */
 function resultExit(id, result) {
   if (isSuperseded(result)) {
@@ -37,6 +81,9 @@ function resultExit(id, result) {
   }
   if (result.reconciled && result.reason) {
     process.stderr.write(`lane wait: ${id} was settled as lost (${result.reason}${result.lostDetail ? `: ${result.lostDetail}` : ''}); the job's outcome is unknown\n`);
+  } else if (result.exit !== 0 && typeof result.error === 'string' && result.error.trim()) {
+    // PKG-791: a run refused before the queue (or whose command could not start) stores why; say it in the caller's own output
+    process.stderr.write(`lane wait: ${id}: ${cleanReason(result.error.trim())}\n`);
   }
   return { exitCode: result.exit ?? 1 };
 }
