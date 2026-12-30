@@ -1017,6 +1017,64 @@ function reviewSetup(ctx) {
   return { ...f, base, env: { ...f.env, LANE_BROKER_TMP_BASE: base } };
 }
 
+function writeLeaseTmpOwner(dir, state, pid = 2147483647) {
+  const marker = path.join(dir, TMP_OWNER_FILE);
+  fs.writeFileSync(marker, JSON.stringify({ kind: 'lease', root: fs.realpathSync(state), id: crypto.randomUUID(), pid }));
+  setAge(marker, DAY);
+}
+
+test('PKG-547 review: lease batches skip vanished dirs, replacement owners and refreshed markers', async (ctx) => {
+  const { state, base } = reviewSetup(ctx);
+  const dirs = ['lb-a', 'lb-b', 'lb-c', 'lb-d', 'lb-e', 'lb-f'].map((name) => path.join(base, name));
+  const [, reused, vanished, changed, refreshed, replacedMarker] = dirs;
+  for (const dir of dirs) {
+    fs.mkdirSync(dir);
+    writeLeaseTmpOwner(dir, state);
+  }
+  let paused = false;
+  const pause = async () => {
+    if (paused) return;
+    paused = true;
+    fs.renameSync(reused, path.join(base, 'former-lease'));
+    fs.mkdirSync(reused);
+    writeLeaseTmpOwner(reused, state, process.pid);
+    fs.rmSync(vanished, { recursive: true });
+    writeLeaseTmpOwner(changed, state, process.pid);
+    setAge(path.join(refreshed, TMP_OWNER_FILE), 0);
+    const marker = path.join(replacedMarker, TMP_OWNER_FILE);
+    fs.renameSync(marker, `${marker}.old`);
+    fs.copyFileSync(`${marker}.old`, marker);
+    setAge(marker, DAY);
+  };
+  const summary = await gcLeaseTmpDirs(state, { now: NOW, batch: 1, pause, remove: removeAndWait });
+  assert.deepEqual([summary.tmpDirs, summary.tmpSkippedLive], [1, 5]);
+  assert.deepEqual(fs.readdirSync(base).sort(), ['former-lease', 'lb-b', 'lb-d', 'lb-e', 'lb-f']);
+  for (const dir of [reused, changed, refreshed, replacedMarker]) {
+    assert.equal(fs.existsSync(path.join(dir, '.lane-broker-retired')), false);
+  }
+});
+
+test('PKG-547 review: an owned mode 0555 tmp root can be retired and removed', async (ctx) => {
+  const { state, remoteRoot, base } = reviewSetup(ctx);
+  const ticket = makeTicket(remoteRoot, { publisher: 'none', tmp: true, ageMs: RETENTION + DAY });
+  fs.chmodSync(ticket.tmpDir, 0o555);
+  const remove = async (targets) => {
+    const retired = targets.find((target) => path.dirname(target) === base);
+    assert.ok(retired);
+    assert.ok(fs.statSync(retired).mode & 0o200, 'owner can write the retired tmp root');
+    await removeAndWait(targets);
+  };
+  try {
+    if (process.getuid() !== 0) assert.throws(() => fs.accessSync(ticket.tmpDir, fs.constants.W_OK), { code: 'EACCES' });
+    const summary = await gc(remoteRoot, state, { remove });
+    assert.deepEqual([summary.tickets, summary.tmpSkipped], [1, 0]);
+    assert.equal(fs.existsSync(ticket.dir), false);
+    assert.deepEqual(fs.readdirSync(base), []);
+  } finally {
+    if (fs.existsSync(ticket.tmpDir)) fs.chmodSync(ticket.tmpDir, 0o755);
+  }
+});
+
 test('PKG-547 review: retired tmp cleanup requires proof for this broker root', async (ctx) => {
   const { state, remoteRoot, base } = reviewSetup(ctx);
   const unrelated = path.join(base, 'lb-dead-backup');
@@ -1095,6 +1153,7 @@ test('PKG-547 review: CLI waits between lease removal batches and stops the acti
     await waitFor(() => child.exitCode !== null || child.signalCode !== null, { timeoutMs: 5000 });
     assert.deepEqual(await closed, [1, null]);
     assert.equal(stdout, '');
+    assert.ok(fs.existsSync(path.join(base, 'lb-b')), 'interruption leaves later batches untouched');
     await waitFor(() => !isPidAlive(removalPid), { timeoutMs: 5000 });
   } finally {
     child.kill('SIGKILL');
@@ -1108,6 +1167,62 @@ test('PKG-547 review: CLI waits between lease removal batches and stops the acti
     }
     await closed;
   }
+});
+
+test('PKG-547 review: persistent removal failures leave later batches and sweeps running', async (ctx) => {
+  const { state, remoteRoot, base } = reviewSetup(ctx);
+  const first = makeTicket(remoteRoot, { id: NEW_ID, publisher: 'none', tmp: true, ageMs: RETENTION + DAY });
+  const last = makeTicket(remoteRoot, { id: LAST_ID, publisher: 'none', ageMs: RETENTION + DAY });
+  const trash = path.join(remoteRoot, 'gc-trash');
+  const blocked = path.join(trash, 'blocked');
+  fs.mkdirSync(blocked, { recursive: true });
+  for (let i = 0; i < REMOVE_ARGS_MAX - 2; i += 1) fs.mkdirSync(path.join(trash, `left-${i}`));
+  const { logs, gcLastRun } = paths(state);
+  const log = path.join(logs, `${crypto.randomUUID()}.log`);
+  fs.mkdirSync(logs, { recursive: true });
+  fs.writeFileSync(log, 'old');
+  setAge(log, DEFAULT_GLOBAL_CONFIG.logRetentionMs + DAY);
+  atomicWriteFile(gcLastRun, '123');
+  for (const name of ['lb-a', 'lb-b']) {
+    const dir = path.join(base, name);
+    fs.mkdirSync(dir);
+    writeLeaseTmpOwner(dir, state);
+  }
+  const blockedLease = fs.readFileSync(path.join(base, 'lb-a', TMP_OWNER_FILE), 'utf8');
+  const blockedTargets = [];
+  const remove = (targets) => removeAndWait(targets, { spawnFn: (_cmd, args) => {
+    const child = new EventEmitter();
+    queueMicrotask(() => {
+      let code = 0;
+      for (const target of args.slice(3)) {
+        const leaseMarker = path.join(target, TMP_OWNER_FILE);
+        if (target === blocked || (fs.existsSync(leaseMarker) && fs.readFileSync(leaseMarker, 'utf8') === blockedLease)) {
+          blockedTargets.push(target);
+          code = 1;
+        } else {
+          fs.rmSync(target, { recursive: true, force: true });
+        }
+      }
+      child.emit('close', code);
+    });
+    return child;
+  } });
+  const lines = [];
+  const result = await gcCommand([], {
+    remoteRoot, brokerRoot: state, cfg: { ...DEFAULT_GLOBAL_CONFIG, remoteGcMaxExaminedPerRun: 1 },
+    pause: noPause, remove, out: { write: (line) => lines.push(line) },
+  });
+  assert.equal(result.exitCode, 1);
+  assert.deepEqual(lines, []);
+  assert.equal(fs.readFileSync(gcLastRun, 'utf8'), '123');
+  assert.equal(fs.existsSync(first.dir), false);
+  assert.equal(fs.existsSync(last.dir), false);
+  assert.equal(fs.existsSync(log), false);
+  assert.ok(blockedTargets.includes(blocked));
+  assert.deepEqual(fs.readdirSync(trash), ['blocked']);
+  const retiredLease = blockedTargets.find((target) => path.dirname(target) === base);
+  assert.ok(retiredLease);
+  assert.deepEqual(fs.readdirSync(base), [path.basename(retiredLease)]);
 });
 
 test('PKG-547 review: failed removals leave trash and emit no CLI success summary', async (ctx) => {

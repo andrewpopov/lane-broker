@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
-import { atomicWriteFile, isCancelled, isExecutionId, isExpired, isUuid, isWithdrawn, listJsonRecordsStrict, paths, readIfExists, readJsonSafe, stateHome, ticketMarkerPaths, tombstonePath, withLock } from './state.js';
+import { atomicWriteFile, fsyncDirectory, isCancelled, isExecutionId, isExpired, isUuid, isWithdrawn, listJsonRecordsStrict, paths, readIfExists, readJsonSafe, stateHome, ticketMarkerPaths, tombstonePath, withLock } from './state.js';
 import { isSupervisorAlive } from './lease.js';
 import { publisherEndedByRestart, readPublisherRecord } from './publisher-record.js';
 import { agentPaths } from './agent/store.js';
@@ -131,9 +131,30 @@ export function removeDetached(targets) {
   for (const child of spawnRemovals(targets, { detached: true, stdio: 'ignore' })) child.unref();
 }
 
+class GcInterruptedError extends Error {}
+
+function collectRemovalFailures() {
+  const errors = [];
+  return {
+    wrap: (remove) => async (input) => {
+      try {
+        await remove(input);
+      } catch (err) {
+        if (err instanceof GcInterruptedError) throw err;
+        errors.push(err);
+      }
+    },
+    throwIfFailed() {
+      if (errors.length === 1) throw errors[0];
+      if (errors.length > 1) throw new AggregateError(errors, errors.map((err) => err.message).join('; '));
+    },
+  };
+}
+
 /** PKG-547: delete with the same command and wait for each child to close; for `lane gc`, one batch after another. */
 export async function removeAndWait(targets, { spawnFn = spawn } = {}) {
-  for (const child of spawnRemovals(targets, { detached: true, stdio: 'ignore' }, spawnFn)) {
+  const failures = collectRemovalFailures();
+  const waitForRemoval = failures.wrap((child) => {
     // The shell and its chmod/find/rm children share a private process group.
     let interrupted = false;
     const stop = () => {
@@ -146,18 +167,17 @@ export async function removeAndWait(targets, { spawnFn = spawn } = {}) {
       }
     };
     process.on('SIGTERM', stop);
-    try {
-      await new Promise((resolve, reject) => {
-        child.once('error', reject);
-        child.once('close', (code, signal) => {
-          if (interrupted || code !== 0) reject(new Error(`GC removal failed (${signal ?? (interrupted ? 'interrupted' : `exit ${code}`)})`));
-          else resolve();
-        });
+    return new Promise((resolve, reject) => {
+      child.once('error', reject);
+      child.once('close', (code, signal) => {
+        if (interrupted) reject(new GcInterruptedError(`GC removal failed (${signal ?? 'interrupted'})`));
+        else if (code !== 0) reject(new Error(`GC removal failed (${signal ?? `exit ${code}`})`));
+        else resolve();
       });
-    } finally {
-      process.off('SIGTERM', stop);
-    }
-  }
+    }).finally(() => process.off('SIGTERM', stop));
+  });
+  for (const child of spawnRemovals(targets, { detached: true, stdio: 'ignore' }, spawnFn)) await waitForRemoval(child);
+  failures.throwIfFailed();
 }
 
 function ids(records) {
@@ -209,9 +229,10 @@ function statRealDirInBase(dir) {
 function markerStatOfRealTmpDir(dir) {
   const marker = path.join(dir, TMP_OWNER_FILE);
   try {
-    if (!statRealDirInBase(dir)) return null;
+    const dirStat = statRealDirInBase(dir);
+    if (!dirStat) return null;
     const stat = fs.lstatSync(marker, { throwIfNoEntry: false });
-    return stat?.isFile() ? { marker, stat } : null;
+    return stat?.isFile() ? { marker, stat, dirStat } : null;
   } catch {
     return null;
   }
@@ -268,7 +289,25 @@ export function createLeaseTmpDir({ root, id, pid, start }) {
 }
 
 function renameToDead(dir, root) {
-  atomicWriteFile(path.join(dir, RETIRED_FILE), fs.realpathSync(root), { fsync: true });
+  const stat = statRealDirInBase(dir);
+  if (!stat) throw new UnsafeGcPathError(`${dir} is no longer a real tmp directory`);
+  const rootReal = fs.realpathSync(root);
+  if (!(stat.mode & 0o200)) fs.chmodSync(dir, (stat.mode & 0o7777) | 0o200);
+  // Write inside the existing directory without creating parents if it disappeared.
+  const staged = path.join(dir, `.tmp-${crypto.randomBytes(6).toString('hex')}`);
+  const fd = fs.openSync(staged, 'wx');
+  try {
+    try {
+      fs.writeFileSync(fd, rootReal);
+      fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
+    fs.renameSync(staged, path.join(dir, RETIRED_FILE));
+    fsyncDirectory(dir);
+  } finally {
+    fs.rmSync(staged, { force: true });
+  }
   const dead = path.join(tmpBase(), `${DEAD_PREFIX}${crypto.randomBytes(6).toString('hex')}`);
   fs.renameSync(dir, dead);
   return dead;
@@ -492,7 +531,20 @@ export async function gcLogsAndResults(root, { retentionMs, maxFiles = Infinity,
   return summary;
 }
 
-// Candidates are screened outside the lock (a marker never changes); liveness is read and the rename done inside it, the rm after.
+function sameEntry(stat, original) {
+  return stat.dev === original.dev && stat.ino === original.ino;
+}
+
+function matchesLeaseTmpCandidate(dir, original, owner, now) {
+  const current = markerStatOfRealTmpDir(dir);
+  if (!current || !sameEntry(current.dirStat, original.dirStat) || !sameEntry(current.stat, original.stat)
+      || current.stat.ctimeMs !== original.stat.ctimeMs || now - current.stat.mtimeMs < HOUR_MS) return false;
+  const currentOwner = parseLeaseMarker(current.marker);
+  return currentOwner?.root === owner.root && currentOwner.id === owner.id
+    && currentOwner.pid === owner.pid && currentOwner.start === owner.start;
+}
+
+// Candidates are screened outside the lock, then rechecked and renamed inside it. Removal runs after release.
 // PKG-547: at most `batch` candidates per lock hold and `pause` between two holds, so a large sweep never keeps a claim's short
 // lock wait (PROBE_LOCK_WAIT_MS) out.
 export async function gcLeaseTmpDirs(root, { maxDirs = Infinity, now = Date.now(), dryRun = false, batch = Infinity, pause = async () => {}, remove = removeDetached } = {}) {
@@ -513,15 +565,16 @@ export async function gcLeaseTmpDirs(root, { maxDirs = Infinity, now = Date.now(
       else summary.tmpSkippedLive += 1;
       continue;
     }
-    // One guarded look at the marker gives both its path and its age; a second unguarded lstat could throw and end the sweep.
     const found = markerStatOfRealTmpDir(dir);
     const owner = found && parseLeaseMarker(found.marker);
     if (!owner || owner.root !== rootReal) continue;
     if (now - found.stat.mtimeMs < HOUR_MS) continue;
-    candidates.push({ dir, owner, dead: false });
+    candidates.push({ dir, owner, found, dead: false });
   }
   if (candidates.length === 0) return summary;
 
+  const failures = collectRemovalFailures();
+  const removeBatch = failures.wrap(remove);
   for (let start = 0; start < candidates.length && !summary.bounded; start += batch) {
     if (start > 0) await pause();
     const doomed = [];
@@ -529,9 +582,10 @@ export async function gcLeaseTmpDirs(root, { maxDirs = Infinity, now = Date.now(
       root,
       () => {
         const live = liveIds(root, { withAttempts: true });
-        for (const { dir, owner, dead } of candidates.slice(start, start + batch)) {
+        for (const { dir, owner, found, dead } of candidates.slice(start, start + batch)) {
           const supervisorAlive = () => !Number.isFinite(owner.pid) || isSupervisorAlive({ supervisorPid: owner.pid, supervisorStart: owner.start });
-          if (dead ? !isRetiredTmp(dir, rootReal, now) : live.has(owner.id) || supervisorAlive()) {
+          if (dead ? !isRetiredTmp(dir, rootReal, now)
+            : live.has(owner.id) || supervisorAlive() || !matchesLeaseTmpCandidate(dir, found, owner, now)) {
             summary.tmpSkippedLive += 1;
             continue;
           }
@@ -552,8 +606,9 @@ export async function gcLeaseTmpDirs(root, { maxDirs = Infinity, now = Date.now(
       },
       lockOptions,
     );
-    await remove(doomed);
+    await removeBatch(doomed);
   }
+  failures.throwIfFailed();
   return summary;
 }
 
@@ -599,16 +654,19 @@ export async function gcRemoteTicketsInBatches({ remoteRoot, brokerRoot, retenti
     // no tickets yet
   }
   const total = { tickets: 0, work: 0, examined: 0, skippedLive: 0, skippedMarker: 0, tmpSkipped: 0, bounded: false };
+  const failures = collectRemovalFailures();
+  const removeBatch = failures.wrap(remove);
   for (let start = 0; start === 0 || start < names.length; start += batch) {
     if (start > 0) await pause();
-    const part = await gcRemoteTickets({ remoteRoot, brokerRoot, retentionMs, dryRun, remove, names: names.slice(start, start + batch) });
+    const part = await gcRemoteTickets({ remoteRoot, brokerRoot, retentionMs, dryRun, remove: removeBatch, names: names.slice(start, start + batch) });
     for (const key of Object.keys(total)) if (key !== 'bounded') total[key] += part[key];
   }
+  failures.throwIfFailed();
   return total;
 }
 
 /** `lane gc [--root <remoteRoot>] [--dry-run] [--max <n>]`: every sweep, unbounded unless `--max` (then in batches), one JSON line out. */
-export async function gcCommand(args, { remoteRoot, cfg, brokerRoot = stateHome(), pause = () => sleep(GC_BATCH_PAUSE_MS), remove = removeAndWait, out = process.stdout }) {
+export async function gcCommand(args, { remoteRoot, cfg, brokerRoot = stateHome(), pause = () => sleep(GC_BATCH_PAUSE_MS), remove: removeTargets = removeAndWait, out = process.stdout }) {
   const dryRun = args.includes('--dry-run');
   const maxIdx = args.indexOf('--max');
   const max = maxIdx >= 0 ? Number(args[maxIdx + 1]) : Infinity;
@@ -617,12 +675,15 @@ export async function gcCommand(args, { remoteRoot, cfg, brokerRoot = stateHome(
     return { exitCode: 2 };
   }
   try {
+    const failures = collectRemovalFailures();
+    const remove = failures.wrap(removeTargets);
     const batch = Number.isInteger(cfg.remoteGcMaxExaminedPerRun) && cfg.remoteGcMaxExaminedPerRun > 0 ? cfg.remoteGcMaxExaminedPerRun : GC_BATCH_DEFAULT;
     const remote = max === Infinity
       ? await gcRemoteTicketsInBatches({ remoteRoot, brokerRoot, retentionMs: cfg.remoteTicketRetentionMs, batch, dryRun, pause, remove })
       : await gcRemoteTickets({ remoteRoot, brokerRoot, retentionMs: cfg.remoteTicketRetentionMs, maxTickets: max, dryRun, remove });
     const logs = await gcLogsAndResults(brokerRoot, { retentionMs: cfg.logRetentionMs, maxFiles: max, dryRun });
     const tmp = await gcLeaseTmpDirs(brokerRoot, { maxDirs: max, dryRun, remove, ...(max === Infinity ? { batch, pause } : {}) });
+    failures.throwIfFailed();
     if (!dryRun && !logs.bounded && !tmp.bounded) atomicWriteFile(paths(brokerRoot).gcLastRun, String(Date.now()));
     out.write(`${JSON.stringify({ dryRun, remote, logs, tmp })}\n`);
     return { exitCode: 0 };
