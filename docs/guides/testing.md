@@ -182,8 +182,8 @@ runs `scripts/test-shard.sh`, which lints and runs only the files `scripts/test-
 A shard re-runs its failed files once when there are at most 3 of them (`LANE_BROKER_RETRY_FAILED=1` in `scripts/test-run.sh`,
 the same once-only retry a release candidate gets), and passes if they go green, printing `test-run: FLAKY` with the
 files. PR CI has no flake retry of its own, so before this one timing flake in about 1,300 tests failed the whole check.
-A requested file counts as failed unless the run reported it green, so a file that crashed while loading or left early is
-retried by its own name, and a helper never is. A red leak guard is not retried. After a green retry the guard runs once
+A requested file counts as failed unless the run reported it green, so a file that crashed while loading, left early or
+exited red after its tests passed is retried by its own name, and a helper never is. A red leak guard is not retried. After a green retry the guard runs once
 more, and the run fails if it is red. `npm test` never retries.
 PR CI is batched (`prCi.batch: true`, `batchMaxSize: 4`, PKG-501): the train squashes up to 4 enrolled PRs onto the
 current main tip, tests that tree, and pushes exactly what it tested. A verdict on a PR's own stale base never lands:
@@ -194,7 +194,7 @@ the operator path; every other PR runs under main's copy of them.
 Given the train's re-run hint (`TRAIN_RERUN_FAILED=1`, `TRAIN_FAILED_FILES`) whose every line is an existing
 top-level `tests/*.test.js`, it lints and runs only those files instead; any other list runs as without it (PKG-298).
 A run of named files prints `train-ran-files: <path> ...`, green or red, which the train needs to trust a recheck. A run green only on its retry prints none (PKG-679).
-It names only a file whose every test ran, with at least one test and no skipped, todo or cancelled test (`scripts/ran-files-reporter.js`). A file that exits early is not named, and `NODE_OPTIONS` with a test filter names nothing. `zz-tmp-leak-guard` is never named, and a skip reported from a helper names nothing.
+It names only a file whose every test ran, with at least one test and no skipped, todo or cancelled test (`scripts/ran-files-reporter.js`). A file that exits early or fails as a whole is not named, and `NODE_OPTIONS` with a test filter names nothing. `zz-tmp-leak-guard` is never named, and a skip reported from a helper names nothing.
 Files go longest first to the shard with the least time so far, weighted by `tests/durations.json` (seconds
 per file, measured on a runner); a file missing from it counts as the median. Each shard runs its files through
 `scripts/test-run.sh` as `npm test` does: several at a time, then `zz-tmp-leak-guard` alone.

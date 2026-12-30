@@ -36,6 +36,8 @@ test('a file red once and green on its retry passes the run and is named FLAKY; 
 });
 
 const OK = "import { test } from 'node:test'; test('ok', () => {});\n";
+// Every test passes, then the process ends red: the file's summary is green.
+const EXITS_RED = "import { test } from 'node:test'; test('ok', () => {}); process.on('exit', () => { process.exitCode = 1; });\n";
 const RAN = /^train-ran-files:.*$/m;
 const named = (r) => r.stdout.match(/^train-ran-files:.*$/gm) ?? [];
 test('a run green at once and one red at the end name their files; one green on a retry does not', (t) => {
@@ -187,6 +189,7 @@ test('a red file with a test that did not finish, broke outside its tests or nev
     'late.test.js': `${T}test('a', () => { setTimeout(() => { throw new Error('late'); }, 10); }); test('b', () => new Promise((r) => setTimeout(r, 300)));\n`,
     'exit.test.js': `${T}test('ok', () => {}); test('x', async () => { await new Promise((r) => setTimeout(r, 300)); process.exit(1); }); test('y', () => {});\n`,
     'load.test.js': "throw new Error('load');\n",
+    'code.test.js': EXITS_RED,
   };
   red(run(checkout(t, files), Object.keys(files), false), ['ok.test.js']);
 });
@@ -199,6 +202,13 @@ test('the reporter names no file with a skipped suite, although its counts add u
   const names = async (events) => (await Array.fromAsync(ranFiles(events))).join('');
   assert.equal(await names([passed, summary]), 'tests/made-up.test.js\n');
   assert.equal(await names([passed, skipped, summary]), '');
+});
+
+test('the reporter names no red file without a failed test, although its counts add up', async () => {
+  const file = path.resolve('tests/made-up.test.js');
+  const passed = { type: 'test:pass', data: { file, name: 'ok', details: { type: 'test' } } };
+  const summary = { type: 'test:summary', data: { file, success: false, counts: { tests: 1, passed: 1, failed: 0 } } };
+  assert.equal((await Array.fromAsync(ranFiles([passed, summary]))).join(''), '');
 });
 
 test('a red run started without names prints no line', (t) => {
@@ -263,4 +273,11 @@ test('a file that crashes while loading fails the run beside a flaky one', (t) =
   const r = run(checkout(t, { 'a.test.js': flaky('a'), 'load.test.js': "throw new Error('load');\n" }), ['a.test.js', 'load.test.js']);
   assert.equal(r.status, 1, r.stdout + r.stderr);
   assert.match(r.stdout, /retrying once, the failed files only: tests\/a\.test\.js tests\/load\.test\.js$/m);
+});
+
+test('a file whose tests pass but whose process exits 1 fails the run beside a flaky one', (t) => {
+  const r = run(checkout(t, { 'a.test.js': flaky('a'), 'code.test.js': EXITS_RED }), ['a.test.js', 'code.test.js']);
+  assert.equal(r.status, 1, r.stdout + r.stderr);
+  assert.match(r.stdout, /retrying once, the failed files only: tests\/a\.test\.js tests\/code\.test\.js$/m);
+  assert.doesNotMatch(r.stdout, /FLAKY/);
 });

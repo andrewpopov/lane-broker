@@ -58,16 +58,21 @@ function gate(dir, part, { tier, changed, env = {} } = {}) {
 }
 
 const green = (r) => assert.equal(r.status, 0, r.out);
+const linted = (r) => assert.match(r.out, /^npm run lint$/m);
 const testFiles = (dir, sub = 'tests') => fs.readdirSync(path.join(dir, sub)).filter((n) => n.endsWith('.test.js')).map((n) => `${sub}/${n}`).sort();
 
 function everythingOnce(parts, expected) {
-  for (const r of parts) green(r);
+  for (const r of parts) {
+    green(r);
+    linted(r);
+  }
   assert.deepEqual(parts.flatMap((r) => r.ran).filter((f) => f !== LAST).sort(), expected.filter((f) => f !== LAST).sort());
 }
 
 test('a change to one source file: part 1 gets its tests and both guards, the leak guard last', (t) => {
   const r = gate(scratch(t), 1, { changed: ['src/a.js'] });
   green(r);
+  linted(r);
   assert.deepEqual(r.ran, ['tests/a.test.js', REQUIREMENTS, LAST]);
 });
 
