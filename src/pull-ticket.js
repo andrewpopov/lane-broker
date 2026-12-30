@@ -19,6 +19,7 @@ import { relayedSettlement, SPAWN_DEADLINE_REASON } from './reasons.js';
 import { atomicWriteJson, ensureDurableDir, fsyncDirectory, fsyncFile, isCancelled, LockTimeoutError, readJsonSafe, testHoldAt } from './state.js';
 import { lateReplaceRefusal, mayBeQueued, mayLeave, rowFinishedAt } from './left-attempt.js';
 import { CappedLogWriter, LOG_CAP_BYTES, publishAttemptTerminal } from './supervisor.js';
+import { queuedCancelSpan, withNeverClaimed } from './pull-publication.js';
 
 export const OBJECT_RETRY_PASSES = 5;
 export const DEFAULT_OBJECT_DEADLINE_MS = 20_000;
@@ -109,6 +110,7 @@ function entryFor(run, row, decision, extra = {}) {
     decision,
     ...(runnerResult ? { result: runnerResult } : {}),
     ...(finishedAt === undefined ? {} : { finishedAt }),
+    ...queuedCancelSpan(row, decision),
     ...(left ? { leftSubmittedAt: run.envelope?.publication?.createdAt ?? attempt.startedAt } : {}),
     ...extra,
   };
@@ -332,7 +334,7 @@ export const pullCancelledResult = (id, startedAt, runnerResult) => ({ ...remote
 
 function resultFor(run, attempt, entry, extra) {
   const { decision } = entry;
-  if (decision.kind === 'cancelled') return { ...pullCancelledResult(run.id, attempt.startedAt, entry.result), remoteCancelConfirmed: true, ...extra };
+  if (decision.kind === 'cancelled') return withNeverClaimed(entry, { ...pullCancelledResult(run.id, attempt.startedAt, entry.result), remoteCancelConfirmed: true, ...extra });
   if (decision.kind === 'lost') return { ...lostResult(run.id, attempt, decision.reason, decision.detail ?? decision.reason), exit: decision.exit, transport: 'pull', ...extra };
   return (run.buildFinishedResult ?? ((...args) => defaultFinishedResult(run, ...args)))(entry, attempt, extra);
 }
@@ -695,6 +697,7 @@ export async function runPullTicket(ctx) {
   const { pollMs, queueUnreachableAfterMs, localFallbackAfterMs } = settingsOf(ctx);
   let queueDownSince = null;
   let lastRowState = null;
+  let stopStepped = false;
   if (ctx.prepare) await preparePullTicketWithRetry(ctx);
   for (;;) {
     let step;
@@ -731,6 +734,12 @@ export async function runPullTicket(ctx) {
     if (step.state === 'gone' || step.state === 'stale') return { outcome: step.state };
     // PKG-708: `--leave`: the queue holds the test, so the supervisor ends here and publishes nothing; the attempt and any cancel marker stay for the reconcile
     if (ctx.leaveWhenQueued && mayLeave(step, readAttempt(ctx.root, ctx.id), ctx.cancelRequested?.() === true || isCancelled(ctx.root, ctx.id))) return { outcome: 'left' };
+    // PKG-797: a stop that arrived during this step, after it had looked for one, is sent at once, not a poll later: a fleet build kills the tree
+    // 5 s after it asks, and an aborted signal does not shorten the sleep. Once per run, so a step that cannot send it never spins
+    if (!stopStepped && ctx.cancelRequested?.() === true && readAttempt(ctx.root, ctx.id)?.pull?.cancel?.requestedAt === undefined) {
+      stopStepped = true;
+      continue;
+    }
     await sleep(step.next ?? settingsOf(ctx).pollMs);
   }
 }

@@ -55,6 +55,33 @@ export function pullFinishedResult(publication, { result, decision, host, accept
   };
 }
 
+const msOf = (value) => {
+  const ms = value == null ? NaN : new Date(value).getTime();
+  return Number.isFinite(ms) ? ms : undefined;
+};
+
+/**
+ * PKG-797: the queue's own creation and end of a row it cancelled while queued (`source` `queued`), both on the queue's clock, for the ledger
+ * entry: a result rebuilt later, without the attempt, dates the wait from them and never from when it was rebuilt. Empty for any other decision.
+ */
+export function queuedCancelSpan(row, decision) {
+  if (decision?.kind !== 'cancelled' || decision.source !== 'queued') return {};
+  const [queuedAt, queueEndedAt] = [msOf(row?.created_at), msOf(row?.finished_at)];
+  return { ...(queuedAt === undefined ? {} : { queuedAt }), ...(queueEndedAt === undefined ? {} : { queueEndedAt }) };
+}
+
+/**
+ * PKG-797: a cancel the queue recorded while the ticket waited, at epoch 0 (only a claim raises it, a return to the queue keeps it), proves no
+ * machine ever took the ticket: the result says `neverClaimed: true`, and `waitedMs` is the queue's own span, left out when the entry does not
+ * carry it. Every other result is returned as it is; a missing field means "not known".
+ */
+export function withNeverClaimed(entry, result) {
+  if (entry?.decision?.kind !== 'cancelled' || entry.decision.source !== 'queued' || entry.epoch !== 0) return result;
+  const { waitedMs: _sinceAttempt, ...rest } = result;
+  const known = Number.isFinite(entry.queuedAt) && Number.isFinite(entry.queueEndedAt);
+  return { ...rest, neverClaimed: true, ...(known ? { waitedMs: Math.max(0, entry.queueEndedAt - entry.queuedAt) } : {}) };
+}
+
 /** The step-context fields a settling pull ticket publishes through; one definition for the supervisor that wrote the block and every recovery caller that reads it. */
 export function publicationBindings(root, publication) {
   const enriched = { ...publication.enriched, logPath: publication.logPath, resultPath: publication.resultPath, createdAt: publication.createdAt };
