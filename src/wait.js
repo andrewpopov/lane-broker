@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import { isIP } from 'node:net';
 import { ensureStateDirs, paths, readJsonSafe } from './state.js';
 import { readLease, NOT_FOUND_GRACE_MS } from './lease.js';
 import { listQueue } from './scheduler.js';
@@ -26,20 +27,45 @@ async function reconcileOrphan(root, id, deadline, pullContext) {
 }
 
 const REASON_MAX_CHARS = 500;
-// a value: quoted (single or double, backslash escapes allowed) or bare up to whitespace or a separator
-const VALUE = String.raw`(?:'(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*"|[^\s,;&'"}]+)`;
-const URL_RE = /\b[a-z][a-z0-9+.-]*:\/\/[^\s"'<>]*/gi;
-// libpq keyword form (`host=db user=worker dbname=q password = 'two words'`) and env/assignment forms such as PGPASSWORD=
-const KEYWORD_RE = new RegExp(String.raw`\b([a-z_]*password|host|hostaddr|port|dbname|user|passfile|sslkey|service)\s*=\s*${VALUE}`, 'gi');
-const JSON_PASSWORD_RE = new RegExp(String.raw`("[a-z_]*password")\s*:\s*${VALUE}`, 'gi');
+// Consume a whole token, including quoted segments and escaped whitespace.
+const QUOTED = String.raw`(?:'(?:[^'\\]|\\(?:[\s\S]|$))*(?:'|$)|"(?:[^"\\]|\\(?:[\s\S]|$))*(?:"|$))`;
+const VALUE = String.raw`(?:${QUOTED}|\\(?:[\s\S]|$)|[^\s'"\\])*`;
+const FIELD = String.raw`(?:[a-z_]*password|(?:pg)?(?:hostaddr|host|port|dbname|database|username|user|role|passfile|sslkey|sslcert|sslrootcert|service|servicefile))`;
+const SENSITIVE_RE = new RegExp([
+  String.raw`\b(${FIELD})\s*=\s*${VALUE}`,
+  String.raw`("${FIELD}")\s*:\s*${VALUE}`,
+  String.raw`\b(user|role|database|host)\s+${QUOTED}`,
+  String.raw`(?<![a-z0-9+.-])[a-z0-9+.-]+://\S*`,
+].join('|'), 'gi');
+
+function redactAddress(token) {
+  if (isIP(token)) return '[removed]';
+  const address = /[.:]$/.test(token) ? token.slice(0, -1) : token;
+  const bracketed = /^\[([^\]]+)\](?::\d+)?$/.exec(address);
+  if (isIP(address)
+    || (bracketed && isIP(bracketed[1]))
+    || /^localhost$/i.test(address)
+    || /^(?:[a-z0-9-]+\.)+[a-z0-9-]+(?::\d+)?$/i.test(address)
+    || /^[a-z0-9-]+:\d+$/i.test(address)) return '[removed]';
+  return token;
+}
 
 /** PKG-791: a stored refusal reason as one safe line: no URL, connection value or password, no line break, at most 500 characters. */
 export function cleanReason(text) {
+  // Drain reasons also strip OSC and CSI before normalizing control characters.
+  // Keep the full text until redaction is complete.
   const cleaned = String(text)
-    .replace(URL_RE, '[url removed]')
-    .replace(JSON_PASSWORD_RE, '$1:"[removed]"')
-    .replace(KEYWORD_RE, '$1=[removed]')
-    .replace(/\r\n|[\r\n\u2028\u2029]/g, ' ');
+    .replace(/(?:\x1b\]|\x9d)[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c)?/g, '')
+    .replace(/(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]?/g, '')
+    .replace(/\x1b[ -/]*[0-~]/g, '')
+    .replace(/[\p{Cc}\u2028\u2029]+/gu, ' ')
+    .replace(SENSITIVE_RE, (_match, assignment, json, name) => {
+      if (assignment) return `${assignment}=[removed]`;
+      if (json) return `${json}:"[removed]"`;
+      if (name) return `${name} [removed]`;
+      return '[url removed]';
+    })
+    .replace(/\[[\w:.%\-]+\](?::\d+)?|[\w:.%\-]+/g, redactAddress);
   return [...cleaned].slice(0, REASON_MAX_CHARS).join('');
 }
 

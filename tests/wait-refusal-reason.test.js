@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { laneRun, writeRepoConfig } from './helpers.js';
+import { laneRun, waitFor, writeRepoConfig } from './helpers.js';
 import { setup, tmpDir, markerCmd } from './remote-harness.js';
 import { readJsonSafe, paths } from '../src/state.js';
 
@@ -34,6 +34,7 @@ async function refusedRun() {
   writeRepoConfig(ctx.repoDir, { version: 1, lanes: { default: { weight: 1 } } });
   refuse(ctx);
   const id = await detach(ctx, markerCmd(path.join(tmpDir('marker'), 'where'), 0));
+  await waitFor(() => readJsonSafe(resultFile(ctx, id)));
   refusedCtx = ctx;
   refusedId = id;
   return { ctx, id };
@@ -108,6 +109,42 @@ test('a URL that crosses character 500 leaves no part of itself', async () => {
   const [line] = waitLines(res.stderr).map((l) => l.slice(`lane wait: ${id}: `.length));
   for (const word of ['postgres', 'secret', 'db.example', 'lane_queue_db', 'user:']) assert.ok(!line.includes(word), line);
   assert.ok(line.includes('a'.repeat(490)), line);
+});
+
+test('password assignments redact punctuation and quoted segments through the end of the token', async () => {
+  const { ctx } = await refusedRun();
+  const id = storedLike(ctx, {
+    error: `pull dispatch unavailable: password=abc,commaSecret PGPASSWORD=,leadingSecret password = 'two words';&suffixSecret "host":"private host",jsonSecret password=bare\\ escapedSecret timed out`,
+  });
+  const res = await wait(ctx, id);
+  assert.equal(res.code, 76, res.stderr);
+  assert.deepEqual(waitLines(res.stderr), [
+    `lane wait: ${id}: pull dispatch unavailable: password=[removed] PGPASSWORD=[removed] password=[removed] "host":"[removed]" password=[removed] timed out`,
+  ]);
+});
+
+test('queue diagnostics preserve the failure while redacting addresses and quoted names', async () => {
+  const { ctx } = await refusedRun();
+  const id = storedLike(ctx, {
+    error: `pull dispatch unavailable: connect ECONNREFUSED 10.0.0.5:5432, 10.0.0.6, fd00::1, [fd00::2]:5432, queue.internal; password authentication failed for user "worker" role 'reader' database "queue data" host "private host"`,
+  });
+  const res = await wait(ctx, id);
+  assert.equal(res.code, 76, res.stderr);
+  assert.deepEqual(waitLines(res.stderr), [
+    `lane wait: ${id}: pull dispatch unavailable: connect ECONNREFUSED [removed], [removed], [removed], [removed], [removed]; password authentication failed for user [removed] role [removed] database [removed] host [removed]`,
+  ]);
+});
+
+test('terminal escapes and controls are stripped while the refusal reason survives', async () => {
+  const { ctx } = await refusedRun();
+  const id = storedLike(ctx, {
+    error: 'pull dispatch unavailable: file changed size on disk\x1b[2J\x1b]8;;https://private.example\x1b\\\x9b31m\x1b(B\x00\x7f while reading',
+  });
+  const res = await wait(ctx, id);
+  assert.equal(res.code, 76, res.stderr);
+  assert.deepEqual(waitLines(res.stderr), [
+    `lane wait: ${id}: pull dispatch unavailable: file changed size on disk  while reading`,
+  ]);
 });
 
 test('a reason with line breaks and over 500 characters is one line of at most 500 characters, exit unchanged', async () => {
