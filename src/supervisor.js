@@ -2702,7 +2702,7 @@ async function main() {
       stderrForward?.write(message);
     } else {
       // PKG-715: last, so a deadline, a cancel or a watchdog wins; before finish(), so the line reaches the saved log
-      result = settleMemoryKill(result, { lease: readLease(root, ticket.id), memoryPeak, reservedBytes: started.lease.resources?.memoryBytes, write: (line) => { logWriter.write(line); stderrForward?.write(line); } });
+      result = settleMemoryKill(result, { lease: readLease(root, ticket.id), memoryPeak, reservedBytes: started.lease.learnedMemoryBytes ?? started.lease.resources?.memoryBytes, write: (line) => { logWriter.write(line); stderrForward?.write(line); } });
     }
     await logWriter.finish();
     // Flush the forward pipes before exiting (BRAIN-308) -- process.exit()
@@ -2712,8 +2712,7 @@ async function main() {
     if (stdoutForward) await stdoutForward.drain();
     if (stderrForward) await stderrForward.drain();
     if (leaseTmpDir) retireLeaseTmpDir(leaseTmpDir, { root, id: ticket.id });
-    // Test seam: lets a test land a `lane cancel` after the child ended, before the result is written (BRAIN-364).
-    await testHoldAt('local-finalize');
+    await testHoldAt('local-finalize'); // BRAIN-364: cancel after child exit, before writing the result.
 
     // BRAIN-319 P2 (Codex re-review): `writeResult` only WRITES -- no
     // `process.exit` in here. The old `writeAndExit` called `process.exit`

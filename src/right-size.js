@@ -148,8 +148,8 @@ export function memoryGrant({ ticket, cfg, needs, memoryInfo, others, now = Date
  * Pure: whether a ticket's memory may be learned where it runs: the global and the lane's switch are on, the run is not exclusive, and
  * the ticket's memory is the lane's own declared figure (at the lane's weight, not a `--weight`), not one someone chose.
  */
-export function learnsMemory({ cfg, resolved, exclusive, memoryBytes }) {
-  if (!cfg.rightSizeFromHistory || resolved.rightSize === false || exclusive) return false;
+export function learnsMemory({ cfg, resolved, exclusive, memoryBytes, memoryRetry }) {
+  if (memoryRetry || !cfg.rightSizeFromHistory || resolved.rightSize === false || exclusive) return false;
   const own = resolveTicketResources({ weight: resolved.weight, memoryBytes: resolved.memoryBytes ?? undefined, defaultMemoryBytesPerWeight: cfg.defaultMemoryBytesPerWeight }).memoryBytes;
   return memoryBytes === own;
 }

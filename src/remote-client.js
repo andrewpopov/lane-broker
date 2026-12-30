@@ -1230,21 +1230,17 @@ export async function dispatchRemote(opts) {
 
 /** The exec header for one dispatch: the single place its fields and their omission rules live (the have-query adds `repoIdentity` afterwards). */
 export function buildExecHeader({
-  runner, ticketId, generation, repoKey, lane, weight, cpuCores, memoryBytes, argv, relCwd, remoteDeps, remoteSetup, remoteDepsCache,
+  runner, ticketId, generation, repoKey, lane, weight, cpuCores, memoryBytes, memoryRetry, argv, relCwd, remoteDeps, remoteSetup, remoteDepsCache,
   remoteDepsCacheRootScriptsSafe, remoteDepsCacheKeyFiles, remoteDepsCacheKeyFilesCoverInstallScripts, remoteArtifacts, remoteArtifactsOn, minCpuCores,
   maxExecutionCpuCores, queueTimeoutMs, noProgressTimeoutMs, silenceTimeoutMs, deadlineMs, deadlineSource, laneClass, classEnforcement, priorityRequested, priorityAccruedMs, group, maxConcurrent,
 }) {
-  // BRAIN-320 S1c (1d): the protocol this dispatch speaks is derived here,
-  // from `needsProtocol2`, and nowhere else -- `header.protocol` is the
-  // single source `encodeSnapshot` serializes and `expected.protocol` (below)
-  // binds the fetched result against. remoteDeps/remoteSetup only ever ride
-  // in the header when they are actually present (undefined, never null --
-  // a protocol-1 header must never carry either key at all, see
-  // remote-runner.js's `validateHeaderFields`).
+  // The header binds both snapshot encoding and result validation to this protocol.
+  // Protocol 1 omits remoteDeps and remoteSetup (BRAIN-320).
   const protocol = needsProtocol2({ remoteDeps, remoteSetup }) ? 2 : 1;
   const header = { protocol, ticketId, generation, repoKey, lane, weight, cpuCores, memoryBytes, argv, relCwd };
   // BRAIN-597: the runner's name in THIS submitter's config, exported to the command as LANE_BROKER_RUNNER (additive; an older runner ignores it).
   header.runnerName = runner.name;
+  if (memoryRetry === true) header.memoryRetry = true;
   // BRAIN-901: exported as LANE_BROKER_RUNNER_SPEED_FACTOR so a repo can scale test time budgets (additive; an older runner ignores it).
   if (runner.speedFactor !== undefined) header.runnerSpeedFactor = runner.speedFactor;
   if (protocol === 2) {
@@ -1303,7 +1299,7 @@ async function dispatchOnce(opts) {
     minCpuCores,
     maxExecutionCpuCores,
     maxConcurrent,
-    memoryBytes,
+    memoryBytes, memoryRetry,
     argv,
     ticketId,
     generation,
@@ -1415,7 +1411,7 @@ async function dispatchOnce(opts) {
   if (abortSignal && abortSignal.aborted) return { outcome: 'cancelled' };
 
   const header = buildExecHeader({
-    runner, ticketId, generation, repoKey, lane, weight, cpuCores, memoryBytes, argv, relCwd, remoteDeps, remoteSetup, remoteDepsCache,
+    runner, ticketId, generation, repoKey, lane, weight, cpuCores, memoryBytes, memoryRetry, argv, relCwd, remoteDeps, remoteSetup, remoteDepsCache,
     remoteDepsCacheRootScriptsSafe, remoteDepsCacheKeyFiles, remoteDepsCacheKeyFilesCoverInstallScripts, remoteArtifacts, remoteArtifactsOn, minCpuCores,
     maxExecutionCpuCores, queueTimeoutMs, noProgressTimeoutMs, silenceTimeoutMs, deadlineMs, deadlineSource, laneClass, classEnforcement, priorityRequested, priorityAccruedMs, group, maxConcurrent,
   });

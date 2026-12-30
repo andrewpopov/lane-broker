@@ -339,11 +339,16 @@ async function main() {
       }
       // PKG-719: once more with more memory after a memory kill; off with either right-size switch, for an exclusive and for a sim lane
       const retryLimit = () => {
-        const cfg = loadGlobalConfig();
-        if (!cfg.rightSizeFromHistory) return null;
-        const resolved = resolveTicketConfig({ cwd: process.cwd(), repo: opts.repo, lane: opts.lane });
-        if (resolved.rightSize === false || resolved.exclusive || resolved.class === 'sim') return null;
-        return exclusiveBudget(detectResourceCapacity(), cfg).memoryBudgetBytes;
+        try {
+          const cfg = loadGlobalConfig();
+          if (!cfg.rightSizeFromHistory) return null;
+          const resolved = resolveTicketConfig({ cwd: process.cwd(), repo: opts.repo, lane: opts.lane });
+          if (resolved.rightSize === false || resolved.exclusive || resolved.class === 'sim') return null;
+          return exclusiveBudget(detectResourceCapacity(), cfg).memoryBudgetBytes;
+        } catch (err) {
+          write(`lane run: skipping memory retry: ${err.message}\n`);
+          return null;
+        }
       };
       const readResult = (id) => readJsonSafe(path.join(paths(stateHome()).results, `${id}.json`));
       const write = (line) => process.stderr.write(line);

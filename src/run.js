@@ -278,7 +278,7 @@ export async function runCommand({
   cpuOverride,
   minCpuOverride,
   maxExecutionCpuCoresOverride,
-  memoryOverride,
+  memoryOverride, memoryRetry,
   noProgressTimeoutOverride,
   silenceTimeoutOverride,
   // BRAIN-940: `--deadline` (raw text, validated here); the lane's `deadlineMs` and the global are the other ways in
@@ -729,6 +729,7 @@ export async function runCommand({
     return { exitCode: 64 };
   }
 
+  // One clock for --timeout across alias lookup, acknowledgement and the foreground wait.
   const budget = timeoutBudget(timeoutMs, retryDeadlineAt === undefined ? Date.now() : retryDeadlineAt - timeoutMs);
   const timedOut = (what) => {
     process.stderr.write(`lane run: waited ${timeoutMs}ms, not failed: ${what}\n`);
@@ -930,7 +931,7 @@ export async function runCommand({
     ...configProvenance,
     weight,
     resources,
-    ...(learnsMemory({ cfg: globalCfg, resolved, exclusive, memoryBytes: declaredResources.memoryBytes }) ? { learnMemory: true } : {}),
+    ...(learnsMemory({ cfg: globalCfg, resolved, exclusive, memoryBytes: declaredResources.memoryBytes, memoryRetry }) ? { learnMemory: true } : {}),
     ...(maxExecutionCpuCores !== undefined ? { maxExecutionCpuCores } : {}),
     ...(resources !== declaredResources ? { declaredCpuCores: declaredResources.cpuCores } : {}),
     nice,
@@ -1051,9 +1052,8 @@ export async function runCommand({
       // is sent as the claim itself so the runner's own lane default cannot lower it; no declared floor still sends nothing.
       ...(remoteMinCpuCores(resources, cappedMinCpuCores) !== undefined ? { minCpuCores: remoteMinCpuCores(resources, cappedMinCpuCores) } : {}),
       memoryBytes: resources.memoryBytes,
-      // BRAIN-320 S1a: carried through so the supervisor's eligibility hook
-      // and (later slice) dispatchRemote's protocol-2 header see exactly what
-      // this process resolved, not a re-derived value.
+      ...(memoryRetry ? { memoryRetry: true } : {}),
+      // Keep eligibility and dispatch on the same resolved constraints (BRAIN-320).
       requires: resolved.requires,
       requiresTags: resolved.requiresTags,
       avoidTags: resolved.avoidTags,
@@ -1071,7 +1071,7 @@ export async function runCommand({
   }
 
   if (retryDeadlineAt !== undefined && budget.expired()) return timedOut('nothing was submitted');
-  // Create the log before spawning so callers can tail it as soon as the id is printed.
+  // Create the log at registration before spawning the supervisor. A caller can tail --log as soon as --detach prints the id.
   fs.mkdirSync(path.dirname(logPath), { recursive: true });
   fs.closeSync(fs.openSync(logPath, 'a'));
 
@@ -1172,21 +1172,19 @@ export async function runCommand({
   // stdout/stderr pipes are closing right about now -- wait (briefly; pipe
   // writes are async and this must never wedge) for the tail to actually
   // arrive before returning, so a caller piping our output never loses it.
+  let cancelling = false;
   const finishedReturn = async (exitCode) => {
     await Promise.all([waitForStreamEnd(supervisor.stdout), waitForStreamEnd(supervisor.stderr)]);
-    return { exitCode };
+    return cancelling ? { exitCode, cancelRequested: true } : { exitCode };
   };
 
-  // Every other return path leaves the supervisor running (queued, timed
-  // out, or cancelled before it ever started) -- destroy the read ends so a
-  // still-running supervisor's open pipe doesn't hold our event loop open.
+  // Destroy the read ends on an early return so the supervisor cannot hold our event loop open.
   const abortReturn = (exitCode) => {
     supervisor.stdout.destroy();
     supervisor.stderr.destroy();
     return { exitCode };
   };
 
-  let cancelling = false;
   const forwardCancel = () => {
     if (cancelling) return;
     cancelling = true;

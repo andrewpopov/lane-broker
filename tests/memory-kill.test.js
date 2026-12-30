@@ -1,4 +1,6 @@
 import test from 'node:test';
+import { once } from 'node:events';
+import { setTimeout as delay } from 'node:timers/promises';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -6,7 +8,10 @@ import { settleMemoryKill, withObservedMemory } from '../src/memory-kill.js';
 import { infraEvidence } from '../src/cpu-limit.js';
 import { isQualifyingRed } from '../src/result-cache.js';
 import { relayedSettlement, WINDOW_FIELD, MEMORY_KILLED_REASON } from '../src/reasons.js';
-import { freshEnv, writeGlobalConfig, writeRepoConfig, laneRun } from './helpers.js';
+import { freshEnv, writeCpuBusyFile, writeMemoryFile, writeGlobalConfig, writeRepoConfig, laneRun, laneSpawn, waitFor } from './helpers.js';
+import { paths } from '../src/state.js';
+import { buildExecHeader } from '../src/remote-client.js';
+import { execRemote, makeHeader, reapSpawned, setupRunner } from './helpers/remote-exec-fixture.js';
 import { realSrc, assertCanaryFails, mutateSrcTree } from './helpers/mutant-module.js';
 
 /** PKG-715: a run that failed after the kernel killed one of its processes for memory settles as `memory-killed` with its peak. */
@@ -160,7 +165,7 @@ async function keepsReservationScenario(load) {
 }
 
 test('PKG-719: a reservation above 1.5 x the peak is kept, and the retry is never exactly the first reservation', () => keepsReservationScenario(realSrc));
-test('canary: 1.5 x the peak alone fails the reservation test', () => assertCanaryFails(MK, [', killed.ranOn.memoryBytes + 1)', ')'], keepsReservationScenario));
+test('canary: 1.5 x the peak alone fails the reservation test', () => assertCanaryFails(MK, [', killed.ranOn.memoryBytes + 1, charged + 1)', ')'], keepsReservationScenario));
 test('canary: the first reservation without the extra byte fails the reservation test', () => assertCanaryFails(MK, ['killed.ranOn.memoryBytes + 1', 'killed.ranOn.memoryBytes'], keepsReservationScenario));
 
 test('PKG-719: killed twice: two runs, the second answer, and a line that says killed again', async () => {
@@ -286,13 +291,13 @@ test('canary: retrying above the budget fails the over-limit test', () => assert
 // The real command: a tree whose settleMemoryKill marks every failed run as killed at a fixed peak, so `lane run` itself must start the second run.
 const FAKE_KILL = ['if (!((memoryPeak?.oomKills?.() ?? 0) > 0)) return result;\n  const memoryPeakBytes = observed.observedCgroupMemoryPeakBytes ?? observed.observedRssPeakBytes;', 'const memoryPeakBytes = 64 * 2 ** 20;'];
 
-async function realRuns(load, { lane = { weight: 1 }, global = {}, args = [] } = {}) {
+async function realRuns(load, { lane = { weight: 1 }, global = {}, args = [], command = () => 'exit 1' } = {}) {
   const { base, home, env } = freshEnv();
   writeGlobalConfig(home, { version: 1, capacity: 4, loadClose: 1000, loadOpen: 900, loadOpenSamples: 1, sampleMs: 100, ...global });
   const repoDir = path.join(base, 'repo');
   writeRepoConfig(repoDir, { version: 1, lanes: { default: lane } });
   const file = path.join(base, 'runs.txt');
-  const res = await laneRun(['run', '--repo', 'r', '--lane', 'default', ...args, '--', 'sh', '-c', `echo run >> "${file}"; exit 1`], { env, cwd: repoDir, bin: load.laneBin });
+  const res = await laneRun(['run', '--repo', 'r', '--lane', 'default', ...args, '--', 'sh', '-c', `echo run >> "${file}"; ${command(repoDir)}`], { env, cwd: repoDir, bin: load.laneBin });
   const runs = fs.existsSync(file) ? fs.readFileSync(file, 'utf8').split('\n').filter(Boolean).length : 0;
   return { res, runs };
 }
@@ -325,4 +330,105 @@ test('PKG-719: the real lane run starts the second run; an exclusive, rightSize 
     assert.equal(out.runs, 1, `${name}: the command ran once: ${out.res.stderr}`);
     assert.equal(out.res.code, 1, `${name}: ${out.res.stderr}`);
   }
+});
+
+
+function seedMemoryHistory(ctx, repo, peak) {
+  const row = { repo, lane: 'default', executor: 'local', exit: 0, signal: null,
+    startedAt: Date.now() - 120_000, endedAt: Date.now() - 60_000, runMs: 60_000,
+    observedCpu: { peak: 1, mean: 0.5, samples: 10 }, observedCgroupMemoryPeakBytes: peak };
+  fs.writeFileSync(paths(ctx.state).history, `${JSON.stringify(row)}\n`.repeat(5));
+  return { ...ctx.env, LANE_BROKER_CPU_BUSY_FILE: writeCpuBusyFile(ctx.base, 0, 10),
+    LANE_BROKER_MEMORY_FILE: writeMemoryFile(ctx.base, 0, 0, 0, 8 * GiB, 8 * GiB) };
+}
+
+const active = { version: 1, capacity: 8, schedulerMode: 'active', memoryReserveBytes: 0, admissionCooldownMs: 0,
+  loadClose: 1000, loadOpen: 900, loadOpenSamples: 1, sampleMs: 100 };
+
+test('memory retry exceeds the first lease’s learned charge', async () => {
+  const load = await mutateSrcTree(MK, FAKE_KILL);
+  const ctx = freshEnv();
+  writeGlobalConfig(ctx.home, active);
+  const env = seedMemoryHistory(ctx, 'r', GiB);
+  const cwd = path.join(ctx.base, 'repo');
+  writeRepoConfig(cwd, { version: 1, lanes: { default: { weight: 1, cpuCores: 1, memoryBytes: 512 * MiB } } });
+  const out = await laneRun(['run', '--repo', 'r', '--timeout', '30s', '--', 'sh', '-c',
+    `tr -d '\\n' < "${paths(ctx.state).leases}/$LANE_BROKER_LEASE.json"; echo; exit 1`], { env, cwd, bin: load.laneBin });
+  assert.equal(out.code, 1, out.stderr);
+  const leases = out.stdout.trim().split('\n').map((line) => JSON.parse(line));
+  assert.equal(leases.length, 2, out.stderr);
+  assert.ok(leases[0].learnedMemoryBytes > leases[0].resources.memoryBytes, 'first lease learned up');
+  assert.ok(leases[1].resources.memoryBytes > leases[0].learnedMemoryBytes, out.stderr);
+});
+
+test('a caller signal during local-finalize prevents a memory retry', async () => {
+  const load = await mutateSrcTree(MK, FAKE_KILL);
+  for (const signal of ['SIGINT', 'SIGTERM']) {
+    const { base, home, env } = freshEnv();
+    writeGlobalConfig(home, { ...active, schedulerMode: 'shadow' });
+    const ready = path.join(base, 'ready');
+    const go = path.join(base, 'go');
+    const runs = path.join(base, 'runs');
+    const child = laneSpawn(['run', '--repo', 'r', '--', 'sh', '-c', `echo run >> "${runs}"; exit 137`], {
+      bin: load.laneBin, cwd: base, env: { ...env, LANE_BROKER_TEST_HOLD_AT: 'local-finalize',
+        LANE_BROKER_TEST_HOLD_READY: ready, LANE_BROKER_TEST_HOLD_GO: go },
+    });
+    const closed = once(child, 'close');
+    child.stdout.resume();
+    child.stderr.resume();
+    try {
+      await waitFor(() => fs.existsSync(ready) || child.exitCode !== null);
+      assert.ok(fs.existsSync(ready), 'the first supervisor reached local-finalize');
+      child.kill(signal);
+      await delay(200);
+    } finally {
+      fs.writeFileSync(go, 'go');
+    }
+    assert.equal((await closed)[0], 137);
+    assert.equal(fs.readFileSync(runs, 'utf8'), 'run\n', signal);
+  }
+});
+
+test('a runner with smaller passing history keeps the retry reservation', async (t) => {
+  t.after(reapSpawned);
+  const ctx = setupRunner({}, active);
+  const repoKey = 'exec-test-repo';
+  const env = seedMemoryHistory(ctx, repoKey, 512 * MiB);
+  const memoryBytes = 2 * GiB; // The runner's built-in default lane declares weight 2.
+  const leaseFile = path.join(ctx.base, 'lease.json');
+  const command = `const fs = require('node:fs'); fs.copyFileSync(
+    ${JSON.stringify(paths(ctx.state).leases)} + '/' + process.env.LANE_BROKER_LEASE + '.json',
+    ${JSON.stringify(leaseFile)});`;
+  const run = async (memoryRetry) => {
+    const header = buildExecHeader({ ...makeHeader(command, { repoKey }), runner: { name: 'runner' },
+      cpuCores: 1, memoryBytes, memoryRetry });
+    const result = await execRemote(ctx, header, { env }).closed;
+    assert.equal(result.code, 0, result.stderr);
+    return JSON.parse(fs.readFileSync(leaseFile, 'utf8'));
+  };
+  const normal = await run(false);
+  assert.ok(normal.learnedMemoryBytes < memoryBytes, 'the runner learned a lower reservation');
+  const peak = Math.floor(memoryBytes / 1.5);
+  const out = await retry(realSrc, [{ exitCode: 1, result: killedAt(peak, GiB) }]);
+  assert.equal(out.calls[1].memoryOverride, memoryBytes);
+  const retryLease = await run(out.calls[1].memoryRetry);
+  assert.equal(retryLease.learnedMemoryBytes ?? retryLease.resources.memoryBytes, memoryBytes);
+});
+
+test('broken config after a memory kill preserves exit 137', async () => {
+  const load = await mutateSrcTree(MK, FAKE_KILL);
+  const { res, runs } = await realRuns(load, {
+    command: (cwd) => `echo broken > "${path.join(cwd, '.lane-broker.json')}"; exit 137`,
+  });
+  assert.equal(res.code, 137, res.stderr);
+  assert.equal(runs, 1);
+  assert.match(res.stderr, /skipping memory retry/);
+});
+
+test('a memory-killed JSON run emits one object on stdout', async () => {
+  const load = await mutateSrcTree(MK, FAKE_KILL);
+  const { res, runs } = await realRuns(load, { args: ['--json'], command: () => `echo '{"ok":false}'; exit 1` });
+  assert.equal(res.code, 1, res.stderr);
+  assert.equal(runs, 1);
+  assert.deepEqual(JSON.parse(res.stdout), { ok: false });
 });
