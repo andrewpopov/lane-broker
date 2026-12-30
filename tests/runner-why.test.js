@@ -84,7 +84,7 @@ async function agentRoot(t, status) {
   const root = makeTmpDir('runner-why-', t);
   ensureAgentDirs(root);
   await claimOwner(root);
-  if (status) atomicWriteJson(agentPaths(root).status, { pid: process.pid, at: Date.now(), ...status });
+  if (status) atomicWriteJson(agentPaths(root).status, { pid: process.pid, at: Date.now(), startedAt: status.tickAt, ...status });
   return root;
 }
 
@@ -104,9 +104,42 @@ test('a status with paused:draining (bosun) prints that reason and the drain\'s 
   const root = await agentRoot(t, { host: 'a1', tickAt: now, claims: 'paused:draining (bosun)', limit });
   const { out, exitCode } = await why(root, { now });
   assert.equal(exitCode, 0);
+  assert.match(out, /^blocks: claims-paused: draining \(bosun\)$/m);
   assert.match(out, /^claims: paused:draining \(bosun\)$/m);
   assert.match(out, new RegExp(`^drain: bosun \\(maintenance\\) until ${END_ISO.replace(/\./g, '\\.')}$`, 'm'));
   assert.match(out, /free CPU, memory and weight: not measured in the last tick/);
+});
+
+test('upgrade stops claims; a missing limit leaves blocks unknown', async (t) => {
+  const now = Date.now();
+  const status = { pid: process.pid, at: now, tickAt: now, claims: 'stopped: upgrade required' };
+  const root = await agentRoot(t, { ...status, limit: LIMIT });
+  const stopped = await why(root, { now });
+  assert.match(stopped.out, /^blocks: claims-stopped: upgrade required$/m);
+  assert.deepEqual(stopped.report.blocks, ['claims-stopped: upgrade required']);
+  atomicWriteJson(agentPaths(root).status, status);
+  assert.match((await why(root, { now })).out, /^blocks: unknown$/m);
+  assert.equal(JSON.parse((await why(root, { now, json: true })).out).blocksKnown, false);
+});
+
+test('recent legacy status without a tick timestamp asks for a restart', async (t) => {
+  const now = Date.now();
+  const root = await agentRoot(t, { at: now, claims: 'running' });
+  const { out, report } = await why(root, { now });
+  assert.equal(report.stale, false);
+  assert.doesNotMatch(out, /STALE/);
+  assert.match(out, /older than this report and needs a restart/);
+  assert.match(out, /^blocks: unknown$/m);
+});
+
+test('a fallback names the configured figure and file when present', async (t) => {
+  const now = Date.now();
+  const cfg = effective({ lanePull: { budgetEnforce: true, budgetFallback: { cpuCores: 3 } } }, { lanePull: 'config.json' });
+  const limit = limitReport({ effective: cfg, host: HOST16, grant: { source: 'fallback', cpu: { ceiling: 3 }, mem: { ceiling: 32 * GIB } } });
+  const root = await agentRoot(t, { tickAt: now, claims: 'running', limit });
+  const { out } = await why(root, { now });
+  assert.match(out, /^cpu limit: 3 cores, set by the fallback \(no grant\), lanePull\.budgetFallback\.cpuCores in config\.json, no end$/m);
+  assert.match(out, /^memory limit: 32.00 GiB, set by the fallback \(no grant\), no end$/m);
 });
 
 test('a running agent whose last tick is 61 s old is marked stale, one 59 s old is not', async (t) => {
@@ -115,6 +148,8 @@ test('a running agent whose last tick is 61 s old is marked stale, one 59 s old 
   const old = await why(root, { now });
   assert.equal(old.report.stale, true);
   assert.match(old.out, /STALE/);
+  assert.match(old.out, /^blocks: unknown$/m);
+  assert.equal(old.report.blocksKnown, false);
   atomicWriteJson(agentPaths(root).status, { pid: process.pid, at: now, host: 'a1', tickAt: now - 59_000, claims: 'running', limit: LIMIT });
   const fresh = await why(root, { now });
   assert.equal(fresh.report.stale, false);
@@ -154,12 +189,26 @@ test('a fresh claim hold is a queue-reservation block; once expired it is gone',
   assert.equal(later.report.blocks.includes('queue-reservation'), false);
 });
 
+test('claim holds from before startup or during a pause are hidden', async (t) => {
+  const now = Date.now();
+  const status = { pid: process.pid, at: now, startedAt: now - 1000, tickAt: now, claims: 'running', limit: LIMIT };
+  const root = await agentRoot(t, status);
+  recordClaimHold(root, randomUUID(), now - 2000);
+  assert.equal((await why(root, { now })).report.hold, null);
+  recordClaimHold(root, randomUUID(), now);
+  atomicWriteJson(agentPaths(root).status, { ...status, claims: 'paused:draining' });
+  assert.equal((await why(root, { now })).report.hold, null);
+});
+
 test('a published load pacing is a block with its end', async (t) => {
   const now = Date.now();
   const root = await agentRoot(t, { host: 'a1', tickAt: now, claims: 'running', limit: limitReport({ effective: effective(), host: HOST16 }), pacing: { reason: 'load-approaching', until: now + 1500 } });
   const { report, out } = await why(root, { now });
   assert.deepEqual(report.blocks, ['load-pacing']);
   assert.match(out, new RegExp(`pacing: load-approaching until ${new Date(now + 1500).toISOString()}`));
+  const elapsed = await why(root, { now: now + 1500 });
+  assert.equal(elapsed.report.pacing, null);
+  assert.deepEqual(elapsed.report.blocks, []);
 });
 
 test('a queue client that throws, and a config with no queue: "queue blocks: not checked", the limit is still printed, exit 0', async (t) => {

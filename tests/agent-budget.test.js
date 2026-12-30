@@ -10,7 +10,7 @@ import { capByGrant, fallbackBudget, openBudgetShadow, rootsReader, standaloneBu
 import { brokerConfigReader, claimCapacity, claimFigures, clampMem } from '../src/agent/claims.js';
 import { renderAgentMetrics } from '../src/agent/metrics.js';
 import { CONFIG_OVERLAY_DIR, DEFAULT_GLOBAL_CONFIG } from '../src/config.js';
-import { executionIdOf } from '../src/state.js';
+import { executionIdOf, readJsonSafe } from '../src/state.js';
 import { waitFor, writeGlobalConfig } from './helpers.js';
 import { makeStubPg, sqlError } from './helpers/stub-pg.js';
 import { makeTmpDir } from './helpers/tmp.js';
@@ -636,6 +636,22 @@ test('PKG-723 agent: a claim that starts between the offer and the send makes th
   assert.deepEqual(figuresOf(next), [1.75, String(2 * GIB)]);
 });
 
+test('a failed supervisor capacity probe omits the limit and leaves claims running', async (t) => {
+  const h = await agentUnderBosun(t, {
+    bosun: false, grant: false, lanePull: { budgetEnforce: false },
+    supervisorHost: () => { throw new Error('capacity probe failed'); },
+  });
+  h.start();
+  const status = await waitFor(() => {
+    // An in-flight startup tick can skip its claim before start() opens the drain.
+    const published = readJsonSafe(h.agent.core.paths.status);
+    return published?.claims === 'running' && h.claims().length > 0 ? published : null;
+  });
+  assert.ok(h.claims().length > 0);
+  assert.equal(status.limit, undefined);
+  assert.deepEqual(h.logs.filter((line) => line.startsWith('limit report:')), ['limit report: capacity probe failed']);
+});
+
 test('PKG-722 agent: claims, the default fallback and the heartbeat demand follow the supervisors\' capacity, read once per offer, not the agent\'s own', async (t) => {
   let cores = 8;
   let reads = 0;
@@ -652,20 +668,23 @@ test('PKG-722 agent: claims, the default fallback and the heartbeat demand follo
     h.clock.advance(USAGE_HEARTBEAT_MS);
     await waitFor(() => h.puts.some((put) => put.body.demand.cpu === cpu));
   };
+  await waitFor(() => reads > 0);
+  let beforeReads = reads;
   h.start();
   await waitFor(() => h.claims().length >= 1);
   h.pause();
+  assert.equal(reads - beforeReads, h.claims().length, 'one reading per offer');
   await declares(8);
   assert.deepEqual([...new Set(sentCpu())], [4], 'half of the 8 processors the supervisors see');
-  assert.equal(reads, h.claims().length, 'one reading per offer');
   cores = 4;
   const before = h.claims().length;
+  beforeReads = reads;
   h.start();
   await waitFor(() => h.claims().length > before);
   h.pause();
+  assert.equal(reads - beforeReads, h.claims().length - before, 'one reading per offer after resuming');
   await declares(4);
   assert.deepEqual([...new Set(sentCpu().slice(before))], [2]);
-  assert.equal(reads, h.claims().length);
 });
 
 test('PKG-722 agent: with no bosun, enforcement switched on while the tools check runs makes the first send take nothing new, and the next is within the fallback', async (t) => {

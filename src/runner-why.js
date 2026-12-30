@@ -24,7 +24,7 @@ const FROM_HOST = { reason: 'host', key: null, file: null, endsAt: null };
 /**
  * PKG-601, pure: this machine's limit, what set it and what blocks the next claim. `offered` undefined means the tick measured nothing (a block
  * held, load paced it, or no round ran): no resource is named a block then. `offered: null` is the `no-headroom` block `claimOnce` uses.
- * A grant is any budget whose `source` is not `standalone`; a smaller ceiling wins and its source is the reason.
+ * A grant or fallback with a smaller ceiling wins and its source is the reason.
  */
 export function limitReport({ effective, host, grant = null, offered, registered = {}, drains = [] }) {
   const config = effective.config;
@@ -39,9 +39,17 @@ export function limitReport({ effective, host, grant = null, offered, registered
   let cpu = { cores: cpuBudgetCores(host, config), ...(smallest === 'host' ? FROM_HOST : fromConfig(effective, smallest)) };
   let memory = { bytes: clampMem(host.memoryBytes - config.memoryReserveBytes), ...fromConfig(effective, 'memoryReserveBytes') };
   if (grant && grant.source !== 'standalone') {
-    const byGrant = { reason: grant.source, key: null, file: null, endsAt: when(grant.expiresAt) };
-    if (Number.isFinite(grant.cpu?.ceiling) && grant.cpu.ceiling < cpu.cores) cpu = { cores: grant.cpu.ceiling, ...byGrant };
-    if (Number.isFinite(grant.mem?.ceiling) && clampMem(grant.mem.ceiling) < memory.bytes) memory = { bytes: clampMem(grant.mem.ceiling), ...byGrant };
+    const byBudget = (key, ceiling) => {
+      const fallback = grant.source === 'fallback';
+      const configured = fallback && config.lanePull?.budgetFallback?.[key] === ceiling;
+      const file = effective.sources?.lanePull ?? 'default';
+      return {
+        reason: grant.source, key: configured ? `lanePull.budgetFallback.${key}` : null, file: configured ? file : null,
+        endsAt: configured ? when(effective.expires?.[file]) : fallback ? null : when(grant.expiresAt),
+      };
+    };
+    if (Number.isFinite(grant.cpu?.ceiling) && grant.cpu.ceiling < cpu.cores) cpu = { cores: grant.cpu.ceiling, ...byBudget('cpuCores', grant.cpu.ceiling) };
+    if (Number.isFinite(grant.mem?.ceiling) && clampMem(grant.mem.ceiling) < memory.bytes) memory = { bytes: clampMem(grant.mem.ceiling), ...byBudget('memoryBytes', grant.mem.ceiling) };
   }
   const measured = offered !== undefined;
   const weightCounts = registered?.claim_weight === true && registered?.head_reserve === true;
@@ -105,24 +113,37 @@ export async function whyReport({ remoteRoot, now = Date.now(), loadEffective, h
   report.pid = agent.pid;
   const status = agent.status;
   report.published = status !== null;
-  if (!status) return { ...report, queue: await queueBlock(effective?.config, null, createClient) };
+  if (!status) return { ...report, blocksKnown: false, blocks: [], queue: await queueBlock(effective?.config, null, createClient) };
   // The tick's own time: a LISTEN failure rewrites status.json with a fresh `at` but the last tick's figures.
   const tickAt = Number.isFinite(status.tickAt) ? status.tickAt : null;
-  const pacing = Number.isFinite(status.pacing?.until) ? { reason: status.pacing.reason, until: when(status.pacing.until) } : null;
-  const held = readClaimHold(remoteRoot, now);
-  const hold = held && { ticket: held.id, since: when(held.since), seenAt: when(held.seenAt) };
+  const stale = now - (tickAt ?? msOf(status.at)) > STALE_MS;
+  const restartRequired = tickAt === null && Number.isFinite(msOf(status.at)) && !stale;
+  const pacing = Number.isFinite(status.pacing?.until) && status.pacing.until > now ? { reason: status.pacing.reason, until: when(status.pacing.until) } : null;
+  const claims = typeof status.claims === 'string' ? status.claims : null;
+  const held = claims === 'running' ? readClaimHold(remoteRoot, now) : null;
+  const hold = held && Number.isFinite(status.startedAt) && held.since >= status.startedAt ? { ticket: held.id, since: when(held.since), seenAt: when(held.seenAt) } : null;
   const limit = status.limit ?? null;
+  const blocksKnown = limit !== null && tickAt !== null && !stale && claims !== null;
+  const blocks = [];
+  if (blocksKnown) {
+    if (claims !== 'running') blocks.push(`claims-${claims.replace(/:\s*/, ': ')}`);
+    blocks.push(...(limit.blocks ?? []));
+    if (pacing) blocks.push('load-pacing');
+    if (hold) blocks.push('queue-reservation');
+  }
   return {
     ...report,
     host: status.host ?? null,
     tickAt: when(tickAt),
     ageSeconds: tickAt === null ? null : Math.round((now - tickAt) / 1000),
-    stale: tickAt === null || now - tickAt > STALE_MS,
-    claims: status.claims ?? null,
+    stale,
+    restartRequired,
+    claims,
     limit,
     pacing,
     hold,
-    blocks: [...(limit?.blocks ?? []), ...(pacing ? ['load-pacing'] : []), ...(hold ? ['queue-reservation'] : [])],
+    blocksKnown,
+    blocks,
     queue: await queueBlock(effective?.config, status.host, createClient),
   };
 }
@@ -131,6 +152,7 @@ const GIB = 1024 ** 3;
 const setBy = (figure) => {
   if (figure.reason === 'host') return 'set by host (the machine\'s own CPU cap, no file)';
   const end = figure.endsAt ? `, ends ${figure.endsAt}` : ', no end';
+  if (figure.reason === 'fallback') return `set by the fallback (no grant)${figure.key ? `, ${figure.key} in ${figure.file}` : ''}${end}`;
   return figure.key ? `set by ${figure.key} in ${figure.file}${end}` : `set by the grant (${figure.reason})${end}`;
 };
 
@@ -163,16 +185,17 @@ export function renderWhy(report) {
     return lines;
   }
   if (!report.published) {
-    lines.push(`agent: running (pid ${report.pid}), no status of its own yet`, queueLine(report.queue));
+    lines.push(`agent: running (pid ${report.pid}), no status of its own yet`, 'blocks: unknown', queueLine(report.queue));
     return lines;
   }
   lines.push(`agent: running (pid ${report.pid}) on ${report.host ?? 'unknown host'}`);
-  lines.push(report.tickAt ? `last tick: ${report.tickAt} (${report.ageSeconds} s ago)${report.stale ? ' STALE' : ''}` : 'last tick: none published STALE');
+  lines.push(report.tickAt ? `last tick: ${report.tickAt} (${report.ageSeconds} s ago)${report.stale ? ' STALE' : ''}` : `last tick: none published${report.stale ? ' STALE' : ''}`);
+  if (report.restartRequired) lines.push('the agent is older than this report and needs a restart');
   lines.push(`claims: ${report.claims ?? 'unknown'}`);
   lines.push(...limitLines(report.limit));
   if (report.pacing) lines.push(`pacing: ${report.pacing.reason} until ${report.pacing.until}`);
   if (report.hold) lines.push(`queue reservation: free cores kept for ticket ${report.hold.ticket} since ${report.hold.since}`);
-  lines.push(`blocks: ${report.blocks.length ? report.blocks.join(', ') : 'none'}`);
+  lines.push(`blocks: ${!report.blocksKnown ? 'unknown' : report.blocks.join(', ') || 'none'}`);
   lines.push(queueLine(report.queue, report.host));
   return lines;
 }

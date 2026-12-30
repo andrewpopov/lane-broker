@@ -12,7 +12,6 @@ import { startSweeper } from './sweeper.js';
 import { limitReport } from '../runner-why.js';
 import { loadEffectiveGlobalConfig } from '../config.js';
 import { readDrainMarkers } from '../state.js';
-import { detectResourceCapacity } from '../resources.js';
 
 export const STOP_SETTLE_MS = 45_000;
 
@@ -38,15 +37,17 @@ export async function startAgent({ remoteRoot, config, version, log = (line) => 
   Object.assign(process.env, brokerEnv);
   const readBrokerConfig = brokerConfigReader({ log });
   let budget;
-  // PKG-601: the supervisors' capacity the last offer read, which the limit report reuses rather than read it again
-  let offerHost = null;
+  // Reuse offer samples for reporting. Report-only probes are limited to one per poll interval.
+  let reportHost = null;
+  let reportHostAt = -Infinity;
   // PKG-723: every offer, an injected one too, is capped under the config it was measured under, read once before the measuring.
   // PKG-722: the supervisors' capacity is read once per offer, and the cap's demand and fallback follow that same reading.
   const claimFiguresOf = async (pending) => {
     const cfg = readBrokerConfig();
     if (figures) return budget.cap(await figures(pending), cfg);
     const host = driver.supervisorHost();
-    offerHost = host;
+    reportHostAt = now();
+    reportHost = host;
     return budget.cap(await claimFigures({ cfg, host, ...pending }), cfg, host);
   };
   const isDrainingNow = draining ?? (() => isDraining(config.stateDir));
@@ -148,6 +149,7 @@ export async function startAgent({ remoteRoot, config, version, log = (line) => 
         await refreshDeviceGates(); // self-gating: a sample that fell due during a long round is taken before the next claim, so block() and the pacing see it
         if (loadApproaching(deviceGates, deviceGatesConfig)) {
           hotClaimAt = claimedAt;
+          pacedUntil = claimedAt + config.pollMs;
           return;
         }
       }
@@ -158,9 +160,15 @@ export async function startAgent({ remoteRoot, config, version, log = (line) => 
   // PKG-601: read-only; a failure is logged once and leaves the limit out of the tick, never the claim path.
   const limitOf = () => {
     try {
+      if (now() - reportHostAt >= config.pollMs) {
+        reportHostAt = now();
+        reportHost = null;
+        reportHost = driver.supervisorHost();
+      }
+      if (!reportHost) return null;
       const grant = budget.enforced(readBrokerConfig());
       const report = limitReport({
-        effective: loadEffectiveGlobalConfig({ home: config.brokerHome, readOnly: true }), host: offerHost ?? detectResourceCapacity(), grant: grant && { ...grant, expiresAt: budget.grantExpiresAt() },
+        effective: loadEffectiveGlobalConfig({ home: config.brokerHome, readOnly: true }), host: reportHost, grant: grant && { ...grant, expiresAt: budget.grantExpiresAt() },
         offered, registered: core.ld.registered, drains: readDrainMarkers(config.stateDir),
       });
       limitFailed = false;

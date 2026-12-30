@@ -160,12 +160,25 @@ const scenarios = {
     const saved = process.env.BOSUN_TEXTFILE_DIR;
     process.env.BOSUN_TEXTFILE_DIR = bosun;
     try {
-      const agent = await rw.agent({ load, textfileDir: undefined, config: { metricsTextfileDir: configured, pollMs: 30_000 } });
+      let hostReads = 0;
+      const { ExecutionDriver } = await load('agent/execution.js');
+      class SupervisorCapacity extends ExecutionDriver {
+        supervisorHost() {
+          hostReads += 1;
+          return { cpuCores: 12, memoryBytes: 123 * 1024 ** 3 };
+        }
+      }
+      const agent = await rw.agent({ load, Driver: SupervisorCapacity, textfileDir: undefined, config: { metricsTextfileDir: configured, pollMs: 30_000 } });
       await happens(CONFIGURED_WRITTEN, () => series(readProm(configured), 'lane_agent_claims_total') === '0', proofMs(load, 15_000, CONFIGURED_WRITTEN));
       assert.deepEqual(fs.readdirSync(bosun), [], 'the bosun directory is not written when the config names one');
+      const { limit } = readAgentStatus(rw.root);
+      const config = (await load('config.js')).loadEffectiveGlobalConfig({ home: rw.ctx.home, readOnly: true }).config;
+      assert.equal(limit.memory.bytes, 123 * 1024 ** 3 - config.memoryReserveBytes, 'reports the supervisors’ capacity');
+      assert.equal(hostReads, 1, 'the first report samples the supervisors once');
       const execId = rw.execId(await rw.claimed(await rw.submit({ code: SLEEP })));
       await happens('the tick that claimed it wrote its status, the synchronous step before its metrics write', () => readAgentStatus(rw.root).executions?.some((e) => e.execId === execId));
       assert.equal(series(readProm(configured), 'lane_agent_claims_total'), '0', 'the tick the claim poked came inside pollMs, so the file was not rewritten');
+      assert.equal(hostReads, 1, 'the poked tick reuses the supervisor sample');
     } finally {
       if (saved === undefined) delete process.env.BOSUN_TEXTFILE_DIR;
       else process.env.BOSUN_TEXTFILE_DIR = saved;
