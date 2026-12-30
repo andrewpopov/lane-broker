@@ -8,6 +8,10 @@ reference restates it as of the installed 0.34.0.** Its release commits
 (`lane-broker <version> (...)`) are the other release-by-release source; this
 changelog keeps the fleet-specific incidents and install notes that are not there.
 
+## 1.3.1
+
+- A test sent from a fleet build's branch `fleet/task/<taskId>-<12 hex attempt>`, or from the bare `fleet/task/<taskId>`, now carries `<taskId>` as its work key, so it ranks and counts by its task instead of by its repo alone. (#473)
+
 ## 1.3.0
 
 - A waiting `lane run` whose run the kernel killed for memory (`memory-killed`) runs once more with at least 1.5 x its peak, never a third time, and later leases of that lane on the same machine hold at least 1.5 x that peak for 14 days as far as free room allows. `rightSizeFromHistory: false` or a lane's `rightSize: false` turns both off. (#465)
