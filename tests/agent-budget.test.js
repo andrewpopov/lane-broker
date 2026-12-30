@@ -49,14 +49,15 @@ async function harness(t, { bosun = true, records = () => [] } = {}) {
   const env = bosun ? { BOSUN_SOCKET: socketPath, BOSUN_MODULE: 'lane', BOSUN_TOKEN: 'tok', BOSUN_INCARNATION: '7' } : {};
   const logs = [];
   const puts = [];
+  const answers = [];
   const call = (socket, options) => {
-    if (options.method !== 'PUT') return requestSocket(socket, options);
+    if (options.method !== 'PUT') return requestSocket(socket, options).then((answer) => { answers.push(answer); return answer; });
     puts.push(options);
     return Promise.resolve({ status: 204 });
   };
   const shadow = openBudgetShadow({ readConfig: () => CFG, host: () => HOST, records, log: (line) => logs.push(line), now: clock.now, env, call, rootOptions: ROOTS });
   t.after(async () => { await shadow.close(); await fake.close(); });
-  return { shadow, clock, fake, logs, puts };
+  return { shadow, clock, fake, logs, puts, answers };
 }
 
 const series = (text, figure) => text.split('\n').find((line) => line.startsWith(`lane_agent_budget_shadow{figure="${figure}"`));
@@ -96,6 +97,26 @@ test('a grant that expires without a renewal falls back to the standalone budget
   assert.equal(sample.source, 'standalone');
   assert.equal(sample.figures.cpu_ceiling, STANDALONE.cpu.ceiling);
   assert.ok(logs.includes('budget: now standalone'), logs.join('\n'));
+});
+
+test('PKG-601 grantExpiresAt is the end the fake bosun sent with its grant, and null once that end passes without a renewal', async (t) => {
+  const { shadow, clock, fake, logs, answers } = await harness(t);
+  await waitFor(() => shadow.shadow().source === 'bosun');
+  const sentEnds = () => answers.filter((a) => a.status === 200 && a.body?.expiresAt !== undefined).map((a) => (typeof a.body.expiresAt === 'string' ? Date.parse(a.body.expiresAt) : a.body.expiresAt));
+  assert.ok(sentEnds().length > 0, 'the fake sent an end with its grant');
+  assert.equal(shadow.grantExpiresAt(), sentEnds().at(-1));
+  await fake.close();
+  await waitFor(() => logs.filter((line) => line.startsWith('budget: bosun grants')).length === 2);
+  const last = sentEnds().at(-1);
+  assert.ok(last > clock.now());
+  assert.equal(shadow.grantExpiresAt(), last, 'kept while the grant stands');
+  clock.advance(last - clock.now() + 1_000);
+  assert.equal(shadow.grantExpiresAt(), null, 'no end once the grant has ended unrenewed');
+});
+
+test('PKG-601 with no bosun grantExpiresAt is null', async (t) => {
+  const { shadow } = await harness(t, { bosun: false });
+  assert.equal(shadow.grantExpiresAt(), null);
 });
 
 test('an idle agent declares its standalone budget as demand, so bosun never shrinks its ceiling to nothing', async (t) => {

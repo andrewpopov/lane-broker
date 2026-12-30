@@ -23,7 +23,7 @@ function memoryPressureFamily(reading) {
 }
 
 /** The agent's Prometheus text exposition for a node_exporter-style textfile collector: every subphase and claim answer is present, 0 when empty. */
-export function renderAgentMetrics({ now, records, claimed, claimAttempts, listening, registered, scopeAvailable, version, deviceGates = {}, budgetShadow }) {
+export function renderAgentMetrics({ now, records, claimed, claimAttempts, listening, registered, scopeAvailable, version, deviceGates = {}, budgetShadow, cpuLimit }) {
   const count = (subphase) => records.filter((r) => r.subphase === subphase).length;
   const families = [
     ['lane_agent_last_tick_timestamp_seconds', 'gauge', 'Unix time of the agent loop\'s last tick.', [['lane_agent_last_tick_timestamp_seconds', now / 1000]]],
@@ -35,6 +35,8 @@ export function renderAgentMetrics({ now, records, claimed, claimAttempts, liste
     ['lane_agent_scope_available', 'gauge', '1 while remote-exec supervisors can start in their own user scope.', [['lane_agent_scope_available', scopeAvailable ? 1 : 0]]],
     ...(Object.keys(deviceGates).length ? [['lane_agent_device_gate_closed', 'gauge', '1 while a device gate (thermal, power, memory, load) is closed. The raw gate state: a closed load gate does not refuse the claims of a runner with nothing running.', Object.entries(deviceGates).map(([gate, state]) => [labelled('lane_agent_device_gate_closed', { gate }), state.closed ? 1 : 0])]] : []),
     ...(budgetShadow ? [['lane_agent_budget_shadow', 'gauge', 'The budget this agent would run to: bosun\'s grant (source=bosun) or its own standalone figures (source=standalone). cpu in cores, mem in bytes. Shadow only: claims do not read it.', BUDGET_FIGURES.map((figure) => [labelled('lane_agent_budget_shadow', { figure, source: budgetShadow.source }), budgetShadow.figures[figure]])]] : []),
+    // PKG-601: the reason only (host, config, overlay or the grant's source); `lane runner why` names the file and the end
+    ...(Number.isFinite(cpuLimit?.cores) ? [['lane_agent_cpu_limit_cores', 'gauge', 'The CPU cores this runner\'s claims are limited to, by what set the limit: host (the machine\'s own cap), config, overlay (a config.d file) or the grant\'s source.', [[labelled('lane_agent_cpu_limit_cores', { reason: cpuLimit.reason }), cpuLimit.cores]]]] : []),
     ...memoryPressureFamily(deviceGates.memory?.reading),
     ...sensorFamily(deviceGates),
     ['lane_agent_info', 'gauge', 'Always 1; the agent version is the label.', [[labelled('lane_agent_info', { version }), 1]]],

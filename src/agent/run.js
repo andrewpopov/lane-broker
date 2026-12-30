@@ -9,6 +9,10 @@ import { openBudgetShadow } from './budget.js';
 import { userManagerEnv } from '../cpu-limit.js';
 import { loadApproaching, sampleDevice, updateDeviceGates } from '../device-gates.js';
 import { startSweeper } from './sweeper.js';
+import { limitReport } from '../runner-why.js';
+import { loadEffectiveGlobalConfig } from '../config.js';
+import { readDrainMarkers } from '../state.js';
+import { detectResourceCapacity } from '../resources.js';
 
 export const STOP_SETTLE_MS = 45_000;
 
@@ -34,12 +38,15 @@ export async function startAgent({ remoteRoot, config, version, log = (line) => 
   Object.assign(process.env, brokerEnv);
   const readBrokerConfig = brokerConfigReader({ log });
   let budget;
+  // PKG-601: the supervisors' capacity the last offer read, which the limit report reuses rather than read it again
+  let offerHost = null;
   // PKG-723: every offer, an injected one too, is capped under the config it was measured under, read once before the measuring.
   // PKG-722: the supervisors' capacity is read once per offer, and the cap's demand and fallback follow that same reading.
   const claimFiguresOf = async (pending) => {
     const cfg = readBrokerConfig();
     if (figures) return budget.cap(await figures(pending), cfg);
     const host = driver.supervisorHost();
+    offerHost = host;
     return budget.cap(await claimFigures({ cfg, host, ...pending }), cfg, host);
   };
   const isDrainingNow = draining ?? (() => isDraining(config.stateDir));
@@ -75,11 +82,16 @@ export async function startAgent({ remoteRoot, config, version, log = (line) => 
   let deviceSampleError = null;
   let deviceGatesConfig = config.deviceGates;
   let metricsWrittenAt = -Infinity;
+  // PKG-601: the last tick's limit report (`lane runner why`); `offered` is what this tick's claim measured, undefined while nothing was.
+  let limit = null;
+  let limitFailed = false;
+  let offered;
+  let pacedUntil = null;
   const writeMetrics = (tickAt) => {
     if (!textfileDir || tickAt - metricsWrittenAt < config.pollMs) return;
     metricsWrittenAt = tickAt;
     try {
-      writeAgentMetrics(textfileDir, { now: now(), records: core.table.all(), claimed, claimAttempts, listening: core.ld.listening, registered: core.ld.registeredOnConnection, scopeAvailable: driver.scopeAvailable, version, deviceGates, budgetShadow: budget.shadow() });
+      writeAgentMetrics(textfileDir, { now: now(), records: core.table.all(), claimed, claimAttempts, listening: core.ld.listening, registered: core.ld.registeredOnConnection, scopeAvailable: driver.scopeAvailable, version, deviceGates, budgetShadow: budget.shadow(), cpuLimit: limit?.cpu });
     } catch (err) {
       log(`metrics: ${err.message}`);
     }
@@ -114,10 +126,13 @@ export async function startAgent({ remoteRoot, config, version, log = (line) => 
   let hotClaimAt = -Infinity;
   async function claimRound() {
     while (!stopped && !upgradeRequired) {
-      if (loadApproaching(deviceGates, deviceGatesConfig) && now() - hotClaimAt < config.pollMs) return;
+      if (loadApproaching(deviceGates, deviceGatesConfig) && now() - hotClaimAt < config.pollMs) {
+        pacedUntil = hotClaimAt + config.pollMs;
+        return;
+      }
       let answer;
       try {
-        answer = await claimOnce({ core, remoteRoot, figures: claimFiguresOf, block, now, replayOnly, tools: claimTools, log });
+        answer = await claimOnce({ core, remoteRoot, figures: async (pending) => (offered = await claimFiguresOf(pending)), block, now, replayOnly, tools: claimTools, log });
       } catch (err) {
         if (!stopped) log(`claim: ${err.code ?? ''} ${err.message}`);
         countClaim('error');
@@ -127,6 +142,7 @@ export async function startAgent({ remoteRoot, config, version, log = (line) => 
       if (answer.status === 'upgrade') upgradeRequired = true;
       else if (answer.status === 'claimed') {
         claimed += 1;
+        offered = undefined;
         driver.adopt(answer.execId);
         const claimedAt = now();
         await refreshDeviceGates(); // self-gating: a sample that fell due during a long round is taken before the next claim, so block() and the pacing see it
@@ -139,6 +155,23 @@ export async function startAgent({ remoteRoot, config, version, log = (line) => 
     }
   }
 
+  // PKG-601: read-only; a failure is logged once and leaves the limit out of the tick, never the claim path.
+  const limitOf = () => {
+    try {
+      const grant = budget.enforced(readBrokerConfig());
+      const report = limitReport({
+        effective: loadEffectiveGlobalConfig({ home: config.brokerHome, readOnly: true }), host: offerHost ?? detectResourceCapacity(), grant: grant && { ...grant, expiresAt: budget.grantExpiresAt() },
+        offered, registered: core.ld.registered, drains: readDrainMarkers(config.stateDir),
+      });
+      limitFailed = false;
+      return report;
+    } catch (err) {
+      if (!limitFailed) log(`limit report: ${err.message}`);
+      limitFailed = true;
+      return null;
+    }
+  };
+
   const done = (async () => {
     let pollAt = now();
     let pingAt = 0;
@@ -150,10 +183,14 @@ export async function startAgent({ remoteRoot, config, version, log = (line) => 
         pollAt = tickAt + config.pollMs;
         driver.watchScope();
         await refreshDeviceGates();
+        offered = undefined;
+        pacedUntil = null;
         if (upgradeRequired) log('UPGRADE REQUIRED: the queue refuses this agent\'s protocol, so no claims are made; update lane-broker and restart the agent');
         else await claimRound();
         const blocked = block();
-        core.tick({ claims: upgradeRequired ? 'stopped: upgrade required' : blocked ? `paused:${blocked}` : 'running', drains: drainsOf(config.stateDir), ...(Object.keys(deviceGates).length ? { deviceGates: deviceGateStatus() } : {}) });
+        limit = limitOf();
+        // PKG-601: `tickAt` is this tick's own time; a LISTEN failure republishes the tick with a fresh `at` only
+        core.tick({ claims: upgradeRequired ? 'stopped: upgrade required' : blocked ? `paused:${blocked}` : 'running', drains: drainsOf(config.stateDir), ...(Object.keys(deviceGates).length ? { deviceGates: deviceGateStatus() } : {}), tickAt: Date.now(), ...(limit ? { limit } : {}), ...(pacedUntil !== null ? { pacing: { reason: 'load-approaching', until: pacedUntil } } : {}) });
         writeMetrics(tickAt);
         budget.heartbeat();
       }

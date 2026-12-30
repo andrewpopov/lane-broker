@@ -47,6 +47,7 @@ const GATE_CLOSED = 'the gate closed and the status says why';
 const ONE_CLEAN = 'one clean sample is counted and the gate stays closed';
 const FIRST_CLAIMED = 'the first ticket is claimed';
 const LOAD_CLOSED = 'the load gate is closed and the status says why';
+const PACING_PUBLISHED = 'a tick inside the pacing window publishes the pacing and its end';
 const SCHEDULE = { timezone: 'UTC', available: [{ days: ['mon'], from: '09:00', to: '10:00' }] };
 const MONDAY = (hh, mm) => Date.UTC(2026, 10, 16, hh, mm);
 
@@ -288,7 +289,14 @@ const scenarios = {
     const claimedCount = async () => (await Promise.all(tickets.map((t) => w.ticket(t.id)))).filter((row) => row.epoch > 0).length;
     await rw.agent({ load, deviceSampler, config: { pollMs: 1500, deviceGates: { memory: false } } });
     await happens('the first claim', async () => (await claimedCount()) >= 1);
-    await sleep(1300); // pollMs 1500 less the slack of noticing the first claim: a NOTIFY-woken tick must not claim again inside the window
+    const firstSeenAt = Date.now();
+    // PKG-601: the NOTIFY-woken tick inside the window says the pacing holds the claim, while the load gate stays open
+    await happens(PACING_PUBLISHED, () => readAgentStatus(rw.root).pacing?.reason === 'load-approaching', proofMs(load, 1200, PACING_PUBLISHED));
+    const paced = readAgentStatus(rw.root);
+    assert.equal(paced.claims, 'running', 'the load gate is open: only the pacing holds the next claim');
+    assert.equal(paced.limit.measured, false, 'a paced tick measured nothing');
+    assert.ok(paced.pacing.until > paced.tickAt - 1500 && paced.pacing.until <= paced.tickAt + 1500, `the pacing ends within pollMs of the tick: ${JSON.stringify(paced.pacing)}`);
+    await sleep(Math.max(0, 1300 - (Date.now() - firstSeenAt))); // pollMs 1500 less the slack of noticing the first claim: a NOTIFY-woken tick must not claim again inside the window
     assert.equal(await claimedCount(), 1, 'load 1.0 per core is within 0.8 of the 1.2 limit: one claim per pollMs');
     await happens('the next tick claims the second', async () => (await claimedCount()) === 2, 30_000);
   },
@@ -318,7 +326,8 @@ const canaries = [
   [hotName, CLAIMS, ['return closedGateReason(deviceGates, { idle });', 'return closedGateReason(deviceGates);'], { stopsAt: FIRST_CLAIMED }],
   [hotName, 'agent/run.js', ["idle: !core.table.all().some((r) => r.subphase !== 'DONE')", 'idle: true'], { stopsAt: LOAD_CLOSED }],
   [hotName, 'device-gates.js', ['if (state.consecutiveOk >= openSamples) {', 'if (state.consecutiveOk >= 1) {']],
-  ['near the load limit the claim round takes one ticket per tick', 'agent/run.js', ['      if (loadApproaching(deviceGates, deviceGatesConfig) && now() - hotClaimAt < config.pollMs) return;\n', '']],
+  ['near the load limit the claim round takes one ticket per tick', 'agent/run.js', ['      if (loadApproaching(deviceGates, deviceGatesConfig) && now() - hotClaimAt < config.pollMs) {\n        pacedUntil = hotClaimAt + config.pollMs;\n        return;\n      }\n', '']],
+  ['near the load limit the claim round takes one ticket per tick', 'agent/run.js', ['        pacedUntil = hotClaimAt + config.pollMs;\n', ''], { stopsAt: PACING_PUBLISHED }],
   [holdName, 'device-gates.js', ['state.closed && GATES[name].informative(gateCfg, reading)', 'state.closed']],
   [liveName, 'agent/run.js', ['    reloadDeviceGatesConfig();\n    let sample', '    let sample']],
   [gateName, CLAIMS, ['return closedGateReason(deviceGates, { idle });', 'return null;'], { stopsAt: GATE_CLOSED }],
