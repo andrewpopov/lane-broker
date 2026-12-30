@@ -256,7 +256,8 @@ as up to 40 ordered groups (migrations 021, 023 and 025). Two functions replace 
 
 **Work keys.** An entry with no `/` is a work key: a ticket key such as `pkg-752`, or a fleet task id `t-<12 hex>`. A
 submitter stamps `header.work` from the branch it submits on: `t-<12 hex>` for a fleet task branch
-`fleet/task/t-<12 hex>-<attempt>`, else the first ticket key in the branch name, in lower case. A detached HEAD, or a
+`fleet/task/t-<12 hex>-<attempt>`, where the attempt is a 12-hex id or a decimal number and may be missing (the pushed
+branch `fleet/task/t-<12 hex>`), else the first ticket key in the branch name, in lower case. A detached HEAD, or a
 branch with no key, stamps nothing. A test whose work key is in the list ranks by that entry; any other test ranks by
 its repo, as before, so an unknown or unlisted key never makes a test wait longer. A false key such as `node-22` of
 `fix/node-22` is harmless: nobody lists it.
