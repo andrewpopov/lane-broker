@@ -89,12 +89,31 @@ export function removeNow(targets) {
   }
 }
 
+/** Paths per `sh` removal child: a backlog of any size never reaches the OS argument limit (E2BIG). */
+export const REMOVE_ARGS_MAX = 100;
+
+/** PKG-547: the one removal command (read-only trees too), started once per at most REMOVE_ARGS_MAX targets; yields each child. */
+export function* spawnRemovals(targets, options, spawnFn = spawn) {
+  for (let i = 0; i < targets.length; i += REMOVE_ARGS_MAX) {
+    const child = spawnFn('sh', ['-c', 'chmod -R u+rwX -- "$@" 2>/dev/null; rm -rf -- "$@"', 'sh', ...targets.slice(i, i + REMOVE_ARGS_MAX)], options);
+    child.on('error', () => {});
+    yield child;
+  }
+}
+
 /** Delete in a detached `rm`, for `remote-exec`: the submitter's ssh session must not wait on a multi-GB removal. */
 export function removeDetached(targets) {
-  if (targets.length === 0) return;
-  const child = spawn('sh', ['-c', 'chmod -R u+rwX -- "$@" 2>/dev/null; rm -rf -- "$@"', 'sh', ...targets], { detached: true, stdio: 'ignore' });
-  child.on('error', () => {});
-  child.unref();
+  for (const child of spawnRemovals(targets, { detached: true, stdio: 'ignore' })) child.unref();
+}
+
+/** PKG-547: delete with the same command and wait for each child to close; for `lane gc`, one batch after another. */
+export async function removeAndWait(targets, { spawnFn = spawn } = {}) {
+  for (const child of spawnRemovals(targets, { stdio: 'ignore' }, spawnFn)) {
+    await new Promise((resolve) => {
+      child.on('error', resolve);
+      child.on('close', resolve);
+    });
+  }
 }
 
 function ids(records) {
@@ -158,19 +177,32 @@ function markerStatOfRealTmpDir(dir) {
   }
 }
 
-function markerOfRealTmpDir(dir) {
-  return markerStatOfRealTmpDir(dir)?.marker ?? null;
-}
-
 /**
  * The tmp dir `remote-exec` recorded for this ticket, only if it provably belongs to it: a real (non-symlink) `lb-*`
- * directory directly under the tmp base whose owner marker names `ticketId`. Null otherwise (the caller counts it skipped).
+ * directory directly under the tmp base whose owner marker names `ticketId`. `dir` is null otherwise (the caller counts it
+ * skipped); `unverified` says a look failed for a reason other than absence (EACCES), so a later sweep may still prove it.
  */
 function ownedTmpDir(ticketDir, ticketId) {
-  const recorded = readTrimmed(path.join(ticketDir, TMP_DIR_FILE));
-  if (!recorded || !path.isAbsolute(recorded) || !path.basename(recorded).startsWith(TMP_PREFIX)) return null;
-  const marker = markerOfRealTmpDir(recorded);
-  return marker && readTrimmed(marker) === ticketId ? recorded : null;
+  const unverified = { dir: null, unverified: true };
+  const notOwned = { dir: null, unverified: false };
+  let recorded;
+  try {
+    recorded = fs.readFileSync(path.join(ticketDir, TMP_DIR_FILE), 'utf8').trim();
+  } catch (err) {
+    return err.code === 'ENOENT' ? notOwned : unverified;
+  }
+  if (!recorded || !path.isAbsolute(recorded) || !path.basename(recorded).startsWith(TMP_PREFIX)) return notOwned;
+  const marker = path.join(recorded, TMP_OWNER_FILE);
+  let owner;
+  try {
+    if (!fs.lstatSync(recorded, { throwIfNoEntry: false })) return notOwned;
+    if (!statRealDirInBase(recorded)) return notOwned;
+    if (!fs.lstatSync(marker, { throwIfNoEntry: false })?.isFile()) return notOwned;
+    owner = fs.readFileSync(marker, 'utf8').trim();
+  } catch (err) {
+    return err.code === 'ENOENT' ? notOwned : unverified;
+  }
+  return owner === ticketId ? { dir: recorded, unverified: false } : notOwned;
 }
 
 function parseLeaseMarker(file) {
@@ -238,8 +270,9 @@ function exists(file) {
 /**
  * Sweep a runner's `<remoteRoot>/tickets`. At most `maxExamined` directories are looked at and `maxTickets` acted on per call,
  * resuming after the previous call's last-examined directory (`gc-cursor`) so all are eventually visited;
- * acted on per call (`bounded` reports that more may remain). Never throws except where the lock cannot be taken or a
- * broker record is unreadable; callers on a hot path catch that and carry on.
+ * acted on per call (`bounded` reports that more may remain). With `names` (PKG-547, `lane gc`'s batches) just those
+ * directories are looked at, and `gc-cursor` is neither read, written nor removed. `remove` may return a promise. Never
+ * throws except where the lock cannot be taken or a broker record is unreadable; callers on a hot path catch that and carry on.
  *
  * `skippedLive` counts publisher/lease/queue holds and markers on a ticket still inside retention; `skippedMarker` counts
  * markers holding a ticket past retention that never published a result.
@@ -248,8 +281,10 @@ function exists(file) {
  *   - older than `retentionMs`: the whole directory goes;
  *   - else, a terminal `result.json`, or a `publisher.json` of an earlier kernel boot (killed by a restart, PKG-759): its
  *     `work/` and tmp dir go (the ticket dir, its records, result and artifacts stay until the retention).
+ * PKG-547: the tmp dir is renamed to `lb-dead-*` before anything else of the ticket changes. A rename that fails, or an
+ * expired ticket whose tmp dir's owner cannot be looked at now, leaves the ticket whole and counts only `tmpSkipped`.
  */
-export async function gcRemoteTickets({ remoteRoot, brokerRoot = stateHome(), retentionMs, maxTickets = Infinity, maxExamined = Infinity, now = Date.now(), dryRun = false, remove = removeNow }) {
+export async function gcRemoteTickets({ remoteRoot, brokerRoot = stateHome(), retentionMs, maxTickets = Infinity, maxExamined = Infinity, now = Date.now(), dryRun = false, remove = removeNow, names: only = null }) {
   const summary = { tickets: 0, work: 0, examined: 0, skippedLive: 0, skippedMarker: 0, tmpSkipped: 0, bounded: false };
   const ticketsDir = path.join(remoteRoot, 'tickets');
   const cursorFile = path.join(remoteRoot, 'gc-cursor');
@@ -263,15 +298,18 @@ export async function gcRemoteTickets({ remoteRoot, brokerRoot = stateHome(), re
     brokerRoot,
     () => {
       let names = [];
-      try {
-        names = fs.readdirSync(ticketsDir).filter(isExecutionId).sort();
-      } catch {
-        // no tickets yet
+      if (only) names = only.filter(isExecutionId);
+      else {
+        try {
+          names = fs.readdirSync(ticketsDir).filter(isExecutionId).sort();
+        } catch {
+          // no tickets yet
+        }
+        // Resume after the last directory the previous run examined, so every directory is eventually visited.
+        const cursor = readTrimmed(cursorFile);
+        const resumeAt = names.findIndex((n) => n > (cursor ?? ''));
+        if (resumeAt > 0) names = [...names.slice(resumeAt), ...names.slice(0, resumeAt)];
       }
-      // Resume after the last directory the previous run examined, so every directory is eventually visited.
-      const cursor = readTrimmed(cursorFile);
-      const resumeAt = names.findIndex((n) => n > (cursor ?? ''));
-      if (resumeAt > 0) names = [...names.slice(resumeAt), ...names.slice(0, resumeAt)];
       const live = names.length > 0 ? liveIds(brokerRoot) : new Set();
       let acted = 0;
       for (const name of names) {
@@ -293,23 +331,44 @@ export async function gcRemoteTickets({ remoteRoot, brokerRoot = stateHome(), re
           summary.skippedLive += 1;
           continue;
         }
-        const reason = liveReason(ticketDir, brokerRoot, live, laneId, expired && isTerminal(ticketDir));
+        // PKG-547: after a restart no process of the run is left, so its marker stops holding it at the retention as well.
+        const reason = liveReason(ticketDir, brokerRoot, live, laneId, expired && (isTerminal(ticketDir) || publisherEndedByRestart(ticketDir)));
         if (reason) {
           summary[reason === 'marker-pending' && expired ? 'skippedMarker' : 'skippedLive'] += 1;
           continue;
         }
         const workDir = path.join(ticketDir, 'work');
         const recordedTmp = exists(path.join(ticketDir, TMP_DIR_FILE));
-        const tmpDir = recordedTmp ? ownedTmpDir(ticketDir, name) : null;
+        const owned = recordedTmp ? ownedTmpDir(ticketDir, name) : { dir: null, unverified: false };
+        const tmpDir = owned.dir;
         // PKG-759: a publisher of an earlier boot was killed by the restart, and so was every process that used `work/`.
         const finished = isTerminal(ticketDir) || publisherEndedByRestart(ticketDir);
         if (!expired && !(finished && (exists(workDir) || tmpDir))) continue;
-        acted += 1;
-        if (expired) summary.tickets += 1;
-        else summary.work += 1;
-        if (tmpDir) doomedTmpDirs.push(tmpDir);
-        else if (recordedTmp) summary.tmpSkipped += 1;
-        if (dryRun) continue;
+        // PKG-547: an expired ticket's `tmp-dir` record is the only way to find its tmp dir; one not provable now waits, whole.
+        if (expired && owned.unverified) {
+          summary.tmpSkipped += 1;
+          continue;
+        }
+        const count = () => {
+          acted += 1;
+          if (expired) summary.tickets += 1;
+          else summary.work += 1;
+          if (!tmpDir && recordedTmp) summary.tmpSkipped += 1;
+        };
+        if (dryRun) {
+          count();
+          continue;
+        }
+        if (tmpDir) {
+          // PKG-547: moved first, so a sweep killed after this leaves an `lb-dead-*` dir that the lease tmp sweep removes.
+          try {
+            doomedTmpDirs.push(renameToDead(tmpDir));
+          } catch {
+            summary.tmpSkipped += 1;
+            continue;
+          }
+        }
+        count();
         fs.mkdirSync(trashDir, { recursive: true });
         const doomed = expired ? ticketDir : workDir;
         if (expired && isUuid(laneId)) removeTicketMarkers(brokerRoot, laneId);
@@ -323,8 +382,10 @@ export async function gcRemoteTickets({ remoteRoot, brokerRoot = stateHome(), re
 
   if (!dryRun) {
     // Only real directories inside the verified trash dir (this sweep's renames plus earlier leftovers) are deleted.
-    remove([...trashLeftovers(trashDir), ...doomedTmpDirs]);
+    await remove([...trashLeftovers(trashDir), ...doomedTmpDirs]);
     try {
+      // PKG-547: a batch of `lane gc` leaves the cursor of the bounded `remote-exec` sweeps as it is.
+      if (only) return summary;
       if (summary.bounded && lastExamined) atomicWriteFile(cursorFile, lastExamined);
       else fs.rmSync(cursorFile, { force: true });
     } catch {
@@ -376,7 +437,9 @@ export async function gcLogsAndResults(root, { retentionMs, maxFiles = Infinity,
 }
 
 // Candidates are screened outside the lock (a marker never changes); liveness is read and the rename done inside it, the rm after.
-export async function gcLeaseTmpDirs(root, { maxDirs = Infinity, now = Date.now(), dryRun = false } = {}) {
+// PKG-547: at most `batch` candidates per lock hold and `pause` between two holds, so a large sweep never keeps a claim's short
+// lock wait (PROBE_LOCK_WAIT_MS) out.
+export async function gcLeaseTmpDirs(root, { maxDirs = Infinity, now = Date.now(), dryRun = false, batch = Infinity, pause = async () => {} } = {}) {
   const summary = { tmpDirs: 0, tmpDead: 0, tmpSkippedLive: 0, bounded: false };
   const base = tmpBase();
   let names = [];
@@ -404,31 +467,34 @@ export async function gcLeaseTmpDirs(root, { maxDirs = Infinity, now = Date.now(
   if (candidates.length === 0) return summary;
 
   const doomed = [];
-  await withLock(
-    root,
-    () => {
-      const live = liveIds(root, { withAttempts: true });
-      for (const { dir, owner, dead } of candidates) {
-        const supervisorAlive = () => !Number.isFinite(owner.pid) || isSupervisorAlive({ supervisorPid: owner.pid, supervisorStart: owner.start });
-        if (!dead && (live.has(owner.id) || supervisorAlive())) {
-          summary.tmpSkippedLive += 1;
-          continue;
+  for (let start = 0; start < candidates.length && !summary.bounded; start += batch) {
+    if (start > 0) await pause();
+    await withLock(
+      root,
+      () => {
+        const live = liveIds(root, { withAttempts: true });
+        for (const { dir, owner, dead } of candidates.slice(start, start + batch)) {
+          const supervisorAlive = () => !Number.isFinite(owner.pid) || isSupervisorAlive({ supervisorPid: owner.pid, supervisorStart: owner.start });
+          if (!dead && (live.has(owner.id) || supervisorAlive())) {
+            summary.tmpSkippedLive += 1;
+            continue;
+          }
+          if (summary.tmpDirs + summary.tmpDead >= maxDirs) {
+            summary.bounded = true;
+            break;
+          }
+          summary[dead ? 'tmpDead' : 'tmpDirs'] += 1;
+          if (dryRun) continue;
+          try {
+            doomed.push(dead ? dir : renameToDead(dir));
+          } catch {
+            continue;
+          }
         }
-        if (summary.tmpDirs + summary.tmpDead >= maxDirs) {
-          summary.bounded = true;
-          break;
-        }
-        summary[dead ? 'tmpDead' : 'tmpDirs'] += 1;
-        if (dryRun) continue;
-        try {
-          doomed.push(dead ? dir : renameToDead(dir));
-        } catch {
-          continue;
-        }
-      }
-    },
-    lockOptions,
-  );
+      },
+      lockOptions,
+    );
+  }
   removeDetached(doomed);
   return summary;
 }
@@ -458,8 +524,33 @@ export async function maybeDailyGc(root, cfg, now = Date.now()) {
   }
 }
 
-/** `lane gc [--root <remoteRoot>] [--dry-run] [--max <n>]`: every sweep, unbounded unless `--max`, one JSON line out. */
-export async function gcCommand(args, { remoteRoot, cfg, brokerRoot = stateHome() }) {
+const GC_BATCH_PAUSE_MS = 100;
+const GC_BATCH_DEFAULT = 50;
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/**
+ * PKG-547: `lane gc` without `--max`. The ticket names are read once and swept `batch` at a time, one lock hold per batch and a
+ * pause between, so every folder of that list is looked at exactly once, whatever others add, remove or sweep meanwhile (a new
+ * one waits for the next sweep). No folders is one call with an empty list, which still empties `gc-trash`. Returns the summed counts.
+ */
+export async function gcRemoteTicketsInBatches({ remoteRoot, brokerRoot, retentionMs, batch, dryRun = false, pause, remove = removeAndWait }) {
+  let names = [];
+  try {
+    names = fs.readdirSync(path.join(remoteRoot, 'tickets')).filter(isExecutionId).sort();
+  } catch {
+    // no tickets yet
+  }
+  const total = { tickets: 0, work: 0, examined: 0, skippedLive: 0, skippedMarker: 0, tmpSkipped: 0, bounded: false };
+  for (let start = 0; start === 0 || start < names.length; start += batch) {
+    if (start > 0) await pause();
+    const part = await gcRemoteTickets({ remoteRoot, brokerRoot, retentionMs, dryRun, remove, names: names.slice(start, start + batch) });
+    for (const key of Object.keys(total)) if (key !== 'bounded') total[key] += part[key];
+  }
+  return total;
+}
+
+/** `lane gc [--root <remoteRoot>] [--dry-run] [--max <n>]`: every sweep, unbounded unless `--max` (then in batches), one JSON line out. */
+export async function gcCommand(args, { remoteRoot, cfg, brokerRoot = stateHome(), pause = () => sleep(GC_BATCH_PAUSE_MS), out = process.stdout }) {
   const dryRun = args.includes('--dry-run');
   const maxIdx = args.indexOf('--max');
   const max = maxIdx >= 0 ? Number(args[maxIdx + 1]) : Infinity;
@@ -468,11 +559,14 @@ export async function gcCommand(args, { remoteRoot, cfg, brokerRoot = stateHome(
     return { exitCode: 2 };
   }
   try {
-    const remote = await gcRemoteTickets({ remoteRoot, brokerRoot, retentionMs: cfg.remoteTicketRetentionMs, maxTickets: max, dryRun });
+    const batch = Number.isInteger(cfg.remoteGcMaxExaminedPerRun) && cfg.remoteGcMaxExaminedPerRun > 0 ? cfg.remoteGcMaxExaminedPerRun : GC_BATCH_DEFAULT;
+    const remote = max === Infinity
+      ? await gcRemoteTicketsInBatches({ remoteRoot, brokerRoot, retentionMs: cfg.remoteTicketRetentionMs, batch, dryRun, pause })
+      : await gcRemoteTickets({ remoteRoot, brokerRoot, retentionMs: cfg.remoteTicketRetentionMs, maxTickets: max, dryRun });
     const logs = await gcLogsAndResults(brokerRoot, { retentionMs: cfg.logRetentionMs, maxFiles: max, dryRun });
-    const tmp = await gcLeaseTmpDirs(brokerRoot, { maxDirs: max, dryRun });
+    const tmp = await gcLeaseTmpDirs(brokerRoot, { maxDirs: max, dryRun, ...(max === Infinity ? { batch, pause } : {}) });
     if (!dryRun && !logs.bounded && !tmp.bounded) atomicWriteFile(paths(brokerRoot).gcLastRun, String(Date.now()));
-    process.stdout.write(`${JSON.stringify({ dryRun, remote, logs, tmp })}\n`);
+    out.write(`${JSON.stringify({ dryRun, remote, logs, tmp })}\n`);
     return { exitCode: 0 };
   } catch (err) {
     process.stderr.write(`lane gc: ${err.message}\n`);

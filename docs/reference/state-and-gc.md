@@ -34,6 +34,20 @@ What a run leaves behind is collected; what a live one owns never is. Everything
 `lane gc [--dry-run] [--max <n>] [--root <remoteRoot>]` (every sweep, unbounded unless `--max`, one JSON summary line;
 `--dry-run` reports and removes nothing).
 
+- **The agent's hourly sweep** (PKG-547). A pull agent runs `lane gc --root <its remoteRoot>` in a child process 60 s after
+  it starts, then one hour after each sweep ended, with its own `LANE_BROKER_HOME` and `LANE_BROKER_STATE`. It sweeps
+  while the agent drains, is outside its schedule or needs an upgrade. No claim, heartbeat or ping waits for it; two never
+  overlap; a sweep is killed after 30 minutes. A failed sweep is one `sweep: <end of its stderr>` line in the agent's log,
+  and the next one still comes. Stopping the agent sends the running sweep SIGTERM; what it leaves in `gc-trash` or as
+  `lb-dead-*` the next sweep removes. There is no flag, config key or timer unit for it.
+- **`lane gc` works in batches** (without `--max`; `--max` is as before). It reads the ticket folder names once and sweeps
+  them `remoteGcMaxExaminedPerRun` at a time, one broker lock hold per batch and 100 ms between, so every folder of that
+  list is looked at exactly once and a claim's short lock wait is never held out for the whole sweep. A folder added
+  meanwhile waits for the next sweep, and these batches neither read nor move `gc-cursor`. The lease tmp sweep takes the
+  lock the same way, one batch at a time. Each batch waits for its removal (`chmod -R u+rwX`, then `rm -rf`, so read-only
+  trees go too, at most 100 paths per `sh`) before the next. The counts are summed and printed with the logs and tmp
+  sweeps as the same single JSON object, after all three; on an error nothing is printed and it exits 1.
+
 - **Runner ticket GC** (global config `remoteTicketRetentionMs`, default 7 days; `remoteGcMaxTicketsPerRun`, default 10).
   Runs at the start of every `lane remote-exec` and from `lane gc`. A ticket's `work/` and tmp dir (recorded in its
   `tmp-dir` file) are removed once it has a terminal `result.json`, or once its `publisher.json` names a kernel boot id
@@ -44,10 +58,17 @@ What a run leaves behind is collected; what a live one owns never is. Everything
   record when only `work/` is removed, so a later sweep retries. The whole ticket directory is removed once it is older
   than the retention. Either way only if all of these hold, checked under the broker lock: its `publisher.json` pid is
   dead, its broker ticket (`remote-id`) has no lease and no queue entry, no cancel/withdraw/expiry marker is pending for
-  it, and its id has no tombstone. A marker stops holding a ticket once it is finished (`result.json` published) and past the
-  retention (PKG-424: a supervisor that died never clears its markers); GC then removes the ticket's markers with the directory.
-  A marker on a past-retention ticket with no result still holds it and is counted as `skippedMarker` (`skippedLive` counts
-  publisher, lease, queue and within-retention marker holds). A directory is first renamed into `<remoteRoot>/gc-trash` inside the lock and deleted
+  it, and its id has no tombstone. A marker stops holding a ticket once it is past the retention and finished: `result.json`
+  published, or (PKG-547) its `publisher.json` names an earlier kernel boot, so no process of it is left (PKG-424: a
+  supervisor that died never clears its markers); GC then removes the ticket's markers with the directory. A marker on a
+  past-retention ticket with neither still holds it and is counted as `skippedMarker` (`skippedLive` counts publisher,
+  lease, queue and within-retention marker holds). So, on purpose: a run whose publisher died in this boot with no result
+  and no marker goes at the retention; with a marker, at the retention after the next restart; a marked run of an earlier
+  boot still inside the retention stays until it; an `lb-*` dir without a provable owner is never removed by this sweep.
+  The recorded tmp dir is renamed to `lb-dead-*` before anything else of the ticket changes. If that rename fails, or the
+  ticket is past the retention and its tmp dir's owner marker cannot be looked at now (`EACCES`), the ticket stays whole
+  (directory, `tmp-dir` record and markers), counted only as `tmpSkipped`, and a later sweep takes it. A sweep killed
+  after the rename leaves an `lb-dead-*` dir, which the lease tmp sweep removes. A directory is first renamed into `<remoteRoot>/gc-trash` inside the lock and deleted
   afterwards (detached from `remote-exec`, so the submitter's ssh session never waits on it). `tickets/` and `gc-trash/` must
   be real directories inside the runner root (a symlink is refused, and only real directories inside `gc-trash` are ever
   deleted). At most `remoteGcMaxTicketsPerRun` directories are acted on and `remoteGcMaxExaminedPerRun` (default 50) even

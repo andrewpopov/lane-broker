@@ -6,7 +6,9 @@ import crypto from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
 import { freshEnv, writeGlobalConfig, laneRun, BIN, stripLogTimestamps } from './helpers.js';
 import { makeTmpDir } from './helpers/tmp.js';
-import { gcRemoteTickets, gcLogsAndResults, maybeDailyGc, tmpBase, TMP_OWNER_FILE } from '../src/gc.js';
+import { EventEmitter } from 'node:events';
+import { gcRemoteTickets, gcLogsAndResults, maybeDailyGc, tmpBase, TMP_OWNER_FILE, removeAndWait, REMOVE_ARGS_MAX } from '../src/gc.js';
+import { assertCanaryFails, realSrc } from './helpers/mutant-module.js';
 import { enqueue } from '../src/scheduler.js';
 import { writeLease } from '../src/lease.js';
 import { paths, atomicWriteFile, processStartTime, tombstonePath, ticketMarkerPaths, writeCancelMarkerFile, writeWithdrawMarkerFile, writeExpireMarkerFile } from '../src/state.js';
@@ -644,4 +646,319 @@ test('lane gc --dry-run prints a summary and changes nothing', async () => {
   const real = await laneRun(['gc', '--root', f.remoteRoot], { env: f.env });
   assert.equal(real.code, 0, real.stderr);
   assert.equal(fs.existsSync(t.workDir), false);
+});
+
+// ---- PKG-547: lane gc walks one list in batches (the agent runs it hourly) ----
+
+const noPause = async () => {};
+const inBatches = (load, remoteRoot, state, extra = {}) => load('gc.js').then(({ gcRemoteTicketsInBatches }) => gcRemoteTicketsInBatches({ remoteRoot, brokerRoot: state, retentionMs: RETENTION, batch: 50, pause: noPause, ...extra }));
+const cancelMarked = (state) => {
+  const laneId = crypto.randomUUID();
+  writeCancelMarkerFile(state, laneId);
+  return laneId;
+};
+
+test('PKG-547: lane gc removes a backlog larger than one batch', async () => {
+  const f = setup();
+  writeGlobalConfig(f.home, { remoteGcMaxExaminedPerRun: 10 });
+  for (let i = 0; i < 100; i += 1) makeTicket(f.remoteRoot, { publisher: 'none', work: false, ageMs: RETENTION + DAY });
+  const { code, stdout, stderr } = await laneRun(['gc', '--root', f.remoteRoot], { env: f.env });
+  assert.equal(code, 0, stderr);
+  const { remote } = JSON.parse(stdout);
+  assert.deepEqual([remote.tickets, remote.examined], [100, 100]);
+  assert.deepEqual(fs.readdirSync(path.join(f.remoteRoot, 'tickets')), [], 'none is left');
+});
+
+const LAST_ID = 'ffffffff-ffff-4fff-8fff-ffffffffffff';
+const NEW_ID = '00000000-0000-4000-8000-000000000000';
+const PLANTED_CURSOR = 'fffffffe-ffff-4fff-8fff-ffffffffffff';
+
+const eachFolderOnce = async (load) => {
+  const { state, remoteRoot } = setup();
+  for (let i = 0; i < 51; i += 1) makeTicket(remoteRoot, { publisher: 'alive', work: false });
+  const last = makeTicket(remoteRoot, { id: LAST_ID, publisher: 'none', work: false, ageMs: RETENTION + DAY });
+  let planted = null;
+  const pause = async () => {
+    if (planted) return;
+    planted = makeTicket(remoteRoot, { id: NEW_ID, publisher: 'none', work: false, ageMs: RETENTION + DAY });
+    fs.writeFileSync(path.join(remoteRoot, 'gc-cursor'), PLANTED_CURSOR);
+  };
+  const summary = await inBatches(load, remoteRoot, state, { pause });
+  assert.ok(planted, 'there were two batches');
+  assert.deepEqual([summary.examined, summary.skippedLive, summary.tickets], [52, 51, 1]);
+  assert.equal(fs.existsSync(last.dir), false, 'the expired folder last in the list is gone');
+  assert.ok(fs.existsSync(planted.dir), 'a folder added meanwhile waits for the next sweep');
+  assert.equal(fs.readFileSync(path.join(remoteRoot, 'gc-cursor'), 'utf8'), PLANTED_CURSOR, 'the cursor is as planted');
+};
+
+test('PKG-547: lane gc looks at each folder once: 51 live folders, 50 per batch, one expired folder last', () => eachFolderOnce(realSrc));
+
+test('canary: reading the folder names again for each batch looks at a folder twice', async () => {
+  await assertCanaryFails('gc.js', ['names: names.slice(start, start + batch) });', "names: fs.readdirSync(path.join(remoteRoot, 'tickets')).filter(isExecutionId).sort().slice(start, start + batch) });"], eachFolderOnce);
+});
+
+const readOnlyTreeGoes = async (load) => {
+  const { state, remoteRoot } = setup();
+  const t = makeTicket(remoteRoot, { publisher: 'none', ageMs: RETENTION + DAY });
+  const ro = path.join(t.workDir, 'ro');
+  fs.mkdirSync(ro);
+  fs.writeFileSync(path.join(ro, 'locked.bin'), 'z');
+  fs.chmodSync(ro, 0o555);
+  setAge(t.dir, RETENTION + DAY);
+  try {
+    const summary = await inBatches(load, remoteRoot, state);
+    assert.equal(summary.tickets, 1);
+    assert.equal(fs.existsSync(t.dir), false);
+    assert.deepEqual(fs.readdirSync(path.join(remoteRoot, 'gc-trash')), [], 'the read-only tree is gone from gc-trash');
+  } finally {
+    spawnSync('chmod', ['-R', 'u+rwX', remoteRoot]);
+  }
+};
+
+test('PKG-547: lane gc empties a read-only work tree from gc-trash', () => readOnlyTreeGoes(realSrc));
+
+test('canary: removing with removeNow leaves a read-only tree (as any user but root)', async () => {
+  // root may unlink inside a read-only directory, so there the scenario cannot tell the two removals apart
+  if (process.getuid?.() === 0) return;
+  await assertCanaryFails('gc.js', ['remove = removeAndWait }) {', 'remove = removeNow }) {'], readOnlyTreeGoes);
+});
+
+const unrenamableTmpDir = async (load, ctx) => {
+  const { gcRemoteTickets: sweep } = await load('gc.js');
+  const { state, remoteRoot } = setup();
+  const laneId = cancelMarked(state);
+  const t = makeTicket(remoteRoot, { laneId, tmp: true, ageMs: RETENTION + DAY });
+  const rename = fs.renameSync;
+  const refused = ctx.mock.method(fs, 'renameSync', (from, to) => {
+    if (from === t.tmpDir) throw Object.assign(new Error('EBUSY'), { code: 'EBUSY' });
+    return rename(from, to);
+  });
+  let first;
+  try {
+    first = await sweep({ remoteRoot, brokerRoot: state, retentionMs: RETENTION, now: NOW });
+  } finally {
+    refused.mock.restore();
+  }
+  assert.deepEqual([first.tickets, first.work, first.tmpSkipped], [0, 0, 1], 'counted only as skipped');
+  assert.ok(fs.existsSync(path.join(t.dir, 'result.json')), 'the ticket stays whole');
+  assert.ok(fs.existsSync(path.join(t.dir, 'tmp-dir')), 'its tmp-dir record stays');
+  assert.ok(fs.existsSync(t.tmpDir));
+  assert.equal(markerFiles(state, laneId).length, 1, 'its marker stays');
+  const second = await sweep({ remoteRoot, brokerRoot: state, retentionMs: RETENTION, now: NOW });
+  assert.equal(second.tickets, 1);
+  assert.equal(fs.existsSync(t.dir), false);
+  assert.equal(fs.existsSync(t.tmpDir), false, 'the next sweep takes it');
+  assert.deepEqual(markerFiles(state, laneId), []);
+};
+
+test('PKG-547: a tmp dir that cannot be renamed keeps its ticket and markers, is counted only as skipped, and the next sweep takes it', (ctx) => unrenamableTmpDir(realSrc, ctx));
+
+test('canary: counting before the rename counts a ticket that stayed', async (ctx) => {
+  await assertCanaryFails('gc.js', [
+    ['        if (dryRun) {\n          count();\n          continue;\n        }', '        count();\n        if (dryRun) continue;'],
+    ['        count();\n        fs.mkdirSync(trashDir, { recursive: true });', '        fs.mkdirSync(trashDir, { recursive: true });'],
+  ], (load) => unrenamableTmpDir(load, ctx));
+});
+
+const MARKER_RULE = 'expired && (isTerminal(ticketDir) || publisherEndedByRestart(ticketDir))';
+
+const earlierBootMarked = async (load) => {
+  const { state, remoteRoot } = setup();
+  const laneId = cancelMarked(state);
+  const t = makeTicket(remoteRoot, { laneId, result: false, publisherBoot: EARLIER_BOOT, work: false, ageMs: RETENTION + DAY });
+  const summary = await inBoot(() => load('gc.js').then(({ gcRemoteTickets: sweep }) => sweep({ remoteRoot, brokerRoot: state, retentionMs: RETENTION, now: NOW })));
+  assert.deepEqual([summary.tickets, summary.skippedMarker], [1, 0]);
+  assert.equal(fs.existsSync(t.dir), false, 'the folder goes');
+  assert.deepEqual(markerFiles(state, laneId), [], 'and its markers');
+};
+
+test('PKG-547: past retention, earlier boot, marker, no result: the folder and its markers go', () => earlierBootMarked(realSrc));
+
+test('canary: without publisherEndedByRestart in the marker rule, a run killed by a restart is held for good', async () => {
+  await assertCanaryFails('gc.js', [MARKER_RULE, 'expired && isTerminal(ticketDir)'], earlierBootMarked);
+});
+
+const thisBootMarked = async (load) => {
+  const { state, remoteRoot } = setup();
+  const laneId = cancelMarked(state);
+  const t = makeTicket(remoteRoot, { laneId, result: false, publisherBoot: THIS_BOOT, work: false, ageMs: RETENTION + DAY });
+  const summary = await inBoot(() => load('gc.js').then(({ gcRemoteTickets: sweep }) => sweep({ remoteRoot, brokerRoot: state, retentionMs: RETENTION, now: NOW })));
+  assert.deepEqual([summary.tickets, summary.skippedMarker], [0, 1]);
+  assert.ok(fs.existsSync(t.dir), 'the folder stays');
+  assert.equal(markerFiles(state, laneId).length, 1);
+};
+
+test('PKG-547: past retention, this boot, marker, no result: the folder stays', () => thisBootMarked(realSrc));
+
+test('canary: treating any dead publisher past retention as over frees a marked run of this boot', async () => {
+  await assertCanaryFails('gc.js', [MARKER_RULE, 'expired && (isTerminal(ticketDir) || readPublisherRecord(ticketDir) !== null)'], thisBootMarked);
+});
+
+const removalNeverRan = async (load) => {
+  const { gcRemoteTickets: sweep } = await load('gc.js');
+  const { state, remoteRoot } = setup();
+  const t = makeTicket(remoteRoot, { tmp: true });
+  const summary = await sweep({ remoteRoot, brokerRoot: state, retentionMs: RETENTION, now: NOW, remove: () => {} });
+  assert.equal(summary.work, 1);
+  const ownerOf = (dir) => {
+    try {
+      return fs.readFileSync(path.join(dir, TMP_OWNER_FILE), 'utf8');
+    } catch {
+      return null;
+    }
+  };
+  const dead = fs.readdirSync(tmpBase()).filter((n) => n.startsWith('lb-dead-')).map((n) => path.join(tmpBase(), n)).filter((dir) => ownerOf(dir) === t.id);
+  for (const dir of dead) leakedTmpDirs.add(dir);
+  assert.equal(fs.existsSync(t.tmpDir), false, 'the tmp dir left its place inside the lock');
+  assert.equal(dead.length, 1, 'it waits as lb-dead-* for the lease tmp sweep');
+};
+
+test('PKG-547: a removal that never ran leaves the tmp dir as lb-dead-*', () => removalNeverRan(realSrc));
+
+test('canary: pushing the tmp dir without renameToDead leaves it in place when the removal never runs', async () => {
+  await assertCanaryFails('gc.js', ['doomedTmpDirs.push(renameToDead(tmpDir));', 'doomedTmpDirs.push(tmpDir);'], removalNeverRan);
+});
+
+// ---- PKG-547 review: an expired ticket whose tmp dir's owner cannot be looked at now ----
+
+const expiredUnverifiedTmp = async (load, ctx) => {
+  const { gcRemoteTickets: sweep } = await load('gc.js');
+  const { state, remoteRoot } = setup();
+  const t = makeTicket(remoteRoot, { tmp: true, ageMs: RETENTION + DAY });
+  const marker = path.join(t.tmpDir, TMP_OWNER_FILE);
+  const lstat = fs.lstatSync;
+  const denied = ctx.mock.method(fs, 'lstatSync', (file, options) => {
+    if (file === marker) throw Object.assign(new Error('EACCES'), { code: 'EACCES' });
+    return lstat(file, options);
+  });
+  let first;
+  try {
+    first = await sweep({ remoteRoot, brokerRoot: state, retentionMs: RETENTION, now: NOW });
+  } finally {
+    denied.mock.restore();
+  }
+  assert.deepEqual([first.tickets, first.tmpSkipped], [0, 1]);
+  assert.ok(fs.existsSync(path.join(t.dir, 'tmp-dir')), 'the only record of the tmp dir stays');
+  assert.ok(fs.existsSync(t.tmpDir));
+  const second = await sweep({ remoteRoot, brokerRoot: state, retentionMs: RETENTION, now: NOW });
+  assert.equal(second.tickets, 1, 'collected once access returns');
+  assert.equal(fs.existsSync(t.dir), false);
+  assert.equal(fs.existsSync(t.tmpDir), false);
+};
+
+test('PKG-547: an expired ticket whose tmp dir marker answers EACCES stays whole, and is collected once access returns', (ctx) => expiredUnverifiedTmp(realSrc, ctx));
+
+test('canary: without the hold, an expired ticket loses the only record of a tmp dir it could not verify', async (ctx) => {
+  await assertCanaryFails('gc.js', ['if (expired && owned.unverified) {', 'if (false) {'], (load) => expiredUnverifiedTmp(load, ctx));
+});
+
+// ---- PKG-547 review: removal argv is bounded; the lease tmp sweep holds the lock one batch at a time ----
+
+const boundedRemoval = async (load) => {
+  const { removeAndWait: removeWith } = await load('gc.js');
+  const calls = [];
+  const spawnFn = (command, argv) => {
+    calls.push(argv.slice(3));
+    const child = new EventEmitter();
+    setImmediate(() => child.emit('close', 0));
+    return child;
+  };
+  const targets = Array.from({ length: 2 * REMOVE_ARGS_MAX + 50 }, (_, i) => `/nowhere/gc-trash/${i}`);
+  await removeWith(targets, { spawnFn });
+  assert.equal(calls.length, 3);
+  for (const call of calls) assert.ok(call.length <= REMOVE_ARGS_MAX, `${call.length} paths in one sh`);
+  assert.deepEqual(calls.flat(), targets);
+};
+
+test('PKG-547: removal starts one sh per at most REMOVE_ARGS_MAX paths, so a large backlog never meets the argument limit', () => boundedRemoval(realSrc));
+
+test('canary: one sh for every path of a backlog', async () => {
+  await assertCanaryFails('gc.js', ['export const REMOVE_ARGS_MAX = 100;', 'export const REMOVE_ARGS_MAX = Infinity;'], boundedRemoval);
+});
+
+test('PKG-547: lane gc empties a gc-trash backlog larger than one removal child', async () => {
+  const { state, remoteRoot } = setup();
+  const trash = path.join(remoteRoot, 'gc-trash');
+  for (let i = 0; i < 2 * REMOVE_ARGS_MAX + 50; i += 1) {
+    fs.mkdirSync(path.join(trash, `left-${i}`), { recursive: true });
+    fs.writeFileSync(path.join(trash, `left-${i}`, 'big.bin'), 'x');
+  }
+  const summary = await inBatches(realSrc, remoteRoot, state);
+  assert.equal(summary.examined, 0);
+  assert.deepEqual(fs.readdirSync(trash), []);
+});
+
+const leaseTmpPerHold = async (load, ctx) => {
+  const { gcCommand } = await load('gc.js');
+  const { state, remoteRoot } = setup();
+  const root = fs.realpathSync(state);
+  const pid = deadPid();
+  const dirs = [];
+  for (let i = 0; i < 120; i += 1) {
+    const dir = fs.mkdtempSync(path.join(tmpBase(), 'lb-'));
+    leakedTmpDirs.add(dir);
+    const marker = path.join(dir, TMP_OWNER_FILE);
+    fs.writeFileSync(marker, JSON.stringify({ kind: 'lease', root, id: crypto.randomUUID(), pid, start: null }));
+    setAge(marker, 2 * 3_600_000);
+    dirs.push(dir);
+  }
+  const doomed = new Set(dirs);
+  const perHold = new Map();
+  const ownerFile = path.join(paths(state).lock, 'owner.json');
+  const rename = fs.renameSync;
+  const watched = ctx.mock.method(fs, 'renameSync', (from, to) => {
+    if (doomed.has(from)) {
+      const { token } = JSON.parse(fs.readFileSync(ownerFile, 'utf8'));
+      perHold.set(token, (perHold.get(token) ?? 0) + 1);
+    }
+    return rename(from, to);
+  });
+  const lines = [];
+  let result;
+  try {
+    result = await gcCommand([], { remoteRoot, cfg: { ...DEFAULT_GLOBAL_CONFIG, remoteGcMaxExaminedPerRun: 50 }, brokerRoot: state, pause: noPause, out: { write: (line) => lines.push(line) } });
+  } finally {
+    watched.mock.restore();
+  }
+  assert.equal(result.exitCode, 0);
+  assert.equal(JSON.parse(lines[0]).tmp.tmpDirs, 120);
+  assert.deepEqual([...perHold.values()], [50, 50, 20], 'at most one batch per lock hold, so a claim\'s 500 ms lock wait is never kept out by the whole sweep');
+};
+
+test('PKG-547: lane gc holds the broker lock for at most one batch of lease tmp dirs at a time', (ctx) => leaseTmpPerHold(realSrc, ctx));
+
+test('canary: an unbatched lease tmp sweep renames every dir under one lock hold', async (ctx) => {
+  await assertCanaryFails('gc.js', ['dryRun, ...(max === Infinity ? { batch, pause } : {}) });', 'dryRun });'], (load) => leaseTmpPerHold(load, ctx));
+});
+
+// ---- PKG-547 review: one combined JSON object, after all three sweeps ----
+
+test('PKG-547: lane gc prints one JSON object with dryRun, remote, logs and tmp after all three sweeps, and nothing on a failure', async () => {
+  const f = setup();
+  writeGlobalConfig(f.home, {});
+  const t = makeTicket(f.remoteRoot, { publisher: 'none' });
+  const p = paths(f.state);
+  fs.mkdirSync(p.logs, { recursive: true });
+  const staleLog = path.join(p.logs, `${crypto.randomUUID()}.log`);
+  fs.writeFileSync(staleLog, 'x');
+  setAge(staleLog, 30 * DAY);
+  const ok = await laneRun(['gc', '--root', f.remoteRoot], { env: f.env });
+  assert.equal(ok.code, 0, ok.stderr);
+  const lines = ok.stdout.trim().split('\n');
+  assert.equal(lines.length, 1, 'one line');
+  const out = JSON.parse(lines[0]);
+  assert.deepEqual(Object.keys(out), ['dryRun', 'remote', 'logs', 'tmp']);
+  assert.deepEqual(Object.keys(out.remote).sort(), ['bounded', 'examined', 'skippedLive', 'skippedMarker', 'tickets', 'tmpSkipped', 'work']);
+  assert.deepEqual(Object.keys(out.logs).sort(), ['bounded', 'logs', 'pending', 'results', 'skippedLive']);
+  assert.deepEqual(Object.keys(out.tmp).sort(), ['bounded', 'tmpDead', 'tmpDirs', 'tmpSkippedLive']);
+  assert.deepEqual([out.dryRun, out.remote.work, out.remote.examined, out.remote.bounded, out.logs.logs], [false, 1, 1, false, 1]);
+  assert.equal(fs.existsSync(t.workDir), false);
+  assert.equal(fs.existsSync(staleLog), false);
+
+  fs.rmSync(path.join(f.remoteRoot, 'gc-trash'), { recursive: true, force: true });
+  fs.symlinkSync(makeTmpDir('gc-outside-'), path.join(f.remoteRoot, 'gc-trash'));
+  const bad = await laneRun(['gc', '--root', f.remoteRoot], { env: f.env });
+  assert.equal(bad.code, 1);
+  assert.equal(bad.stdout, '', 'no summary on a failure');
+  assert.match(bad.stderr, /lane gc: .*refusing to collect/);
 });
