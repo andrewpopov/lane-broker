@@ -76,6 +76,9 @@ function usage() {
   lane pause ["reason"]
   lane resume
   lane config effective [--json]
+  lane hold set <name> [--memory-reserve <bytes>] [--cpu-reserve <cores>] [--cpu-percent <n>] --owner <o> --reason "<why>" (--for <length> | --until <iso>) [--keep] [--ticket <KEY>]
+  lane hold clear <name>
+  lane hold list [--json]
   lane drain ["reason" | --reason <text>] [--owner <name>] [--expires <iso|duration>]
   lane drain --shutdown ["reason"] [--wait-ms N]
   lane undrain [--owner <name>]
@@ -594,6 +597,10 @@ async function main() {
     }
     case 'config':
       return configCommand(rest).exitCode;
+    case 'hold': {
+      const { holdCommand } = await import('../src/hold.js');
+      return (await holdCommand(rest)).exitCode;
+    }
     case 'capabilities': {
       if (!rest.includes('--json')) {
         process.stderr.write('lane capabilities: only --json is supported\n');
