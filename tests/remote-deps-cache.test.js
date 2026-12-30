@@ -7,7 +7,7 @@ import { laneRun, writeGlobalConfig, BIN } from './helpers.js';
 import { setup, tmpDir, makeGitWorktree } from './remote-harness.js';
 import { paths, readJsonSafe } from '../src/state.js';
 import { loadGlobalConfig } from '../src/config.js';
-import { gitInitSnapshot } from '../src/remote-runner.js';
+import { gitInitSnapshot } from '../src/snapshot-git.js';
 
 /**
  * BRAIN-389, with REAL npm. Most tests run the runner side alone (`runPipeline`: the snapshot commit and
