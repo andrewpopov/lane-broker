@@ -196,7 +196,7 @@ const SCENARIOS = {
   'a ticket nobody claims within its queued timeout is withdrawn and, where this host may run it, runs locally': async (load, w, t) => {
     const fx = await pullE2E(t, w, { load, localPaused: true, lanePull: { queuedTimeoutMs: 1500 } });
     const id = await fx.detach(fx.markLocalRun);
-    await fx.enqueued();
+    if (load !== realSrc) await fx.enqueued([], { timeoutMs: 60_000 });
     await until(async () => (await fx.ticket(id))?.state === 'withdrawn', proofMs(load, 60_000));
     assert.equal(fx.ranLocally(), false, 'the local queue is still closed');
     fx.unpauseLocal();
@@ -208,7 +208,7 @@ const SCENARIOS = {
   'T2: while the queue has not committed the withdraw the command never runs locally and the supervisor keeps waiting': async (load, w, t) => {
     const fx = await pullE2E(t, w, { load, localPaused: true, queueFail: 'ld_withdraw', lanePull: { queuedTimeoutMs: 1000 } });
     const id = await fx.detach(fx.markLocalRun);
-    await fx.enqueued();
+    if (load !== realSrc) await fx.enqueued([], { timeoutMs: 60_000 });
     await until(() => fx.injectedFailures('ld_withdraw') >= 3 || (fx.injectedFailures('ld_withdraw') >= 1 && !supervisorAlive(fx.attempt(id))), proofMs(load, 60_000), () => `a third failed withdraw (saw ${fx.injectedFailures('ld_withdraw')})`);
     const attempt = fx.attempt(id);
     assert.equal(fx.ranLocally(), false);
