@@ -47,6 +47,12 @@ const realUrl = (module) => new URL(`../../src/${module}`, import.meta.url).href
 export const realSrc = Object.assign((module) => import(realUrl(module)), { url: realUrl, laneBin: fileURLToPath(new URL('../../bin/lane.js', import.meta.url)) });
 
 /**
+ * The limit for the one wait that proves a canary: `ms` for the real tree, at most 5 s for a mutated one (the caller's `waitFor` still
+ * scales it). Only a wait where every canary of its scenario stops takes this; setup, process starts and cleanup keep their full limit.
+ */
+export const proofMs = (load, ms) => (load === realSrc ? ms : Math.min(ms, 5_000));
+
+/**
  * Runs `run(load)` against the mutated tree and demands that it fail on an assertion, or on an error whose message matches `expected`
  * (the one named failure a guard's absence causes), and, when `assertionPattern` is given, on the assertion whose message matches it: a guard that survives its own removal, or a scenario that dies of something else, proves nothing.
  */

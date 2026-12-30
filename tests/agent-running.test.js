@@ -6,6 +6,7 @@ import { logins, call } from './lane-dispatch-fixture.js';
 import { makeTmpDir } from './helpers/tmp.js';
 import { happens, scenarioSuite } from './agent-run-harness.js';
 import { runningLane, PRECONDITION_MS } from './helpers/agent-guard-fixture.js';
+import { proofMs } from './helpers/mutant-module.js';
 import { RUNNER_SHUTDOWN_REASON, paths, readJsonSafe } from '../src/state.js';
 
 const groupAlive = (pgid) => { try { process.kill(-pgid, 0); return true; } catch { return false; } };
@@ -14,7 +15,7 @@ const scenarios = {
   'a heartbeat answering fenced kills the lane and the record, and no ld_finish is ever sent': async (w, rw, load) => {
     const run = await runningLane(w, rw, load);
     await (await w.su()).query('UPDATE lane_dispatch.tickets SET claim_token = gen_random_uuid() WHERE id = $1', [run.ticket.id]);
-    await rw.untilGone(run.agent, run.execId);
+    await rw.untilGone(run.agent, run.execId, proofMs(load, 30_000));
     assert.equal(groupAlive(run.lease.childPgid), false, 'the lane process group is gone');
     assert.equal(run.agent.names().includes('ld_finish'), false);
     assert.equal(run.agent.names().includes('ld_release'), false);
@@ -32,7 +33,7 @@ const scenarios = {
   'ld_cancel on a running ticket reaches the lane within a heartbeat and finishes cancelled with cancelConfirmed': async (w, rw, load) => {
     const run = await runningLane(w, rw, load);
     await call(await w.as(logins.s1), 'ld_cancel', run.ticket.id);
-    await rw.untilGone(run.agent, run.execId, PRECONDITION_MS);
+    await rw.untilGone(run.agent, run.execId, proofMs(load, PRECONDITION_MS));
     const final = await w.ticket(run.ticket.id);
     assert.equal(final.state, 'cancelled');
     assert.equal(final.result.kind, 'cancelled');
@@ -49,7 +50,7 @@ const scenarios = {
     assert.equal(groupAlive(run.lease.childPgid), true, 'the lane outlived its agent');
     const second = await rw.agent({ load });
     fs.writeFileSync(release, '');
-    await happens('the adopted lane finished', async () => (await w.ticket(run.ticket.id)).state === 'finished', PRECONDITION_MS);
+    await happens('the adopted lane finished', async () => (await w.ticket(run.ticket.id)).state === 'finished', proofMs(load, PRECONDITION_MS));
     await rw.untilGone(second, run.execId);
     const final = await w.ticket(run.ticket.id);
     assert.deepEqual([final.result.kind, final.result.exit], ['completed', 0]);

@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { makeTmpDir } from './helpers/tmp.js';
 import { happens, scenarioSuite, sleep } from './agent-run-harness.js';
+import { proofMs } from './helpers/mutant-module.js';
 
 const TOOL = 'brain1135-tool';
 
@@ -17,7 +18,7 @@ const scenarios = {
     assert.equal((await w.ticket(ticket.id)).epoch, 0, 'never claimed while the tool is missing');
     assert.ok(agent.callsTo('ld_claim').every((args) => Array.isArray(args[4]) && !args[4].includes(TOOL)), 'each claim named the tools it found, without the missing one');
     fs.writeFileSync(path.join(bin, TOOL), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
-    const row = await rw.claimed(ticket);
+    const row = await rw.claimed(ticket, proofMs(load, 60_000));
     await rw.untilGone(agent, rw.execId(row));
     assert.equal((await w.ticket(ticket.id)).state, 'finished');
   },
@@ -26,7 +27,7 @@ const scenarios = {
     const ticket = await rw.submit({ requires: [TOOL] });
     const agent = await rw.agent({ load, tools: async () => [TOOL] });
     await rw.claimed(ticket);
-    await happens('the claim was released', () => agent.names().includes('ld_release'));
+    await happens('the claim was released', () => agent.names().includes('ld_release'), proofMs(load, 15_000));
     assert.equal(agent.names().includes('ld_start'), false, 'ld_start was never sent');
     assert.deepEqual(agent.callsTo('ld_release')[0].slice(3), ['never-started']);
     assert.ok(rw.logs.some((line) => line.includes(`missing tool ${TOOL}`)), rw.logs.join(' | '));

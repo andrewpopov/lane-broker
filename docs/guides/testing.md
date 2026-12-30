@@ -144,6 +144,9 @@ own timeout (186 s on the throttled zirkbot runner); a suite that needs longer s
 pull-dispatch suites do. `npm run test:heavy` does not go through `test-run.sh` and keeps its own per-suite timeouts.
 Waits in tests are bounded by events (an idle agent, a sample taken) or by bounds far from the budget under test, never
 by a sleep that assumes the host got somewhere: PR CI shards run on runners 3x slower than a dev machine.
+Waits in a break-it test (a canary) keep their full limit, so a slow setup never counts as the expected failure. Only the
+one wait where every canary of its scenario stops takes `proofMs(load, ms)` (`tests/helpers/mutant-module.js`): `ms` for
+the real tree, at most 5 s times the machine's scale for a mutated one (PKG-778).
 
 The scale, perf and soak tests live in `tests/heavy/` and run with `npm run test:heavy`, not
 `npm test`: claim latency at 60,000 queued jobs, the Postgres lock-order soak and the 8×200 mutex

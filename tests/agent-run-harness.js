@@ -127,11 +127,11 @@ export class RunnerWorld {
   }
 
   /** The row once the queue has handed `ticket` to the agent. */
-  claimed(ticket) {
+  claimed(ticket, timeoutMs = 60_000) {
     return waitFor(async () => {
       const row = await this.w.ticket(ticket.id);
       return row.epoch > 0 ? row : null;
-    }, { timeoutMs: 60_000, intervalMs: 25 }).catch(() => assert.fail(`ticket ${ticket.id} was never claimed; log ${this.logs.join(' | ')}`));
+    }, { timeoutMs, intervalMs: 25 }).catch(() => assert.fail(`ticket ${ticket.id} was never claimed; log ${this.logs.join(' | ')}`));
   }
 
   async untilGone(agent, execId, timeoutMs = 30_000) {

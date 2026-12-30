@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import { call, claim, holdLock, logins, waitBlocked } from './lane-dispatch-fixture.js';
 import { agentPg, backendPids } from './agent-harness.js';
 import { recordingFetch, happens, scenarioSuite } from './agent-run-harness.js';
+import { proofMs } from './helpers/mutant-module.js';
 
 const oneOffer = () => { let given = false; return () => (given++ ? null : { freeCpu: 8, freeMem: 4e9 }); };
 const STREAM = '/lane-snap/streams/';
@@ -100,7 +101,7 @@ const scenarios = {
     await seed.close();
     const agent = await rw.agent({ load, figures: () => null });
     const execId = `${claimed.id}.e${claimed.epoch}`;
-    await rw.untilGone(agent, execId);
+    await rw.untilGone(agent, execId, proofMs(load, 30_000));
     assert.deepEqual(agent.callsTo('ld_release').map((a) => a[3]), ['never-started']);
     assert.equal(agent.names().includes('ld_finish'), false);
     assert.equal(fs.existsSync(rw.ticketDir(execId)), false, 'nothing was killed or spawned');
