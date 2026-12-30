@@ -405,6 +405,24 @@ test('drain-hook --apply with no expiry still works, and its marker is listed wi
 
 // ---- old markers ----
 
+test('hold list includes a legacy drain with an out-of-range expiry and the other holds', async () => {
+  const ctx = setup();
+  fs.writeFileSync(markerFile(ctx), JSON.stringify({ version: 1, reason: 'legacy drain', since: 1, host: 'h', expiresAt: 9e15 }));
+  fs.writeFileSync(paths(ctx.state).pause, 'local pause');
+
+  const json = await lane(ctx, 'hold', 'list', '--json');
+  assert.equal(json.code, 0, json.stderr);
+  assert.deepEqual(JSON.parse(json.stdout).map((row) => [row.kind, row.hold?.reason ?? row.reason, row.end]), [
+    ['pause', 'local pause', null],
+    ['machine', 'legacy drain', null],
+  ]);
+
+  const plain = await lane(ctx, 'hold', 'list');
+  assert.equal(plain.code, 0, plain.stderr);
+  assert.match(plain.stdout, /PAUSED .*local pause/);
+  assert.match(plain.stdout, /DRAINED .*no end.*legacy drain/);
+});
+
 test('a marker with no end and no drainId, written straight into the store, is listed with end: null', async () => {
   const ctx = setup();
   fs.writeFileSync(paths(ctx.state).remoteDrain, JSON.stringify({ version: 1, reason: 'from before ends', since: 1, host: 'h' }));

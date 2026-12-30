@@ -195,7 +195,11 @@ export function holdRows({ home, root, now }) {
   return rows;
 }
 
-const isoOrNull = (ms) => (Number.isFinite(ms) ? new Date(ms).toISOString() : null);
+function isoOrNull(ms) {
+  if (!Number.isFinite(ms)) return null;
+  const date = new Date(ms);
+  return Number.isFinite(date.getTime()) ? date.toISOString() : null;
+}
 
 /** PKG-747: one drain marker in force. A keep drain's end is in its `drainId`; a marker with no end (an old one, an unreadable one) is listed with `end: null`. */
 function machineRow(root, marker, now) {

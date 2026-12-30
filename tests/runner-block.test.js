@@ -88,7 +88,8 @@ test('usage errors exit 2 and reach no queue', async () => {
   const calls = [];
   const exec = async (...args) => { calls.push(args); throw new Error('a usage error reached the queue'); };
   for (const args of [
-    ['block-tests'], ['block-tests', 'a2'], ['block-tests', 'a2', '--reason', '  '], ['block-tests', 'a2', '--reason', 'x'.repeat(201)], ['block-tests', 'a2', '--reason', 'two\nlines'],
+    ['block-tests'], ['block-tests', 'a2', '--for', '1h'], ['block-tests', 'a2', '--reason', '  ', '--for', '1h'],
+    ['block-tests', 'a2', '--reason', 'x'.repeat(201), '--for', '1h'], ['block-tests', 'a2', '--reason', 'two\nlines', '--for', '1h'],
     ['block-tests', 'A2;', '--reason', 'why'], ['block-tests', 'a2', 'x', '--reason', 'why'], ['block-tests', 'a2', '--reason', 'why', '--for', 'soon'], ['block-tests', 'a2', '--reason', 'why', '--for', '0s'],
     ['block-tests', 'a2', '--reason', 'why', '--force'], ['allow-tests'], ['allow-tests', 'a2', '--reason', 'why'], ['block-tests', 'a2', '--reason', 'why'],
   ]) {
