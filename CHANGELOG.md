@@ -8,6 +8,10 @@ reference restates it as of the installed 0.34.0.** Its release commits
 (`lane-broker <version> (...)`) are the other release-by-release source; this
 changelog keeps the fleet-specific incidents and install notes that are not there.
 
+## 2.2.0
+
+- `lane runner why [--json]` says why a pull runner takes no more: its CPU and memory limit, what set it (a config file and key, the machine's own CPU cap, or the grant), when it ends, and what blocks the next claim (no free CPU, memory or weight, load pacing, a queue reservation, a drain, a block in the queue). The agent publishes the limit in `status.json` and as `lane_agent_cpu_limit_cores{reason}`. (#480)
+
 ## 2.1.0
 
 - `lane.pull_tickets`, the queue view monitoring reads as `lane_reader`, now ends with the ticket's `dispatch_key`, so a package's run can be followed by its key. Run `applyMigrations` as shown in `docs/guides/lane-dispatch-db-runbook.md` to apply `functions.sql` and `functions-focus.sql` in one transaction. After upgrading, keep the new view definition because PostgreSQL cannot remove a column with `CREATE OR REPLACE VIEW`. (#478)
