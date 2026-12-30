@@ -1,0 +1,223 @@
+import fs from 'node:fs';
+import { brokerHome, loadEffectiveGlobalConfig, ConfigError } from './config.js';
+import { isEndTime } from './config-overlays.js';
+import { atomicWriteFile, paths, stateHome, withLock } from './state.js';
+import { holdKinds, holdSettingsFile, parseLength } from './hold-settings.js';
+import { HOLD_NAME_RE, holdProblem, holdSource, holdsFile, readHolds } from './hold-store.js';
+
+/** PKG-746: `lane hold set|clear|list`. Exit 2 is a refusal, 1 a failed lock, read or write; neither changes anything. */
+
+const LIMIT_OPTIONS = { '--memory-reserve': 'memoryReserveBytes', '--cpu-reserve': 'cpuReserveCores', '--cpu-percent': 'cpuAdmissionPercent' };
+const SET_VALUED = [...Object.keys(LIMIT_OPTIONS), '--owner', '--reason', '--for', '--until', '--ticket'];
+const DECIMAL_RE = /^\d+(\.\d+)?$/;
+
+function parseArgs(args, valued, flags) {
+  const opts = {};
+  const words = [];
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i];
+    if (flags.includes(arg)) {
+      opts[arg] = true;
+    } else if (valued.includes(arg)) {
+      const value = args[i + 1];
+      if (value === undefined || value.startsWith('--')) return { error: `${arg} needs a value` };
+      if (Object.hasOwn(opts, arg)) return { error: `${arg} is given twice` };
+      opts[arg] = value;
+      i += 1;
+    } else if (arg.startsWith('-')) {
+      return { error: `unknown option "${arg}"` };
+    } else {
+      words.push(arg);
+    }
+  }
+  return { opts, words };
+}
+
+const quoted = (arg) => (/^[\w./:@=+-]+$/.test(arg) ? arg : JSON.stringify(arg));
+
+/** The checked hold that `args` ask for, or `{error}`. */
+function holdFromArgs(args, { now, kinds, settingsFile }) {
+  const parsed = parseArgs(args, SET_VALUED, ['--keep']);
+  if (parsed.error) return parsed;
+  const { opts, words } = parsed;
+  if (words.length === 0) return { error: 'missing <name>' };
+  if (words.length > 1) return { error: `unexpected argument "${words[1]}" (quote a reason of several words)` };
+  const [name] = words;
+  if (!HOLD_NAME_RE.test(name)) return { error: `bad name "${name}": lowercase letters, digits, ".", "_" or "-", starting with a letter or digit` };
+  const limits = {};
+  for (const [option, key] of Object.entries(LIMIT_OPTIONS)) {
+    if (opts[option] === undefined) continue;
+    if (!DECIMAL_RE.test(opts[option])) return { error: `${option} needs a plain decimal number (got ${JSON.stringify(opts[option])})` };
+    limits[key] = Number(opts[option]);
+  }
+  if (Object.keys(limits).length === 0) return { error: `no limit: give ${Object.keys(LIMIT_OPTIONS).join(', ')}` };
+  const owner = opts['--owner']?.trim();
+  if (!owner) return { error: '--owner is required: who answers for this hold' };
+  const reason = opts['--reason']?.trim();
+  if (!reason) return { error: '--reason is required: why the room is kept free' };
+  const ticket = opts['--ticket'] === undefined ? null : opts['--ticket'].trim();
+  if (ticket === '') return { error: '--ticket needs a key' };
+  const kind = limits.memoryReserveBytes !== undefined ? 'memory' : 'cpu';
+  const settings = kinds?.[kind] ?? null;
+  if (opts['--for'] === undefined && opts['--until'] === undefined) {
+    const example = typeof settings?.default === 'string' ? `; for example lane hold set ${args.map(quoted).join(' ')} --for ${settings.default}` : '';
+    return { error: `no end: every hold needs --for <length> or --until <iso>${example}` };
+  }
+  if (opts['--for'] !== undefined && opts['--until'] !== undefined) return { error: 'give --for or --until, not both' };
+  let end;
+  if (opts['--for'] !== undefined) {
+    const length = parseLength(opts['--for']);
+    if (length === null) return { error: `--for needs a length such as 90m, 8h or 7d (got ${JSON.stringify(opts['--for'])})` };
+    end = Math.round(now + length);
+  } else {
+    if (!isEndTime(opts['--until'])) return { error: `--until needs an ISO time with Z or an offset, such as 2026-12-31T18:00:00Z (got ${JSON.stringify(opts['--until'])})` };
+    end = Date.parse(opts['--until']);
+  }
+  const endDate = new Date(end);
+  if (!Number.isFinite(endDate.getTime()) || !/^\d{4}-/.test(endDate.toISOString())) return { error: 'the end is too far away to be a date' };
+  if (end <= now) return { error: `the end ${endDate.toISOString()} is not in the future` };
+  const longest = typeof settings?.longest === 'string' ? parseLength(settings.longest) : null;
+  if (longest !== null && end - now > longest) return { error: `a ${kind} hold lasts at most ${settings.longest} (${settingsFile}); this one would end ${endDate.toISOString()}` };
+  const entry = { limits, owner, reason, since: new Date(now).toISOString(), end: endDate.toISOString(), keep: opts['--keep'] === true, ticket, renewals: 0 };
+  const problem = holdProblem(name, entry);
+  if (problem) return { error: problem };
+  return { name, entry, notChecked: longest === null ? `no longest length was checked: ${settingsFile} gives none for a ${kind} hold` : null };
+}
+
+/** Why a hold written now would not be seen by running processes, or null. */
+function configProblem(home, now) {
+  try {
+    const { config } = loadEffectiveGlobalConfig({ home, now, readOnly: true });
+    if (config.classesInvalid !== undefined) return config.classesInvalid;
+    loadEffectiveGlobalConfig({ home, now, readOnly: true, configOnly: true });
+    return null;
+  } catch (err) {
+    if (err instanceof ConfigError) return err.message;
+    throw err;
+  }
+}
+
+const serialize = (raw) => `${JSON.stringify({ holds: raw }, null, 2)}\n`;
+
+/** Read, check and write `holds.json` under the state root's one lock. `change(store)` returns `{raw}` to write, or `{exitCode, message}`. */
+async function rewrite(sub, { home, root, err, write }, change) {
+  const file = holdsFile(home);
+  let outcome;
+  try {
+    outcome = await withLock(root, () => {
+      const store = readHolds(home);
+      if (store.error) return { exitCode: 1, message: `${store.error}; it is left as it is and nothing was changed` };
+      const next = change(store);
+      if (next.raw === undefined) return next;
+      try {
+        write(file, serialize(next.raw), { fsync: true });
+      } catch (writeErr) {
+        return { exitCode: 1, message: `writing ${file} failed (${writeErr.code ?? writeErr.message}); the change may be in force: lane hold list shows what is` };
+      }
+      return { exitCode: 0, ...next };
+    });
+  } catch (lockErr) {
+    outcome = { exitCode: 1, message: `could not take the lock of ${root} (${lockErr.message}); nothing was changed` };
+  }
+  if (outcome.exitCode !== 0) err.write(`lane hold ${sub}: ${outcome.message}\n`);
+  return outcome;
+}
+
+async function setHold(args, ctx) {
+  const { now, out, err, home, env } = ctx;
+  const settingsFile = holdSettingsFile(env);
+  const asked = holdFromArgs(args, { now, kinds: holdKinds(settingsFile), settingsFile });
+  if (asked.error) {
+    err.write(`lane hold set: ${asked.error}; nothing was written\n`);
+    return { exitCode: 2 };
+  }
+  const broken = configProblem(home, now);
+  if (broken) {
+    err.write(`lane hold set: ${broken}; running processes would not see a hold until it is repaired, so nothing was written\n`);
+    return { exitCode: 1 };
+  }
+  const { name, entry } = asked;
+  const outcome = await rewrite('set', ctx, (store) => {
+    const old = store.holds.get(name);
+    if (old && old.reason === entry.reason) return { exitCode: 2, message: `"${name}" is held already for "${old.reason}": a renewal needs a new --reason; nothing was written` };
+    const next = old ? { ...entry, since: old.since, renewals: old.renewals + 1 } : entry;
+    const entries = Object.entries(store.raw);
+    const raw = Object.hasOwn(store.raw, name) ? Object.fromEntries(entries.map(([key, value]) => [key, key === name ? next : value])) : Object.fromEntries([...entries, [name, next]]);
+    return { raw, renewed: Boolean(old), next };
+  });
+  if (outcome.exitCode !== 0) return { exitCode: outcome.exitCode };
+  const { next } = outcome;
+  out.write(`lane hold: ${outcome.renewed ? `renewed (${next.renewals})` : 'set'} ${holdSource(name)} ${JSON.stringify(next.limits)} until ${next.end}${next.keep ? ' (keep: stays in force after it, shown overdue)' : ''}\n`);
+  if (asked.notChecked) out.write(`lane hold: ${asked.notChecked}\n`);
+  return { exitCode: 0 };
+}
+
+async function clearHold(args, ctx) {
+  const parsed = parseArgs(args, [], []);
+  const words = parsed.words ?? [];
+  if (parsed.error || words.length !== 1) {
+    ctx.err.write(`lane hold clear: ${parsed.error ?? 'usage: lane hold clear <name>'}\n`);
+    return { exitCode: 2 };
+  }
+  const [name] = words;
+  const outcome = await rewrite('clear', ctx, (store) => {
+    if (!Object.hasOwn(store.raw, name)) return { exitCode: 2, message: `no such hold "${name}"` };
+    return { raw: Object.fromEntries(Object.entries(store.raw).filter(([key]) => key !== name)) };
+  });
+  if (outcome.exitCode === 0) ctx.out.write(`lane hold: cleared ${holdSource(name)}\n`);
+  return { exitCode: outcome.exitCode };
+}
+
+/** Every hold (lifted ones too), each fault of `holds.json` and the local pause, as rows. */
+export function holdRows({ home, root, now }) {
+  const store = readHolds(home);
+  const rows = [...store.holds].map(([name, entry]) => {
+    const ended = now >= Date.parse(entry.end);
+    return {
+      kind: 'overlay', source: holdSource(name), limits: entry.limits,
+      hold: { owner: entry.owner, reason: entry.reason, since: entry.since, keep: entry.keep, askAt: entry.keep ? entry.end : null, ticket: entry.ticket, renewals: entry.renewals },
+      end: entry.end, expired: ended && !entry.keep, overdue: ended && entry.keep,
+    };
+  });
+  rows.push(...store.faults.map((error) => ({ kind: 'unreadable', source: holdsFile(home), error })));
+  const pause = paths(root).pause;
+  let reason = null;
+  try {
+    reason = fs.readFileSync(pause, 'utf8').trim();
+  } catch {
+    // not paused
+  }
+  if (reason !== null) rows.push({ kind: 'pause', source: pause, reason, end: null });
+  return rows;
+}
+
+const rowLine = (row) => {
+  if (row.kind === 'unreadable') return `UNREADABLE ${row.source}: ${row.error}`;
+  if (row.kind === 'pause') return `PAUSED ${row.source}: ${row.reason} (no end)`;
+  const state = row.expired ? 'lifted' : row.overdue ? 'OVERDUE' : 'in force';
+  return `${row.source} ${JSON.stringify(row.limits)} ${state}, ends ${row.end}${row.hold.keep ? ' (keep)' : ''}; ${row.hold.owner}: ${row.hold.reason}${row.hold.ticket ? ` [${row.hold.ticket}]` : ''}`;
+};
+
+function listHolds(args, { now, out, err, home, root }) {
+  const parsed = parseArgs(args, [], ['--json']);
+  if (parsed.error || parsed.words.length > 0) {
+    err.write(`lane hold list: ${parsed.error ?? `unexpected argument "${parsed.words[0]}"`}\n`);
+    return { exitCode: 2 };
+  }
+  const rows = holdRows({ home, root, now });
+  out.write(parsed.opts['--json'] ? `${JSON.stringify(rows, null, 2)}\n` : `${rows.length ? rows.map(rowLine).join('\n') : 'no holds'}\n`);
+  return { exitCode: 0 };
+}
+
+const USAGE = 'usage: lane hold set <name> [--memory-reserve <bytes>] [--cpu-reserve <cores>] [--cpu-percent <n>] --owner <o> --reason "<why>" (--for <length> | --until <iso>) [--keep] [--ticket <KEY>] | lane hold clear <name> | lane hold list [--json]';
+
+/** `now`, the streams, the broker home, the state root, the environment and the write are arguments, for the tests. */
+export async function holdCommand(args, { now = Date.now(), out = process.stdout, err = process.stderr, home = brokerHome(), root = stateHome(), env = process.env, write = atomicWriteFile } = {}) {
+  const [sub, ...rest] = args;
+  const ctx = { now, out, err, home, root, env, write };
+  if (sub === 'set') return setHold(rest, ctx);
+  if (sub === 'clear') return clearHold(rest, ctx);
+  if (sub === 'list') return listHolds(rest, ctx);
+  err.write(`lane hold: ${sub === undefined ? 'missing subcommand' : `unknown subcommand "${sub}"`}\n${USAGE}\n`);
+  return { exitCode: 2 };
+}

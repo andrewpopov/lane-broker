@@ -15,7 +15,8 @@ import { deviceGatesProblem } from './device-gates.js';
 import { HOST_ID_RE } from './placement.js';
 import { CPU_LIMIT_MODES, MEMORY_LIMIT_MODES, MIN_CPU_GRANT_CORES } from './cpu-limit.js';
 import { readOfflineMarks, applyOfflineMarks } from './runner-offline.js';
-import { CONFIG_OVERLAY_DIR, LIVE_RELOAD_KEYS, isPlainObject, loadOverlayLayers, noEndNotices, overlaysSetting, parseConfigFile } from './config-overlays.js';
+import { CONFIG_OVERLAY_DIR, LIVE_RELOAD_KEYS, isPlainObject, loadOverlayLayers, mergeLayers, noEndNotices, overlaysSetting, parseConfigFile } from './config-overlays.js';
+import { applyHolds, readHolds } from './hold-store.js';
 import { validatePullLimits } from './config-pull-limits.js';
 import { validateDemand } from './config-demand.js';
 import { isLocalLanesList } from './run-deadline.js';
@@ -1144,8 +1145,9 @@ function mergeNestedDefaults(cfg, parsed) {
  * no end (PKG-714). Only `faults` say a reload failed. `expires` maps each active overlay to its end, `expired` lists those whose end has passed.
  * PKG-774: `candidateText` stands in for config.json's text, under the real overlays. `readOnly`, which a candidate implies, leaves the classes fence
  * in the state dir alone, so a check of a file not yet written (or a dry run) changes no admission state.
+ * PKG-746: the holds of `<home>/holds.json` then apply (src/hold-store.js); `configOnly` checks config.json alone, with no overlay and no hold.
  */
-export function loadEffectiveGlobalConfig({ home = brokerHome(), now = Date.now(), candidateText, readOnly = candidateText !== undefined } = {}) {
+export function loadEffectiveGlobalConfig({ home = brokerHome(), now = Date.now(), candidateText, readOnly = candidateText !== undefined, configOnly = false } = {}) {
   const file = path.join(home, 'config.json');
   const layers = [];
   let missing = false;
@@ -1159,7 +1161,7 @@ export function loadEffectiveGlobalConfig({ home = brokerHome(), now = Date.now(
     // thrown, so `reloadGlobalConfig` keeps the PREVIOUS config's other settings (capacity, reserves, runners) and marks only the class policy invalid
     else throw new ConfigError(`${file}: unreadable (${err.code ?? err.message})`);
   }
-  const overlays = loadOverlayLayers(home, now);
+  const overlays = configOnly ? { layers: [], warnings: [], expired: [] } : loadOverlayLayers(home, now);
   layers.push(...overlays.layers);
   const faults = overlays.warnings;
   let active = layers;
@@ -1167,14 +1169,7 @@ export function loadEffectiveGlobalConfig({ home = brokerHome(), now = Date.now(
   let keySource;
   let cfg;
   for (;;) {
-    parsed = {};
-    keySource = {};
-    for (const layer of active) {
-      for (const [key, value] of Object.entries(layer.parsed ?? {})) {
-        parsed[key] = value;
-        keySource[key] = layer.source;
-      }
-    }
+    ({ parsed, keySource } = mergeLayers(active));
     cfg = { ...DEFAULT_GLOBAL_CONFIG, ...parsed };
     mergeNestedDefaults(cfg, parsed);
     try {
@@ -1187,6 +1182,9 @@ export function loadEffectiveGlobalConfig({ home = brokerHome(), now = Date.now(
       active = active.filter((layer) => !blamed.includes(layer));
     }
   }
+  // PKG-746: holds apply to the checked result and only add protection, so they can make no config invalid
+  const held = applyHolds(cfg, keySource, configOnly ? { holds: new Map(), faults: [] } : readHolds(home), now);
+  faults.push(...held.faults);
   // BRAIN-321: a broken `classes` block must not take the whole config (and every lane) down with it, nor read as "no caps":
   // it is set aside and the sim class is ineligible until it is fixed (see resolveClasses).
   if (cfg.classes !== undefined) {
@@ -1208,8 +1206,8 @@ export function loadEffectiveGlobalConfig({ home = brokerHome(), now = Date.now(
   const config = applyOfflineMarks(cfg, readOfflineMarks(stateHome()));
   return {
     config, faults, warnings: [...faults, ...noEndNotices(active)],
-    sources: Object.fromEntries(Object.keys(config).map((key) => [key, keySource[key] ?? 'default'])), files: active.map((layer) => layer.source),
-    expires: Object.fromEntries(active.filter((layer) => layer.expiresAt !== undefined).map((layer) => [layer.source, layer.expiresAt])), expired: overlays.expired,
+    sources: Object.fromEntries(Object.keys(config).map((key) => [key, keySource[key] ?? 'default'])), files: [...active.map((layer) => layer.source), ...held.files],
+    expires: { ...Object.fromEntries(active.filter((layer) => layer.expiresAt !== undefined).map((layer) => [layer.source, layer.expiresAt])), ...held.expires }, expired: [...overlays.expired, ...held.expired],
   };
 }
 

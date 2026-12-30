@@ -133,3 +133,49 @@ Beside `manifest` bosun accepts only `params` (strings, each an overridable para
 [Pull agent client core](pull-transport.md#pull-agent-client-core) (`lane_agent_last_tick_timestamp_seconds`,
 `lane_agent_executions{subphase}`, `lane_agent_claims_total{answer}`, `lane_agent_listen_up`, `lane_agent_registered`,
 `lane_agent_scope_available`, `lane_agent_device_gate_closed{gate}`, `lane_agent_memory_pressure{signal}`, `lane_agent_info{version}`).
+
+## Holds (`lane hold`)
+
+A hold keeps memory or processors free on this machine for a reason, with an owner and an end (PKG-746). Holds live in one file,
+`<home>/holds.json` beside `config.json`, and only `lane hold` writes it. Do not edit it by hand, and do not write a hold as an
+overlay in `config.d`: the command never reads, replaces or deletes a file there.
+
+```
+lane hold set graphics --memory-reserve 12250000000 --owner fleet-head --reason "TowerPower check" --for 8h
+lane hold list [--json]
+lane hold clear graphics
+```
+
+- **Limits.** A hold sets one or more of `memoryReserveBytes` (`--memory-reserve`, whole bytes), `cpuReserveCores`
+  (`--cpu-reserve`) and `cpuAdmissionPercent` (`--cpu-percent`, above 0 and at most 100).
+- **Every hold has an end**, given with `--for <length>` (`90m`, `8h`, `7d`) or `--until <iso>`, with no exception for any name.
+  The fleet's settings (`$HOLD_SETTINGS`, else `~/proj/agent_brain/global/fleet/holds.json`, `kinds.memory` and `kinds.cpu`)
+  give the longest length of each kind; a hold that sets `memoryReserveBytes` is of kind `memory`, any other of kind `cpu`. Without
+  the settings the command still works and says that no longest length was checked.
+- **A lifting hold stops applying at its end**, at the next config reload and with no restart; `loadEffectiveGlobalConfig` lists
+  it under `expired`, and each lifting hold in force under `expires`. A hold set with `--keep` protects running work or data: it
+  stays in force after its end, and `lane hold list` shows it with `overdue: true`.
+- **A hold only adds protection.** It never lowers a reserve or raises the processor limit in force without it: a limit applies
+  only when it is larger (the two reserves) or smaller (the percent) than the value from `config.json` and the overlays, which
+  merge, are checked and are dropped as before. With two holds the stronger one applies, and when it ends or is cleared the
+  other one does. `lane config effective` names `holds.json: <name>` as the source of a key a hold sets, and lists every hold in
+  force under `files`.
+- **A broken entry** in `holds.json` is named in the warnings and the other holds still apply; `lane hold clear <name>`
+  removes it. A file that is not JSON applies no hold, is named in the warnings, and is never overwritten: `set` and `clear`
+  exit `1` and leave it as it is.
+- **`set` refuses while `config.json` is broken**, since running processes keep their last good config and would not see the
+  hold. As with an overlay, no hold takes effect or lifts on such a machine until the file is repaired.
+
+**Limits of this design.**
+
+- A process that runs a lane-broker older than this does not read `holds.json`, so it does not see a hold until it is
+  restarted on the new version.
+- Every command that writes holds for one broker home must use the same state root (`$LANE_BROKER_STATE`), because the lock
+  that keeps two writers apart is there.
+- `lane node-setup` refuses another `memoryReserveBytes` while a hold sets the one in force, as it does for an overlay. It can
+  still write a reserve into `config.json` lower than a weaker hold, which then stays in force until it ends.
+
+**Replacing a hand-written overlay with a hold.** Restart the machine's lane-broker processes on a version with `lane hold`.
+Run `lane hold set ...` with the same limit. Check with `lane hold list` that the hold is there with its limits and not ended;
+with an equal value, `lane config effective` still names the old file as the source until it is gone. Remove the old file,
+then check at once with `lane config effective` that the value comes from `holds.json: <name>`.

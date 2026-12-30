@@ -18,6 +18,9 @@ const EXPIRES_AT_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{
 // Date.parse rolls a day the month does not have (February 29, 2027) into the next month.
 const isCalendarDate = (text) => new Date(Date.parse(`${text.slice(0, 10)}T00:00:00Z`)).toISOString().startsWith(text.slice(0, 10));
 
+/** An end as an overlay's `expiresAt` may give it: ISO 8601 with a zone, on a day the calendar has. `lane hold set --until` reads it too. */
+export const isEndTime = (text) => typeof text === 'string' && EXPIRES_AT_RE.test(text) && Number.isFinite(Date.parse(text)) && isCalendarDate(text);
+
 const withoutUnderscoreKeys = (obj) => (isPlainObject(obj) ? Object.fromEntries(Object.entries(obj).filter(([key]) => !key.startsWith('_'))) : obj);
 
 export function parseConfigFile(file, text) {
@@ -48,7 +51,7 @@ function readOverlay(home, name) {
   const whole = parseConfigFile(file, text);
   if (!isPlainObject(whole)) throw new ConfigError(`${file}: overlay must be a JSON object`);
   const { expiresAt, ...parsed } = whole;
-  if (expiresAt !== undefined && !(typeof expiresAt === 'string' && EXPIRES_AT_RE.test(expiresAt) && Number.isFinite(Date.parse(expiresAt)) && isCalendarDate(expiresAt))) {
+  if (expiresAt !== undefined && !isEndTime(expiresAt)) {
     throw new ConfigError(`${file}: "expiresAt" must be an ISO 8601 time with Z or an offset, such as 2026-12-31T18:00:00Z (got ${JSON.stringify(expiresAt)})`);
   }
   const outside = Object.keys(parsed).find((key) => !LIVE_RELOAD_KEYS.includes(key));
@@ -83,5 +86,18 @@ export function loadOverlayLayers(home, now) {
 export const noEndNotices = (layers) => layers
   .filter((layer) => layer.source !== 'config.json' && layer.expiresAt === undefined)
   .flatMap((layer) => NO_END_KEYS.filter((key) => Object.hasOwn(layer.parsed, key)).map((key) => `${layer.file}: sets "${key}" with no "expiresAt", so it stays until removed`));
+
+/** The layers merged in order, the later one winning per top-level key: `parsed`, and in `keySource` the source of each key. */
+export function mergeLayers(layers) {
+  const parsed = {};
+  const keySource = {};
+  for (const layer of layers) {
+    for (const [key, value] of Object.entries(layer.parsed ?? {})) {
+      parsed[key] = value;
+      keySource[key] = layer.source;
+    }
+  }
+  return { parsed, keySource };
+}
 
 export const overlaysSetting = (message, layers, keySource) => layers.filter((layer) => layer.source !== 'config.json' && Object.entries(keySource).some(([key, source]) => source === layer.source && message.includes(`"${key}`)));
