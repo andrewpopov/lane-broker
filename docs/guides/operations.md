@@ -32,7 +32,7 @@ There is no build step. The package ships its source.
 | One test file | `lane run --repo lane-broker --lane verify -- sh scripts/test-run.sh tests/<file>.test.js` |
 | Scale, perf and soak (`tests/heavy/`) | `npm run test:heavy`. Run only by the master verify. |
 | PR CI | `sh scripts/train-gate.sh`, 8 shards, batched up to 4 PRs (`.train.json` `prCi`) |
-| Master verify | `sh scripts/train-gate.sh heavy`, 4 shards (`.train.json` top-level `command`) |
+| Master verify | `sh scripts/train-gate.sh heavy`, 1 shard (`.train.json` top-level `command`) |
 
 Details of the test hooks and the flake retry are in [testing](testing.md). A test file that needs Postgres starts with `// @requires pg`. `scripts/check-requirements.js` exits `78` when a runner lacks a required capability, and the train retries elsewhere.
 
