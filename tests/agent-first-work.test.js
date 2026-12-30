@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import pg from 'pg';
 import { makeTmpDir } from './helpers/tmp.js';
-import { assertCanaryFails, realSrc } from './helpers/mutant-module.js';
+import { assertCanaryFails, proofMs, realSrc } from './helpers/mutant-module.js';
 import { recordingFetch, gatedQuery, happens, scenarioSuite, sleep } from './agent-run-harness.js';
 import { call, claim, logins } from './lane-dispatch-fixture.js';
 import { agentPg } from './agent-harness.js';
@@ -345,7 +345,7 @@ const scenarios = {
     assert.equal((await claim(await w.as(logins.a1), { req })).id, ticket.id);
     writePendingClaim(rw.root, req);
     const agent = await rw.agent({ load, config: { firstWork: [HOLD] } });
-    await happens('the claim is recovered and released', async () => (await w.ticket(ticket.id)).state === 'queued' && !readPendingClaim(rw.root));
+    await happens('the claim is recovered and released', async () => (await w.ticket(ticket.id)).state === 'queued' && !readPendingClaim(rw.root), proofMs(load, 15_000));
     assert.deepEqual(agent.callsTo('ld_claim').map((a) => a.slice(0, 3)), [[req, -1, '-1']]);
     assert.deepEqual(agent.callsTo('ld_release').map((a) => a[3]), ['never-started']);
     assert.equal(agent.callsTo('ld_start').length, 0);

@@ -8,6 +8,8 @@ import { logins, call, claim } from './lane-dispatch-fixture.js';
 import { agentPg } from './agent-harness.js';
 import { agentPaths } from '../src/agent/store.js';
 import { recordingFetch, happens, scenarioSuite } from './agent-run-harness.js';
+import { PRECONDITION_MS } from './helpers/agent-guard-fixture.js';
+import { proofMs } from './helpers/mutant-module.js';
 
 const BIG = Buffer.alloc(20_000, 'b');
 const READS_BIG = `process.exit(require('fs').readFileSync('big.bin').length === ${BIG.length} ? 0 : 3)`;
@@ -83,11 +85,11 @@ const scenarios = {
     const execId = rw.execId(row);
     await happens('the lane is running', () => first.core.table.get(execId)?.subphase === 'RUNNING');
     await first.stop();
-    await happens('the lane published its result', () => fs.existsSync(path.join(rw.ticketDir(execId), 'result.json')), 10_000);
+    await happens('the lane published its result', () => fs.existsSync(path.join(rw.ticketDir(execId), 'result.json')), PRECONDITION_MS);
     const { pid: _pid, pidStart: _start, ...rest } = first.core.table.get(execId);
     first.core.table.put({ ...rest, subphase: 'SPAWNING' });
     const second = await rw.agent({ load, figures: oneOffer() });
-    await rw.untilGone(second, execId);
+    await rw.untilGone(second, execId, proofMs(load, 30_000));
     const final = await w.ticket(ticket.id);
     assert.deepEqual([final.state, final.result.kind, final.result.exit], ['finished', 'completed', 0]);
     assert.notEqual(final.result.reason, 'publisher-gone');

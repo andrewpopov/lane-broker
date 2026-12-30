@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { realSrc } from './mutant-module.js';
+import { proofMs, realSrc } from './mutant-module.js';
 import { SLEEP, happens } from '../agent-run-harness.js';
 import { paths, readJsonSafe } from '../../src/state.js';
 
@@ -19,19 +19,29 @@ export function skewClock() {
   return { now: () => Date.now() + skew, advance: (ms) => { skew += ms; } };
 }
 
-export const leaseOf = (rw) => {
-  const dir = paths(rw.ctx.state).leases;
+/** The first lease in the broker state dir `state`, or null. */
+export const leaseIn = (state) => {
+  const dir = paths(state).leases;
   const name = fs.existsSync(dir) ? fs.readdirSync(dir).find((n) => n.endsWith('.json')) : undefined;
   return name ? readJsonSafe(path.join(dir, name)) : null;
 };
 
+export const leaseOf = (rw) => leaseIn(rw.ctx.state);
+
 export const groupAlive = (pgid) => { try { process.kill(-pgid, 0); return true; } catch { return false; } };
 
-export async function runningLane(w, rw, load, { code = SLEEP, ...agentOptions } = {}) {
+/**
+ * A ticket claimed and its lane running, with a child lease in the configured state dir. The start keeps its full limit wherever the lane
+ * took its lease (`leaseDirs`: the configured state dir, and any other a scenario expects a broken guard to use); only the lease's place is
+ * the named stop `the lane is running` (PKG-777), so a slow start is never taken for a lane in the wrong dir.
+ */
+export async function runningLane(w, rw, load, { code = SLEEP, leaseDirs = [rw.ctx.state], ...agentOptions } = {}) {
   const ticket = await rw.submit({ code });
   const agent = await rw.agent({ load, ...agentOptions });
   const row = await rw.claimed(ticket);
   const execId = rw.execId(row);
-  await happens('the lane is running', () => agent.core.table.get(execId)?.subphase === 'RUNNING' && leaseOf(rw)?.childPgid, PRECONDITION_MS);
+  const running = () => agent.core.table.get(execId)?.subphase === 'RUNNING';
+  await happens('the lane started and took a child lease', () => running() && leaseDirs.some((dir) => leaseIn(dir)?.childPgid), PRECONDITION_MS);
+  await happens('the lane is running', () => running() && leaseOf(rw)?.childPgid, proofMs(load, PRECONDITION_MS, 'the lane is running'));
   return { ticket, agent, row, execId, lease: leaseOf(rw) };
 }
