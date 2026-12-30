@@ -960,7 +960,8 @@ const leaseTmpPerHold = async (load, ctx) => {
   const pid = deadPid();
   const dirs = [];
   for (let i = 0; i < 120; i += 1) {
-    const dir = fs.mkdtempSync(path.join(tmpBase(), 'lb-'));
+    const dir = path.join(tmpBase(), `lb-gctest-${crypto.randomUUID()}`);
+    fs.mkdirSync(dir);
     leakedTmpDirs.add(dir);
     const marker = path.join(dir, TMP_OWNER_FILE);
     fs.writeFileSync(marker, JSON.stringify({ kind: 'lease', root, id: crypto.randomUUID(), pid, start: null }));
