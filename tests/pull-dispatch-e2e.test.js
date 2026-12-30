@@ -81,6 +81,9 @@ async function listedWhileQueued(load, w, t, listed) {
   return { res, ran: fx.ranLocally() };
 }
 
+const NEVER_CLAIMED = 'PKG-797: a waiting job stopped by SIGTERM on `lane run` at the production poll exits 130, its result is on disk within 5 s and says no machine ever took it and how long it waited';
+const RETURNED_NOT_NEVER = 'PKG-797: a job a machine took and gave back, then cancelled while it waited again, never says neverClaimed';
+
 const SCENARIOS = {
   'a queue that stays unreachable ends `lane run` 75 with a ledgered queue-unreachable result at once, and a later sweep sends the cancel the row is owed': async (load, w, t) => {
     const fx = await pullE2E(t, w, { load, localPaused: true, queueFail: 'ld_get', lanePull: { pollMs: 100, queueUnreachableAfterMs: 1500 } });
@@ -423,6 +426,72 @@ describe('pull placement and settlement through a real supervisor', { skip: pgSk
     test(`canary: with "${mutation[0].trim().slice(0, 70)}" removed, "${name}" fails`, { timeout: scaledMs(150_000) }, async (t) => {
       const world = await World.create(cluster);
       const failure = await assertCanaryFails(file, mutation, (load) => SCENARIOS[name](load, world, t));
+      t.diagnostic(`failed as expected: ${String(failure.message).split('\n')[0].slice(0, 160)}`);
+    });
+  }
+});
+
+// PKG-797: their own block and budget, so the shared block's 900 s are not spent on them
+const NEVER_CLAIMED_SCENARIOS = {
+  [NEVER_CLAIMED]: async (load, w, t) => {
+    // the production poll, and the stop lands while the supervisor's queue read is in flight: it has already looked for a stop in this step.
+    // The hold is armed before the start: the supervisor's first queue read is the one right after its enqueue, so no 15 s poll is waited out
+    const hold = path.join(makeTmpDir('pkg797-hold-', t), 'hold');
+    fs.writeFileSync(hold, '');
+    const fx = await pullE2E(t, w, { load, localPaused: true, queueHold: hold, lanePull: { pollMs: 15_000 } });
+    const run = fx.spawnRun();
+    const id = await fx.enqueued();
+    const queuedBy = Date.now();
+    await until(() => fs.existsSync(`${hold}.entered`));
+    assert.equal(fx.attempt(id)?.pull?.stage, 'QUEUED');
+    const signalledAt = Date.now();
+    run.child.kill('SIGTERM');
+    await sleep(300);
+    fs.rmSync(hold);
+    await until(() => resultOf(fx, id) !== null, proofMs(load, 60_000));
+    const tookMs = Date.now() - signalledAt;
+    assert.ok(tookMs <= scaledMs(5_000), `the result was on disk ${tookMs} ms after the signal; a fleet build kills the tree after ${scaledMs(5_000)} ms`);
+    assert.equal(await within(run.exited, 60_000, 'lane run ending'), 130, run.stderr());
+    const result = resultOf(fx, id);
+    assert.deepEqual([result.exit, result.neverClaimed], [130, true]);
+    assert.ok(Number.isInteger(result.waitedMs) && result.waitedMs >= signalledAt - queuedBy, `waitedMs ${result.waitedMs} is under the ${signalledAt - queuedBy} ms it waited`);
+  },
+
+  [RETURNED_NOT_NEVER]: async (load, w, t) => {
+    const fx = await pullE2E(t, w, { load, localPaused: true });
+    const run = fx.spawnRun();
+    const id = await fx.enqueued();
+    await fx.claim();
+    await fx.runner.release();
+    await until(async () => { const row = await fx.ticket(id); return row.state === 'queued' && row.epoch === 1; });
+    run.child.kill('SIGTERM');
+    assert.equal(await within(run.exited, 60_000, 'lane run ending'), 130, run.stderr());
+    const row = await fx.ticket(id);
+    assert.deepEqual([row.state, row.result.source, row.host], ['cancelled', 'queued', null], 'the cleared host cannot tell this ticket from one never taken');
+    const result = resultOf(fx, id);
+    assert.equal(result.exit, 130);
+    assert.equal('neverClaimed' in result, false, 'a machine took this ticket once');
+  },
+};
+
+const NEVER_CLAIMED_CANARIES = [
+  [NEVER_CLAIMED, 'pull-publication.js', ['neverClaimed: true, ', '']],
+  [NEVER_CLAIMED, ...pullTicket('    ...queuedCancelSpan(row, decision),\n', '')],
+  // the stop that arrived during the in-flight read waits out the 15 s poll
+  [NEVER_CLAIMED, ...pullTicket('if (!stopStepped && ', 'if (false && ')],
+  [RETURNED_NOT_NEVER, 'pull-publication.js', ['entry.epoch !== 0', 'entry.host !== null']],
+];
+
+describe('a cancelled shared-queue job says when no machine ever took it', { skip: pgSkipOption, timeout: scaledMs(400_000) }, () => {
+  let cluster;
+  before(async () => { cluster = await startDispatchCluster(); });
+  afterAll(async () => { await cluster?.closeClients(); cluster?.stop(); });
+  afterEach(() => cluster.closeClients());
+  for (const [name, scenario] of Object.entries(NEVER_CLAIMED_SCENARIOS)) test(name, { timeout: scaledMs(120_000) }, async (t) => scenario(realSrc, await World.create(cluster), t));
+  for (const [name, file, mutation] of NEVER_CLAIMED_CANARIES) {
+    test(`canary: with "${mutation[0].trim().slice(0, 70)}" removed, "${name}" fails`, { timeout: scaledMs(150_000) }, async (t) => {
+      const world = await World.create(cluster);
+      const failure = await assertCanaryFails(file, mutation, (load) => NEVER_CLAIMED_SCENARIOS[name](load, world, t));
       t.diagnostic(`failed as expected: ${String(failure.message).split('\n')[0].slice(0, 160)}`);
     });
   }

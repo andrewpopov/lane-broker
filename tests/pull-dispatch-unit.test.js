@@ -460,9 +460,60 @@ const SPAWN_DEADLINE_SETTLEMENT = {
   },
 };
 
-const ALL = { ...SPAWN_DEADLINE_SETTLEMENT, ...PLACEMENT, ...EXIT_MAPPING, ...GUARD, ...HISTORY, ...TIMEOUT, ...PRIORITY, ...PUBLICATION, ...SETTLEMENT };
+const NEVER_CLAIMED_ONLY = 'PKG-797: only a queued cancel at epoch 0 says neverClaimed, with the queue\'s own wait; epoch null or above 0, a runner cancel, a released or never-enqueued one never do';
+const NEVER_CLAIMED_REBUILT = 'PKG-797: a rebuild from the ledger without the attempt file keeps neverClaimed and dates the wait from the entry, not the rebuild; an older entry without the span leaves waitedMs out';
+
+const NEVER_CLAIMED = {
+  [NEVER_CLAIMED_ONLY]: async (load) => {
+    const { queuedCancelSpan, withNeverClaimed } = await load('pull-publication.js');
+    const queued = { kind: 'cancelled', exit: 130, source: 'queued' };
+    const row = { created_at: '2026-06-28T10:00:00.000Z', finished_at: '2026-06-28T14:31:00.000Z' };
+    const span = queuedCancelSpan(row, queued);
+    assert.deepEqual(span, { queuedAt: Date.parse(row.created_at), queueEndedAt: Date.parse(row.finished_at) });
+    const base = { id: 'x', exit: 130, waitedMs: 999, cancelled: true };
+    assert.deepEqual(withNeverClaimed({ epoch: 0, decision: queued, ...span }, base), { id: 'x', exit: 130, cancelled: true, neverClaimed: true, waitedMs: 271 * 60_000 });
+    assert.equal(withNeverClaimed({ epoch: 0, decision: queued, queuedAt: 5_000, queueEndedAt: 4_000 }, base).waitedMs, 0, 'never below 0');
+    for (const entry of [
+      { epoch: null, decision: queued, ...span },
+      { decision: queued, ...span },
+      { epoch: 1, decision: queued, ...span },
+      { epoch: 0, decision: { kind: 'cancelled', exit: 130, source: 'runner' } },
+      { epoch: 0, decision: { kind: 'cancelled', exit: 130, proof: 'released' } },
+      { epoch: null, decision: { kind: 'cancelled', exit: 130, source: 'never-enqueued' } },
+    ]) assert.deepEqual(withNeverClaimed(entry, base), base, JSON.stringify(entry));
+    for (const decision of [{ kind: 'cancelled', exit: 130, source: 'runner' }, { kind: 'cancelled', exit: 130, proof: 'released' }, { kind: 'lost', exit: 75, reason: 'runner-lost' }]) assert.deepEqual(queuedCancelSpan(row, decision), {});
+    assert.deepEqual(queuedCancelSpan({ created_at: null, finished_at: 'not a time' }, queued), {});
+  },
+
+  [NEVER_CLAIMED_REBUILT]: async (load) => {
+    const { stepPullTicket } = await load('pull-ticket.js');
+    const { ledgerAccept } = await load('pull-ledger.js');
+    const { state } = freshEnv();
+    ensureStateDirs(state);
+    const unreachable = new Proxy({}, { get: () => async () => { throw new Error('the rebuild asks the queue nothing'); } });
+    const rebuilt = async (id, span) => {
+      const decision = { kind: 'cancelled', exit: 130, source: 'queued' };
+      // accepted long ago: a rebuild that dated the wait from now, or from the attempt's start, would be far off
+      ledgerAccept(state, { logicalId: id, binding: null, epoch: 0, attemptRef: null, resultSha256: null, host: null, startedAt: 1_000, generation: 1, logBase: 0, decision, ...span, acceptedAt: 300_000 });
+      const resultPath = path.join(paths(state).results, `${id}.json`);
+      const out = await stepPullTicket({ root: state, id, generation: 1, queue: unreachable, resultPath, logPath: path.join(state, `${id}.log`) });
+      assert.equal(out.state, 'settled');
+      return JSON.parse(fs.readFileSync(resultPath, 'utf8'));
+    };
+    const result = await rebuilt('00000000-0000-4000-8000-0000000000d1', { queuedAt: 10_000, queueEndedAt: 281_000 });
+    assert.deepEqual([result.exit, result.neverClaimed, result.waitedMs], [130, true, 271_000]);
+    const older = await rebuilt('00000000-0000-4000-8000-0000000000d2', {});
+    assert.deepEqual([older.exit, older.neverClaimed, 'waitedMs' in older], [130, true, false], 'with no creation time the wait is not known, and not counted from the attempt');
+  },
+};
+
+const ALL = { ...NEVER_CLAIMED, ...SPAWN_DEADLINE_SETTLEMENT, ...PLACEMENT, ...EXIT_MAPPING, ...GUARD, ...HISTORY, ...TIMEOUT, ...PRIORITY, ...PUBLICATION, ...SETTLEMENT };
 
 const CANARIES = [
+  [NEVER_CLAIMED_ONLY, 'pull-publication.js', ['entry.epoch !== 0', 'entry.epoch']],
+  [NEVER_CLAIMED_ONLY, 'pull-publication.js', ["entry.decision.source !== 'queued' || ", '']],
+  [NEVER_CLAIMED_REBUILT, 'pull-ticket.js', ['  const result = resultFor(run, attempt, entry, extra);\n', '  const { neverClaimed: _only, ...result } = resultFor(run, attempt, entry, extra);\n']],
+  [NEVER_CLAIMED_REBUILT, 'pull-publication.js', ['const { waitedMs: _sinceAttempt, ...rest } = result;', 'const rest = result;']],
   ['PKG-600: runners registered but quiet are waited for up to the bounded window: back within it is placed, never back is refused after it, none registered is refused at once', 'pull-placement.js', ['    if (placeable === 0) placeable = await awaitQuietRunners(services, [repoKey, placed ? placement.requiresTags : requiresTags, repoName, QUEUE_PROBE, placement], sleep, quietWaitMs);\n'.replace('    if', '    if'), '']],
   ['a TLS certificate failure on connect is attempted exactly once, since waiting never fixes an expired or mismatched certificate (BRAIN-1275)', 'queue-client.js', ['!(err instanceof QueueError) && !tlsFailure(err);', '!(err instanceof QueueError);']],
   [SPAWN_DEADLINE, 'pull-ticket.js', ['if (isSpawnDeadlineRecord(result, expected)) return', 'if (false) return']],
