@@ -71,7 +71,8 @@ async function refusedAtOnce(w, rw, load, { target, reason, slowSetupMs = 0, tic
   return { run, fetchImpl };
 }
 
-const corruptStream = (rw) => (t) => { const body = Buffer.from(rw.s3.objects.get(snap(t)).body); body[body.length - 20] ^= 0xff; rw.s3.objects.set(snap(t), { body, lastModified: Date.now() }); };
+// a byte of gzip's own checksum: a byte of the compressed data made 1 stream in 9 fail its header first, so the canary stopped at another reason
+const corruptStream = (rw) => (t) => { const body = Buffer.from(rw.s3.objects.get(snap(t)).body); body[body.length - 6] ^= 0xff; rw.s3.objects.set(snap(t), { body, lastModified: Date.now() }); };
 const corruptBlob = (rw) => (t) => rw.s3.objects.set(`lane-snap/blobs/${t.blobs[0].ns}/${t.blobs[0].sha256}`, { body: Buffer.alloc(BIG.length, 'X'), lastModified: Date.now() });
 
 async function wrongStreamSha(w, rw, load, slowSetupMs = 0) {
