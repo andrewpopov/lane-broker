@@ -80,7 +80,7 @@ const lostClaim = (commit, onLost) => {
       if (lost || !String(args[0]).includes('ld_claim(')) return query(...args);
       lost = true;
       if (commit) await query(...args);
-      onLost();
+      await onLost();
       throw Object.assign(new Error('Connection terminated'), { code: '08006' });
     };
     return client;
@@ -189,6 +189,10 @@ const scenarios = {
     assert.equal(agent.callsTo('ld_report_facts').length, 1, 'asked once, then inside the retry interval');
     assert.equal(agent.callsTo('ld_claim').length, 0, 'no claim was sent');
     assert.equal(await epoch(w, ticket), 0);
+    await happens('paused for an unsupported deny hold', () => readAgentStatus(rw.root).claims === 'paused:deny-unsupported');
+    endHold(rw.ctx.home, 'no-adhoc');
+    await rw.claimed(ticket, 60_000, 'after the unsupported hold ended');
+    await happens('claims running again', () => readAgentStatus(rw.root).claims === 'running');
   },
 
   [OLD_NO_HOLD]: async (w, rw, load) => {
@@ -208,11 +212,46 @@ const scenarios = {
     assert.equal(agent.callsTo('ld_report_facts').length, 0, 'ld_report_facts was never called');
     assert.equal(agent.callsTo('ld_claim').length, 0);
     assert.equal(await epoch(w, ticket), 0);
+    await happens('paused for too many deny entries', () => readAgentStatus(rw.root).claims === 'paused:deny-too-many');
+    endHold(rw.ctx.home, 'many');
+    await rw.claimed(ticket, 60_000, 'after the over-limit hold ended');
+    await happens('claims running again', () => readAgentStatus(rw.root).claims === 'running');
   },
 
   [LOST_ROLLED_BACK]: async (w, rw, load) => {
     const { ticket } = await lostReply(w, rw, load, false);
     assert.equal(await epoch(w, ticket), 0, 'the retry claimed nothing');
+  },
+
+  'an old queue cannot claim on retry when a new hold repeats the configured deny': async (w, rw, load) => {
+    await dropReportFacts(w);
+    const ticket = await rw.submit();
+    const agent = await rw.agent({ load, config: { deny: [HELD] }, coreOptions: {
+      connect: lostClaim(false, () => writeHolds(rw.ctx.home, { overlap: denyEntry([HELD]) })),
+    } });
+    const { readPendingClaim } = await load('agent/store.js');
+    await happens('the old queue replay answered', () => agent.callsTo('ld_claim').length >= 2 && !readPendingClaim(rw.root));
+    const [first, retry] = agent.callsTo('ld_claim');
+    assert.notEqual(first[1], -1, 'the first send offered room');
+    assert.equal(retry[1], -1, 'the active hold requires enforcement despite the unchanged list');
+    assert.equal(await epoch(w, ticket), 0);
+  },
+
+  'a reconnect after losing the queue deny state replays the pending claim and republishes the hold': async (w, rw, load) => {
+    await denyHold(rw.ctx, 'restore', HELD, { load });
+    const ticket = await rw.submit();
+    const restoreDeny = async () => {
+      await (await w.su()).query("UPDATE lane_dispatch.runners SET deny = '{}' WHERE host = 'a1'");
+    };
+    const agent = await rw.agent({ load, coreOptions: { connect: lostClaim(false, restoreDeny) } });
+    await happens('normal offers resume after a replay', () => agent.callsTo('ld_claim').length >= 3);
+    const [first, retry, next] = agent.callsTo('ld_claim');
+    assert.notEqual(first[1], -1);
+    assert.equal(retry[1], -1, 'the new connection has not reported the active hold');
+    assert.notEqual(next[1], -1, 'offers resume after the report');
+    assert.equal(agent.callsTo('ld_report_facts').length, 2);
+    assert.deepEqual(await runnerDeny(w), [HELD]);
+    assert.equal(await epoch(w, ticket), 0);
   },
 
   [LOST_COMMITTED]: async (w, rw, load) => {
@@ -376,6 +415,16 @@ test('the reporter reads held on each report, sends each entry once, and is stal
   assert.equal(report.stale(), true);
   await assert.rejects(report(evaluated), /unreadable/);
   assert.deepEqual(sent, [[CFG], [CFG, HELD]]);
+});
+
+test('an unsupported report goes stale when a hold duplicates configured deny on the same connection', async () => {
+  let holds = [];
+  const ld = { reportFacts: async () => { throw Object.assign(new Error('function does not exist'), { code: '42883' }); } };
+  const report = factsReporter({ ld, deny: [CFG], held: () => holds });
+  await report({ satisfied: [], unmet: {} });
+  assert.equal(report.stale(), false);
+  holds = [CFG];
+  assert.equal(report.stale(), true);
 });
 
 test('lane --help shows the --deny form of lane hold set', async () => {

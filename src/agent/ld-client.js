@@ -39,6 +39,7 @@ const connectPg = async (config) => {
 export class LdClient {
   registered = null;
   #client = null;
+  #connectionGeneration = 0;
   #listenClient = null;
   #tail = Promise.resolve();
   #closed = false;
@@ -78,6 +79,7 @@ export class LdClient {
     this.#client = client;
     try {
       this.registered = await this.#sql('ld_register', [this.version, PROTOCOL, this.schedule === null ? null : JSON.stringify(this.schedule)]);
+      this.#connectionGeneration += 1;
     } catch (err) {
       this.#drop();
       throw err;
@@ -223,6 +225,10 @@ export class LdClient {
 
   release(id, epoch, token, proof, opts) {
     return this.#run('ld_release', [id, epoch, token, proof], opts);
+  }
+
+  get connectionGeneration() {
+    return this.#connectionGeneration;
   }
 
   get listening() {

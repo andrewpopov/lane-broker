@@ -211,7 +211,7 @@ export async function startAgent({ remoteRoot, config, version, log = (line) => 
         pacedUntil = null;
         if (upgradeRequired) log('UPGRADE REQUIRED: the queue refuses this agent\'s protocol, so no claims are made; update lane-broker and restart the agent');
         else await claimRound();
-        const blocked = block();
+        const blocked = block() ?? reportFacts.block;
         limit = limitOf();
         // PKG-601: `tickAt` is this tick's own time; a LISTEN failure republishes the tick with a fresh `at` only
         core.tick({ claims: upgradeRequired ? 'stopped: upgrade required' : blocked ? `paused:${blocked}` : 'running', drains: drainsOf(config.stateDir), ...(Object.keys(deviceGates).length ? { deviceGates: deviceGateStatus() } : {}), tickAt: Date.now(), ...(limit ? { limit } : {}), ...(pacedUntil !== null ? { pacing: { reason: 'load-approaching', until: pacedUntil } } : {}) });
