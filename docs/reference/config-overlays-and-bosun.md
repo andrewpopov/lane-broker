@@ -145,29 +145,38 @@ overlay in `config.d`: the command never reads, replaces or deletes a file there
 
 ```
 lane hold set graphics --memory-reserve 12250000000 --owner fleet-head --reason "TowerPower check" --for 8h
+lane hold set no-adhoc --deny repo:adhoc --owner fleet-head --reason "TowerPower check" --for 8h
 lane hold list [--json]
 lane hold clear graphics
 ```
 
 - **Limits.** A hold sets one or more of `memoryReserveBytes` (`--memory-reserve`, whole bytes), `cpuReserveCores`
   (`--cpu-reserve`) and `cpuAdmissionPercent` (`--cpu-percent`, above 0 and at most 100).
+- **Or test refusals (PKG-748).** A hold set with `--deny <entry>[,<entry>...]` holds `deny`, 1 to 32 entries of the agent
+  config's `deny` form, in place of `limits`; it is of kind `deny`, takes no limit option and changes no limit. The lane agent
+  reports its entries beside its configured `deny` while it is in force, from the next claim on and with no restart
+  ([runner placement](runner-placement.md)). `set` refuses one that would make the deny holds in force name more than 32
+  different entries, and prints the full path of `holds.json`: the agent reads the holds of its own `brokerHome`. `lane hold
+  list` shows it as `kind: "deny"` with its `deny` entries. A broken entry with a `deny` key, or a `holds.json` that cannot be
+  read, stops the agent's claims until it is repaired, since a refusal may be lost there.
 - **Every hold has an end**, given with `--for <length>` (`90m`, `8h`, `7d`) or `--until <iso>`, with no exception for any name.
-  The fleet's settings (`$HOLD_SETTINGS`, else `~/proj/agent_brain/global/fleet/holds.json`, `kinds.memory` and `kinds.cpu`)
-  give the longest length of each kind; a hold that sets `memoryReserveBytes` is of kind `memory`, any other of kind `cpu`. Without
+  The fleet's settings (`$HOLD_SETTINGS`, else `~/proj/agent_brain/global/fleet/holds.json`, `kinds.memory`, `kinds.cpu` and `kinds.deny`)
+  give the longest length of each kind; a hold that sets `memoryReserveBytes` is of kind `memory`, a `--deny` hold of kind `deny`, any other of kind `cpu`. Without
   the settings the command still works and says that no longest length was checked.
-- **A lifting hold stops applying at its end**, at the next config reload and with no restart; `loadEffectiveGlobalConfig` lists
-  it under `expired`, and each lifting hold in force under `expires`. A hold set with `--keep` protects running work or data: it
-  stays in force after its end, and `lane hold list` shows it with `overdue: true`.
-- **A hold only adds protection.** It never lowers a reserve or raises the processor limit in force without it: a limit applies
+- **A lifting hold stops applying at its end**, with no restart. Resource holds lift at the next config reload, and
+  `loadEffectiveGlobalConfig` lists expired resource holds under `expired` and those still scheduled to lift under `expires`.
+  The agent checks deny hold expiry separately when preparing claims. A hold set with `--keep` stays in force after its end,
+  and `lane hold list` shows it with `overdue: true`.
+- **A resource hold only adds protection.** It never lowers a reserve or raises the processor limit in force without it: a limit applies
   only when it is larger (the two reserves) or smaller (the percent) than the value from `config.json` and the overlays, which
   merge, are checked and are dropped as before. With two holds the stronger one applies, and when it ends or is cleared the
-  other one does. `lane config effective` names `holds.json: <name>` as the source of a key a hold sets, and lists every hold in
-  force under `files`.
+  other one does. `lane config effective` names `holds.json: <name>` as the source of a key a hold sets, and lists every resource
+  hold in force under `files`.
 - **A broken entry** in `holds.json` is named in the warnings and the other holds still apply; `lane hold clear <name>`
   removes it. A file that is not JSON applies no hold, is named in the warnings, and is never overwritten: `set` and `clear`
   exit `1` and leave it as it is.
-- **`set` refuses while `config.json` is broken**, since running processes keep their last good config and would not see the
-  hold. As with an overlay, no hold takes effect or lifts on such a machine until the file is repaired.
+- **`set` refuses while `config.json` is broken**. Running processes keep their last good config, so resource hold changes
+  and expiry take effect after repair. The agent checks existing deny holds and their expiry independently of config reloads.
 
 **Limits of this design.**
 

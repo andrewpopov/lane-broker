@@ -12,6 +12,7 @@ import { startSweeper } from './sweeper.js';
 import { limitReport } from '../runner-why.js';
 import { loadEffectiveGlobalConfig } from '../config.js';
 import { readDrainMarkers } from '../state.js';
+import { heldDeny } from '../hold-store.js';
 
 export const STOP_SETTLE_MS = 45_000;
 
@@ -66,7 +67,8 @@ export async function startAgent({ remoteRoot, config, version, log = (line) => 
   }
   budget = openBudgetShadow({ readConfig: readBrokerConfig, records: () => core.table.all(), log, now, ...budgetOptions });
   const laneEnv = { ...spawnEnv, ...brokerEnv };
-  const reportFacts = factsReporter({ ld: core.ld, deny: config.deny ?? [], log });
+  // PKG-748: the deny holds of `holds.json` in force, read on each report
+  const reportFacts = factsReporter({ ld: core.ld, held: () => heldDeny(config.brokerHome, now()), deny: config.deny ?? [], log });
   const claimTools = tools ?? (() => presentTools({ ld: core.ld, envPath: laneEnv.PATH, report: reportFacts }));
   driver = new Driver({ core, remoteRoot, config, s3, timing, waker, log, spawnEnv: laneEnv, laneBin, draining: () => isDrainingNow() || firstWorkHold(config.firstWork, now()) !== null, now, onScopeChange: () => { poked = true; waker.poke(); }, ...driverOptions });
   driver.adoptAll();
@@ -97,10 +99,24 @@ export async function startAgent({ remoteRoot, config, version, log = (line) => 
       log(`metrics: ${err.message}`);
     }
   };
-  const block = () => stopped ? 'stopping' : driver.scopeBlock() ?? claimBlock({ schedule: config.schedule, stopClaimingBeforeCloseMs: config.stopClaimingBeforeCloseMs, now: now(), draining: isDrainingNow, owners: () => drainOwners(config.stateDir), deviceGates, firstWork: config.firstWork, idle: !core.table.all().some((r) => r.subphase !== 'DONE') });
+  // PKG-748: while a deny hold may be lost, no new claim; the text is logged once per change. Asked after claimBlock, so a first-work hold still recovers its pending claim.
+  let holdsProblem = null;
+  const holdsBlock = () => {
+    let problem = null;
+    try {
+      heldDeny(config.brokerHome, now());
+    } catch (err) {
+      problem = err.message;
+    }
+    if (problem !== null && problem !== holdsProblem) log(`holds: ${problem}; no new claim until it is repaired`);
+    holdsProblem = problem;
+    return problem === null ? null : 'holds-unreadable';
+  };
+  const block = () => stopped ? 'stopping' : driver.scopeBlock() ?? claimBlock({ schedule: config.schedule, stopClaimingBeforeCloseMs: config.stopClaimingBeforeCloseMs, now: now(), draining: isDrainingNow, owners: () => drainOwners(config.stateDir), deviceGates, firstWork: config.firstWork, idle: !core.table.all().some((r) => r.subphase !== 'DONE') }) ?? holdsBlock();
 
   // PKG-723: a send after its offer was overtaken takes nothing new; the hold is read last.
-  const replayOnly = () => budget.overtaken(readBrokerConfig) || firstWorkHold(config.firstWork, now()) !== null;
+  // PKG-748: nor does one sent while the refusals in force differ from those last reported, or cannot be read.
+  const replayOnly = () => budget.overtaken(readBrokerConfig) || reportFacts.stale() || firstWorkHold(config.firstWork, now()) !== null;
 
   const reloadDeviceGatesConfig = () => { deviceGatesConfig = readBrokerConfig().deviceGates ?? null; };
 
@@ -195,7 +211,7 @@ export async function startAgent({ remoteRoot, config, version, log = (line) => 
         pacedUntil = null;
         if (upgradeRequired) log('UPGRADE REQUIRED: the queue refuses this agent\'s protocol, so no claims are made; update lane-broker and restart the agent');
         else await claimRound();
-        const blocked = block();
+        const blocked = block() ?? reportFacts.block;
         limit = limitOf();
         // PKG-601: `tickAt` is this tick's own time; a LISTEN failure republishes the tick with a fresh `at` only
         core.tick({ claims: upgradeRequired ? 'stopped: upgrade required' : blocked ? `paused:${blocked}` : 'running', drains: drainsOf(config.stateDir), ...(Object.keys(deviceGates).length ? { deviceGates: deviceGateStatus() } : {}), tickAt: Date.now(), ...(limit ? { limit } : {}), ...(pacedUntil !== null ? { pacing: { reason: 'load-approaching', until: pacedUntil } } : {}) });

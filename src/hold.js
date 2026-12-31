@@ -6,11 +6,12 @@ import { atomicWriteFile, paths, stateHome, withLock, readDrainMarkers, HUMAN_DR
 import { askAtOf } from './drain-end.js';
 import { holdKinds, holdSettingsFile, parseLength } from './hold-settings.js';
 import { HOLD_NAME_RE, holdInForce, holdProblem, holdSource, holdsFile, readHolds } from './hold-store.js';
+import { MAX_DENY_ENTRIES } from './agent/facts.js';
 
-/** PKG-746: `lane hold set|clear|list`. Exit 2 is a refusal, 1 a failed lock, read or write; neither changes anything. */
+/** PKG-746: `lane hold set|clear|list`. Exit 2 is a refusal, 1 a failed lock, read or write; neither changes anything. PKG-748: `set --deny` refuses tests. */
 
 const LIMIT_OPTIONS = { '--memory-reserve': 'memoryReserveBytes', '--cpu-reserve': 'cpuReserveCores', '--cpu-percent': 'cpuAdmissionPercent' };
-const SET_VALUED = [...Object.keys(LIMIT_OPTIONS), '--owner', '--reason', '--for', '--until', '--ticket'];
+const SET_VALUED = [...Object.keys(LIMIT_OPTIONS), '--deny', '--owner', '--reason', '--for', '--until', '--ticket'];
 const DECIMAL_RE = /^\d+(\.\d+)?$/;
 
 function parseArgs(args, valued, flags) {
@@ -52,14 +53,20 @@ function holdFromArgs(args, { now, kinds, settingsFile }) {
     if (!DECIMAL_RE.test(opts[option])) return { error: `${option} needs a plain decimal number (got ${JSON.stringify(opts[option])})` };
     limits[key] = Number(opts[option]);
   }
-  if (Object.keys(limits).length === 0) return { error: `no limit: give ${Object.keys(LIMIT_OPTIONS).join(', ')}` };
+  let deny = null;
+  if (opts['--deny'] !== undefined) {
+    if (Object.keys(limits).length > 0) return { error: '--deny refuses tests and takes no limit option: set them as two holds' };
+    // each entry is checked with the whole hold, by holdProblem
+    deny = [...new Set(opts['--deny'].split(',').map((item) => item.trim()))];
+  }
+  if (deny === null && Object.keys(limits).length === 0) return { error: `no limit: give ${Object.keys(LIMIT_OPTIONS).join(', ')}, or --deny <entry>[,<entry>...]` };
   const owner = opts['--owner']?.trim();
   if (!owner) return { error: '--owner is required: who answers for this hold' };
   const reason = opts['--reason']?.trim();
   if (!reason) return { error: '--reason is required: why the room is kept free' };
   const ticket = opts['--ticket'] === undefined ? null : opts['--ticket'].trim();
   if (ticket === '') return { error: '--ticket needs a key' };
-  const kind = limits.memoryReserveBytes !== undefined ? 'memory' : 'cpu';
+  const kind = deny !== null ? 'deny' : limits.memoryReserveBytes !== undefined ? 'memory' : 'cpu';
   const settings = kinds?.[kind] ?? null;
   if (opts['--for'] === undefined && opts['--until'] === undefined) {
     const example = typeof settings?.default === 'string' ? `; for example lane hold set ${args.map(quoted).join(' ')} --for ${settings.default}` : '';
@@ -80,7 +87,7 @@ function holdFromArgs(args, { now, kinds, settingsFile }) {
   if (end <= now) return { error: `the end ${endDate.toISOString()} is not in the future` };
   const longest = typeof settings?.longest === 'string' ? parseLength(settings.longest) : null;
   if (longest !== null && end - now > longest) return { error: `a ${kind} hold lasts at most ${settings.longest} (${settingsFile}); this one would end ${endDate.toISOString()}` };
-  const entry = { limits, owner, reason, since: new Date(now).toISOString(), end: endDate.toISOString(), keep: opts['--keep'] === true, ticket, renewals: 0 };
+  const entry = { ...(deny !== null ? { deny } : { limits }), owner, reason, since: new Date(now).toISOString(), end: endDate.toISOString(), keep: opts['--keep'] === true, ticket, renewals: 0 };
   const problem = holdProblem(name, entry);
   if (problem) return { error: problem };
   return { name, entry, notChecked: longest === null ? `no longest length was checked: ${settingsFile} gives none for a ${kind} hold` : null };
@@ -98,6 +105,9 @@ function configProblem(home, now) {
     throw err;
   }
 }
+
+/** PKG-748: the different entries of the `deny` holds of `holds` in force at `now`. */
+const denyInForce = (holds, now) => new Set([...holds.values()].filter((entry) => entry.deny && holdInForce(entry, now)).flatMap((entry) => entry.deny));
 
 const serialize = (raw) => `${JSON.stringify({ holds: raw }, null, 2)}\n`;
 
@@ -146,12 +156,17 @@ async function setHold(args, ctx) {
     const next = old ? { ...entry, since: old.since, renewals: old.renewals + 1 } : entry;
     const entries = Object.entries(store.raw);
     const raw = Object.hasOwn(store.raw, name) ? Object.fromEntries(entries.map(([key, value]) => [key, key === name ? next : value])) : Object.fromEntries([...entries, [name, next]]);
+    if (next.deny) {
+      const total = denyInForce(new Map([...store.holds, [name, next]]), now).size;
+      if (total > MAX_DENY_ENTRIES) return { exitCode: 2, message: `the deny holds in force would name ${total} different entries, more than the ${MAX_DENY_ENTRIES} the queue takes; nothing was written` };
+    }
     return { raw, renewed: Boolean(old), next };
   });
   if (outcome.exitCode !== 0) return { exitCode: outcome.exitCode };
   const { next } = outcome;
-  out.write(`lane hold: ${outcome.renewed ? `renewed (${next.renewals})` : 'set'} ${holdSource(name)} ${JSON.stringify(next.limits)} until ${next.end}${next.keep ? ' (keep: stays in force after it, shown overdue)' : ''}\n`);
+  out.write(`lane hold: ${outcome.renewed ? `renewed (${next.renewals})` : 'set'} ${holdSource(name)} ${next.deny ? `deny ${JSON.stringify(next.deny)}` : JSON.stringify(next.limits)} until ${next.end}${next.keep ? ' (keep: stays in force after it, shown overdue)' : ''}\n`);
   if (asked.notChecked) out.write(`lane hold: ${asked.notChecked}\n`);
+  out.write(`lane hold: file ${holdsFile(home)}${next.deny ? ' (a lane agent sees the hold only with this broker home)' : ''}\n`);
   return { exitCode: 0 };
 }
 
@@ -177,7 +192,7 @@ export function holdRows({ home, root, now }) {
   const rows = [...store.holds].map(([name, entry]) => {
     const ended = now >= Date.parse(entry.end);
     return {
-      kind: 'overlay', source: holdSource(name), limits: entry.limits,
+      ...(entry.deny ? { kind: 'deny', source: holdSource(name), deny: entry.deny } : { kind: 'overlay', source: holdSource(name), limits: entry.limits }),
       hold: { owner: entry.owner, reason: entry.reason, since: entry.since, keep: entry.keep, askAt: entry.keep ? entry.end : null, ticket: entry.ticket, renewals: entry.renewals },
       end: entry.end, expired: ended && !entry.keep, overdue: ended && entry.keep,
     };
@@ -218,7 +233,7 @@ const rowLine = (row) => {
   if (row.kind === 'pause') return `PAUSED ${row.source}: ${row.reason} (no end)`;
   if (row.kind === 'machine') return `DRAINED ${row.source} ${row.overdue ? 'OVERDUE' : 'in force'}, ${row.end ? `ends ${row.end}` : 'no end'}${row.hold.keep ? ' (keep)' : ''}; ${row.hold.owner}: ${row.hold.reason}`;
   const state = row.expired ? 'lifted' : row.overdue ? 'OVERDUE' : 'in force';
-  return `${row.source} ${JSON.stringify(row.limits)} ${state}, ends ${row.end}${row.hold.keep ? ' (keep)' : ''}; ${row.hold.owner}: ${row.hold.reason}${row.hold.ticket ? ` [${row.hold.ticket}]` : ''}`;
+  return `${row.source} ${row.kind === 'deny' ? `deny ${JSON.stringify(row.deny)}` : JSON.stringify(row.limits)} ${state}, ends ${row.end}${row.hold.keep ? ' (keep)' : ''}; ${row.hold.owner}: ${row.hold.reason}${row.hold.ticket ? ` [${row.hold.ticket}]` : ''}`;
 };
 
 function listHolds(args, { now, out, err, home, root }) {
@@ -232,7 +247,7 @@ function listHolds(args, { now, out, err, home, root }) {
   return { exitCode: 0 };
 }
 
-const USAGE = 'usage: lane hold set <name> [--memory-reserve <bytes>] [--cpu-reserve <cores>] [--cpu-percent <n>] --owner <o> --reason "<why>" (--for <length> | --until <iso>) [--keep] [--ticket <KEY>] | lane hold clear <name> | lane hold list [--json]';
+const USAGE = 'usage: lane hold set <name> ([--memory-reserve <bytes>] [--cpu-reserve <cores>] [--cpu-percent <n>] | --deny <entry>[,<entry>...]) --owner <o> --reason "<why>" (--for <length> | --until <iso>) [--keep] [--ticket <KEY>] | lane hold clear <name> | lane hold list [--json]';
 
 /** `now`, the streams, the broker home, the state root, the environment and the write are arguments, for the tests. */
 export async function holdCommand(args, { now = Date.now(), out = process.stdout, err = process.stderr, home = brokerHome(), root = stateHome(), env = process.env, write = atomicWriteFile } = {}) {

@@ -47,7 +47,7 @@ const NAMES = Object.keys(scenarios);
 const canaries = [
   [NAMES[0], 'agent/claims.js', ['  await report?.(evaluated);\n', '']],
   [NAMES[0], 'agent/run.js', ['deny: config.deny ?? [], log', 'deny: [], log']],
-  [NAMES[1], 'agent/claims.js', ['    if (key === sent) return;\n', '']],
+  [NAMES[1], 'agent/claims.js', ['    if (key === sent) {\n      report.block = null;\n      return;\n    }\n', '']],
   [NAMES[2], 'agent/claims.js', ['      if (err.code !== UNDEFINED_FUNCTION) throw err;\n', '      throw err;\n']],
 ];
 
@@ -60,7 +60,7 @@ test('after a pre-016 answer the reporter asks again once the retry interval pas
   let present = false;
   const sent = [];
   const logs = [];
-  const ld = { reportFacts: async (...args) => { if (!present) throw UNDEFINED; sent.push(args); } };
+  const ld = { reportFacts: async (satisfied, unmet, deny) => { if (!present) throw UNDEFINED; sent.push([satisfied, unmet, deny]); } };
   const report = factsReporter({ ld, deny: ['repo:x'], log: (line) => logs.push(line), now: () => clock, retryMs: 1000 });
   const evaluated = { satisfied: [], unmet: {} };
   await report(evaluated);

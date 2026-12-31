@@ -2,10 +2,13 @@ import fs from 'node:fs';
 import path from 'node:path';
 // A cycle: config.js imports this module, so config-overlays.js is used only inside functions, never at load.
 import { isPlainObject } from './config-overlays.js';
+// The same holds for agent/facts.js: its names are used only inside functions.
+import { MAX_DENY_ENTRIES, denyEntryProblem } from './agent/facts.js';
 
 /**
  * PKG-746: memory or processors kept free on this machine. One file, `<home>/holds.json`, that only `lane hold` writes. Every hold has
  * an owner, a reason and an end, and only adds protection: it never lowers a reserve or raises the processor limit in force without it.
+ * PKG-748: a hold has either `limits` or `deny`, a list of test refusals that the lane agent reports beside its configured `deny`.
  */
 export const HOLDS_FILE = 'holds.json';
 export const HOLD_LIMITS = Object.freeze(['memoryReserveBytes', 'cpuReserveCores', 'cpuAdmissionPercent']);
@@ -33,10 +36,19 @@ function limitProblem(key, value) {
 export function holdProblem(name, entry) {
   if (typeof name !== 'string' || !HOLD_NAME_RE.test(name)) return `the name must be lowercase letters, digits, ".", "_" or "-", starting with a letter or digit`;
   if (!isPlainObject(entry)) return 'must be an object';
-  if (!isPlainObject(entry.limits) || Object.keys(entry.limits).length === 0) return `"limits" must set at least one of ${HOLD_LIMITS.join(', ')}`;
-  for (const [key, value] of Object.entries(entry.limits)) {
-    const problem = limitProblem(key, value);
-    if (problem) return problem;
+  if (Object.hasOwn(entry, 'deny')) {
+    if (Object.hasOwn(entry, 'limits')) return 'a hold has "limits" or "deny", not both';
+    if (!Array.isArray(entry.deny) || entry.deny.length === 0 || entry.deny.length > MAX_DENY_ENTRIES) return `"deny" must be a list of 1 to ${MAX_DENY_ENTRIES} entries`;
+    for (const item of entry.deny) {
+      const problem = denyEntryProblem(item);
+      if (problem) return `"deny" entry ${JSON.stringify(item)} ${problem}`;
+    }
+  } else {
+    if (!isPlainObject(entry.limits) || Object.keys(entry.limits).length === 0) return `"limits" must set at least one of ${HOLD_LIMITS.join(', ')}`;
+    for (const [key, value] of Object.entries(entry.limits)) {
+      const problem = limitProblem(key, value);
+      if (problem) return problem;
+    }
   }
   if (!isText(entry.owner)) return '"owner" must be text';
   if (!isText(entry.reason)) return '"reason" must be text';
@@ -96,6 +108,8 @@ export function applyHolds(cfg, keySource, { holds, faults }, now) {
   const expires = {};
   const expired = [];
   for (const [name, entry] of holds) {
+    // PKG-748: a refusal of tests changes no limit and is not a file of the config
+    if (entry.deny) continue;
     const source = holdSource(name);
     if (!holdInForce(entry, now)) {
       expired.push({ source, expiresAt: entry.end });
@@ -111,4 +125,22 @@ export function applyHolds(cfg, keySource, { holds, faults }, now) {
     }
   }
   return { faults: [...faults], files, expires, expired };
+}
+
+/**
+ * PKG-748: the entries of every `deny` hold of `home` in force at `now`, each once (no file: none). Throws while a refusal may be lost: the
+ * file cannot be used, or a broken entry is not an object or has a `deny` key. A broken memory or processor hold does not make it throw.
+ */
+export function heldDeny(home, now) {
+  const store = readHolds(home);
+  if (store.error) throw new Error(`${store.error}; a deny hold in it may be lost`);
+  for (const [name, entry] of Object.entries(store.raw)) {
+    if (store.holds.has(name) || (isPlainObject(entry) && !Object.hasOwn(entry, 'deny'))) continue;
+    throw new Error(`${holdsFile(home)}: hold ${JSON.stringify(name)}: ${holdProblem(name, entry)}; a deny hold may be lost`);
+  }
+  const entries = new Set();
+  for (const entry of store.holds.values()) {
+    if (entry.deny && holdInForce(entry, now)) for (const item of entry.deny) entries.add(item);
+  }
+  return [...entries];
 }

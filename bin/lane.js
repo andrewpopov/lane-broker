@@ -79,6 +79,8 @@ function usage() {
   lane resume
   lane config effective [--json]
   lane hold set <name> [--memory-reserve <bytes>] [--cpu-reserve <cores>] [--cpu-percent <n>] --owner <o> --reason "<why>" (--for <length> | --until <iso>) [--keep] [--ticket <KEY>]
+  lane hold set <name> --deny <entry>[,<entry>...] --owner <o> --reason "<why>" (--for <length> | --until <iso>) [--keep] [--ticket <KEY>]
+           (refuses those tests on this machine until the end; the lane agent reports them beside its configured deny, at its next claim)
   lane hold clear <name>
   lane hold list [--json]
   lane drain ("reason" | --reason <text>) --expires <iso|duration> [--keep] [--owner <name>]
