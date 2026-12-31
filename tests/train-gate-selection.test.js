@@ -190,3 +190,12 @@ test('the real settings and times: a change to one source file gives both guards
   assert.ok(capped.total <= 100, `${capped.total} s: ${capped.files.join(' ')}`);
   assert.match(capped.notes, /left to main: /);
 });
+
+test('the real settings: a source file or folder that a test names without `src/` has that short name', () => {
+  const { aliases } = JSON.parse(fs.readFileSync(path.join(root, 'scripts/affected.json'), 'utf8'));
+  const text = ['tests', 'tests/helpers'].flatMap((dir) => fs.readdirSync(path.join(root, dir)).filter((n) => n.endsWith('.js')).map((n) => fs.readFileSync(path.join(root, dir, n), 'utf8'))).join('\n');
+  const short = fs.readdirSync(path.join(root, 'src'), { withFileTypes: true }).flatMap((e) => (e.isDirectory() ? [`${e.name}/`] : e.name.endsWith('.js') ? [e.name] : []));
+  const named = short.filter((name) => ["'", '"', '`'].some((q) => text.includes(name.endsWith('/') ? q + name : q + name + q)));
+  assert.ok(named.length > 50, `${named.length} short names found`);
+  assert.deepEqual(named.filter((name) => aliases[name] !== `src/${name}`), [], 'add each as "name": "src/name" to `aliases` in scripts/affected.json');
+});
