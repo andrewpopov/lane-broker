@@ -174,6 +174,27 @@ const recheckAfterRemoval = async (load) => {
 test('PKG-816: a removal that frees less than its logical bytes makes the trim read the disk again and go on, a bounded number of rounds', () => recheckAfterRemoval(realSrc));
 test('canary: no free-space recheck after the removal', () => assertCanaryFails('deps-cache.js', ['if (keys.length === 0 || !store || !belowReserve(disk())) return evicted;', 'return evicted;'], recheckAfterRemoval));
 
+test('PKG-816: pending trash and dead temporary sets restore the reserve before live entries are evicted', async () => {
+  const { trimStore } = await realSrc('deps-cache.js');
+  const { store } = runnerRoot();
+  const key = plantEntry(store, { bytes: 2 * GiB });
+  const trash = path.join(store, '.trash-old');
+  const temp = path.join(store, `.tmp-${await deadPid()}-0123456789ab`);
+  for (const dir of [trash, temp]) fs.mkdirSync(dir);
+  const own = {
+    check() {},
+    disk() {
+      const leftovers = trashIn(store).length + Number(fs.existsSync(temp));
+      return { freeBytes: (5.5 - leftovers) * GiB, totalBytes: 1000 * GiB };
+    },
+  };
+  const lock = makeLock();
+  for (let run = 0; run < 2; run += 1) {
+    assert.deepEqual(await trimStore(store, 10 * GiB, lock, own), []);
+    assert.deepEqual(namesIn(store), [key]);
+  }
+});
+
 // ---- half-finished sets ----
 
 const deadTmpSets = async (load) => {
@@ -380,7 +401,7 @@ const storeSwappedAtRelease = async (load) => {
 };
 
 test('PKG-816: a store that becomes a link between a lease and its release: the release deletes nothing behind it', () => storeSwappedAtRelease(realSrc));
-test('canary: check left out of the release', () => assertCanaryFails('deps-cache.js', ['      store?.check();\n      if (round === 0) first?.();', '      if (round === 0) first?.();'], storeSwappedAtRelease));
+test('canary: check left out of the release', () => assertCanaryFails('deps-cache.js', ['    store?.check();\n    first?.();', '    first?.();'], storeSwappedAtRelease));
 
 // ---- lane gc ----
 
@@ -434,7 +455,7 @@ const gcRenameFails = async (load) => {
 };
 
 test('PKG-816: an entry that cannot be moved aside ends lane gc 1 after the others went; the next run takes it', () => gcRenameFails(realSrc));
-test('canary: the error swallowed', () => assertCanaryFails('deps-cache.js', ["if (err.code !== 'ENOENT') errors.push(err);", ''], gcRenameFails));
+test('canary: the error swallowed', () => assertCanaryFails('deps-store.js', ["if (err.code !== 'ENOENT') errors.push(err);", ''], gcRenameFails));
 
 const gcUnreadableStore = async (load) => {
   const absent = path.join(makeTmpDir('deps-disk-noroot-'), 'runner');
@@ -556,31 +577,40 @@ test('canary: the path read from pipeline.json again', () => assertCanaryFails('
   'const depsCache = payload.depsCache?.enabled ? { ...payload.depsCache, store: { check() {} } } : payload.depsCache;',
 ], pipelineOwnStore));
 
-const storeSwappedDuringInstall = async (load) => {
-  const { root, store } = runnerRoot({ store: false });
+const storeSwappedDuringInstall = async (load, swapAt = 'ci') => {
+  const { root, store } = runnerRoot({ store: swapAt !== 'ci' });
   const outside = makeTmpDir('deps-disk-outside-');
   const theirKey = plantEntry(outside);
   fs.writeFileSync(path.join(outside, theirKey, 'meta.json'), JSON.stringify({ bytes: 1, createdAt: Date.now(), keyParts: { lock: 'theirs' } }));
   fs.mkdirSync(path.join(outside, '.trash-x'));
   const before = listing(outside);
   const shim = makeTmpDir('deps-disk-npm-');
-  fs.writeFileSync(path.join(shim, 'npm'), '#!/bin/sh\n"$DEPS_TEST_REAL_NPM" "$@"\nstatus=$?\nif [ "$1" = ci ]; then mv "$DEPS_TEST_STORE" "$DEPS_TEST_STORE.moved" && ln -s "$DEPS_TEST_OUTSIDE" "$DEPS_TEST_STORE"; fi\nexit $status\n', { mode: 0o755 });
+  fs.writeFileSync(path.join(shim, 'npm'), '#!/bin/sh\n"$DEPS_TEST_REAL_NPM" "$@"\nstatus=$?\nif [ "$1" = "$DEPS_TEST_SWAP_AT" ]; then mv "$DEPS_TEST_STORE" "$DEPS_TEST_STORE.moved" && ln -s "$DEPS_TEST_OUTSIDE" "$DEPS_TEST_STORE"; fi\nexit $status\n', { mode: 0o755 });
   const reads = [];
   const record = (real) => (p, ...rest) => {
     if (String(p).includes(theirKey)) reads.push(String(p));
     return real(p, ...rest);
   };
   const r = await withMethod(fs, 'readFileSync', record, () => withMethod(fs, 'readdirSync', record, () => pipelineIn(load, root, {
-    env: { PATH: `${shim}${path.delimiter}${process.env.PATH}`, DEPS_TEST_REAL_NPM: REAL_NPM, DEPS_TEST_STORE: store, DEPS_TEST_OUTSIDE: outside },
+    env: { PATH: `${shim}${path.delimiter}${process.env.PATH}`, DEPS_TEST_REAL_NPM: REAL_NPM, DEPS_TEST_STORE: store, DEPS_TEST_OUTSIDE: outside, DEPS_TEST_SWAP_AT: swapAt },
   })));
   assert.equal(r.exitCode, 0, 'the test run goes on without the store');
-  assert.match(r.record.reason, /^publish failed: refusing to use the store at /, JSON.stringify(r.record));
+  if (swapAt === 'ci') {
+    assert.match(r.record.reason, /^publish failed: refusing to use the store at /, JSON.stringify(r.record));
+  } else {
+    assert.equal(r.record.outcome, 'skip');
+    assert.match(r.record.reason, /^key not computed: refusing to use the store at /, JSON.stringify(r.record));
+  }
   assert.equal(r.record.keyDiff, undefined);
   assert.deepEqual(reads, [], 'nothing behind the link was read, the diagnostic lookup included');
   assert.equal(listing(outside), before, 'the outside tree is unchanged');
 };
 
 test('PKG-816: a store that becomes a link during the install: the run ends 0 with publish failed, and nothing behind it is read or written', () => storeSwappedDuringInstall(realSrc));
+for (const command of ['config', '--version']) {
+  test(`PKG-816: a store swapped during npm ${command} is refused before the diagnostic key is accessed`, () =>
+    storeSwappedDuringInstall(realSrc, command));
+}
 test('canary: the store unchecked before the diagnostic lookup', () => assertCanaryFails('remote-pipeline.js', ['depsCache.store.check(); // the diagnostic lookup reads the store too\n', ''], storeSwappedDuringInstall));
 
 const pipelineLowSpace = async (load) => {

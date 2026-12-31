@@ -330,20 +330,22 @@ async function installDepsDir({ dir, workDir, depsEnv, depsCache, releaseLeases,
   let npmConfig;
   if (depsCache?.enabled) {
     try {
-      depsCache.store.check(); // before readKeyPartsSecret creates the store
       npmConfig = effectiveNpmConfig(cwd, depsEnv);
+      const version = npmVersion();
+      depsCache.store.check();
+      const keyPartsSecret = readKeyPartsSecret(depsCache.root);
       keyed = computeDepsKey({
         npmConfig,
         dir: cwd,
         rootDir: workDir,
         installArgv: DEPS_INSTALL_ARGV,
         env: depsEnv,
-        npmVersion: npmVersion(),
+        npmVersion: version,
         rootScriptsSafe: depsCache.rootScriptsSafe === true,
         keyFiles: depsCache.keyFiles ?? [],
         keyFilesCoverInstallScripts: depsCache.keyFilesCoverInstallScripts === true,
         registries: depsCache.registries,
-        keyPartsSecret: readKeyPartsSecret(depsCache.root),
+        keyPartsSecret,
       });
     } catch (err) {
       keyed = { key: null, reason: `key not computed: ${err.message}` };

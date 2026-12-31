@@ -129,3 +129,26 @@ export function isDeadTmp(name, mtimeMs, now = Date.now()) {
   const boot = bootTimeMs();
   return (boot !== null && mtimeMs < boot) || !isPidAlive(Number(own[1]));
 }
+
+/** Rename `from` to `to`; false when it failed. ENOENT means another run was faster; any other error goes into `errors`. */
+export function moveAside(from, to, errors) {
+  try {
+    fs.renameSync(from, to);
+    return true;
+  } catch (err) {
+    if (err.code !== 'ENOENT') errors.push(err);
+    return false;
+  }
+}
+
+/** Move abandoned temporary sets aside under the broker lock so they can be purged outside it. */
+export function quarantineDeadTemps(cacheRoot, now, errors) {
+  for (const name of storeNames(cacheRoot)) {
+    if (!name.startsWith('.tmp-')) continue;
+    const full = path.join(cacheRoot, name);
+    const st = fs.lstatSync(full, { throwIfNoEntry: false });
+    if (st && !st.isSymbolicLink() && isDeadTmp(name, st.mtimeMs, now)) {
+      moveAside(full, path.join(cacheRoot, `.trash-${name.slice(1)}`), errors);
+    }
+  }
+}

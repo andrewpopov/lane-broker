@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { execFileSync, spawn } from 'node:child_process';
 import { laneRun, writeGlobalConfig, BIN } from './helpers.js';
@@ -156,8 +157,8 @@ function runnerConfig(s) {
 async function runPipeline(s, repoDir, { marker, env = s.env, argv, registries } = {}) {
   const markerPath = marker ?? path.join(tmpDir('deps-cache-marker'), 'probe.json');
   // PKG-816: the runner's own layout, `<root>/tickets/<id>`: the pipeline finds its store from there
-  fs.mkdirSync(path.join(s.runnerRoot, 'tickets'), { recursive: true });
-  const ticketDir = fs.mkdtempSync(path.join(s.runnerRoot, 'tickets', 'deps-cache-ticket-'));
+  const ticketDir = path.join(s.runnerRoot, 'tickets', `deps-cache-ticket-${randomUUID()}`);
+  fs.mkdirSync(ticketDir, { recursive: true });
   const workDir = path.join(ticketDir, 'work');
   const tracked = execFileSync('git', ['ls-files', '-z'], { cwd: repoDir, encoding: 'utf8' }).split('\0').filter(Boolean);
   for (const rel of tracked) fs.cpSync(path.join(repoDir, rel), path.join(workDir, rel));

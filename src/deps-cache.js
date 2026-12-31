@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { processStartTime } from './process-liveness.js';
-import { assertEntry, belowReserve, isDeadTmp, liveLeases, readDisk, storeLimit, storeNames } from './deps-store.js';
+import { assertEntry, belowReserve, liveLeases, moveAside, quarantineDeadTemps, readDisk, storeLimit, storeNames } from './deps-store.js';
 
 /**
  * BRAIN-389: a content-addressed store of installed `node_modules` trees on a
@@ -1233,20 +1233,30 @@ export const trimStore = (cacheRoot, maxBytes, lock, store) => trimRounds(cacheR
 const TRIM_ROUNDS = 4;
 
 /**
- * Under the lock: `store.check()`, `first()` (first round only), eviction and the list of `.trash-*` names; after it, `check()` again
- * and `purge(names)`. With `store` (`{ check, disk? }`) the disk (`disk(cacheRoot)`, default `readDisk`) lowers the bound, and another
- * round runs while it stays below the reserve after one that evicted something. Without it nothing is checked and the bound is
- * `maxBytes`. A failed move aside is thrown after the purge. Returns the evicted keys.
+ * Purge leftovers before measuring the disk for eviction. Quarantine under the broker lock and purge outside it.
+ * Repeat eviction while the disk remains below reserve and victims remain, up to TRIM_ROUNDS.
  */
 export async function trimRounds(cacheRoot, maxBytes, lock, store, { first, purge = (names) => purgeTrash(cacheRoot, names) } = {}) {
   const disk = () => (store ? (store.disk ?? readDisk)(cacheRoot) : undefined);
+  const pendingErrors = [];
+  const pending = await lock(() => {
+    store?.check();
+    first?.();
+    quarantineDeadTemps(cacheRoot, Date.now(), pendingErrors);
+    return storeNames(cacheRoot).filter((n) => n.startsWith('.trash-'));
+  });
+  if (pending.length > 0) {
+    store?.check();
+    await purge(pending);
+  }
+  if (pendingErrors.length > 0) throw pendingErrors[0];
+
   const evicted = [];
   for (let round = 0; round < TRIM_ROUNDS; round += 1) {
     const errors = [];
     const { keys, trash } = await lock(() => {
       store?.check();
-      if (round === 0) first?.();
-      return { keys: evictLeastRecentlyUsed(cacheRoot, maxBytes, { disk: disk(), errors }), trash: storeNames(cacheRoot).filter((n) => n.startsWith('.trash-')) };
+      return { keys: quarantineEntries(cacheRoot, maxBytes, { disk: disk(), errors }), trash: storeNames(cacheRoot).filter((n) => n.startsWith('.trash-')) };
     });
     store?.check();
     await purge(trash);
@@ -1255,17 +1265,6 @@ export async function trimRounds(cacheRoot, maxBytes, lock, store, { first, purg
     if (keys.length === 0 || !store || !belowReserve(disk())) return evicted;
   }
   return evicted;
-}
-
-/** Rename `from` to `to`; false when it failed. ENOENT means another run was faster; any other error goes into `errors`. */
-function moveAside(from, to, errors) {
-  try {
-    fs.renameSync(from, to);
-    return true;
-  } catch (err) {
-    if (err.code !== 'ENOENT') errors.push(err);
-    return false;
-  }
 }
 
 function readMetaBytes(keyDir) {
@@ -1286,14 +1285,14 @@ function readMetaBytes(keyDir) {
  * `beforeQuarantine(key)` is a test seam, called between the lease check and the move.
  */
 export function evictLeastRecentlyUsed(cacheRoot, maxBytes, { now = Date.now(), beforeQuarantine, disk, errors = [] } = {}) {
+  quarantineDeadTemps(cacheRoot, now, errors);
+  return quarantineEntries(cacheRoot, maxBytes, { beforeQuarantine, disk, errors });
+}
+
+function quarantineEntries(cacheRoot, maxBytes, { beforeQuarantine, disk, errors }) {
   const entries = [];
   for (const name of storeNames(cacheRoot)) {
     const full = path.join(cacheRoot, name);
-    if (name.startsWith('.tmp-')) {
-      const st = fs.lstatSync(full, { throwIfNoEntry: false });
-      if (st && !st.isSymbolicLink() && isDeadTmp(name, st.mtimeMs, now)) moveAside(full, path.join(cacheRoot, `.trash-${name.slice(1)}`), errors);
-      continue;
-    }
     if (!KEY_RE.test(name)) continue;
     try {
       assertEntry(full);
