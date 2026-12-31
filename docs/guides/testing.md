@@ -170,6 +170,8 @@ did not run it. Main will.
 The selector answers `FULL <reason>` when it cannot bound the change, such as a lock file, a script or a shared test
 helper. Then every part runs its share of the suite, as it also does with no change list. A selector that fails, or a list
 without both guards, is an infra failure: the part ends with 1 and prints no `gate FAILED` line.
+Any change under `sql/` or `bosun/` also answers `FULL`: code and tests build those paths from pieces
+(`path.join(root, 'bosun', 'lane.yaml')`), which the selector does not follow.
 
 Main runs everything: each of 8 parts (`.train.json` `shards: 8`) runs its share of the suite, then its share of
 `tests/heavy` one file at a time (`scripts/train-gate.sh heavy`). `.train.json` sets no `verifyMinIntervalSec`, so main

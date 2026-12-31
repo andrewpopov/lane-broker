@@ -91,6 +91,13 @@ test('a changed lock file: every part runs its share, and the shares together ar
   everythingOnce(PARTS.map((part) => gate(dir, part, { changed: ['npm-shrinkwrap.json'] })), testFiles(dir));
 });
 
+test('a changed SQL file: everything, because src/lane-db.js builds its path from pieces', (t) => {
+  const dir = scratch(t);
+  write(dir, 'sql/lane/functions.sql', '');
+  write(dir, 'tests/a.test.js', "read('sql/lane/functions.sql');\n");
+  everythingOnce(PARTS.map((part) => gate(dir, part, { changed: ['sql/lane/functions.sql'] })), testFiles(dir));
+});
+
 test('no change list: everything', (t) => {
   const dir = scratch(t);
   everythingOnce(PARTS.map((part) => gate(dir, part)), testFiles(dir));
