@@ -28,7 +28,7 @@ async function runToEnd(w, rw, load, { fetchImpl, tamper, ticketOptions, config,
 
 const neverSpawned = (rw, run) => assert.deepEqual([fs.existsSync(rw.ticketDir(run.execId)), run.agent.names().includes('ld_start')], [false, false], 'nothing was started or spawned');
 
-const rejectedWith = async (run, reason, what = undefined) => {
+const rejectedWith = async (run, reason, what = 'the ticket finished') => {
   const final = await run.finish();
   assert.equal(final.state, 'finished', what);
   assert.equal(final.result.kind, 'rejected');
