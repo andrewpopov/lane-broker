@@ -38,7 +38,14 @@ const humanAskAt = (ctx) => askAtOf(JSON.parse(rawMarker(ctx)));
 async function captured(fn) {
   const seen = { stdout: '', stderr: '' };
   const real = { stdout: process.stdout.write, stderr: process.stderr.write };
-  for (const stream of ['stdout', 'stderr']) process[stream].write = (text) => { seen[stream] += text; return true; };
+  // The node test runner writes its own events to this stdout as buffers; swallowing one loses a test result.
+  for (const stream of ['stdout', 'stderr']) {
+    process[stream].write = (text, ...rest) => {
+      if (typeof text !== 'string') return real[stream].call(process[stream], text, ...rest);
+      seen[stream] += text;
+      return true;
+    };
+  }
   try {
     const result = await fn();
     return { result, ...seen };

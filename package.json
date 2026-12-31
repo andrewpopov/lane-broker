@@ -50,6 +50,7 @@
     "pg-connection-string": "^2.14.1"
   },
   "devDependencies": {
+    "@andrewpopov/merge-train": "0.75.0",
     "js-yaml": "^4.3.2"
   }
 }
