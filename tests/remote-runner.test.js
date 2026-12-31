@@ -430,6 +430,8 @@ test('the runner global config depsCacheRegistries reaches pipeline.json (protoc
   assert.equal(code, 0, `stderr: ${err}`);
   const pipeline = readJsonSafe(path.join(root, 'tickets', header.ticketId, 'pipeline.json'));
   assert.deepEqual(pipeline.depsCache.registries, registries);
+  // PKG-816: the pipeline finds its runner's store from its ticket dir; pipeline.json names no store path
+  assert.equal(Object.hasOwn(pipeline.depsCache, 'root'), false, JSON.stringify(pipeline.depsCache));
 });
 
 // BRAIN-320 review fix A: a relative --root must resolve against remote-exec's

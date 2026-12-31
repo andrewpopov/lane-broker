@@ -107,7 +107,8 @@ function setupWithNpmSpy(opts) {
   const envLog = path.join(spyDir, 'npm-env.log');
   const shim = path.join(spyDir, 'npm');
   fs.writeFileSync(shim, `#!/bin/sh\necho "$@" >> ${JSON.stringify(log)}\necho "ssh_auth_sock=$SSH_AUTH_SOCK" >> ${JSON.stringify(envLog)}\nexec ${JSON.stringify(REAL_NPM)} "$@"\n`, { mode: 0o755 });
-  s.env = { ...s.env, PATH: `${spyDir}${path.delimiter}${s.env.PATH}` };
+  // PKG-816: a large, half-empty disk, so the disk this test runs on never lowers the store's bound
+  s.env = { ...s.env, PATH: `${spyDir}${path.delimiter}${s.env.PATH}`, LANE_BROKER_TEST_STORE_DISK: `${1024 ** 4},${2 * 1024 ** 4}` };
   s.npmCiCalls = () => (fs.existsSync(log) ? fs.readFileSync(log, 'utf8').split('\n').filter((l) => l.startsWith('ci ')).length : 0);
   s.npmEnvLog = () => (fs.existsSync(envLog) ? fs.readFileSync(envLog, 'utf8') : '');
   s.storeDir = path.join(s.runnerRoot, 'deps-cache');
@@ -154,7 +155,9 @@ function runnerConfig(s) {
  */
 async function runPipeline(s, repoDir, { marker, env = s.env, argv, registries } = {}) {
   const markerPath = marker ?? path.join(tmpDir('deps-cache-marker'), 'probe.json');
-  const ticketDir = tmpDir('deps-cache-ticket');
+  // PKG-816: the runner's own layout, `<root>/tickets/<id>`: the pipeline finds its store from there
+  fs.mkdirSync(path.join(s.runnerRoot, 'tickets'), { recursive: true });
+  const ticketDir = fs.mkdtempSync(path.join(s.runnerRoot, 'tickets', 'deps-cache-ticket-'));
   const workDir = path.join(ticketDir, 'work');
   const tracked = execFileSync('git', ['ls-files', '-z'], { cwd: repoDir, encoding: 'utf8' }).split('\0').filter(Boolean);
   for (const rel of tracked) fs.cpSync(path.join(repoDir, rel), path.join(workDir, rel));
@@ -173,7 +176,6 @@ async function runPipeline(s, repoDir, { marker, env = s.env, argv, registries }
       enabled: lane.remoteDepsCache !== false && runnerCfg.remoteDepsCache,
       rootScriptsSafe: lane.remoteDepsCacheRootScriptsSafe === true,
       keyFiles: lane.remoteDepsCacheKeyFiles ?? [],
-      root: s.storeDir,
       maxBytes: runnerCfg.remoteDepsCacheMaxBytes,
       registries,
     },

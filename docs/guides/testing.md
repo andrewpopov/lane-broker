@@ -22,6 +22,9 @@ summary: Testing hooks, verifying an install and running this repo's own tests
   reports instead of `os`, `vm_stat` and the cgroup's `memory.max` (PKG-471; source tag `test-memory`); a
   malformed value is ignored. `npm test` sets it to 64 GiB total / 48 GiB available, so admission
   tests do not depend on how much memory the runner has free.
+- `LANE_BROKER_TEST_STORE_DISK` — `<freeBytes>,<totalBytes>`: the disk the package store reads (`readDisk`, PKG-816) instead
+  of `statfs` on its volume. Both must be whole numbers of 0 or more, the total above 0 and the free part not larger than it;
+  anything else reads as an unknown disk, which leaves `remoteDepsCacheMaxBytes` as the bound.
 - `LANE_BROKER_TEST_MEMORY_PRESSURE` — `vmPressureLevel,psiSomeAvg10,swapBytes` (a blank field is unknown; `swapBytes` is the since-boot counter) replaces
   the memory gate's reading (PKG-404). `npm test` sets it to `,,`, so a busy test host's real paging never closes the gate mid-suite.
 - `LANE_BROKER_BOOT_ID` — override the boot timestamp to simulate a clock correction.

@@ -596,12 +596,12 @@ export async function remoteExecCommand({ root = defaultRemoteRoot(), stdin = pr
       npmCacheDir: path.join(remoteRootAbs, 'npm-cache'),
       npmUserConfig: path.join(remoteRootAbs, 'npmrc'),
       // BRAIN-389: the runner's own config decides whether and how far to cache; the lane can only opt out.
+      // PKG-816: no store path: the pipeline uses the store of the runner its ticket dir is in.
       depsCache: {
         enabled: header.remoteDepsCache !== false && runnerCfg.remoteDepsCache,
         rootScriptsSafe: header.remoteDepsCacheRootScriptsSafe === true,
         keyFiles: header.remoteDepsCacheKeyFiles ?? [],
         keyFilesCoverInstallScripts: header.remoteDepsCacheKeyFilesCoverInstallScripts === true,
-        root: path.join(remoteRootAbs, 'deps-cache'),
         maxBytes: runnerCfg.remoteDepsCacheMaxBytes,
         registries: runnerCfg.depsCacheRegistries,
       },

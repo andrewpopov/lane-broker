@@ -33,6 +33,7 @@ import {
   allowlistedRootEvents,
   unexplainedChanges,
 } from './deps-cache.js';
+import { ownStore } from './deps-store.js';
 
 /**
  * BRAIN-320 S1b (1b): `lane remote-pipeline <ticketDir>` is the hidden
@@ -194,7 +195,7 @@ async function materializeHit(depsCache, key, cwd, releaseLeases, { workDir, dep
   const tree = path.join(cwd, 'node_modules');
   if (!fs.existsSync(entryTree(depsCache.root, key))) return false;
   try {
-    const release = await acquireLease(depsCache.root, key, depsCache.maxBytes, brokerLock);
+    const release = await acquireLease(depsCache.root, key, depsCache.maxBytes, brokerLock, depsCache.store);
     releaseLeases.push(release);
     const { cloned } = materializeFromStore(depsCache.root, key, tree);
     const newPaths = Object.fromEntries(installPathRoles(workDir, depsEnv).map((r) => [r.role, r.path]));
@@ -289,12 +290,13 @@ async function replayRootScripts(cwd, scripts, depsEnv, npmConfig, admittedLane)
 
 /** Copy the freshly installed tree into the store, then trim the store to its bound under the broker lock. */
 async function publishAndEvict(depsCache, key, cwd, releaseLeases, relocation, keyParts, workspaces) {
+  depsCache.store.check();
   const result = publishToStore(depsCache.root, key, path.join(cwd, 'node_modules'), relocation, keyParts, workspaces);
   if (!result.published) return result;
   touchLastUsed(depsCache.root, key);
   try {
-    releaseLeases.push(await acquireLease(depsCache.root, key, depsCache.maxBytes, brokerLock));
-    await trimStore(depsCache.root, depsCache.maxBytes, brokerLock);
+    releaseLeases.push(await acquireLease(depsCache.root, key, depsCache.maxBytes, brokerLock, depsCache.store));
+    await trimStore(depsCache.root, depsCache.maxBytes, brokerLock, depsCache.store);
   } catch (err) {
     // this run has its own tree whatever happens to the store; the next publish or release trims it
     process.stderr.write(`deps-cache lease or eviction skipped: ${err.message}\n`);
@@ -328,6 +330,7 @@ async function installDepsDir({ dir, workDir, depsEnv, depsCache, releaseLeases,
   let npmConfig;
   if (depsCache?.enabled) {
     try {
+      depsCache.store.check(); // before readKeyPartsSecret creates the store
       npmConfig = effectiveNpmConfig(cwd, depsEnv);
       keyed = computeDepsKey({
         npmConfig,
@@ -377,6 +380,7 @@ async function installDepsDir({ dir, workDir, depsEnv, depsCache, releaseLeases,
   if (references.binary) return { exitCode, record: done('skip', { key, reason: 'absolute-install-path-binary', file: references.binary }) };
   if (references.ambiguous) return { exitCode, record: done('skip', { key, reason: 'absolute-install-path-ambiguous', file: references.ambiguous }) };
   try {
+    depsCache.store.check(); // the diagnostic lookup reads the store too
     const keyDiff = diffAgainstNewestEntry(depsCache.root, keyed.keyParts);
     const result = await publishAndEvict(depsCache, key, cwd, releaseLeases, references.relocation, keyed.keyParts, keyed.workspaces);
     return { exitCode, record: done('miss', { key, keyDiff, published: result.published, ...(result.published ? {} : { reason: 'another run published this key first' }) }) };
@@ -454,9 +458,25 @@ export async function remotePipelineCommand(ticketDir) {
   return withLock(path.dirname(payload.pipelineLockPath), () => runPipeline(ticketDir, payload), { lockPath: payload.pipelineLockPath, group: 'tree', timeoutMs: payload.pipelineLockWaitMs });
 }
 
+/**
+ * PKG-816: a run uses the store of its own runner, `<root>/deps-cache` for the ticket dir `<root>/tickets/<id>`, never a path named in
+ * `pipeline.json`. `store.check()` refuses it once the root or the store is no longer what was taken here; a root that cannot be read disables the cache.
+ */
+function ownDepsCache(ticketDir, depsCache) {
+  if (!depsCache?.enabled) return depsCache;
+  try {
+    const { dir, check } = ownStore(path.dirname(path.dirname(path.resolve(ticketDir))));
+    return { ...depsCache, root: dir, store: { check } };
+  } catch (err) {
+    process.stderr.write(`deps-cache disabled: ${err.message}\n`);
+    return { ...depsCache, enabled: false };
+  }
+}
+
 async function runPipeline(ticketDir, payload) {
   const localTree = payload.localTree === true;
-  const { workDir, relCwd, remoteDeps = [], remoteSetup = [], argv, npmCacheDir, npmUserConfig, depsCache } = payload;
+  const { workDir, relCwd, remoteDeps = [], remoteSetup = [], argv, npmCacheDir, npmUserConfig } = payload;
+  const depsCache = ownDepsCache(ticketDir, payload.depsCache);
   const admittedLane = () => admittedLocalLane(ticketDir, workDir);
   const npmGlobalConfig = path.join(path.dirname(npmUserConfig), 'npmrc-global');
   ensureNpmrcFile(npmUserConfig);
