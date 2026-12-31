@@ -18,6 +18,7 @@
         "lane-store": "bin/lane-store.js"
       },
       "devDependencies": {
+        "@andrewpopov/merge-train": "0.75.0",
         "js-yaml": "^4.3.2"
       },
       "engines": {
@@ -40,6 +41,20 @@
       },
       "optionalDependencies": {
         "koffi": "2.16.4"
+      }
+    },
+    "node_modules/@andrewpopov/merge-train": {
+      "version": "0.75.0",
+      "resolved": "https://npm.tail615381.ts.net/@andrewpopov/merge-train/-/merge-train-0.75.0.tgz",
+      "integrity": "sha512-fbPOqW2tBlNuBIstEp8rOzD12hisgDn0hDN1plaNa3BViBUHR6uKZ16zN+gSeP/UafGO95PclDtPRwJdEaNdWA==",
+      "dev": true,
+      "bin": {
+        "train": "bin/train.js",
+        "train-only-tests": "bin/train-only-tests.js",
+        "train-remote": "bin/train-remote.js"
+      },
+      "engines": {
+        "node": ">=20"
       }
     },
     "node_modules/argparse": {
