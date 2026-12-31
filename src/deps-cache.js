@@ -1229,21 +1229,17 @@ export async function acquireLease(cacheRoot, key, maxBytes, lock, store) {
 /** Trim the store to `maxBytes` under the lock, then delete what was evicted outside it. */
 export const trimStore = (cacheRoot, maxBytes, lock, store) => trimRounds(cacheRoot, maxBytes, lock, store);
 
-/** At most this many trims per call: a removal can free less than its logical bytes (cloned blocks), so the disk is read again. */
 const TRIM_ROUNDS = 4;
-
-/**
- * Purge leftovers before measuring the disk for eviction. Quarantine under the broker lock and purge outside it.
- * Repeat eviction while the disk remains below reserve and victims remain, up to TRIM_ROUNDS.
- */
+/** Quarantine under the broker lock, purge outside it, and recheck disk space because cloned blocks may still be in use. */
 export async function trimRounds(cacheRoot, maxBytes, lock, store, { first, purge = (names) => purgeTrash(cacheRoot, names) } = {}) {
   const disk = () => (store ? (store.disk ?? readDisk)(cacheRoot) : undefined);
+  const trashNames = () => storeNames(cacheRoot).filter((n) => n.startsWith('.trash-'));
   const pendingErrors = [];
   const pending = await lock(() => {
     store?.check();
     first?.();
     quarantineDeadTemps(cacheRoot, Date.now(), pendingErrors);
-    return storeNames(cacheRoot).filter((n) => n.startsWith('.trash-'));
+    return trashNames();
   });
   if (pending.length > 0) {
     store?.check();
@@ -1254,10 +1250,13 @@ export async function trimRounds(cacheRoot, maxBytes, lock, store, { first, purg
   const evicted = [];
   for (let round = 0; round < TRIM_ROUNDS; round += 1) {
     const errors = [];
-    const { keys, trash } = await lock(() => {
+    const batch = await lock(() => {
       store?.check();
-      return { keys: quarantineEntries(cacheRoot, maxBytes, { disk: disk(), errors }), trash: storeNames(cacheRoot).filter((n) => n.startsWith('.trash-')) };
+      if (trashNames().length > 0) return null; // Another trim can be reclaiming this space.
+      return { keys: quarantineEntries(cacheRoot, maxBytes, { disk: disk(), errors }), trash: trashNames() };
     });
+    if (!batch) return evicted;
+    const { keys, trash } = batch;
     store?.check();
     await purge(trash);
     if (errors.length > 0) throw errors[0];

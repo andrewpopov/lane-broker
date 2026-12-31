@@ -195,6 +195,43 @@ test('PKG-816: pending trash and dead temporary sets restore the reserve before 
   }
 });
 
+test('PKG-816: concurrent trims defer eviction while quarantined entries are being purged', async () => {
+  const { trimRounds, purgeTrash } = await realSrc('deps-cache.js');
+  const { store } = runnerRoot();
+  const [oldest, ...healthy] = plantThree(store);
+  const lock = makeLock();
+  let freeGiB = 4;
+  const own = { check() {}, disk: () => ({ freeBytes: freeGiB * GiB, totalBytes: 1000 * GiB }) };
+
+  let scanned;
+  const initialScanDone = new Promise((resolve) => { scanned = resolve; });
+  let resume;
+  const firstPurgeStarted = new Promise((resolve) => { resume = resolve; });
+  let acquisitions = 0;
+  const second = trimRounds(store, 10 * GiB, async (fn) => {
+    if (++acquisitions === 2) {
+      scanned();
+      await firstPurgeStarted;
+    }
+    return lock(fn);
+  }, own);
+  await initialScanDone;
+
+  const first = await trimRounds(store, 10 * GiB, lock, own, {
+    async purge(names) {
+      resume();
+      await second;
+      purgeTrash(store, names);
+      freeGiB = 5;
+    },
+  }).finally(resume);
+
+  assert.deepEqual(first, [oldest]);
+  assert.deepEqual(await second, []);
+  assert.deepEqual(keysIn(store), healthy.sort());
+  assert.deepEqual(trashIn(store), []);
+});
+
 // ---- half-finished sets ----
 
 const deadTmpSets = async (load) => {
