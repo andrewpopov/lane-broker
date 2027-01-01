@@ -237,7 +237,18 @@ function overlayRows(home, now) {
       rows.push({ kind: 'unreadable', source: layer.file, error: 'limits could not be verified against the effective config' });
     } else if (!effective.files.includes(layer.source)) {
       rows.push({ kind: 'unreadable', source: layer.file, error: effective.faults.find((fault) => fault.includes(layer.file)) ?? 'dropped by the effective config' });
-    } else rows.push({ kind: 'overlay', source: layer.source, limits, hold: null, end: layer.expiresAt ?? null, expired: false, overdue: false });
+    } else {
+      const enforced = {};
+      const overriddenLimits = {};
+      for (const [key, value] of Object.entries(limits)) {
+        const target = effective.sources[key] === layer.source ? enforced : overriddenLimits;
+        target[key] = value;
+      }
+      rows.push({
+        kind: 'overlay', source: layer.source, limits: enforced, hold: null, end: layer.expiresAt ?? null, expired: false, overdue: false,
+        ...(Object.keys(overriddenLimits).length ? { overriddenLimits } : {}),
+      });
+    }
   }
   rows.push(...overlays.expired
     .filter((gone) => gone.source !== BOSUN_OVERLAY && gone.keys.some((key) => OVERLAY_HOLD_KEYS.includes(key)))
@@ -270,6 +281,10 @@ const rowLine = (row) => {
   if (row.kind === 'pause') return `PAUSED ${row.source}: ${row.reason} (${row.end ? `ends ${row.end}` : 'no end: lane resume ends it'})`;
   if (row.kind === 'machine') return `DRAINED ${row.source} ${row.overdue ? 'OVERDUE' : 'in force'}, ${row.end ? `ends ${row.end}` : 'no end'}${row.hold.keep ? ' (keep)' : ''}; ${row.hold.owner}: ${row.hold.reason}`;
   const state = row.expired ? 'lifted' : row.overdue ? 'OVERDUE' : 'in force';
+  if (row.hold === null && row.overriddenLimits) {
+    const enforced = Object.keys(row.limits).length ? `${JSON.stringify(row.limits)} in force, ` : '';
+    return `${row.source} ${enforced}${JSON.stringify(row.overriddenLimits)} overridden, ${row.end ? `ends ${row.end}` : 'no end'}; written by hand`;
+  }
   if (row.hold === null) return `${row.source} ${row.limits ? JSON.stringify(row.limits) : '(limits not read)'} ${state}, ${row.end ? `ends ${row.end}` : 'no end'}; written by hand`;
   return `${row.source} ${row.kind === 'deny' ? `deny ${JSON.stringify(row.deny)}` : JSON.stringify(row.limits)} ${state}, ends ${row.end}${row.hold.keep ? ' (keep)' : ''}; ${row.hold.owner}: ${row.hold.reason}${row.hold.ticket ? ` [${row.hold.ticket}]` : ''}`;
 };

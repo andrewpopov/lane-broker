@@ -322,6 +322,36 @@ test('list --json shows a lifted hold as expired, the pause, and the row of an o
   assert.deepEqual(pause, { kind: 'pause', source: paths(env.state).pause, reason: 'upgrade', end: null });
 });
 
+test('hold list distinguishes overridden overlay limits from those in force', async () => {
+  const env = setup();
+  writeOverlay(env, '10-shadowed.json', { capacity: -1 });
+  writeOverlay(env, '20-mixed.json', { capacity: 2, cpuReserveCores: 1 });
+  writeOverlay(env, '30-winner.json', { capacity: 4, expiresAt: iso(T0 + HOUR) });
+
+  const rows = await listRows(env);
+  assert.deepEqual(rows.map(({ source, limits, overriddenLimits }) => [source, limits, overriddenLimits]), [
+    ['config.d/10-shadowed.json', {}, { capacity: -1 }],
+    ['config.d/20-mixed.json', { cpuReserveCores: 1 }, { capacity: 2 }],
+    ['config.d/30-winner.json', { capacity: 4 }, undefined],
+  ]);
+  const plain = await hold(env, ['list']);
+  assert.deepEqual(plain, {
+    exitCode: 0,
+    stdout: [
+      'config.d/10-shadowed.json {"capacity":-1} overridden, no end; written by hand',
+      'config.d/20-mixed.json {"cpuReserveCores":1} in force, {"capacity":2} overridden, no end; written by hand',
+      `config.d/30-winner.json {"capacity":4} in force, ends ${iso(T0 + HOUR)}; written by hand`,
+      '',
+    ].join('\n'),
+    stderr: '',
+  });
+
+  const [, mixed, expired] = await listRows(env, T0 + HOUR);
+  assert.deepEqual(mixed.limits, { cpuReserveCores: 1, capacity: 2 });
+  assert.equal(mixed.overriddenLimits, undefined);
+  assert.equal(expired.expired, true);
+});
+
 for (const [description, name, config] of [
   ['bosun limits', '50-bosun.json', { capacity: 1 }],
   ['unrelated overlays', '90-nice.json', { laneNice: 5 }],
