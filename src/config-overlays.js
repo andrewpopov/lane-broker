@@ -62,8 +62,9 @@ function readOverlay(home, name) {
 /**
  * PKG-714: the overlays of `home` in force at `now`: `layers` in filename order, `warnings` (faults only: each overlay dropped whole, with
  * why) and `expired` (`{source, expiresAt}` of each overlay skipped because its end has passed, which is not a fault).
+ * Hold listing can also request the keys set by each expired layer.
  */
-export function loadOverlayLayers(home, now) {
+export function loadOverlayLayers(home, now, { includeExpiredKeys = false } = {}) {
   const layers = [];
   const warnings = [];
   const expired = [];
@@ -76,8 +77,9 @@ export function loadOverlayLayers(home, now) {
       warnings.push(err.message);
       continue;
     }
-    if (layer.expiresAt !== undefined && now >= Date.parse(layer.expiresAt)) expired.push({ source: layer.source, expiresAt: layer.expiresAt });
-    else layers.push(layer);
+    if (layer.expiresAt !== undefined && now >= Date.parse(layer.expiresAt)) {
+      expired.push({ source: layer.source, expiresAt: layer.expiresAt, ...(includeExpiredKeys ? { keys: Object.keys(layer.parsed) } : {}) });
+    } else layers.push(layer);
   }
   return { layers, warnings, expired };
 }

@@ -20,14 +20,9 @@ On a host with no `lane` yet, there's nothing to pause:
 npm i -g @andrewpopov/lane-broker --registry https://npm.tail615381.ts.net/
 ```
 
-To upgrade a host that already runs lanes, pause it first. The pause needs a
-reason and an end, the trap is set only once the pause is in place, and
-nothing is installed when the pause is refused:
-
-```sh
-lane pause 'upgrade' --expires 1h && trap 'lane resume' EXIT && \
-  npm i -g @andrewpopov/lane-broker --registry https://npm.tail615381.ts.net/
-```
+To upgrade a host that already runs lanes, follow the [upgrade recipe](docs/guides/operations.md#install-and-upgrade-on-a-host).
+It pauses admission with a reason and an end, waits for running lanes to
+finish, then installs while the pause is still active.
 
 Do not run `npm install -g github:owner/repo#tag`. On npm 11.9.0 with node 24 it
 can exit 0 and leave a package directory with no `bin/lane.js`. Verify an

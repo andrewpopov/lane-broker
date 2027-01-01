@@ -322,6 +322,35 @@ test('list --json shows a lifted hold as expired, the pause, and the row of an o
   assert.deepEqual(pause, { kind: 'pause', source: paths(env.state).pause, reason: 'upgrade', end: null });
 });
 
+for (const [description, name, config] of [
+  ['bosun limits', '50-bosun.json', { capacity: 1 }],
+  ['unrelated overlays', '90-nice.json', { laneNice: 5 }],
+]) {
+  test(`hold list omits ${description} before and after expiry`, async () => {
+    const env = setup();
+    writeOverlay(env, name, { ...config, expiresAt: iso(T0 + HOUR) });
+    for (const now of [T0, T0 + HOUR]) {
+      assert.deepEqual(await listRows(env, now), []);
+      assert.deepEqual(await hold(env, ['list'], { now }), { exitCode: 0, stdout: 'no holds\n', stderr: '' });
+    }
+  });
+}
+
+test('hold list reports overlay limits as unreadable when the effective config fails', async () => {
+  const env = setup();
+  fs.writeFileSync(path.join(env.home, 'config.json'), '{');
+  writeOverlay(env, '90-invalid.json', { memoryReserveBytes: -1 });
+  const rows = await listRows(env);
+  assert.deepEqual(rows.map(({ kind, source }) => [kind, path.basename(source)]), [
+    ['unreadable', 'config.json'],
+    ['unreadable', '90-invalid.json'],
+  ]);
+  const plain = await hold(env, ['list']);
+  assert.equal(plain.exitCode, 0, plain.stderr);
+  assert.match(plain.stdout, /^UNREADABLE .*90-invalid\.json: limits could not be verified/m);
+  assert.doesNotMatch(plain.stdout, /in force/);
+});
+
 test('PKG-756: an expired, an unreadable and a -1 overlay beside a good one each keep their own row, and the config does not change', async () => {
   const env = setup();
   writeOverlay(env, '10-good.json', { cpuReserveCores: 2, expiresAt: iso(T0 + HOUR) });

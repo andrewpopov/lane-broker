@@ -125,6 +125,16 @@ test('a refused lane pause over a pause in force leaves its file byte for byte',
   }
 });
 
+test('an impossible calendar date cannot overwrite a pause in force', async () => {
+  const ctx = setup();
+  writeInForce(ctx, 'first');
+  const before = rawPause(ctx);
+  const r = await lane(ctx, 'pause', 'second', '--expires', '2099-02-30T12:00:00Z');
+  assert.equal(r.code, 2, r.stdout + r.stderr);
+  assert.match(r.stderr, /--expires needs an ISO time or a duration/);
+  assert.deepEqual(rawPause(ctx), before);
+});
+
 for (const extra of [['--help'], ['--owner', 'x'], ['--keep']]) {
   test(`lane pause ${extra.join(' ')} is an unknown option: exit 2, no file`, async () => {
     const ctx = setup();

@@ -42,6 +42,7 @@ import { moveTicketCommand } from '../src/move-ticket.js';
 import { runnerPrewarmCommand } from '../src/runner-prewarm.js';
 import { reconcileCommand } from '../src/reconcile-sweep.js';
 import { capabilitiesCommand } from '../src/capabilities.js';
+import { isEndTime } from '../src/config-overlays.js';
 import { configCommand } from '../src/config-effective.js';
 import { remotePipelineCommand } from '../src/remote-pipeline.js';
 import { costReportCommand } from '../src/cost-report.js';
@@ -347,7 +348,7 @@ function parseExpiry(spec, now) {
     } catch {
       return null;
     }
-  } else at = Date.parse(spec);
+  } else at = isEndTime(spec) ? Date.parse(spec) : NaN;
   const end = new Date(at).getTime();
   return Number.isFinite(end) ? end : null;
 }

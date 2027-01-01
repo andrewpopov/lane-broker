@@ -206,18 +206,19 @@ export function holdRows({ home, root, now }) {
 }
 
 /** The limits a person may keep free with an overlay in `config.d`. */
+const BOSUN_OVERLAY = `${CONFIG_OVERLAY_DIR}/50-bosun.json`;
 const OVERLAY_HOLD_KEYS = ['memoryReserveBytes', 'cpuReserveCores', 'cpuAdmissionPercent', 'capacity'];
 
 /**
  * PKG-756 (cut from PKG-746): a row per overlay a person wrote in `config.d` that sets a limit of `OVERLAY_HOLD_KEYS`, with
- * `hold: null`. An expired overlay is known only by its name and end, so its row has `limits: null` and `expired: true`. A file or
- * folder that cannot be read, or an overlay the effective config drops, is a row `unreadable`. Nothing here changes the config.
+ * `hold: null`. Expired limit overlays have `limits: null` and `expired: true`. Unreadable files and unverified overlays
+ * are rows of kind `unreadable`.
  */
 function overlayRows(home, now) {
   const folder = path.join(home, CONFIG_OVERLAY_DIR);
   let overlays;
   try {
-    overlays = loadOverlayLayers(home, now);
+    overlays = loadOverlayLayers(home, now, { includeExpiredKeys: true });
   } catch (err) {
     return [{ kind: 'unreadable', source: folder, error: err.message }];
   }
@@ -229,13 +230,18 @@ function overlayRows(home, now) {
     rows.push({ kind: 'unreadable', source: path.join(home, 'config.json'), error: err.message });
   }
   for (const layer of overlays.layers) {
+    if (layer.source === BOSUN_OVERLAY) continue;
     const limits = Object.fromEntries(OVERLAY_HOLD_KEYS.filter((key) => Object.hasOwn(layer.parsed, key)).map((key) => [key, layer.parsed[key]]));
     if (Object.keys(limits).length === 0) continue;
-    if (effective && !effective.files.includes(layer.source)) {
+    if (!effective) {
+      rows.push({ kind: 'unreadable', source: layer.file, error: 'limits could not be verified against the effective config' });
+    } else if (!effective.files.includes(layer.source)) {
       rows.push({ kind: 'unreadable', source: layer.file, error: effective.faults.find((fault) => fault.includes(layer.file)) ?? 'dropped by the effective config' });
     } else rows.push({ kind: 'overlay', source: layer.source, limits, hold: null, end: layer.expiresAt ?? null, expired: false, overdue: false });
   }
-  rows.push(...overlays.expired.map((gone) => ({ kind: 'overlay', source: gone.source, limits: null, hold: null, end: gone.expiresAt, expired: true, overdue: false })));
+  rows.push(...overlays.expired
+    .filter((gone) => gone.source !== BOSUN_OVERLAY && gone.keys.some((key) => OVERLAY_HOLD_KEYS.includes(key)))
+    .map((gone) => ({ kind: 'overlay', source: gone.source, limits: null, hold: null, end: gone.expiresAt, expired: true, overdue: false })));
   // each warning begins with the file it is about
   rows.push(...overlays.warnings.map((error) => ({ kind: 'unreadable', source: /^(.+?\.json): /.exec(error)?.[1] ?? folder, error })));
   return rows;
