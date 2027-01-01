@@ -8,6 +8,11 @@ reference restates it as of the installed 0.34.0.** Its release commits
 (`lane-broker <version> (...)`) are the other release-by-release source; this
 changelog keeps the fleet-specific incidents and install notes that are not there.
 
+## 2.4.0
+
+- A pull request check runs the tests its change can affect, and main runs the whole suite at most every four hours. The leak guard now sees every test file's temp dirs, a retry can no longer hide another failure, and a red run names the files that ran.
+- The runner's package store now leaves room on a small disk: it holds at most the smallest of `remoteDepsCacheMaxBytes`, 20% of its disk and what leaves 5 GiB free. It also drops the half-finished sets of dead processes. The agent's hourly `lane gc` trims it without a test running (`depsCache` in the summary; skipped with `--dry-run` or `--max`). A store, entry or `leases` folder that is a link or lies outside the runner's root is refused, and nothing in it is written or deleted. (#483)
+
 ## 2.3.0
 
 - `lane hold set <name> --deny <entry>[,<entry>...]` refuses tests on a machine with an owner, a reason and an end, in `holds.json`; the lane agent reports it beside its configured `deny` from the next claim on and stops at its end. While a refusal may be lost (an unreadable `holds.json`, a broken deny entry, more than 32 entries, or a queue without `ld_report_facts`) the agent claims no new test and says why. (#482)
