@@ -5,7 +5,8 @@
   "aliases": {
     "agent/": "src/agent/", "store/": "src/store/", "lane.js": "bin/lane.js", "admission.js": "src/admission.js", "attempts.js": "src/attempts.js", "cancel.js": "src/cancel.js",
     "config-pull-limits.js": "src/config-pull-limits.js", "config.js": "src/config.js", "cpu-estimates.js": "src/cpu-estimates.js",
-    "cpu-limit.js": "src/cpu-limit.js", "descendants.js": "src/descendants.js", "device-gates.js": "src/device-gates.js",
+    "cpu-limit.js": "src/cpu-limit.js", "deps-cache.js": "src/deps-cache.js", "deps-store.js": "src/deps-store.js",
+    "descendants.js": "src/descendants.js", "device-gates.js": "src/device-gates.js",
     "dispatch-key.js": "src/dispatch-key.js", "doctor.js": "src/doctor.js", "gc.js": "src/gc.js", "hold.js": "src/hold.js", "hold-store.js": "src/hold-store.js", "keyed-enqueue.js": "src/keyed-enqueue.js",
     "lane-db.js": "src/lane-db.js", "lease.js": "src/lease.js", "left-attempt.js": "src/left-attempt.js", "local-eligibility.js": "src/local-eligibility.js",
     "local-reconcile.js": "src/local-reconcile.js", "memory-kill.js": "src/memory-kill.js", "memory-pressure.js": "src/memory-pressure.js",
