@@ -8,6 +8,14 @@ reference restates it as of the installed 0.34.0.** Its release commits
 (`lane-broker <version> (...)`) are the other release-by-release source; this
 changelog keeps the fleet-specific incidents and install notes that are not there.
 
+## 3.0.0
+
+- `lane pause` needs a reason and an end, with the rules, the words and the exit code 2 of `lane drain`: `lane pause "<why>" --expires <iso|duration>`, at most the `longest` length of kind `machine` in the hold settings (PKG-756). A pause whose end has passed stops no test, and a waiting ticket starts with no `lane resume`. A reason that is only `list`, `status`, `show`, `help`, `resume` or `clear` is refused, for `lane drain` too, and `--expires` takes days (`1d`) for both. `lane status --json` keeps `paused` as the reason and adds `pausedUntil`. `lane hold list` shows the pause's end and the overlays a person wrote in `config.d`. `lane resume` and the migration's own pause work as before; an old plain pause file still pauses until `lane resume`.
+  
+  An older lane-broker reads the new file as a pause with no end: it pauses while the file exists, shows the whole line as the reason, and does not lift it at its end. That needs `lane resume`, as before, also after a rollback.
+  
+  Breaking: `lane pause` without `--expires` is refused. Two agent_brain guides hold the old recipe, `knowledge/fleet-tool-versions.md` and `knowledge/lane-broker.md` ("Reinstalling under running lanes"): `trap 'lane resume' EXIT; lane pause 'upgrade'; npm i -g ...`. With this version the pause is refused and, because of the `;`, the install goes on without a pause. Update both guides to follow the [operations upgrade recipe](../docs/guides/operations.md#install-and-upgrade-on-a-host). Pause admission, arm the resume trap after the pause succeeds, and wait for zero running lanes while the pause remains active before installing. Choose a pause long enough to cover the wait and installation. (#485)
+
 ## 2.4.0
 
 - A pull request check runs the tests its change can affect, and main runs the whole suite at most every four hours. The leak guard now sees every test file's temp dirs, a retry can no longer hide another failure, and a red run names the files that ran.
