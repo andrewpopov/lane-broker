@@ -433,7 +433,7 @@ test('selectRunner: sequential order, skips an unreachable runner and picks the 
 test('selectRunner: a paused runner is skipped', async () => {
   const { binDir, sshBin } = makeFakeSshBin();
   const { env } = clientEnv(binDir);
-  await laneRun(['pause', 'maintenance'], { env });
+  await laneRun(['pause', 'maintenance', '--expires', '1h'], { env });
   const runners = [makeRunner({ ssh: 'normal' })];
 
   const { runner, skipped } = await selectRunner(runners, { sshBin, env, deadlineMs: PROBE_DEADLINE_MS });

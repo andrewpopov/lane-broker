@@ -54,20 +54,55 @@ Upgrade every runner before a repo adopts a feature of the new version. Mixed ve
 
 Install from the registry, with the registry flag. The `@andrewpopov/bosun` dependency is served only by the fleet registry, and without the flag the install fails with a 404.
 
+A first install, on a host with no `lane` yet, has nothing to pause:
+
 ```sh
 V=$(npm view @andrewpopov/lane-broker version --registry https://npm.tail615381.ts.net/)
-trap 'lane resume' EXIT; lane pause 'upgrade'
 npm i -g @andrewpopov/lane-broker@$V --registry https://npm.tail615381.ts.net/
 ```
 
-If the registry is unreachable, pack the tag first and install the tarball. Never run `npm install -g github:owner/repo#tag` directly: on npm 11.9.0 with node 24 that form can exit 0 and leave a dangling symlink into npm's git-clone cache, an empty package directory with no `bin/lane.js`.
+For upgrades and rollbacks, pause admission and wait until all running lanes finish. Choose a pause long enough to cover both the wait and the install. The following function polls `lane status` and stops the recipe if status fails or the pause ends during the wait. Define it in the shell where you run the recipe.
+
+```sh
+wait_for_paused_lanes() {
+  while :; do
+    status=$(lane status --json) || return 1
+    idle=$(printf '%s\n' "$status" | node -e '
+      const status = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
+      if (!status.paused || (status.pausedUntil && !(Date.parse(status.pausedUntil) > Date.now()))) {
+        console.error("The maintenance pause has ended. Stop before installing.");
+        process.exit(1);
+      }
+      console.log(status.running.length === 0 ? "idle" : "busy");
+    ') || return 1
+    [ "$idle" = idle ] && return 0
+    sleep 5 || return 1
+  done
+}
+```
+
+The subshell resumes admission when it exits. It arms the trap only after the pause succeeds.
+
+```sh
+(
+  V=$(npm view @andrewpopov/lane-broker version --registry https://npm.tail615381.ts.net/) || exit 1
+  lane pause 'upgrade' --expires 1h || exit 1
+  trap 'lane resume' EXIT
+  wait_for_paused_lanes || exit 1
+  npm i -g @andrewpopov/lane-broker@"$V" --registry https://npm.tail615381.ts.net/
+)
+```
+
+If the install takes longer than the pause, tests start again at its end. An older `lane` (before PKG-756) takes `--expires 1h` as part of the reason and pauses until `lane resume`, which the trap runs.
+
+If the registry is unreachable, pack the tag first. Set `V` to the desired version. For a first install, run the tarball install directly. For an upgrade, omit the registry version lookup and replace the registry install command in the recipe above with the tarball install. Never run `npm install -g github:owner/repo#tag` directly: on npm 11.9.0 with node 24 that form can exit 0 and leave a dangling symlink into npm's git-clone cache, an empty package directory with no `bin/lane.js`.
 
 ```sh
 tmp=$(mktemp -d)
 (cd "$tmp" && npm pack "github:andrewpopov/lane-broker#v$V")
-npm install -g "$tmp"/*.tgz "--@andrewpopov:registry=https://npm.tail615381.ts.net/"
-rm -rf "$tmp"
 ```
+
+The tarball install command is `npm install -g "$tmp"/*.tgz "--@andrewpopov:registry=https://npm.tail615381.ts.net/"`. Remove the temporary directory after the install.
 
 - Pause intake, then wait until nothing is RUNNING (`lane status`). `npm install -g` replaces the package directory, and a process that lazily imports a module afterwards fails: a supervisor exits with `supervisor exited unexpectedly with no result`, and `lane wait`, `lane cancel` and `lane reconcile` load `pull-recover` and `pull-services` on first use. Do not rely on a running lane keeping the code it loaded. An exclusive maintenance lane is the other safe form: `lane run --exclusive --exclusive-purpose upgrade --exclusive-deadline 20m --lane upgrade -- <install command>`.
 - After draining, restart all resident broker processes including the pull agent. Older processes can still reap live leases after clock corrections.
@@ -127,12 +162,19 @@ Dashboards and alert rules are not stored in this repo. The store's replication-
 
 ## Rollback
 
-Roll back by installing the previous version the way you installed the new one. Registry versions are immutable, so every older version stays available.
+Set `V` to the previous version and use the same [wait function as for an upgrade](#install-and-upgrade-on-a-host). Registry versions are immutable, so every older version stays available.
 
 ```sh
-trap 'lane resume' EXIT; lane pause 'rollback'
-npm i -g @andrewpopov/lane-broker@<previous> --registry https://npm.tail615381.ts.net/
+(
+  : "${V:?set V to the previous version}"
+  lane pause 'rollback' --expires 1h || exit 1
+  trap 'lane resume' EXIT
+  wait_for_paused_lanes || exit 1
+  npm i -g @andrewpopov/lane-broker@"$V" --registry https://npm.tail615381.ts.net/
+)
 ```
+
+A version before PKG-756 reads a timed pause file as a pause with no end, even after its end has passed; the trap's `lane resume` removes it.
 
 On a bosun host, put the previous `manifest.version` and `integrity` back and apply the config. On pitelite, put the previous version back in `ops/pitelite-controller/tools.manifest` (agent_brain) and re-run its `provision.sh` with the previous tarballs. Restart each `lane agent` after the install. Verify with `lane --version`, `lane status` and `lane agent --check`.
 

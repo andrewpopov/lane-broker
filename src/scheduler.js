@@ -14,6 +14,7 @@ import { readMemoryInfo } from './cpu.js';
 import { idleCreditCores, wouldAdmitWithCredit, recordIdleCreditShadow } from './idle-credit.js';
 import { recordExternalDenial, clearExternalStarved } from './external-cpu.js';
 import { captureShadowInputs, recordAllocationShadow } from './allocation-shadow.js';
+import { readPause } from './pause-file.js';
 import { classOf } from './allocation.js';
 import { resolveClasses, classEnforcementOf, bookedSims, classQueuePolicy, capSimClaim, simCapReason, isEnforcementRequired } from './classes.js';
 import { reconcileSimArm, touchSimArmFor } from './sim-arm.js';
@@ -648,7 +649,7 @@ export async function couldBypassNow(root, cfg, ticket, memoryReader = readMemor
 }
 
 function localGates(root, cfg, ticket, held, memoryReader, { cooldown }) {
-  if (fs.existsSync(paths(root).pause)) return { admit: false, reason: 'paused' };
+  if (readPause(root)) return { admit: false, reason: 'paused' };
   if (held.some(isExclusive)) return { admit: false, reason: 'exclusive-held' };
   if (blockedBy(held, ticket)) return { admit: false, reason: 'conflict' };
   const runningWeight = held.reduce((sum, l) => sum + (l.weight || 0), 0);
@@ -1564,7 +1565,7 @@ export async function tryStart(root, submitted, globalCfg, loadSampler, cpuSampl
           conflictPickId: conflictPick?.id ?? null,
           runningWeight,
           weightCapacity,
-          paused: fs.existsSync(paths(root).pause),
+          paused: readPause(root) !== null,
         });
       } catch (err) {
         shadow.captureError = err;
@@ -1620,11 +1621,9 @@ export async function tryStart(root, submitted, globalCfg, loadSampler, cpuSampl
       // capacity-skip selection instead of raw queue position.
       return { result: { started: false, reason: 'not-head', position: position + 1, queueLength: queue.length } };
     }
-    if (fs.existsSync(paths(root).pause)) {
-      if (bypassTrial) refuseBypass('paused');
-      const reason = fs.readFileSync(paths(root).pause, 'utf8').trim();
-      return { result: { started: false, reason: 'paused', pauseReason: reason } };
-    }
+    const pause = readPause(root);
+    if (pause && bypassTrial) refuseBypass('paused');
+    if (pause) return { result: { started: false, reason: 'paused', pauseReason: pause.reason } };
     // BRAIN-627: the nice this ticket will run at (its lane's own, else its ADMITTED tier's, else laneNice), recorded on the lease below.
     // Both the process discount here and the held-lease discount in admission judge the candidate at it.
     const admittedTier = priorityOf(queue[position]);

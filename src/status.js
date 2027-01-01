@@ -20,6 +20,7 @@ import { readMemorySample, classifyMemorySample } from './memory.js';
 import { loadGlobalConfigOrError, isDispatchOnly, pullLocalFallbackEnabled } from './config.js';
 import { queueDownSince } from './queue-health.js';
 import { askAtOf } from './drain-end.js';
+import { readPause, pauseEndIso } from './pause-file.js';
 import { activeLocalLanes } from './local-eligibility.js';
 import { resolveCpuLimit, enforcementOf } from './cpu-limit.js';
 import { collectRunnerStates, renderRunnersLines } from './runner-unreachable.js';
@@ -272,7 +273,8 @@ export async function collectStatus({ lockTimeoutMs = 5000, scanExternal = false
   const rawQueue = listQueueCapped(root, cfg);
   const gate = readGateState(root);
   const p = paths(root);
-  const paused = fs.existsSync(p.pause) ? fs.readFileSync(p.pause, 'utf8').trim() : null;
+  const pause = readPause(root);
+  const paused = pause?.reason ?? null;
   const draining = readDrainMarker(root);
   const remoteDrain = readRemoteDrain(root);
   const drainMarkers = readDrainMarkers(root);
@@ -433,6 +435,7 @@ export async function collectStatus({ lockTimeoutMs = 5000, scanExternal = false
       return { lastRun, lastSuccess, errors: sweep?.errors ?? [] };
     })(),
     paused,
+    pausedUntil: pauseEndIso(pause),
     ...(isDispatchOnly(cfg) ? { localExecution: 'refused', ...(activeLocalLanes(cfg).length > 0 ? { localLanes: activeLocalLanes(cfg) } : {}) } : {}),
     ...(pullQueueDownSince(root, cfg) === null ? {} : { pullQueue: { downSince: pullQueueDownSince(root, cfg) } }),
     // BRAIN-651 L1: whether lane CPU grants can be enforced with a systemd quota here (never probes while mode is "off")
@@ -764,7 +767,7 @@ export function renderStatusText(status) {
   if (status.localExecution === 'refused') lines.push(status.localLanes ? `local execution: refused, except ${status.localLanes.join(', ')}` : 'local execution: refused (dispatch-only host)');
   if (status.pullQueue) lines.push(`pull queue: unreachable since ${new Date(status.pullQueue.downSince).toTimeString().slice(0, 8)}, local fallback active${status.localLanes ? ` for ${status.localLanes.join(', ')}` : ''}`);
   if (status.claimHold) lines.push(`pull runner: free cores are held for ticket ${status.claimHold.id} since ${new Date(status.claimHold.since).toTimeString().slice(0, 8)}`);
-  lines.push(`pause: ${status.paused ? `PAUSED — ${status.paused}` : 'not paused'}`);
+  lines.push(`pause: ${status.paused ? `PAUSED — ${status.paused}${status.pausedUntil ? `, until ${status.pausedUntil}` : ''}` : 'not paused'}`);
   lines.push(renderRemoteDrainLine(status.remoteDrain, { running: status.running.length, queued: status.queued.length }));
   if (status.drainMarkers?.length) lines.push(renderDrainMarkerLines(status.drainMarkers));
   if (status.configError) lines.push(`config: global config unreadable: ${status.configError}`);

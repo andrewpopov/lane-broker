@@ -195,7 +195,7 @@ test('CLI: two concurrent `lane run --priority high` from one repo, one prints t
   };
   const sameRepo = repoIn('same');
   const otherRepo = repoIn('other');
-  assert.equal((await laneRun(['pause', 'hold the queue'], { env })).code, 0);
+  assert.equal((await laneRun(['pause', 'hold the queue', '--expires', '1h'], { env })).code, 0);
   const run = (cwd) =>
     new Promise((resolve) => {
       const child = laneSpawn(['run', '--lane', 'default', '--priority', 'high', '--', 'sh', '-c', 'echo tier=$LANE_BROKER_PRIORITY'], { env, cwd });

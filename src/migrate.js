@@ -7,6 +7,7 @@ import { listAttemptsStrict } from './attempts.js';
 import { listQueueStrict } from './scheduler.js';
 import { readSchedulerFence, resolveScheduler, SCHEDULER_V2_VERSION } from './fairness.js';
 import { logResourceEvent } from './admission.js';
+import { readPause, pauseEndIso } from './pause-file.js';
 
 /**
  * BRAIN-380 slice 3: `lane migrate-scheduler`, the explicit, drained, fail-closed cutover that writes the scheduler
@@ -88,7 +89,7 @@ function checkPreconditions(root, { readProcesses, pid }) {
     }
   };
 
-  check('paused', () => (fs.existsSync(p.pause) ? [] : ['the broker is not paused; run `lane pause` first']));
+  check('paused', () => (readPause(root) ? [] : ['the broker is not paused; run `lane pause "<why>" --expires <iso|duration>` first']));
   check('queue layout', () => {
     const type = queueEntryType(root);
     return ['directory', 'absent', 'fence'].includes(type) ? [] : [`queue/ is ${type}; old and new code would not agree on the queue. Fix it by hand before migrating`];
@@ -248,7 +249,7 @@ export async function migrateScheduler(root, { dryRun = false, fromDrain = false
       }
       const other = liveMigrator(root, pid);
       if (other !== null) return { status: 'refused', checks: [{ name: 'migrator', failures: [`another lane migrate-scheduler is running (pid ${other})`] }] };
-      if (fromDrain && !fs.existsSync(p.pause)) {
+      if (fromDrain && !readPause(root)) {
         // Ownership is durable BEFORE the pause exists: a drain killed from here on is recognised by its marker and its own
         // reason in PAUSE (`releaseDrainPause`), and a pause somebody else set never matches either.
         writeDrainMarker(root, fromDrain, { pausedByDrain: true });
@@ -350,9 +351,10 @@ export async function drainMigrateScheduler(root, { timeoutMs = DRAIN_TIMEOUT_MS
       const line = `lane migrate-scheduler: draining: queued ${counts.queued}, running ${counts.running}, attempts ${counts.attempts}, lane processes ${counts.processes}`;
       if (line !== lastLine) log(line);
       lastLine = line;
-      if (counts.queued > 0 && fs.existsSync(paths(root).pause) && !warnedPaused) {
+      const pause = counts.queued > 0 && !warnedPaused ? readPause(root) : null;
+      if (pause) {
         warnedPaused = true;
-        log('lane migrate-scheduler: the broker is paused, so queued tickets will not start until `lane resume`; waiting');
+        log(`lane migrate-scheduler: the broker is paused, so queued tickets will not start until ${pause.endsAt === null ? '`lane resume`' : `its end ${pauseEndIso(pause)} or \`lane resume\``}; waiting`);
       }
       if (failing.length === 0) {
         const result = await migrateScheduler(root, { readProcesses, pid, now, fromDrain: started.identity, ...seams });
@@ -364,6 +366,13 @@ export async function drainMigrateScheduler(root, { timeoutMs = DRAIN_TIMEOUT_MS
   } finally {
     if (readDrainMarker(root)?.pid === pid) await withLock(root, () => removeDrainMarker(root, pid));
   }
+}
+
+/** PKG-756: the pause in force as the CLI's messages say it; a pause whose end has passed is no pause. */
+function pauseLine(root, { capital = false } = {}) {
+  const pause = readPause(root);
+  const line = pause ? `the broker is still paused${pause.endsAt === null ? '' : ` until ${pauseEndIso(pause)}`}` : 'the broker is not paused';
+  return capital ? `T${line.slice(1)}` : line;
 }
 
 const humanDuration = (ms) => (ms % 3_600_000 === 0 ? `${ms / 3_600_000}h` : ms % 60_000 === 0 ? `${ms / 60_000}m` : `${ms / 1000}s`);
@@ -414,7 +423,7 @@ export async function migrateSchedulerCommand({ dryRun = false, whenIdle = false
       }
       if (dryRun) err('lane migrate-scheduler: dry run: preconditions not met');
       else if (whenIdle) err('lane migrate-scheduler: not migrated; the drain and migrating markers are removed and the pause state is unchanged');
-      else err('lane migrate-scheduler: not migrated; the broker is still paused and the migrating marker is removed');
+      else err(`lane migrate-scheduler: not migrated; ${pauseLine(root)} and the migrating marker is removed`);
       return { exitCode: 1 };
     }
     case 'ready':
@@ -422,7 +431,7 @@ export async function migrateSchedulerCommand({ dryRun = false, whenIdle = false
       out('lane migrate-scheduler: dry run: all preconditions hold; nothing was changed');
       return { exitCode: 0 };
     default:
-      if (!whenIdle) out(`lane migrate-scheduler: migrated; ${result.archived.length} legacy skip file(s) archived. The broker is still paused: run \`lane resume\``);
+      if (!whenIdle) out(`lane migrate-scheduler: migrated; ${result.archived.length} legacy skip file(s) archived. ${readPause(root) ? `${pauseLine(root, { capital: true })}: run \`lane resume\`` : 'Its pause has ended, so the broker admits work again.'}`);
       else out(`lane migrate-scheduler: migrated; ${result.archived.length} legacy skip file(s) archived. ${result.resumed ? 'The broker is resumed.' : 'The broker was already paused and stays paused.'}`);
       return { exitCode: 0 };
   }

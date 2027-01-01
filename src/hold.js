@@ -1,7 +1,7 @@
-import fs from 'node:fs';
 import path from 'node:path';
 import { brokerHome, loadEffectiveGlobalConfig, ConfigError } from './config.js';
-import { isEndTime } from './config-overlays.js';
+import { CONFIG_OVERLAY_DIR, isEndTime, loadOverlayLayers } from './config-overlays.js';
+import { pauseEndIso, readPause } from './pause-file.js';
 import { atomicWriteFile, paths, stateHome, withLock, readDrainMarkers, HUMAN_DRAIN_OWNER } from './state.js';
 import { askAtOf } from './drain-end.js';
 import { holdKinds, holdSettingsFile, parseLength } from './hold-settings.js';
@@ -198,15 +198,63 @@ export function holdRows({ home, root, now }) {
     };
   });
   rows.push(...store.faults.map((error) => ({ kind: 'unreadable', source: holdsFile(home), error })));
-  const pause = paths(root).pause;
-  let reason = null;
-  try {
-    reason = fs.readFileSync(pause, 'utf8').trim();
-  } catch {
-    // not paused
-  }
-  if (reason !== null) rows.push({ kind: 'pause', source: pause, reason, end: null });
+  rows.push(...overlayRows(home, now));
+  const pause = readPause(root, now);
+  if (pause) rows.push({ kind: 'pause', source: paths(root).pause, reason: pause.reason, end: pauseEndIso(pause) });
   rows.push(...readDrainMarkers(root, now).map((marker) => machineRow(root, marker, now)));
+  return rows;
+}
+
+/** The limits a person may keep free with an overlay in `config.d`. */
+const BOSUN_OVERLAY = `${CONFIG_OVERLAY_DIR}/50-bosun.json`;
+const OVERLAY_HOLD_KEYS = ['memoryReserveBytes', 'cpuReserveCores', 'cpuAdmissionPercent', 'capacity'];
+
+/**
+ * PKG-756 (cut from PKG-746): a row per overlay a person wrote in `config.d` that sets a limit of `OVERLAY_HOLD_KEYS`, with
+ * `hold: null`. Expired limit overlays have `limits: null` and `expired: true`. Unreadable files and unverified overlays
+ * are rows of kind `unreadable`.
+ */
+function overlayRows(home, now) {
+  const folder = path.join(home, CONFIG_OVERLAY_DIR);
+  let overlays;
+  try {
+    overlays = loadOverlayLayers(home, now, { includeExpiredKeys: true });
+  } catch (err) {
+    return [{ kind: 'unreadable', source: folder, error: err.message }];
+  }
+  let effective = null;
+  const rows = [];
+  try {
+    effective = loadEffectiveGlobalConfig({ home, now, readOnly: true });
+  } catch (err) {
+    rows.push({ kind: 'unreadable', source: path.join(home, 'config.json'), error: err.message });
+  }
+  for (const layer of overlays.layers) {
+    if (layer.source === BOSUN_OVERLAY) continue;
+    const limits = Object.fromEntries(OVERLAY_HOLD_KEYS.filter((key) => Object.hasOwn(layer.parsed, key)).map((key) => [key, layer.parsed[key]]));
+    if (Object.keys(limits).length === 0) continue;
+    if (!effective) {
+      rows.push({ kind: 'unreadable', source: layer.file, error: 'limits could not be verified against the effective config' });
+    } else if (!effective.files.includes(layer.source)) {
+      rows.push({ kind: 'unreadable', source: layer.file, error: effective.faults.find((fault) => fault.includes(layer.file)) ?? 'dropped by the effective config' });
+    } else {
+      const enforced = {};
+      const overriddenLimits = {};
+      for (const [key, value] of Object.entries(limits)) {
+        const target = effective.sources[key] === layer.source ? enforced : overriddenLimits;
+        target[key] = value;
+      }
+      rows.push({
+        kind: 'overlay', source: layer.source, limits: enforced, hold: null, end: layer.expiresAt ?? null, expired: false, overdue: false,
+        ...(Object.keys(overriddenLimits).length ? { overriddenLimits } : {}),
+      });
+    }
+  }
+  rows.push(...overlays.expired
+    .filter((gone) => gone.source !== BOSUN_OVERLAY && gone.keys.some((key) => OVERLAY_HOLD_KEYS.includes(key)))
+    .map((gone) => ({ kind: 'overlay', source: gone.source, limits: null, hold: null, end: gone.expiresAt, expired: true, overdue: false })));
+  // each warning begins with the file it is about
+  rows.push(...overlays.warnings.map((error) => ({ kind: 'unreadable', source: /^(.+?\.json): /.exec(error)?.[1] ?? folder, error })));
   return rows;
 }
 
@@ -230,9 +278,14 @@ function machineRow(root, marker, now) {
 
 const rowLine = (row) => {
   if (row.kind === 'unreadable') return `UNREADABLE ${row.source}: ${row.error}`;
-  if (row.kind === 'pause') return `PAUSED ${row.source}: ${row.reason} (no end)`;
+  if (row.kind === 'pause') return `PAUSED ${row.source}: ${row.reason} (${row.end ? `ends ${row.end}` : 'no end: lane resume ends it'})`;
   if (row.kind === 'machine') return `DRAINED ${row.source} ${row.overdue ? 'OVERDUE' : 'in force'}, ${row.end ? `ends ${row.end}` : 'no end'}${row.hold.keep ? ' (keep)' : ''}; ${row.hold.owner}: ${row.hold.reason}`;
   const state = row.expired ? 'lifted' : row.overdue ? 'OVERDUE' : 'in force';
+  if (row.hold === null && row.overriddenLimits) {
+    const enforced = Object.keys(row.limits).length ? `${JSON.stringify(row.limits)} in force, ` : '';
+    return `${row.source} ${enforced}${JSON.stringify(row.overriddenLimits)} overridden, ${row.end ? `ends ${row.end}` : 'no end'}; written by hand`;
+  }
+  if (row.hold === null) return `${row.source} ${row.limits ? JSON.stringify(row.limits) : '(limits not read)'} ${state}, ${row.end ? `ends ${row.end}` : 'no end'}; written by hand`;
   return `${row.source} ${row.kind === 'deny' ? `deny ${JSON.stringify(row.deny)}` : JSON.stringify(row.limits)} ${state}, ends ${row.end}${row.hold.keep ? ' (keep)' : ''}; ${row.hold.owner}: ${row.hold.reason}${row.hold.ticket ? ` [${row.hold.ticket}]` : ''}`;
 };
 

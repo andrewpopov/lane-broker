@@ -15,7 +15,7 @@ import { parseByteSize } from '../src/resources.js';
 import { runWithMemoryRetry } from '../src/memory-kill.js';
 import { MIN_CPU_GRANT_CORES } from '../src/cpu-limit.js';
 import { isTicketId, canonicalTicketId, stateHome, executionIdOf, HUMAN_DRAIN_OWNER, DRAIN_OWNER_RE, paths, readJsonSafe, sanitizeDrainReason } from '../src/state.js';
-import { machineLengthProblem, machinePauseSettings, notCheckedLine } from '../src/hold-settings.js';
+import { machineLengthProblem, machinePauseSettings, notCheckedLine, parseLength } from '../src/hold-settings.js';
 import { writeBrokerLog } from '../src/admission.js';
 import { leaseCheckCommand } from '../src/lease.js';
 import { resultCommand } from '../src/result.js';
@@ -42,6 +42,7 @@ import { moveTicketCommand } from '../src/move-ticket.js';
 import { runnerPrewarmCommand } from '../src/runner-prewarm.js';
 import { reconcileCommand } from '../src/reconcile-sweep.js';
 import { capabilitiesCommand } from '../src/capabilities.js';
+import { isEndTime } from '../src/config-overlays.js';
 import { configCommand } from '../src/config-effective.js';
 import { remotePipelineCommand } from '../src/remote-pipeline.js';
 import { costReportCommand } from '../src/cost-report.js';
@@ -75,7 +76,8 @@ function usage() {
            (with --reason: moves a waiting test in the pull queue)
   lane wait <id> [--timeout <duration>]
   lane result <id> [--json]
-  lane pause ["reason"]
+  lane pause ("reason" | --reason <text>) --expires <iso|duration>
+           (a reason and an end are required; after the end tests start again with no lane resume)
   lane resume
   lane config effective [--json]
   lane hold set <name> [--memory-reserve <bytes>] [--cpu-reserve <cores>] [--cpu-percent <n>] --owner <o> --reason "<why>" (--for <length> | --until <iso>) [--keep] [--ticket <KEY>]
@@ -286,11 +288,16 @@ function parseDurationMs(spec) {
 
 const quoted = (arg) => (/^[\w./:@=+-]+$/.test(arg) ? arg : JSON.stringify(arg));
 
+/** PKG-756: a reason that is only one of these words is a command typed in the wrong place (`lane pause list`), not a reason. */
+const COMMAND_WORDS = ['list', 'status', 'show', 'help', 'resume', 'clear'];
+
 /**
- * `lane drain` (PKG-747: a reason and an end are required; `--keep` keeps it in force after the end) and `lane undrain` (`allowReason: false`).
+ * `lane drain` (PKG-747: a reason and an end are required; `--keep` keeps it in force after the end), `lane pause` (PKG-756: `command:
+ * 'pause'`, the same rules and words, with no `--owner` or `--keep`) and `lane undrain` (`allowReason: false`).
  * `now` is read once, for the end and for the longest length of kind `machine` in the hold settings. Nothing is written here.
  */
-function parseDrainArgs(args, { allowReason = true, now = Date.now(), settings } = {}) {
+function parseDrainArgs(args, { allowReason = true, now = Date.now(), settings, command = 'drain' } = {}) {
+  const drain = command === 'drain';
   let owner = HUMAN_DRAIN_OWNER;
   let expires;
   let expiresArg = null;
@@ -298,7 +305,7 @@ function parseDrainArgs(args, { allowReason = true, now = Date.now(), settings }
   const positional = [];
   for (let i = 0; i < args.length; i += 1) {
     const arg = args[i];
-    if (arg === '--owner') {
+    if (arg === '--owner' && drain) {
       owner = args[i + 1];
       i += 1;
       if (typeof owner !== 'string' || !DRAIN_OWNER_RE.test(owner)) return { error: `--owner needs a name of lowercase letters, digits, ".", "_" or "-" (got ${JSON.stringify(owner)})` };
@@ -310,18 +317,20 @@ function parseDrainArgs(args, { allowReason = true, now = Date.now(), settings }
       else if (expires !== undefined) return { error: '--expires is given twice' };
       else [expires, expiresArg] = [value, i];
       i += 1;
-    } else if (arg === '--keep' && allowReason) keep = true;
+    } else if (arg === '--keep' && allowReason && drain) keep = true;
     else if (arg.startsWith('-')) return { error: `unknown option "${arg}"` };
     else positional.push(arg);
   }
   if (positional.length > (allowReason ? 1 : 0)) return { error: `unexpected argument "${positional[allowReason ? 1 : 0]}"${allowReason ? ' (quote a multi-word reason)' : ''}` };
   if (!allowReason) return { owner };
   const reason = positional[0] ?? '';
-  if (!sanitizeDrainReason(reason)) return { error: 'a drain needs a reason with some text in it: lane drain "<why>" --expires <iso|duration>' };
+  const clean = sanitizeDrainReason(reason);
+  if (!clean) return { error: `a ${command} needs a reason with some text in it: lane ${command} "<why>" --expires <iso|duration>` };
+  if (COMMAND_WORDS.includes(clean.toLowerCase())) return { error: `"${clean}" is a command word, not a reason: lane status shows a pause and lane resume ends it; lane hold list shows every pause and drain, and lane undrain ends a drain` };
   const machine = settings ?? machinePauseSettings();
   const others = expiresArg === null ? args : args.filter((_, j) => j !== expiresArg && j !== expiresArg + 1);
-  const example = (length) => `lane drain ${[...others, '--expires', length].map(quoted).join(' ')}`;
-  if (expires === undefined) return { error: `a drain needs an end: --expires <iso|duration>, with --keep to keep it in force after it${machine.default ? `; for example ${example(machine.default)}` : ''}` };
+  const example = (length) => `lane ${command} ${[...others, '--expires', length].map(quoted).join(' ')}`;
+  if (expires === undefined) return { error: `a ${command} needs an end: --expires <iso|duration>${drain ? ', with --keep to keep it in force after it' : ''}${machine.default ? `; for example ${example(machine.default)}` : ''}` };
   const end = parseExpiry(expires, now);
   if (end === null) return { error: `--expires needs an ISO time or a duration such as 30m, 2h that ends at a valid date (got ${JSON.stringify(expires)})` };
   if (end <= now) return { error: `--expires ${expires} is already in the past` };
@@ -335,11 +344,11 @@ function parseExpiry(spec, now) {
   let at;
   if (/^\d/.test(spec) && !/^\d{4}-/.test(spec)) {
     try {
-      at = now + parseDurationMs(spec);
+      at = now + (parseLength(spec) ?? parseDurationMs(spec)); // parseLength knows days, as the hold settings' lengths
     } catch {
       return null;
     }
-  } else at = Date.parse(spec);
+  } else at = isEndTime(spec) ? Date.parse(spec) : NaN;
   const end = new Date(at).getTime();
   return Number.isFinite(end) ? end : null;
 }
@@ -475,8 +484,13 @@ async function main() {
     case 'result':
       return resultCommand(rest).exitCode;
     case 'pause': {
-      const reason = rest.join(' ');
-      const result = await pauseCommand(reason);
+      const parsed = parseDrainArgs(rest, { command: 'pause' });
+      if (parsed.error) {
+        process.stderr.write(`lane pause: ${parsed.error}\n${usage()}`);
+        return 2;
+      }
+      const result = await pauseCommand(parsed.reason, { endsAt: parsed.end });
+      if (result.exitCode === 0 && parsed.notChecked) process.stdout.write(`lane pause: ${parsed.notChecked}\n`);
       return result.exitCode;
     }
     case 'resume': {

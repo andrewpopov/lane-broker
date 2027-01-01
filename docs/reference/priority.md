@@ -125,7 +125,8 @@ pauses, migrates and resumes in one step, and leaves nothing half-done on any ou
    and SIGTERM do the same (exit 130 / 143). Already migrated: it exits 0 at once.
 
 A broker that is paused while queued tickets exist never drains (a paused broker starts nothing); the command says so
-and waits out its timeout. `lane resume` first, or let it drain unpaused.
+and waits out its timeout, or until the pause's end, which it names. `lane resume` first, or let it drain unpaused. A
+pause whose end has passed is no pause: `--when-idle` pauses over it with its own reason and removes that at the end.
 
 **A SIGKILLed `--when-idle` leaves its `draining` marker behind.** The marker holds `{pid, startTime, startedAt}` (a drain
 that cannot read its own start time refuses to start, so no marker can outlive a reused pid), so it is recognised as
@@ -147,10 +148,10 @@ including tickets that are already queued, so a paused broker never empties its 
 broker unpaused (`lane status`: nothing queued, nothing running; a lease left by a crashed run counts until an
 admission poll reaps it), and only then, with nothing new able to arrive, run it back to back:
 
-1. `lane pause`, then at once `lane migrate-scheduler --dry-run` (reports every precondition as `ok:` or `refused:`,
+1. `lane pause "scheduler migration" --expires 1h`, then at once `lane migrate-scheduler --dry-run` (reports every precondition as `ok:` or `refused:`,
    changes nothing). If anything slipped in, `lane resume` and wait again.
-2. `lane migrate-scheduler`.
-3. `lane resume`. The broker stays paused after a manual migrate, on purpose.
+2. `lane migrate-scheduler`. A pause whose end has passed is no pause: the migration is refused and says the broker is not paused.
+3. `lane resume`. The broker stays paused after a manual migrate, on purpose, until `lane resume` or the pause's end.
 
 Without `--when-idle`, intake is not stopped while you wait, so under steady load the window may never come: use
 `--when-idle`.
