@@ -289,13 +289,27 @@ reason.
   chunks; a fresh nonce is drawn if the tree already holds the token text.
 
   The run still uses its own tree in every case, and the log says why.
-- **Leases and eviction**: least recently used first, whenever a publish or a
-  lease release leaves the store over `remoteDepsCacheMaxBytes` (runner
-  global config, default 10 GiB). A run holds a lease on its key until its
-  pipeline ends; taking and dropping a lease, and choosing and quarantining
-  eviction victims, each happen under the broker lock, so a lease either
-  protects its key or finds it already gone (a miss). An unreadable lease
-  counts as live; one left by a dead process is ignored.
+- **Leases and eviction**: least recently used first, whenever a publish, a
+  lease release or `lane gc` (the agent's hourly sweep) finds the store over
+  its bound. The bound (PKG-816) is the smallest of `remoteDepsCacheMaxBytes`
+  (runner global config, default 10 GiB, the upper bound), 20% of the store's
+  disk, and what leaves 5 GiB of that disk free; a disk that cannot be read
+  leaves `remoteDepsCacheMaxBytes` alone. When a removal frees less than the
+  entry's recorded size (cloned blocks) and the disk is still under 5 GiB
+  free, the trim reads the disk again and goes on, at most four rounds. A run
+  holds a lease on its key until its pipeline ends; taking and dropping a
+  lease, and choosing and quarantining eviction victims, each happen under the
+  broker lock, so a lease either protects its key or finds it already gone (a
+  miss). An unreadable lease, or a `leases` folder that cannot be read, counts
+  as live; one left by a dead process is ignored. A half-finished set
+  (`.tmp-<pid>-*`) goes in the next trim once its process is dead or it is
+  older than the boot.
+- **Where the store is** (PKG-816): `<root>/deps-cache` of the runner whose
+  `tickets/<id>` the run is in; `pipeline.json` names no store path. A store
+  that is a link or lies outside the root, a linked entry or a linked `leases`
+  folder is refused: nothing in it is written or deleted, by a publish, a
+  lease, its release or `lane gc`. A refused entry is not counted towards the
+  bound. The run itself goes on without the store.
 - **Config** (runner machine's global config): `remoteDepsCache` (default
   `true`), `remoteDepsCacheMaxBytes`, and `depsCacheRegistries` (BRAIN-1010:
   a non-empty array of `https://` registry URLs ending in `/`, no credentials,

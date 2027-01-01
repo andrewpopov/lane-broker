@@ -27,12 +27,19 @@ function appFixture(dir) {
   return app;
 }
 
-test('a phases.json write failure neither fails a finished pipeline nor leaks deps-cache leases', async () => {
+test('a phases.json write failure neither fails a finished pipeline nor leaks deps-cache leases', async (t) => {
   const dir = tmpDir('pipeline-phases');
   const workDir = appFixture(dir);
-  const ticketDir = path.join(dir, 'ticket');
+  // PKG-816: the runner's layout (`<root>/tickets/<id>`, store `<root>/deps-cache`), on a large, half-empty disk so the key stays published
+  const ticketDir = path.join(dir, 'tickets', 'ticket');
   const store = path.join(dir, 'deps-cache');
-  fs.mkdirSync(ticketDir);
+  fs.mkdirSync(ticketDir, { recursive: true });
+  const prevDisk = process.env.LANE_BROKER_TEST_STORE_DISK;
+  process.env.LANE_BROKER_TEST_STORE_DISK = `${1024 ** 4},${2 * 1024 ** 4}`;
+  t.after(() => {
+    if (prevDisk === undefined) delete process.env.LANE_BROKER_TEST_STORE_DISK;
+    else process.env.LANE_BROKER_TEST_STORE_DISK = prevDisk;
+  });
   fs.writeFileSync(
     path.join(ticketDir, 'pipeline.json'),
     JSON.stringify({
@@ -43,7 +50,7 @@ test('a phases.json write failure neither fails a finished pipeline nor leaks de
       argv: [process.execPath, '-e', 'process.exit(0)'],
       npmCacheDir: path.join(dir, 'npm-cache'),
       npmUserConfig: path.join(dir, 'npmrc'),
-      depsCache: { enabled: true, rootScriptsSafe: false, root: store, maxBytes: 10 * 1024 ** 3 },
+      depsCache: { enabled: true, rootScriptsSafe: false, maxBytes: 10 * 1024 ** 3 },
     }),
   );
   // a directory where the file goes: the atomic rename onto it fails, with no seam in the code under test

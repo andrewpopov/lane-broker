@@ -48,6 +48,15 @@ What a run leaves behind is collected; what a live one owns never is. Everything
   trees go too, at most 100 paths per `sh`) before the next. The counts are summed and printed with the logs and tmp
   sweeps as the same single JSON object, after all three. A failed removal exits 1 with no JSON summary and
   leaves `gc-last-run` at its previous value.
+- **The package store** (PKG-816). After the tmp sweep, `lane gc` trims `<remoteRoot>/deps-cache` to its bound (the smallest
+  of `remoteDepsCacheMaxBytes`, 20% of its disk and what leaves 5 GiB free; [dependencies](runner-dependencies.md)), drops the
+  half-finished sets of dead processes, and deletes its `.trash-*`, earlier runs' included, so a machine that runs no tests
+  still frees its disk. It decides under the broker lock and deletes after it, with the same removal as the other sweeps.
+  The summary's `depsCache` is `{ "evicted": <n> }`; an absent root or store is `{ "evicted": 0 }` and is not created.
+  With `--dry-run` or `--max` the store is not touched and `depsCache` is `{ "skipped": true }`: a trim can neither pretend
+  nor stop half way. A store that is a link or lies outside the root, one that cannot be read, an entry that cannot be moved
+  aside or a removal stopped by SIGTERM ends `lane gc` with 1, no summary and `gc-last-run` unchanged; what was moved aside
+  keeps its `.trash-` name, and the next sweep deletes it.
 
 - **Runner ticket GC** (global config `remoteTicketRetentionMs`, default 7 days; `remoteGcMaxTicketsPerRun`, default 10).
   Runs at the start of every `lane remote-exec` and from `lane gc`. A ticket's `work/` and tmp dir (recorded in its

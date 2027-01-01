@@ -7,6 +7,8 @@ import { isSupervisorAlive } from './lease.js';
 import { publisherEndedByRestart, readPublisherRecord } from './publisher-record.js';
 import { agentPaths } from './agent/store.js';
 import { writeBrokerLog } from './admission.js';
+import { DEFAULT_DEPS_CACHE_MAX_BYTES, trimRounds } from './deps-cache.js';
+import { ownStore } from './deps-store.js';
 
 /**
  * BRAIN-438: garbage collection of what runs leave behind. Three sweeps, all of which only ever remove what nothing can
@@ -18,6 +20,7 @@ import { writeBrokerLog } from './admission.js';
  *  - `gcLogsAndResults`: `logs/` and `results/` files past `logRetentionMs`. Run from `lane gc` and, at most once a day,
  *    from a supervisor's start (`maybeDailyGc`).
  *  - `gcLeaseTmpDirs` (BRAIN-937): dead supervisors' per-lease `lb-*` temp dirs, collected only on a marker's proof (docs/reference/state-and-gc.md "Garbage collection").
+ *  - `gcDepsStore` (PKG-816): the runner's package store trimmed to its bound, from `lane gc` only.
  *
  * All decide under the broker lock (`withLock`, the lock `remote-exec` creates tickets and tombstones under). None
  * removes anything while holding it: a doomed directory is first RENAMED (into `<remoteRoot>/gc-trash`, or to `lb-dead-*` in
@@ -671,6 +674,24 @@ export async function gcRemoteTicketsInBatches({ remoteRoot, brokerRoot, retenti
   return total;
 }
 
+/**
+ * PKG-816: trim the runner's package store (`<remoteRoot>/deps-cache`) to its bound, lowered by its disk, so a machine that runs no
+ * test still frees space. Decided under the broker lock, deleted after it with `remove`. Skipped with `--dry-run` or `--max`: a trim can
+ * neither pretend nor stop half way. An absent root or store is `{ evicted: 0 }` and nothing is created; a store that is a link or
+ * lies outside the root is refused (throws), as is one that cannot be read.
+ */
+async function gcDepsStore({ remoteRoot, brokerRoot, cfg, skip, remove }) {
+  if (skip) return { skipped: true };
+  if (!fs.lstatSync(remoteRoot, { throwIfNoEntry: false })) return { evicted: 0 };
+  const store = ownStore(remoteRoot);
+  store.check();
+  if (!fs.existsSync(store.dir)) return { evicted: 0 };
+  const maxBytes = Number.isFinite(cfg.remoteDepsCacheMaxBytes) ? cfg.remoteDepsCacheMaxBytes : DEFAULT_DEPS_CACHE_MAX_BYTES;
+  const lock = (fn) => withLock(brokerRoot, fn, lockOptions);
+  const evicted = await trimRounds(store.dir, maxBytes, lock, store, { purge: (names) => remove(names.map((n) => path.join(store.dir, n))) });
+  return { evicted: evicted.length };
+}
+
 /** `lane gc [--root <remoteRoot>] [--dry-run] [--max <n>]`: every sweep, unbounded unless `--max` (then in batches), one JSON line out. */
 export async function gcCommand(args, { remoteRoot, cfg, brokerRoot = stateHome(), pause = () => sleep(GC_BATCH_PAUSE_MS), remove: removeTargets = removeAndWait, out = process.stdout }) {
   const dryRun = args.includes('--dry-run');
@@ -689,9 +710,10 @@ export async function gcCommand(args, { remoteRoot, cfg, brokerRoot = stateHome(
       : await gcRemoteTickets({ remoteRoot, brokerRoot, retentionMs: cfg.remoteTicketRetentionMs, maxTickets: max, dryRun, remove });
     const logs = await gcLogsAndResults(brokerRoot, { retentionMs: cfg.logRetentionMs, maxFiles: max, dryRun });
     const tmp = await gcLeaseTmpDirs(brokerRoot, { maxDirs: max, dryRun, remove, ...(max === Infinity ? { batch, pause } : {}) });
+    const depsCache = await gcDepsStore({ remoteRoot, brokerRoot, cfg, skip: dryRun || max !== Infinity, remove });
     failures.throwIfFailed();
     if (!dryRun && !logs.bounded && !tmp.bounded) atomicWriteFile(paths(brokerRoot).gcLastRun, String(Date.now()));
-    out.write(`${JSON.stringify({ dryRun, remote, logs, tmp })}\n`);
+    out.write(`${JSON.stringify({ dryRun, remote, logs, tmp, depsCache })}\n`);
     return { exitCode: 0 };
   } catch (err) {
     process.stderr.write(`lane gc: ${err.message}\n`);

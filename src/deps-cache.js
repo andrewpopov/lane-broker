@@ -3,7 +3,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { isProcessAlive, processStartTime } from './process-liveness.js';
+import { processStartTime } from './process-liveness.js';
+import { assertEntry, belowReserve, liveLeases, moveAside, quarantineDeadTemps, readDisk, storeLimit, storeNames } from './deps-store.js';
 
 /**
  * BRAIN-389: a content-addressed store of installed `node_modules` trees on a
@@ -157,9 +158,6 @@ function stashParents(storedTree, resolved) {
   }
   return dirs;
 }
-
-/** Unpublished temp dirs older than this belong to a crashed publisher. */
-const STALE_TMP_MS = 60 * 60 * 1000;
 
 function readIfExists(file) {
   try {
@@ -918,6 +916,7 @@ export function diffAgainstNewestEntry(cacheRoot, keyParts) {
   }
   for (const name of names) {
     try {
+      assertEntry(path.join(cacheRoot, name)); // a linked entry is not ours to read
       const meta = JSON.parse(fs.readFileSync(path.join(cacheRoot, name, 'meta.json'), 'utf8'));
       if (meta.keyParts && (!newest || meta.createdAt > newest.createdAt)) newest = meta;
     } catch {
@@ -1210,56 +1209,61 @@ export function touchLastUsed(cacheRoot, key) {
  *
  * The lease file is written under a temp name and renamed in, so a reader never sees a half-written one.
  * Returns `async release()`, which drops the lease and trims the store to `maxBytes` (an entry that
- * was over the bound only because a lease protected it can go now).
+ * was over the bound only because a lease protected it can go now). PKG-816: `store` is as in `trimRounds`.
  */
-export async function acquireLease(cacheRoot, key, maxBytes, lock) {
+export async function acquireLease(cacheRoot, key, maxBytes, lock, store) {
+  const keyDir = entryDir(cacheRoot, key);
   const leasePath = await lock(() => {
-    const keyDir = entryDir(cacheRoot, key);
+    store?.check();
+    assertEntry(keyDir);
     const tmp = path.join(keyDir, `.lease-tmp-${crypto.randomBytes(4).toString('hex')}`);
     const file = path.join(keyDir, 'leases', `${process.pid}-${crypto.randomBytes(4).toString('hex')}`);
     fs.writeFileSync(tmp, JSON.stringify({ pid: process.pid, start: processStartTime(process.pid) ?? null }));
     fs.renameSync(tmp, file);
     return file;
   });
-  return async () => {
-    await lock(() => {
-      fs.rmSync(leasePath, { force: true });
-      evictLeastRecentlyUsed(cacheRoot, maxBytes);
-    });
-    purgeTrash(cacheRoot);
-  };
+  const drop = () => (assertEntry(keyDir), fs.rmSync(leasePath, { force: true }));
+  return () => trimRounds(cacheRoot, maxBytes, lock, store, { first: drop });
 }
 
 /** Trim the store to `maxBytes` under the lock, then delete what was evicted outside it. */
-export async function trimStore(cacheRoot, maxBytes, lock) {
-  await lock(() => evictLeastRecentlyUsed(cacheRoot, maxBytes));
-  purgeTrash(cacheRoot);
-}
+export const trimStore = (cacheRoot, maxBytes, lock, store) => trimRounds(cacheRoot, maxBytes, lock, store);
 
-/** Live leases on an entry. A dead process's lease is removed as stale; one that cannot be read counts as live. */
-function liveLeases(keyDir) {
-  const dir = path.join(keyDir, 'leases');
-  let names;
-  try {
-    names = fs.readdirSync(dir);
-  } catch {
-    return 0;
+const TRIM_ROUNDS = 4;
+/** Quarantine under the broker lock, purge outside it, and recheck disk space because cloned blocks may still be in use. */
+export async function trimRounds(cacheRoot, maxBytes, lock, store, { first, purge = (names) => purgeTrash(cacheRoot, names) } = {}) {
+  const disk = () => (store ? (store.disk ?? readDisk)(cacheRoot) : undefined);
+  const trashNames = () => storeNames(cacheRoot).filter((n) => n.startsWith('.trash-'));
+  const pendingErrors = [];
+  // Damaged entries record no size, so they are purged before the disk is read for healthy ones.
+  const { evicted, pending } = await lock(() => {
+    store?.check();
+    first?.();
+    quarantineDeadTemps(cacheRoot, Date.now(), pendingErrors);
+    return { evicted: quarantineEntries(cacheRoot, maxBytes, { damagedOnly: true, errors: pendingErrors }), pending: trashNames() };
+  });
+  if (pending.length > 0) {
+    store?.check();
+    await purge(pending);
   }
-  let live = 0;
-  for (const name of names) {
-    const file = path.join(dir, name);
-    let lease;
-    try {
-      lease = JSON.parse(fs.readFileSync(file, 'utf8'));
-    } catch {
-      live += 1;
-      continue;
-    }
-    if (lease && Number.isInteger(lease.pid) && isProcessAlive(lease.pid, lease.start)) live += 1;
-    else if (lease && Number.isInteger(lease.pid)) fs.rmSync(file, { force: true });
-    else live += 1;
+  if (pendingErrors.length > 0) throw pendingErrors[0];
+
+  for (let round = 0; round < TRIM_ROUNDS; round += 1) {
+    const errors = [];
+    const batch = await lock(() => {
+      store?.check();
+      if (trashNames().length > 0) return null; // Another trim can be reclaiming this space.
+      return { keys: quarantineEntries(cacheRoot, maxBytes, { disk: disk(), errors }), trash: trashNames() };
+    });
+    if (!batch) return evicted;
+    const { keys, trash } = batch;
+    store?.check();
+    await purge(trash);
+    if (errors.length > 0) throw errors[0];
+    evicted.push(...keys);
+    if (keys.length === 0 || !store || !belowReserve(disk())) return evicted;
   }
-  return live;
+  return evicted;
 }
 
 function readMetaBytes(keyDir) {
@@ -1272,32 +1276,28 @@ function readMetaBytes(keyDir) {
 }
 
 /**
- * Pick the least-recently-used entries until the store fits `maxBytes`, skipping every key a live run
- * holds a lease on, and move each (atomically, by rename) to `.trash-*`. Cheap and meant to run under
+ * Pick the least-recently-used entries until the store fits `maxBytes` (lowered by `disk` when given: `storeLimit`), skipping every
+ * key a live run holds a lease on, and move each (atomically, by rename) to `.trash-*`. Cheap and meant to run under
  * the lock; the caller removes the trash afterwards with `purgeTrash`, outside it. An entry with no
- * readable `meta.json` is damaged and goes first. Returns the evicted keys.
+ * readable `meta.json` is damaged and goes first; one `assertEntry` refuses is neither counted nor touched. A dead
+ * publisher's `.tmp-*` goes too (`isDeadTmp`). Returns the evicted keys; a failed move goes into `errors`.
  * `beforeQuarantine(key)` is a test seam, called between the lease check and the move.
  */
-export function evictLeastRecentlyUsed(cacheRoot, maxBytes, { now = Date.now(), beforeQuarantine } = {}) {
-  let names;
-  try {
-    names = fs.readdirSync(cacheRoot);
-  } catch {
-    return [];
-  }
+export function evictLeastRecentlyUsed(cacheRoot, maxBytes, { now = Date.now(), beforeQuarantine, disk, errors = [] } = {}) {
+  quarantineDeadTemps(cacheRoot, now, errors);
+  return quarantineEntries(cacheRoot, maxBytes, { beforeQuarantine, disk, errors });
+}
+
+function quarantineEntries(cacheRoot, maxBytes, { beforeQuarantine, disk, errors, damagedOnly = false }) {
   const entries = [];
-  for (const name of names) {
+  for (const name of storeNames(cacheRoot)) {
     const full = path.join(cacheRoot, name);
-    if (name.startsWith('.tmp-')) {
-      // a crashed publisher's leftovers; a live publisher's tmp is recent
-      try {
-        if (now - fs.statSync(full).mtimeMs > STALE_TMP_MS) fs.renameSync(full, path.join(cacheRoot, `.trash-${name.slice(1)}`));
-      } catch {
-        // raced with the publisher's own rename or cleanup
-      }
-      continue;
-    }
     if (!KEY_RE.test(name)) continue;
+    try {
+      assertEntry(full);
+    } catch {
+      continue; // a link: not ours to count or touch
+    }
     let lastUsed = 0;
     try {
       lastUsed = fs.statSync(path.join(full, '.last-used')).mtimeMs;
@@ -1309,31 +1309,22 @@ export function evictLeastRecentlyUsed(cacheRoot, maxBytes, { now = Date.now(), 
   }
 
   let total = entries.reduce((sum, e) => sum + e.bytes, 0);
+  const bound = disk === undefined ? maxBytes : storeLimit(maxBytes, total, disk);
   const evicted = [];
   const victims = [...entries].sort((a, b) => Number(b.damaged) - Number(a.damaged) || a.lastUsed - b.lastUsed);
   for (const entry of victims) {
-    if (total <= maxBytes && !entry.damaged) break;
+    if (!entry.damaged && (damagedOnly || total <= bound)) break;
     if (liveLeases(entry.full) > 0) continue;
     if (beforeQuarantine) beforeQuarantine(entry.key);
-    try {
-      fs.renameSync(entry.full, path.join(cacheRoot, `.trash-${entry.key}-${crypto.randomBytes(4).toString('hex')}`));
-    } catch {
-      continue;
-    }
+    if (!moveAside(entry.full, path.join(cacheRoot, `.trash-${entry.key}-${crypto.randomBytes(4).toString('hex')}`), errors)) continue;
     total -= entry.bytes;
     evicted.push(entry.key);
   }
   return evicted;
 }
 
-/** Remove everything `evictLeastRecentlyUsed` moved aside (and any earlier run's leftovers). */
-export function purgeTrash(cacheRoot) {
-  let names;
-  try {
-    names = fs.readdirSync(cacheRoot);
-  } catch {
-    return;
-  }
+/** Remove the `.trash-*` names given; by default every one in the store (what eviction moved aside, and earlier runs' leftovers). */
+export function purgeTrash(cacheRoot, names = storeNames(cacheRoot)) {
   for (const name of names) {
     if (name.startsWith('.trash-')) removeTree(path.join(cacheRoot, name));
   }

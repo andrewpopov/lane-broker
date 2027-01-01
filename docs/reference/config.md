@@ -91,7 +91,7 @@ Every key the loader (`src/config.js`) accepts, with its type or range and its d
 | `priorityWeights` | `{ tier, age, fairshare }`: `tier` and `age` in [0.01, 100], `age` >= `tier`, `fairshare` exactly `0` | `{ "tier": 2, "age": 2, "fairshare": 0 }` | [priority](priority.md) |
 | `maxQueuedHighPerRepo` | non-negative integer | `1` | [priority](priority.md) |
 | `remoteDepsCache` | boolean | `true` | [dependencies](runner-dependencies.md) |
-| `remoteDepsCacheMaxBytes` | positive integer | `10737418240` | [dependencies](runner-dependencies.md) |
+| `remoteDepsCacheMaxBytes` | positive integer: the store's upper bound; a small or nearly full disk lowers it (20% of the disk, 5 GiB left free) | `10737418240` | [dependencies](runner-dependencies.md) |
 | `depsCacheRegistries` | array of registry URLs | `["https://registry.npmjs.org/"]` | [dependencies](runner-dependencies.md) |
 | `remoteArtifactMaxFileBytes`, `remoteArtifactMaxTotalBytes`, `remoteArtifactMaxCount` | positive integer | `16777216`, `67108864`, `200` | [remote run lifecycle](remote-run-lifecycle.md) |
 | `remoteTicketRetentionMs`, `logRetentionMs` | integer of at least `86400000` (one day) | `604800000`, `1209600000` | [state and gc](state-and-gc.md) |
@@ -249,6 +249,7 @@ An agent older than this key refuses to start on it: update the agent before add
 | `LANE_BROKER_EXECUTOR`, `LANE_BROKER_RUNNER`, `LANE_BROKER_RUNNER_SPEED_FACTOR`, `LANE_BROKER_CPU_CORES`, `LANE_BROKER_MEMORY_BYTES`, `LANE_BROKER_CLASS_ENFORCEMENT` | the command | See [lane environment](lane-environment.md) and [work classes](work-classes.md). |
 | `LANE_BROKER_TMP_BASE` | `lane gc`, supervisor | Base of the per-lease `lb-*` temp dirs. Default `/var/tmp`. |
 | `LANE_BROKER_BOOT_ID`, `LANE_BROKER_BOOT_TIME_MS`, `LANE_BROKER_KERNEL_BOOT_ID`, `LANE_BROKER_LOADAVG_FILE`, `LANE_BROKER_CPU_BUSY_FILE`, `LANE_BROKER_MEMORY_FILE` | state and admission | Test overrides of what the host reports. See [testing](../guides/testing.md). |
+| `LANE_BROKER_TEST_STORE_DISK` | package store, `lane gc` | Test override of the store's disk, `<freeBytes>,<totalBytes>`. See [testing](../guides/testing.md). |
 | `LANE_STORE_SECRET` | `lane-store serve` | HMAC secret for tokens. Required. |
 | `LANE_STORE_REPLICA_TOKEN` | `lane-store serve --replicate-to` | Token (role `replica`) for the replica. Required with `--replicate-to`. |
 | `LANE_STORE_ADMIN_TOKEN` | `lane-store compare` | Admin token. Required. |

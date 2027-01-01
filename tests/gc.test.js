@@ -1013,7 +1013,8 @@ test('PKG-547: lane gc prints one JSON object with dryRun, remote, logs and tmp 
   const lines = ok.stdout.trim().split('\n');
   assert.equal(lines.length, 1, 'one line');
   const out = JSON.parse(lines[0]);
-  assert.deepEqual(Object.keys(out), ['dryRun', 'remote', 'logs', 'tmp']);
+  assert.deepEqual(Object.keys(out), ['dryRun', 'remote', 'logs', 'tmp', 'depsCache']);
+  assert.deepEqual(out.depsCache, { evicted: 0 }, 'PKG-816: a runner with no package store has nothing to trim');
   assert.deepEqual(Object.keys(out.remote).sort(), ['bounded', 'examined', 'skippedLive', 'skippedMarker', 'tickets', 'tmpSkipped', 'work']);
   assert.deepEqual(Object.keys(out.logs).sort(), ['bounded', 'logs', 'pending', 'results', 'skippedLive']);
   assert.deepEqual(Object.keys(out.tmp).sort(), ['bounded', 'tmpDead', 'tmpDirs', 'tmpSkippedLive']);
