@@ -1235,11 +1235,12 @@ export async function trimRounds(cacheRoot, maxBytes, lock, store, { first, purg
   const disk = () => (store ? (store.disk ?? readDisk)(cacheRoot) : undefined);
   const trashNames = () => storeNames(cacheRoot).filter((n) => n.startsWith('.trash-'));
   const pendingErrors = [];
-  const pending = await lock(() => {
+  // Damaged entries record no size, so they are purged before the disk is read for healthy ones.
+  const { evicted, pending } = await lock(() => {
     store?.check();
     first?.();
     quarantineDeadTemps(cacheRoot, Date.now(), pendingErrors);
-    return trashNames();
+    return { evicted: quarantineEntries(cacheRoot, maxBytes, { damagedOnly: true, errors: pendingErrors }), pending: trashNames() };
   });
   if (pending.length > 0) {
     store?.check();
@@ -1247,7 +1248,6 @@ export async function trimRounds(cacheRoot, maxBytes, lock, store, { first, purg
   }
   if (pendingErrors.length > 0) throw pendingErrors[0];
 
-  const evicted = [];
   for (let round = 0; round < TRIM_ROUNDS; round += 1) {
     const errors = [];
     const batch = await lock(() => {
@@ -1288,7 +1288,7 @@ export function evictLeastRecentlyUsed(cacheRoot, maxBytes, { now = Date.now(), 
   return quarantineEntries(cacheRoot, maxBytes, { beforeQuarantine, disk, errors });
 }
 
-function quarantineEntries(cacheRoot, maxBytes, { beforeQuarantine, disk, errors }) {
+function quarantineEntries(cacheRoot, maxBytes, { beforeQuarantine, disk, errors, damagedOnly = false }) {
   const entries = [];
   for (const name of storeNames(cacheRoot)) {
     const full = path.join(cacheRoot, name);
@@ -1313,7 +1313,7 @@ function quarantineEntries(cacheRoot, maxBytes, { beforeQuarantine, disk, errors
   const evicted = [];
   const victims = [...entries].sort((a, b) => Number(b.damaged) - Number(a.damaged) || a.lastUsed - b.lastUsed);
   for (const entry of victims) {
-    if (total <= bound && !entry.damaged) break;
+    if (!entry.damaged && (damagedOnly || total <= bound)) break;
     if (liveLeases(entry.full) > 0) continue;
     if (beforeQuarantine) beforeQuarantine(entry.key);
     if (!moveAside(entry.full, path.join(cacheRoot, `.trash-${entry.key}-${crypto.randomBytes(4).toString('hex')}`), errors)) continue;

@@ -232,6 +232,21 @@ test('PKG-816: concurrent trims defer eviction while quarantined entries are bei
   assert.deepEqual(trashIn(store), []);
 });
 
+const damagedFirst = async (load) => {
+  const { trimStore } = await load('deps-cache.js');
+  const { store } = runnerRoot();
+  const damaged = plantEntry(store);
+  fs.writeFileSync(path.join(store, damaged, 'meta.json'), '{');
+  const healthy = plantEntry(store);
+  // the damaged entry holds 2 GiB on disk until it is purged, not just moved aside
+  const disk = () => ({ freeBytes: (namesIn(store).some((n) => n.includes(damaged)) ? 4 : 6) * GiB, totalBytes: 1000 * GiB });
+  assert.deepEqual(await trimStore(store, 10 * GiB, makeLock(), { check() {}, disk }), [damaged]);
+  assert.deepEqual(namesIn(store), [healthy]);
+};
+
+test('PKG-816: a damaged entry is purged before free space decides what healthy entries go', () => damagedFirst(realSrc));
+test('canary: damaged entries left for the eviction rounds', () => assertCanaryFails('deps-cache.js', ['quarantineEntries(cacheRoot, maxBytes, { damagedOnly: true, errors: pendingErrors })', '[]'], damagedFirst));
+
 // ---- half-finished sets ----
 
 const deadTmpSets = async (load) => {
