@@ -97,7 +97,7 @@ test('refuses when the broker is not paused, leaving no marker and no cutover fi
   const { state } = freshEnv();
   const result = await migrate(state);
   assert.equal(result.status, 'refused');
-  assert.deepEqual(failuresOf(result), ['the broker is not paused; run `lane pause` first']);
+  assert.deepEqual(failuresOf(result), ['the broker is not paused; run `lane pause "<why>" --expires <iso|duration>` first']);
   assert.equal(migratingExists(state), false);
   assert.equal(fs.existsSync(paths(state).fairness), false);
   assert.equal(fs.existsSync(paths(state).schedFence), false);
@@ -346,7 +346,7 @@ test('the CLI wires the command: not paused exits 1 and says why; an unknown arg
   const { env } = freshEnv();
   const notPaused = await laneRun(['migrate-scheduler', '--dry-run'], { env });
   assert.equal(notPaused.code, 1, notPaused.stdout + notPaused.stderr);
-  assert.match(notPaused.stderr, /refused: the broker is not paused; run `lane pause` first/);
+  assert.match(notPaused.stderr, /refused: the broker is not paused; run `lane pause "<why>" --expires <iso\|duration>` first/);
   const unknown = await laneRun(['migrate-scheduler', '--wat'], { env });
   assert.equal(unknown.code, 2);
 });

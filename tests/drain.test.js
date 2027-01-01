@@ -137,11 +137,11 @@ test('lane drain / undrain: exit codes, output, counts, bad arguments exit 2, th
 
 test('resume does not clear a drain and says so; undrain does not clear a pause and says so', async () => {
   const { state, env } = freshEnv();
-  await laneRun(['pause', 'maintenance'], { env });
+  await laneRun(['pause', 'maintenance', '--expires', '1h'], { env });
   await laneRun(['drain', 'disk swap', '--expires', '1h'], { env });
 
   const undrain = await laneRun(['undrain'], { env });
-  assert.match(undrain.stdout, /still paused: maintenance; lane resume/);
+  assert.match(undrain.stdout, /still paused: maintenance, until \d{4}-\S+Z; lane resume/);
   assert.equal(fs.existsSync(paths(state).pause), true, 'undrain left the pause');
 
   await laneRun(['drain', 'disk swap', '--expires', '1h'], { env });

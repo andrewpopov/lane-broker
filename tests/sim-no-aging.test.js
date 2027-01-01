@@ -106,7 +106,7 @@ test('aging:false survives into the persisted queue ticket built by `lane run`; 
   const repoDir = path.join(base, 'repo');
   writeRepoConfig(repoDir, { version: 1, lanes: { default: { weight: 1 }, fleet: { weight: 1, class: 'sim', aging: false } } });
   const state = env.LANE_BROKER_STATE;
-  assert.equal((await laneRun(['pause', 'aging test'], { env })).code, 0);
+  assert.equal((await laneRun(['pause', 'aging test', '--expires', '1h'], { env })).code, 0);
   const queued = async (lane) => {
     const detached = await laneRun(['run', '--repo', 'r', '--lane', lane, '--detach', '--', 'true'], { env, cwd: repoDir });
     assert.equal(detached.code, 0, detached.stderr);

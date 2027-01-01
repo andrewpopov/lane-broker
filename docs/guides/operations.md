@@ -54,11 +54,22 @@ Upgrade every runner before a repo adopts a feature of the new version. Mixed ve
 
 Install from the registry, with the registry flag. The `@andrewpopov/bosun` dependency is served only by the fleet registry, and without the flag the install fails with a 404.
 
+A first install, on a host with no `lane` yet, has nothing to pause:
+
 ```sh
 V=$(npm view @andrewpopov/lane-broker version --registry https://npm.tail615381.ts.net/)
-trap 'lane resume' EXIT; lane pause 'upgrade'
 npm i -g @andrewpopov/lane-broker@$V --registry https://npm.tail615381.ts.net/
 ```
+
+An upgrade pauses the host first. `lane pause` needs a reason and an end (PKG-756); the resume trap is set only after the pause succeeds, so a refused pause neither clears a pause already in place nor installs anything:
+
+```sh
+V=$(npm view @andrewpopov/lane-broker version --registry https://npm.tail615381.ts.net/)
+lane pause 'upgrade' --expires 1h && trap 'lane resume' EXIT && \
+  npm i -g @andrewpopov/lane-broker@$V --registry https://npm.tail615381.ts.net/
+```
+
+If the upgrade takes longer than the pause, tests start again at its end. An older `lane` (before PKG-756) takes `--expires 1h` as part of the reason and pauses until `lane resume`, which the trap runs.
 
 If the registry is unreachable, pack the tag first and install the tarball. Never run `npm install -g github:owner/repo#tag` directly: on npm 11.9.0 with node 24 that form can exit 0 and leave a dangling symlink into npm's git-clone cache, an empty package directory with no `bin/lane.js`.
 
@@ -130,9 +141,11 @@ Dashboards and alert rules are not stored in this repo. The store's replication-
 Roll back by installing the previous version the way you installed the new one. Registry versions are immutable, so every older version stays available.
 
 ```sh
-trap 'lane resume' EXIT; lane pause 'rollback'
-npm i -g @andrewpopov/lane-broker@<previous> --registry https://npm.tail615381.ts.net/
+lane pause 'rollback' --expires 1h && trap 'lane resume' EXIT && \
+  npm i -g @andrewpopov/lane-broker@<previous> --registry https://npm.tail615381.ts.net/
 ```
+
+A version before PKG-756 reads a timed pause file as a pause with no end, even after its end has passed; the trap's `lane resume` removes it.
 
 On a bosun host, put the previous `manifest.version` and `integrity` back and apply the config. On pitelite, put the previous version back in `ops/pitelite-controller/tools.manifest` (agent_brain) and re-run its `provision.sh` with the previous tarballs. Restart each `lane agent` after the install. Verify with `lane --version`, `lane status` and `lane agent --check`.
 

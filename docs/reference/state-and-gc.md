@@ -25,8 +25,18 @@ its lane is queued. A `--max-semi-space-size` in `NODE_OPTIONS` replaces it.
 `history.jsonl` (one line per completed run, plus one `dequeuedDeadSupervisor: true`
 row `{id, key, error, supervisorPid, endedAt, executor}` (`error: "supervisor died while queued"`, so a history reader counts it as an error, not a failed run) when a queued ticket whose
 supervisor died is dropped from the queue; it is written only once the queue
-record is actually removed), and `PAUSE` (present while paused). All writes are atomic (temp file + rename) and never follow
+record is actually removed), and `PAUSE` (present while paused; see below). All writes are atomic (temp file + rename) and never follow
 symlinks.
+
+### The pause file
+
+`PAUSE` is one line, and only `src/pause-file.js` reads or writes its form (PKG-756):
+
+- `lane pause` writes `<reason> [until <ISO time>]` followed by one NUL byte, such as `upgrade [until 2026-12-29T01:00:00.000Z]` and a NUL. The NUL marks a timed pause: no command line can hold one, so no older `lane pause` could have written it. Once the time passes, the pause stops no test; the file stays until the next `lane pause` replaces it or `lane resume` removes it.
+- Any other text is a pause with no end, until `lane resume`: a file from an older `lane pause` (even one that ends in `[until <time>]`), the pause of `lane migrate-scheduler --when-idle`, a file written by hand, and a timed file whose time is not exactly as `toISOString()` writes it.
+- A file that cannot be read (a folder, a permission error) is a pause with no end, with the reason `unreadable pause file (<code>)`.
+
+An older lane-broker pauses while the file exists and shows the whole line as the reason, so for it a timed pause lasts until `lane resume`, even after its end.
 
 ## Garbage collection
 

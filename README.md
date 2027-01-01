@@ -14,9 +14,19 @@ It needs Node 20 or later.
 Install from the fleet registry. The registry flag is required, because the
 `@andrewpopov/bosun` dependency is served only there.
 
+On a host with no `lane` yet, there's nothing to pause:
+
 ```sh
-trap 'lane resume' EXIT; lane pause 'upgrade'
 npm i -g @andrewpopov/lane-broker --registry https://npm.tail615381.ts.net/
+```
+
+To upgrade a host that already runs lanes, pause it first. The pause needs a
+reason and an end, the trap is set only once the pause is in place, and
+nothing is installed when the pause is refused:
+
+```sh
+lane pause 'upgrade' --expires 1h && trap 'lane resume' EXIT && \
+  npm i -g @andrewpopov/lane-broker --registry https://npm.tail615381.ts.net/
 ```
 
 Do not run `npm install -g github:owner/repo#tag`. On npm 11.9.0 with node 24 it

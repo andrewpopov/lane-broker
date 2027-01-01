@@ -1,15 +1,27 @@
 import fs from 'node:fs';
-import { ensureStateDirs, paths, atomicWriteFile, withLock, LockTimeoutError, readRemoteDrain, readDrainMarkers, writeRemoteDrain, clearRemoteDrain, HUMAN_DRAIN_OWNER } from './state.js';
+import { ensureStateDirs, paths, atomicWriteFile, withLock, LockTimeoutError, readRemoteDrain, readDrainMarkers, writeRemoteDrain, clearRemoteDrain, HUMAN_DRAIN_OWNER, sanitizeDrainReason } from './state.js';
+import { pauseText, readPause, untilSuffix } from './pause-file.js';
 import { remoteShutdownCommand } from './remote-runner.js';
 import { collectStatus, renderRemoteDrainLine, renderDrainMarkerLines } from './status.js';
 import { keepDrainId } from './drain-end.js';
 
-export async function pauseCommand(reason = '') {
+/**
+ * PKG-756: `reason` (already checked by the caller) until `endsAt` (ms). The end is checked again under the lock, as the lock may be
+ * waited for longer than a short pause lasts: a refusal (exit 2) writes nothing, so a pause that was in force stays.
+ */
+export async function pauseCommand(reason, { endsAt, now = Date.now } = {}) {
   const p = ensureStateDirs();
-  await withLock(p.root, () => {
-    atomicWriteFile(paths(p.root).pause, reason || 'paused by operator');
+  const clean = sanitizeDrainReason(reason);
+  const written = await withLock(p.root, () => {
+    if (now() >= endsAt) return false;
+    atomicWriteFile(paths(p.root).pause, pauseText(clean, endsAt));
+    return true;
   });
-  process.stdout.write(`lane paused${reason ? `: ${reason}` : ''}\n`);
+  if (!written) {
+    process.stderr.write(`lane pause: the end ${new Date(endsAt).toISOString()} passed while waiting for the lock; nothing was written\n`);
+    return { exitCode: 2 };
+  }
+  process.stdout.write(`lane paused: ${clean}, until ${new Date(endsAt).toISOString()}\n`);
   return { exitCode: 0 };
 }
 
@@ -54,10 +66,10 @@ export async function undrainCommand({ owner = HUMAN_DRAIN_OWNER } = {}) {
     process.stderr.write(`lane undrain: ${err.message}\n`);
     return { exitCode: 1 };
   }
-  const pausedReason = fs.existsSync(paths(p.root).pause) ? fs.readFileSync(paths(p.root).pause, 'utf8').trim() : null;
+  const pause = readPause(p.root);
   const holders = readDrainMarkers(p.root);
   const hints = [
-    ...(pausedReason ? [`still paused: ${pausedReason}; lane resume to admit work again`] : []),
+    ...(pause ? [`still paused: ${pause.reason}${untilSuffix(pause)}; lane resume to admit work again`] : []),
     ...(holders.length ? [`still draining: ${holders.map((m) => `${m.owner}: ${m.reason}`).join(', ')}`] : []),
   ];
   process.stdout.write(`lane undrained${hints.length ? ` (${hints.join('; ')})` : ''}\n`);

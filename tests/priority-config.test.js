@@ -212,7 +212,7 @@ test('a lane child sees its resolved tier in LANE_BROKER_PRIORITY: cli > env > c
 test('the queued ticket records requested and admitted tier, an origin, and schedVersion 2', async () => {
   const { env, repoDir, state } = setup();
   const { listQueue } = await import('../src/scheduler.js');
-  assert.equal((await laneRun(['pause', 'priority test'], { env })).code, 0);
+  assert.equal((await laneRun(['pause', 'priority test', '--expires', '1h'], { env })).code, 0);
   const before = Date.now();
   const detached = await laneRun(['run', '--repo', 'r', '--priority', 'high', '--detach', '--', 'true'], { env, cwd: repoDir });
   assert.equal(detached.code, 0, detached.stderr);

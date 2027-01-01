@@ -305,21 +305,69 @@ test('a holds.json that is not JSON applies no hold, is one fault, is never over
   assert.equal(rows[0].source, holdsFile(env.home));
 });
 
-test('list --json shows a lifted hold as expired and the pause, and no row for an overlay in config.d', async () => {
+test('list --json shows a lifted hold as expired, the pause, and the row of an overlay a person wrote in config.d', async () => {
   const env = setup();
   writeOverlay(env, '91-graphics-hold.json', { memoryReserveBytes: 5 * GB });
   await setOk(env, set('short', '--memory-reserve', '1000', '--for', '1h'));
   fs.writeFileSync(paths(env.state).pause, 'upgrade\n');
   const rows = await listRows(env, T0 + 2 * HOUR);
-  assert.equal(rows.length, 2, JSON.stringify(rows));
-  const [held, pause] = rows;
+  assert.equal(rows.length, 3, JSON.stringify(rows));
+  const [held, overlay, pause] = rows;
   assert.deepEqual(held, {
     kind: 'overlay', source: 'holds.json: short', limits: { memoryReserveBytes: 1000 },
     hold: { owner: 'fleet-head', reason: 'TowerPower check', since: iso(T0), keep: false, askAt: null, ticket: null, renewals: 0 },
     end: iso(T0 + HOUR), expired: true, overdue: false,
   });
+  assert.deepEqual(overlay, { kind: 'overlay', source: 'config.d/91-graphics-hold.json', limits: { memoryReserveBytes: 5 * GB }, hold: null, end: null, expired: false, overdue: false });
   assert.deepEqual(pause, { kind: 'pause', source: paths(env.state).pause, reason: 'upgrade', end: null });
-  assert.equal(rows.some((row) => row.source.includes('91-graphics-hold')), false);
+});
+
+test('PKG-756: an expired, an unreadable and a -1 overlay beside a good one each keep their own row, and the config does not change', async () => {
+  const env = setup();
+  writeOverlay(env, '10-good.json', { cpuReserveCores: 2, expiresAt: iso(T0 + HOUR) });
+  writeOverlay(env, '20-gone.json', { capacity: 1, expiresAt: iso(T0 - HOUR) });
+  writeOverlay(env, '30-bad.json', { memoryReserveBytes: -1 });
+  writeOverlay(env, '40-other.json', { laneNice: 5 });
+  const unreadable = path.join(env.home, CONFIG_OVERLAY_DIR, '50-folder.json');
+  fs.mkdirSync(unreadable);
+  const before = effective(env);
+  const rows = await listRows(env);
+  assert.deepEqual(effective(env), before);
+  assert.deepEqual(rows.find((row) => row.source === 'config.d/10-good.json'), { kind: 'overlay', source: 'config.d/10-good.json', limits: { cpuReserveCores: 2 }, hold: null, end: iso(T0 + HOUR), expired: false, overdue: false });
+  assert.deepEqual(rows.find((row) => row.source === 'config.d/20-gone.json'), { kind: 'overlay', source: 'config.d/20-gone.json', limits: null, hold: null, end: iso(T0 - HOUR), expired: true, overdue: false });
+  const bad = rows.find((row) => row.source.endsWith('30-bad.json'));
+  assert.equal(bad.kind, 'unreadable', JSON.stringify(rows));
+  assert.match(bad.error, /memoryReserveBytes/);
+  const folder = rows.find((row) => row.source === unreadable);
+  assert.equal(folder.kind, 'unreadable', JSON.stringify(rows));
+  assert.equal(rows.some((row) => row.source.includes('40-other')), false, 'an overlay that keeps no room free is no hold');
+  assert.equal(rows.length, 4, JSON.stringify(rows));
+
+  const plain = await hold(env, ['list']);
+  assert.equal(plain.exitCode, 0, plain.stderr);
+  assert.match(plain.stdout, /^config\.d\/10-good\.json \{"cpuReserveCores":2\} in force, ends \S+Z; written by hand$/m);
+  assert.match(plain.stdout, /^config\.d\/20-gone\.json \(limits not read\) lifted, ends \S+Z; written by hand$/m);
+  assert.match(plain.stdout, /^UNREADABLE \S+30-bad\.json: /m);
+});
+
+test('PKG-756: a config.d that cannot be read is one unreadable row, and plain list shows a timed pause with its end', async () => {
+  const env = setup();
+  fs.writeFileSync(path.join(env.home, CONFIG_OVERLAY_DIR), 'not a folder');
+  fs.writeFileSync(paths(env.state).pause, `upgrade [until ${iso(T0 + HOUR)}]\0`);
+  const rows = await listRows(env);
+  assert.deepEqual(rows.map((row) => [row.kind, row.end ?? null]), [['pause', iso(T0 + HOUR)]], 'a file in place of the folder is read as no overlays, as the config does');
+  fs.rmSync(path.join(env.home, CONFIG_OVERLAY_DIR));
+  fs.mkdirSync(path.join(env.home, CONFIG_OVERLAY_DIR), { mode: 0o000 });
+  try {
+    const locked = await listRows(env);
+    if (process.getuid?.() !== 0) assert.deepEqual(locked.map((row) => row.kind), ['unreadable', 'pause'], JSON.stringify(locked));
+  } finally {
+    fs.chmodSync(path.join(env.home, CONFIG_OVERLAY_DIR), 0o755);
+  }
+  const plain = await hold(env, ['list']);
+  assert.equal(plain.exitCode, 0, plain.stderr);
+  assert.match(plain.stdout, new RegExp(`^PAUSED \\S+: upgrade \\(ends ${iso(T0 + HOUR).replace(/\./g, '\\.')}\\)$`, 'm'));
+  assert.deepEqual(await listRows(env, T0 + 2 * HOUR), [], 'a passed pause has no row');
 });
 
 test('set syncs holds.json before the rename and its folder after it', async () => {
