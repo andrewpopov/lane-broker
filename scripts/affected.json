@@ -10,7 +10,7 @@
     "dispatch-key.js": "src/dispatch-key.js", "doctor.js": "src/doctor.js", "gc.js": "src/gc.js", "hold.js": "src/hold.js", "hold-store.js": "src/hold-store.js", "keyed-enqueue.js": "src/keyed-enqueue.js",
     "lane-db.js": "src/lane-db.js", "lease.js": "src/lease.js", "left-attempt.js": "src/left-attempt.js", "local-eligibility.js": "src/local-eligibility.js",
     "local-reconcile.js": "src/local-reconcile.js", "memory-kill.js": "src/memory-kill.js", "memory-pressure.js": "src/memory-pressure.js",
-    "migrate.js": "src/migrate.js", "over-budget.js": "src/over-budget.js", "pending.js": "src/pending.js", "placement.js": "src/placement.js",
+    "migrate.js": "src/migrate.js", "over-budget.js": "src/over-budget.js", "pause-file.js": "src/pause-file.js", "pending.js": "src/pending.js", "placement.js": "src/placement.js",
     "preemptible.js": "src/preemptible.js", "priority.js": "src/priority.js", "process-liveness.js": "src/process-liveness.js",
     "pull-dispatch-envelope.js": "src/pull-dispatch-envelope.js", "pull-enqueue.js": "src/pull-enqueue.js", "pull-envelope.js": "src/pull-envelope.js",
     "pull-gc.js": "src/pull-gc.js", "pull-ledger.js": "src/pull-ledger.js", "pull-placement.js": "src/pull-placement.js",
